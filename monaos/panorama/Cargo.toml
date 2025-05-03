@@ -49,13 +49,15 @@ thiserror.workspace = true
 
 mona-vm.workspace = true
 mona-types.workspace = true
-mona-storage.workspace = true
+mona-blockchain.workspace = true
 
 # Add common dependency
 common = { workspace = true }
 # Keep key dependency but only for signing functions, not circular features
 key = { path = "../../crates/core/wallet/key", default-features = false }
 
+
+mona-storage.workspace = true
 # Unit k2
 consensus-pos.workspace = true
 network.workspace = true
