@@ -1,6 +1,7 @@
 use key::{
-    generate_karix_address, sign_message_k256, sign_message_p256, verify_signature,
-    verify_signature_p256, CurveType, import_from_private_key,
+    generate_karix_address, sign_message_k256, sign_message_p256, sign_message_ed25519,
+    verify_signature, verify_signature_p256, verify_signature_ed25519,
+    CurveType, import_from_private_key,
 };
 
 fn main() {
@@ -184,5 +185,98 @@ fn main() {
             }
         },
         Err(e) => println!("Error importing P256 wallet: {}", e),
+    }
+    
+    // Example 4: Ed25519 (Edwards curve) signing and verification
+    println!("\nExample 4: Ed25519 Curve");
+    println!("------------------------");
+    
+    // Generate a new Ed25519 wallet
+    let (private_key_ed25519, public_address_ed25519, seed_phrase_ed25519) = 
+        generate_karix_address(12, CurveType::Ed25519);
+    
+    println!("Generated new Ed25519 wallet:");
+    println!("  Address: {}", public_address_ed25519);
+    println!("  Private Key: {}", private_key_ed25519);
+    println!("  Seed Phrase: {}", seed_phrase_ed25519);
+    
+    // Sign a message
+    let message_ed25519 = b"Hello, Kanari with Ed25519!";
+    let ed25519_signature = match sign_message_ed25519(&private_key_ed25519, message_ed25519) {
+        Ok(sig) => {
+            println!("\nSigned message successfully!");
+            println!("  Message: \"{}\"", String::from_utf8_lossy(message_ed25519));
+            println!("  Signature (hex): {}", hex::encode(&sig));
+            sig
+        },
+        Err(e) => {
+            println!("Error signing message: {}", e);
+            Vec::new()
+        }
+    };
+    
+    // Verify the signature
+    if !ed25519_signature.is_empty() {
+        // Try with the generic verify_signature function
+        match verify_signature(&public_address_ed25519, message_ed25519, &ed25519_signature) {
+            Ok(true) => println!("✅ Signature verification successful with generic function!"),
+            Ok(false) => println!("❌ Signature verification failed with generic function!"),
+            Err(e) => println!("Error verifying signature with generic function: {}", e),
+        }
+        
+        // Try with Ed25519-specific verification function
+        let address_hex = public_address_ed25519.trim_start_matches("0x");
+        match verify_signature_ed25519(address_hex, message_ed25519, &ed25519_signature) {
+            Ok(true) => println!("✅ Signature verification successful with Ed25519-specific function!"),
+            Ok(false) => println!("❌ Signature verification failed with Ed25519-specific function!"),
+            Err(e) => println!("Error verifying with Ed25519-specific function: {}", e),
+        }
+    }
+    
+    // Import the wallet from Ed25519 private key
+    println!("\nImporting Ed25519 wallet from private key:");
+    match import_from_private_key(&private_key_ed25519, CurveType::Ed25519) {
+        Ok((imported_private_key, _, imported_public_address)) => {
+            println!("  Address: {}", imported_public_address);
+            
+            // Verify it's the same address
+            if public_address_ed25519 == imported_public_address {
+                println!("✅ Imported address matches original!");
+            } else {
+                println!("❌ Address mismatch: {} vs {}", public_address_ed25519, imported_public_address);
+            }
+            
+            // Sign the message with imported key
+            match sign_message_ed25519(&imported_private_key, message_ed25519) {
+                Ok(sig) => {
+                    println!("\nSigned message with imported Ed25519 key:");
+                    println!("  Signature (hex): {}", hex::encode(&sig));
+                    
+                    // Verify this signature matches the original
+                    if sig == ed25519_signature {
+                        println!("✅ Signature from imported key matches original signature!");
+                    } else {
+                        println!("❌ Signature from imported key differs from original!");
+                    }
+                    
+                    // Verify the signature works with both methods
+                    match verify_signature(&imported_public_address, message_ed25519, &sig) {
+                        Ok(true) => println!("✅ Signature verification successful with generic function!"),
+                        Ok(false) => println!("❌ Signature verification failed with generic function!"),
+                        Err(e) => println!("Error verifying signature with generic function: {}", e),
+                    }
+                    
+                    // Direct Ed25519 verification
+                    let address_hex = imported_public_address.trim_start_matches("0x");
+                    match verify_signature_ed25519(address_hex, message_ed25519, &sig) {
+                        Ok(true) => println!("✅ Signature verification successful with Ed25519-specific function!"),
+                        Ok(false) => println!("❌ Signature verification failed with Ed25519-specific function!"),
+                        Err(e) => println!("Error verifying with Ed25519-specific function: {}", e),
+                    }
+                },
+                Err(e) => println!("Error signing with imported key: {}", e),
+            }
+        },
+        Err(e) => println!("Error importing Ed25519 wallet: {}", e),
     }
 }
