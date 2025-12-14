@@ -1,11 +1,8 @@
 //! Secure data encryption and decryption
 //!
 //! This module provides functions for encrypting and decrypting data using
-//! modern secure algorithms including post-quantum key encapsulation (Kyber).
 //!
 //! **Classical**: AES-256-GCM with Argon2 key derivation
-//! **Post-Quantum**: Kyber768/1024 key encapsulation mechanism (KEM)
-//! **Hybrid**: AES-256-GCM + Kyber for quantum-safe encryption
 
 use aes_gcm::{
     Aes256Gcm, Key,
@@ -20,11 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::string::ToString;
 use thiserror::Error;
-
-// Post-Quantum Cryptography - Kyber KEM (commented out until implementation)
-// use pqcrypto_kyber::kyber768;
-// use pqcrypto_kyber::kyber1024;
-// use pqcrypto_traits::kem::{PublicKey as KemPublicKey, SecretKey as KemSecretKey, SharedSecret, Ciphertext};
+use zeroize::Zeroize;
 
 /// Encryption scheme selection
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -32,38 +25,25 @@ pub enum EncryptionScheme {
     /// AES-256-GCM (Classical, fast)
     #[default]
     Aes256Gcm,
-
-    /// Kyber768 KEM (Post-quantum, NIST Level 3)
-    Kyber768,
-
-    /// Kyber1024 KEM (Post-quantum, NIST Level 5, maximum security)
-    Kyber1024,
-
-    /// Hybrid: AES-256-GCM + Kyber768 (Best of both worlds)
-    HybridAesKyber768,
-
-    /// Hybrid: AES-256-GCM + Kyber1024 (Maximum security)
-    HybridAesKyber1024,
 }
 
 impl EncryptionScheme {
     /// Returns true if this scheme is quantum-resistant
     pub fn is_quantum_resistant(&self) -> bool {
-        matches!(
-            self,
-            EncryptionScheme::Kyber768
-                | EncryptionScheme::Kyber1024
-                | EncryptionScheme::HybridAesKyber768
-                | EncryptionScheme::HybridAesKyber1024
-        )
+        false
     }
 
     /// Get security level (1-5)
     pub fn security_level(&self) -> u8 {
         match self {
             EncryptionScheme::Aes256Gcm => 4,
-            EncryptionScheme::Kyber768 | EncryptionScheme::HybridAesKyber768 => 5,
-            EncryptionScheme::Kyber1024 | EncryptionScheme::HybridAesKyber1024 => 5,
+        }
+    }
+
+    /// Check if this scheme is available (compile-time feature check)
+    pub fn is_available(&self) -> bool {
+        match self {
+            EncryptionScheme::Aes256Gcm => true,
         }
     }
 }
@@ -80,11 +60,17 @@ pub enum EncryptionError {
     #[error("Invalid format error: {0}")]
     InvalidFormat(String),
 
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
+
     #[error("Decryption error")]
     DecryptionError,
 
     #[error("Post-quantum encryption error: {0}")]
     PqcError(String),
+
+    #[error("Feature not available: {0} requires 'pqc' feature to be enabled")]
+    FeatureNotAvailable(String),
 }
 
 /// Structure representing encrypted data
@@ -107,9 +93,6 @@ pub struct EncryptedData {
     nonce: String,
 
     salt: String,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tag: Option<String>,
 }
 
 impl EncryptedData {
@@ -160,36 +143,54 @@ impl fmt::Display for EncryptedData {
 
         write!(
             f,
-            "EncryptedData {{ ciphertext: [{}], nonce: [{}], salt: {}, tag: {:?} }}",
-            cipher_len, nonce_len, self.salt, self.tag
+            "EncryptedData {{ ciphertext: [{}], nonce: [{}], salt: {} }}",
+            cipher_len, nonce_len, self.salt
         )
     }
 }
 
 /// Encrypt data with a password
 pub fn encrypt_data(data: &[u8], password: &str) -> Result<EncryptedData, EncryptionError> {
+    // Validate password length
+    if password.is_empty() {
+        return Err(EncryptionError::InvalidInput(
+            "Password cannot be empty".to_string(),
+        ));
+    }
+    if password.len() > crate::MAX_PASSWORD_LEN {
+        return Err(EncryptionError::InvalidInput(format!(
+            "Password exceeds maximum length of {} bytes",
+            crate::MAX_PASSWORD_LEN
+        )));
+    }
+
     // Generate a random salt for key derivation
     let salt = SaltString::generate(&mut OsRng);
 
     // Derive a cryptographic key from the password
+    // Wrap password in Zeroizing to ensure memory is cleared
+    let password_zero = zeroize::Zeroizing::new(password.as_bytes().to_vec());
     let params = argon2_params()?;
-    let password_hash = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password(password.as_bytes(), &salt)
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let password_hash = argon
+        .hash_password(&password_zero, &salt)
         .map_err(|e| EncryptionError::KeyDerivationError(e.to_string()))?;
 
-    // Fix for the temporary value dropped error - bind to variable first
     let hash = password_hash.hash.ok_or_else(|| {
         EncryptionError::KeyDerivationError("Argon2 hash output is missing".to_string())
     })?;
-    let key_bytes = hash.as_bytes();
-    #[allow(deprecated)]
-    let key = Key::<Aes256Gcm>::from_slice(key_bytes);
+
+    // Put sensitive intermediate into a Zeroizing wrapper so it is cleared on drop
+    let key_bytes_vec = zeroize::Zeroizing::new(hash.as_bytes().to_vec());
+
+    // Argon2 is configured to produce a 32-byte output; use it directly as AES key
+    let key_owned = *Key::<Aes256Gcm>::from_slice(&key_bytes_vec);
 
     // Generate a random nonce for AES-GCM
     let nonce_bytes = Aes256Gcm::generate_nonce(&mut OsRng);
 
     // Create the cipher for encryption
-    let cipher = Aes256Gcm::new(key);
+    let cipher = Aes256Gcm::new(&key_owned);
 
     // Encrypt the data
     let ciphertext = cipher
@@ -198,7 +199,11 @@ pub fn encrypt_data(data: &[u8], password: &str) -> Result<EncryptedData, Encryp
 
     // Store values in a more compact base64 representation
     let ciphertext_b64 = general_purpose::STANDARD.encode(&ciphertext);
-    let nonce_b64 = general_purpose::STANDARD.encode(nonce_bytes);
+    let nonce_slice: &[u8] = nonce_bytes.as_ref();
+    let nonce_b64 = general_purpose::STANDARD.encode(nonce_slice);
+
+    // Zeroize intermediate derived key material as soon as possible
+    drop(key_bytes_vec);
 
     Ok(EncryptedData {
         ciphertext_array: Vec::new(),
@@ -206,32 +211,56 @@ pub fn encrypt_data(data: &[u8], password: &str) -> Result<EncryptedData, Encryp
         nonce_array: Vec::new(),
         nonce: nonce_b64,
         salt: salt.to_string(),
-        tag: None,
     })
 }
 
 /// Decrypt data with a password
 pub fn decrypt_data(encrypted: &EncryptedData, password: &str) -> Result<Vec<u8>, EncryptionError> {
+    // Validate password length
+    if password.is_empty() {
+        return Err(EncryptionError::InvalidInput(
+            "Password cannot be empty".to_string(),
+        ));
+    }
+    if password.len() > crate::MAX_PASSWORD_LEN {
+        return Err(EncryptionError::InvalidInput(format!(
+            "Password exceeds maximum length of {} bytes",
+            crate::MAX_PASSWORD_LEN
+        )));
+    }
+
+    // Validate ciphertext size to prevent memory exhaustion attacks
+    const MAX_CIPHERTEXT_SIZE: usize = 100 * 1024 * 1024; // 100MB
+    // Decode ciphertext first (handles base64 or raw array) then check size in bytes
+    let ciphertext = encrypted.get_ciphertext()?;
+    if ciphertext.len() > MAX_CIPHERTEXT_SIZE {
+        return Err(EncryptionError::InvalidFormat(
+            "Ciphertext size exceeds maximum allowed".to_string(),
+        ));
+    }
+
     // Get salt from the encrypted data
     let salt = SaltString::from_b64(&encrypted.salt)
-        .map_err(|e| EncryptionError::InvalidFormat(e.to_string()))?;
+        .map_err(|_| EncryptionError::InvalidFormat("Invalid salt format".to_string()))?;
 
     // Derive key from password and salt
+    // Wrap password in Zeroizing to ensure memory is cleared
+    let password_zero = zeroize::Zeroizing::new(password.as_bytes().to_vec());
     let params = argon2_params()?;
     let password_hash = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|e| EncryptionError::KeyDerivationError(e.to_string()))?;
+        .hash_password(&password_zero, &salt)
+        .map_err(|_| EncryptionError::KeyDerivationError("Key derivation failed".to_string()))?;
 
-    // Fix for the temporary value dropped error
+    // Fix for the temporary value dropped error - ensure intermediates are zeroized
     let hash = password_hash.hash.ok_or_else(|| {
         EncryptionError::KeyDerivationError("Argon2 hash output is missing".to_string())
     })?;
-    let key_bytes = hash.as_bytes();
-    #[allow(deprecated)]
-    let key = Key::<Aes256Gcm>::from_slice(key_bytes);
 
-    // Get ciphertext and nonce from the encrypted data
-    let ciphertext = encrypted.get_ciphertext()?;
+    let key_bytes_vec = zeroize::Zeroizing::new(hash.as_bytes().to_vec());
+    // Argon2 produces a 32-byte output; use it directly as AES key
+    let key_owned = *Key::<Aes256Gcm>::from_slice(&key_bytes_vec);
+
+    // We already decoded ciphertext above; get the nonce bytes now
     let nonce_bytes = encrypted.get_nonce()?;
 
     // Create nonce for decryption - need to convert Vec<u8> to Nonce
@@ -240,11 +269,13 @@ pub fn decrypt_data(encrypted: &EncryptedData, password: &str) -> Result<Vec<u8>
             "Invalid nonce length".to_string(),
         ));
     }
-    #[allow(deprecated)]
     let nonce = aes_gcm::Nonce::from_slice(&nonce_bytes);
 
-    // Create cipher for decryption
-    let cipher = Aes256Gcm::new(key);
+    // Create cipher for decryption (uses owned key)
+    let cipher = Aes256Gcm::new(&key_owned);
+
+    // Zeroize intermediate derived key material before decryption
+    drop(key_bytes_vec);
 
     // Decrypt the data
     cipher
@@ -256,10 +287,10 @@ pub fn decrypt_data(encrypted: &EncryptedData, password: &str) -> Result<Vec<u8>
 // Uses OWASP recommended parameters for interactive applications
 fn argon2_params() -> Result<argon2::Params, EncryptionError> {
     argon2::Params::new(
-        47104, // Memory cost (46 MB) - OWASP minimum recommendation
-        3,     // Time cost (3 iterations) - improved security
-        1,     // Parallelism (1 thread)
-        None,  // No Output::BLOCK_SIZE in this version
+        47104,    // Memory cost (46 MB) - OWASP minimum recommendation
+        3,        // Time cost (3 iterations) - improved security
+        1,        // Parallelism (1 thread)
+        Some(32), // Produce 32-byte output to use directly as AES-256 key
     )
     .map_err(|e| EncryptionError::KeyDerivationError(format!("Invalid Argon2 parameters: {}", e)))
 }
@@ -274,7 +305,6 @@ pub fn upgrade_encrypted_data(old_data: EncryptedData) -> EncryptedData {
             nonce: general_purpose::STANDARD.encode(&old_data.nonce_array),
             nonce_array: Vec::new(),
             salt: old_data.salt,
-            tag: old_data.tag,
         }
     } else {
         old_data
@@ -296,15 +326,9 @@ pub fn decrypt_string(
 }
 
 /// Securely erase sensitive data from memory
-/// Uses black_box to prevent compiler optimization
+/// Uses zeroize crate for secure memory clearing
 pub fn secure_erase(data: &mut [u8]) {
-    for byte in data.iter_mut() {
-        unsafe {
-            std::ptr::write_volatile(byte, 0);
-        }
-    }
-    // Ensure the compiler doesn't optimize away the clearing
-    std::hint::black_box(data);
+    data.zeroize();
 }
 
 #[cfg(test)]
@@ -541,7 +565,6 @@ mod tests {
             nonce: general_purpose::STANDARD.encode(b"short"), // Invalid: should be 12 bytes
             nonce_array: Vec::new(),
             salt: "salt".to_string(),
-            tag: None,
         };
 
         let result = decrypt_data(&encrypted, "password");
@@ -557,7 +580,6 @@ mod tests {
             nonce_array: vec![5, 6, 7, 8],
             nonce: String::new(),
             salt: "salt".to_string(),
-            tag: None,
         };
 
         let upgraded = upgrade_encrypted_data(old_data);
@@ -582,12 +604,8 @@ mod tests {
 
     #[test]
     fn test_encryption_scheme_properties() {
-        assert!(EncryptionScheme::Kyber768.is_quantum_resistant());
         assert!(!EncryptionScheme::Aes256Gcm.is_quantum_resistant());
-
         assert_eq!(EncryptionScheme::Aes256Gcm.security_level(), 4);
-        assert_eq!(EncryptionScheme::Kyber768.security_level(), 5);
-        assert_eq!(EncryptionScheme::HybridAesKyber1024.security_level(), 5);
     }
 
     #[test]

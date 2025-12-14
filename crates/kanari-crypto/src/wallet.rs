@@ -3,8 +3,8 @@
 //! This module handles wallet operations including creation, encryption,
 //! storage, and loading of cryptocurrency wallets.
 
-use crate::keys::CurveType;
-use serde::{Deserialize, Serialize};
+use crate::keys::{CurveType, KANAHYBRID_PREFIX, KANAPQC_PREFIX, KANARI_KEY_PREFIX};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::io;
 use std::str::FromStr;
 use thiserror::Error;
@@ -19,6 +19,26 @@ use crate::compression;
 use crate::encryption;
 use crate::hd_wallet::{self, HdError};
 use crate::signatures; // ADDED: Import hd_wallet module
+use zeroize;
+
+// Helper functions for serializing/deserializing Zeroizing<String>
+fn serialize_zeroizing<S>(
+    value: &zeroize::Zeroizing<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(value.as_str())
+}
+
+fn deserialize_zeroizing<'de, D>(deserializer: D) -> Result<zeroize::Zeroizing<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer)?;
+    Ok(zeroize::Zeroizing::new(s))
+}
 
 /// Errors that can occur during wallet operations
 #[derive(Error, Debug)]
@@ -67,11 +87,27 @@ pub enum WalletError {
 }
 
 /// Structure representing a wallet with private key and address
+/// Private key and seed phrase are sensitive and should be handled carefully
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Wallet {
     pub address: AccountAddress,
-    pub private_key: String,
-    pub seed_phrase: String,
+    /// Private key wrapped in Zeroizing to clear memory on drop
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    #[serde(
+        serialize_with = "serialize_zeroizing",
+        deserialize_with = "deserialize_zeroizing"
+    )]
+    pub private_key: zeroize::Zeroizing<String>,
+    /// Seed phrase wrapped in Zeroizing to clear memory on drop
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    #[serde(
+        serialize_with = "serialize_zeroizing",
+        deserialize_with = "deserialize_zeroizing"
+    )]
+    pub seed_phrase: zeroize::Zeroizing<String>,
+    /// Optional derivation path (e.g. "m/44'/637'/0'/0/0") for HD wallets
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub derivation_path: Option<String>,
     pub curve_type: CurveType,
 }
 
@@ -81,12 +117,14 @@ impl Wallet {
         address: AccountAddress,
         private_key: String,
         seed_phrase: String,
+        derivation_path: Option<String>,
         curve_type: CurveType,
     ) -> Self {
         Self {
             address,
-            private_key,
-            seed_phrase,
+            private_key: zeroize::Zeroizing::new(private_key),
+            seed_phrase: zeroize::Zeroizing::new(seed_phrase),
+            derivation_path,
             curve_type,
         }
     }
@@ -105,18 +143,10 @@ impl Wallet {
             return Err(WalletError::InvalidPassword);
         }
 
-        // Create a temporary copy of the private key for signing
-        let private_key_copy = self.private_key.clone();
-
-        // Sign the message
-        let result = signatures::sign_message(&private_key_copy, message, self.curve_type)
-            .map_err(|e| WalletError::SigningError(e.to_string()));
-
-        // Securely clear the private key copy from memory
-        let mut private_key_bytes = private_key_copy.into_bytes();
-        signatures::secure_clear(&mut private_key_bytes);
-
-        result
+        // Sign the message - use reference to avoid unnecessary clone
+        // Zeroizing wrapper already protects the private_key field
+        signatures::sign_message(&self.private_key, message, self.curve_type)
+            .map_err(|e| WalletError::SigningError(e.to_string()))
     }
 
     /// Verify a signature made with this wallet against a message
@@ -133,14 +163,14 @@ impl Wallet {
                 "Cannot verify empty signature".to_string(),
             ));
         }
+        // Recreate a KeyPair from the stored private key so we can use the
+        // KeyPair-aware verifier which prefers the explicit `pqc_public_key`
+        // field (avoids parsing combined public_key strings).
+        let keypair = crate::keys::keypair_from_private_key(&self.private_key, self.curve_type)
+            .map_err(|e| WalletError::VerificationError(e.to_string()))?;
 
-        signatures::verify_signature_with_curve(
-            &self.address.to_string(),
-            message,
-            signature,
-            self.curve_type,
-        )
-        .map_err(|e| WalletError::SigningError(e.to_string()))
+        signatures::verify_signature_with_keypair(&keypair, message, signature)
+            .map_err(|e| WalletError::VerificationError(e.to_string()))
     }
 }
 
@@ -149,6 +179,7 @@ pub fn save_wallet(
     address: &AccountAddress,
     private_key: &str,
     seed_phrase: &str,
+    derivation_path: Option<&str>,
     password: &str,
     curve_type: CurveType,
 ) -> Result<(), WalletError> {
@@ -159,17 +190,20 @@ pub fn save_wallet(
         ));
     }
 
-    if password.len() < 8 {
-        return Err(WalletError::EncryptionError(
-            "Password must be at least 8 characters long".to_string(),
-        ));
+    // Enforce a stronger minimum password policy
+    if password.len() < crate::MIN_RECOMMENDED_PASSWORD_LENGTH {
+        return Err(WalletError::EncryptionError(format!(
+            "Password must be at least {} characters long",
+            crate::MIN_RECOMMENDED_PASSWORD_LENGTH
+        )));
     }
 
-    // Warn if password is not strong (optional: make this mandatory)
+    // Require password to meet the strong password heuristic
     if !crate::is_password_strong(password) {
-        log::warn!(
-            "Warning: Password does not meet recommended strength requirements (16+ chars, mixed case, numbers, special chars)"
-        );
+        return Err(WalletError::EncryptionError(format!(
+            "Password does not meet strength requirements ({}+ chars, mixed case, digits, special chars)",
+            crate::MIN_RECOMMENDED_PASSWORD_LENGTH
+        )));
     }
 
     if private_key.is_empty() {
@@ -178,24 +212,38 @@ pub fn save_wallet(
         ));
     }
 
-    // Ensure private key has kanari prefix
-    let formatted_private_key = if private_key.starts_with("kanari") {
+    // Ensure private key has a known prefix (kanari / kanapqc / kanahybrid)
+    let formatted_private_key = if private_key.starts_with(KANARI_KEY_PREFIX)
+        || private_key.starts_with(KANAPQC_PREFIX)
+        || private_key.starts_with(KANAHYBRID_PREFIX)
+    {
         private_key.to_string()
     } else {
-        format!("kanari{private_key}")
+        format!("{}{}", KANARI_KEY_PREFIX, private_key)
     };
 
     // Create wallet object
     let wallet_data = Wallet {
         address: *address,
-        private_key: formatted_private_key,
-        seed_phrase: seed_phrase.to_string(),
+        private_key: zeroize::Zeroizing::new(formatted_private_key),
+        seed_phrase: zeroize::Zeroizing::new(seed_phrase.to_string()),
+        derivation_path: derivation_path.map(|s| s.to_string()),
         curve_type,
     };
 
     // Serialize wallet to TOML (more readable than JSON)
     let toml_string = toml::to_string(&wallet_data)
         .map_err(|e| WalletError::SerializationError(e.to_string()))?;
+
+    // Validate data size before compression to prevent DoS
+    const MAX_WALLET_SIZE: usize = 1024 * 1024; // 1MB should be more than enough for wallet data
+    if toml_string.len() > MAX_WALLET_SIZE {
+        return Err(WalletError::SerializationError(format!(
+            "Wallet data too large: {} bytes (max: {})",
+            toml_string.len(),
+            MAX_WALLET_SIZE
+        )));
+    }
 
     // Compress data before encryption to reduce ciphertext size
     let compressed_data = compression::compress_data(toml_string.as_bytes())
@@ -208,13 +256,16 @@ pub fn save_wallet(
     // Load or create the keystore
     let mut keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
 
+    // Format address with 0x prefix for consistency
+    let address_str = format!("0x{}", hex::encode(address.to_vec()));
+
     // Add the wallet to the keystore with the address as the key
     keystore
-        .add_wallet(&address.to_string(), encrypted_data)
+        .add_wallet(&address_str, encrypted_data)
         .map_err(|e| WalletError::KeystoreError(e.to_string()))?;
 
     // Also update the active_address in kanari.yaml
-    update_active_address(&address.to_string())?;
+    update_active_address(&address_str)?;
 
     Ok(())
 }
@@ -233,34 +284,71 @@ pub fn load_wallet(address: &str, password: &str) -> Result<Wallet, WalletError>
     // Load the keystore
     let keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
 
-    // Get the encrypted data for this wallet
-    let encrypted_data = keystore
-        .get_wallet(address)
-        .ok_or_else(|| WalletError::NotFound(address.to_string()))?;
+    // Normalize address: keystore may store addresses with or without `0x` prefix.
+    // Use central helper to produce candidate variants.
+    fn address_variants(addr: &str) -> Vec<String> {
+        if addr.starts_with("0x") {
+            vec![addr.to_string(), addr.trim_start_matches("0x").to_string()]
+        } else {
+            vec![format!("0x{}", addr), addr.to_string()]
+        }
+    }
+
+    let key_variants = address_variants(address);
+
+    let mut encrypted_data_opt: Option<&crate::encryption::EncryptedData> = None;
+    for key in key_variants.iter() {
+        if let Some(ed) = keystore.get_wallet(key) {
+            encrypted_data_opt = Some(ed);
+            break;
+        }
+    }
+
+    let encrypted_data_ref =
+        encrypted_data_opt.ok_or_else(|| WalletError::NotFound(address.to_string()))?;
 
     // Decrypt wallet data
-    let decrypted = encryption::decrypt_data(encrypted_data, password)
+    let decrypted = encryption::decrypt_data(encrypted_data_ref, password)
         .map_err(|_| WalletError::InvalidPassword)?;
+
+    // Validate decrypted data integrity - should be valid UTF-8 or compressed data
+    if decrypted.is_empty() {
+        return Err(WalletError::DecryptionError(
+            "Decrypted data is empty".to_string(),
+        ));
+    }
+
+    // Additional integrity check: verify data structure before decompression
+    const MAX_WALLET_SIZE: usize = 10 * 1024 * 1024; // 10MB max
+    if decrypted.len() > MAX_WALLET_SIZE {
+        return Err(WalletError::DecryptionError(
+            "Decrypted wallet data exceeds maximum size".to_string(),
+        ));
+    };
 
     // Decompress the decrypted data (handle both compressed and uncompressed formats)
     let decompressed_data = match compression::decompress_data(&decrypted) {
         Ok(data) => data,
-        Err(e) => {
-            // If decompression fails, the data might not be compressed
+        Err(_e) => {
+            // If decompression fails, attempt to parse the raw decrypted bytes as TOML
             // (compatibility with wallets created before compression was added)
-            if let Ok(str_data) = std::str::from_utf8(&decrypted) {
-                if str_data.starts_with("address") || str_data.contains("private_key") {
-                    // This appears to be valid uncompressed TOML data, use it directly
-                    decrypted
-                } else {
-                    return Err(WalletError::DecryptionError(format!(
-                        "Decompression failed and data isn't valid TOML: {e}"
-                    )));
+            match std::str::from_utf8(&decrypted) {
+                Ok(s) => match toml::from_str::<Wallet>(s) {
+                    Ok(_) => decrypted,
+                    Err(err) => {
+                        // Don't expose potentially sensitive data in error messages
+                        return Err(WalletError::DecryptionError(format!(
+                            "Decompression failed and parsing as TOML failed: {}. Data length: {} bytes",
+                            err,
+                            decrypted.len()
+                        )));
+                    }
+                },
+                Err(_) => {
+                    return Err(WalletError::DecryptionError(
+                        "Failed to decompress or parse wallet data: non-UTF8 content".to_string(),
+                    ));
                 }
-            } else {
-                return Err(WalletError::DecryptionError(format!(
-                    "Failed to decompress or parse wallet data: {e}"
-                )));
             }
         }
     };
@@ -272,23 +360,17 @@ pub fn load_wallet(address: &str, password: &str) -> Result<Wallet, WalletError>
             match toml::from_str::<Wallet>(decompressed_str) {
                 Ok(wallet_data) => Ok(wallet_data),
                 Err(e) => {
-                    // If TOML parsing fails, provide a detailed error
+                    // Don't include raw data in error to prevent sensitive data leakage
                     Err(WalletError::SerializationError(format!(
-                        "Failed to parse wallet data as TOML: {}. First 50 bytes: {:?}",
-                        e,
-                        &decompressed_data
-                            .get(..50.min(decompressed_data.len()))
-                            .unwrap_or(&[])
+                        "Failed to parse wallet data as TOML: {}",
+                        e
                     )))
                 }
             }
         }
         Err(e) => Err(WalletError::DecryptionError(format!(
-            "Decrypted data is not valid UTF-8: {}. First 50 bytes: {:?}",
-            e,
-            &decompressed_data
-                .get(..50.min(decompressed_data.len()))
-                .unwrap_or(&[])
+            "Decrypted data is not valid UTF-8: {}",
+            e
         ))),
     }
 }
@@ -328,10 +410,18 @@ pub fn create_hd_wallet(
         .map_err(|e| WalletError::SerializationError(format!("Invalid derived address: {e}")))?;
 
     // Construct Wallet; store the derivation path in the seed_phrase field
+    let priv_key = {
+        let zk = key_pair.export_private_key_secure();
+        zk.to_string()
+    };
+
+    // Store the derivation path in the new `derivation_path` field and keep
+    // `seed_phrase` empty to avoid confusion.
     let wallet = Wallet::new(
         address,
-        key_pair.private_key,
-        derivation_path.to_string(),
+        priv_key,
+        String::new(),
+        Some(derivation_path.to_string()),
         curve,
     );
 
@@ -345,6 +435,7 @@ pub fn save_hd_wallet(wallet: &Wallet, password: &str) -> Result<(), WalletError
         &wallet.address,
         &wallet.private_key,
         &wallet.seed_phrase,
+        wallet.derivation_path.as_deref(),
         password,
         wallet.curve_type,
     )
@@ -367,23 +458,34 @@ pub fn save_mnemonic(
         ));
     }
 
-    if password.len() < 8 {
-        return Err(WalletError::EncryptionError(
-            "Password must be at least 8 characters long".to_string(),
-        ));
+    if password.len() < crate::MIN_RECOMMENDED_PASSWORD_LENGTH {
+        return Err(WalletError::EncryptionError(format!(
+            "Password must be at least {} characters long",
+            crate::MIN_RECOMMENDED_PASSWORD_LENGTH
+        )));
     }
 
-    // Warn if password is not strong (optional: make this mandatory)
+    // Enforce password strength for mnemonic storage as well (security parity)
     if !crate::is_password_strong(password) {
-        log::warn!(
-            "Warning: Password does not meet recommended strength requirements (16+ chars, mixed case, numbers, special chars)"
-        );
+        return Err(WalletError::EncryptionError(
+            "Password does not meet strength requirements".to_string(),
+        ));
     }
 
     if mnemonic.is_empty() {
         return Err(WalletError::EncryptionError(
             "Empty mnemonic not allowed".to_string(),
         ));
+    }
+
+    // Validate mnemonic size before compression to prevent DoS
+    const MAX_MNEMONIC_SIZE: usize = 10240; // 10KB should be more than enough for any mnemonic
+    if mnemonic.len() > MAX_MNEMONIC_SIZE {
+        return Err(WalletError::SerializationError(format!(
+            "Mnemonic data too large: {} bytes (max: {})",
+            mnemonic.len(),
+            MAX_MNEMONIC_SIZE
+        )));
     }
 
     // Compress mnemonic before encryption
@@ -436,6 +538,7 @@ pub fn load_mnemonic(password: &str) -> Result<String, WalletError> {
 pub fn get_mnemonic_addresses() -> Result<Vec<String>, WalletError> {
     let keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
 
+    // Clone is necessary here since we're borrowing from keystore
     Ok(keystore.get_mnemonic_addresses().clone())
 }
 
@@ -451,50 +554,6 @@ pub fn remove_mnemonic() -> Result<(), WalletError> {
 
     keystore
         .remove_mnemonic()
-        .map_err(|e| WalletError::KeystoreError(e.to_string()))?;
-
-    Ok(())
-}
-
-// =========================================================================
-// Session Key Management Functions
-// =========================================================================
-
-/// Save session key
-pub fn save_session_key(key: &str, value: &str) -> Result<(), WalletError> {
-    let mut keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
-
-    keystore
-        .add_session_key(key, value)
-        .map_err(|e| WalletError::KeystoreError(e.to_string()))?;
-
-    Ok(())
-}
-
-/// Load session key
-pub fn load_session_key(key: &str) -> Result<Option<String>, WalletError> {
-    let keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
-
-    Ok(keystore.get_session_key(key).cloned())
-}
-
-/// Remove session key
-pub fn remove_session_key(key: &str) -> Result<(), WalletError> {
-    let mut keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
-
-    keystore
-        .remove_session_key(key)
-        .map_err(|e| WalletError::KeystoreError(e.to_string()))?;
-
-    Ok(())
-}
-
-/// Clear all session keys
-pub fn clear_session_keys() -> Result<(), WalletError> {
-    let mut keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
-
-    keystore
-        .clear_session_keys()
         .map_err(|e| WalletError::KeystoreError(e.to_string()))?;
 
     Ok(())
@@ -588,6 +647,7 @@ pub fn get_selected_wallet() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MIN_RECOMMENDED_PASSWORD_LENGTH;
     use crate::keys::{CurveType, generate_keypair};
 
     // Helper to create a test wallet
@@ -595,10 +655,16 @@ mod tests {
         let keypair = generate_keypair(CurveType::K256).unwrap();
         let password = "TestPassword123!";
 
+        let priv_key = {
+            let zk = keypair.export_private_key_secure();
+            zk.to_string()
+        };
+
         let wallet = Wallet::new(
             AccountAddress::from_str(&keypair.address).unwrap(),
-            keypair.private_key,
+            priv_key,
             "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".to_string(),
+            None,
             CurveType::K256,
         );
 
@@ -618,6 +684,7 @@ mod tests {
             &address,
             &keypair.private_key,
             "test seed",
+            None,
             "", // Empty password
             CurveType::K256,
         );
@@ -638,6 +705,7 @@ mod tests {
             &address,
             &keypair.private_key,
             "test seed",
+            None,
             "short", // Only 5 characters
             CurveType::K256,
         );
@@ -645,9 +713,14 @@ mod tests {
         assert!(result.is_err(), "Password < 8 chars should be rejected");
         match result.unwrap_err() {
             WalletError::EncryptionError(msg) => {
-                assert!(msg.contains("at least 8 characters"));
+                assert!(msg.contains(&format!(
+                    "at least {} characters",
+                    MIN_RECOMMENDED_PASSWORD_LENGTH
+                )));
             }
-            _ => panic!("Expected EncryptionError"),
+            other => {
+                panic!("Expected EncryptionError, got: {:?}", other);
+            }
         }
     }
 
@@ -666,6 +739,7 @@ mod tests {
             &address,
             &keypair.private_key,
             "test seed",
+            None,
             password,
             CurveType::K256,
         );
@@ -688,12 +762,14 @@ mod tests {
 
     #[test]
     fn test_save_wallet_rejects_empty_private_key() {
-        let address = AccountAddress::from_str("0x1234567890123456789012345678901234567890").unwrap();
+        let address =
+            AccountAddress::from_str("0x1234567890123456789012345678901234567890").unwrap();
 
         let result = save_wallet(
             &address,
             "", // Empty private key
             "test seed",
+            None,
             "ValidPassword123",
             CurveType::K256,
         );
@@ -816,8 +892,9 @@ mod tests {
         // Test with kanari prefix
         let wallet1 = Wallet::new(
             address,
-            keypair.private_key.clone(),
+            keypair.private_key.to_string(),
             "seed".to_string(),
+            None,
             CurveType::Ed25519,
         );
         assert!(wallet1.private_key.starts_with("kanari"));
@@ -847,10 +924,16 @@ mod tests {
 
         for curve in curves {
             let keypair = generate_keypair(curve).unwrap();
+            let priv_key = {
+                let zk = keypair.export_private_key_secure();
+                zk.to_string()
+            };
+
             let wallet = Wallet::new(
                 AccountAddress::from_str(&keypair.address).unwrap(),
-                keypair.private_key,
+                priv_key,
                 "seed".to_string(),
+                None,
                 curve,
             );
 
