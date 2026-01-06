@@ -17,6 +17,7 @@ rocksdb = { workspace = true }
 once_cell = { workspace = true }
 dirs = { workspace = true }
 blake3 = { workspace = true }
+kanari-db-common = { workspace = true }
 
 [features]
 default = []
