@@ -129,6 +129,15 @@ pub struct ChangeSet {
     /// represented by Coin objects.
     #[serde(default)]
     pub native_gas_credits: BTreeMap<AccountAddress, u64>,
+    /// Settlement coin for this transaction's gas (`None` = native KANARI).
+    /// Canonical token type, e.g. `0x2::kanari::KANARI`.
+    #[serde(default)]
+    pub gas_coin_type: Option<String>,
+    /// Non-native gas fees keyed by canonical coin type. The sender's gas
+    /// object is debited and an equal DAO-owned `Coin<T>` output is recorded in
+    /// `created_objects` for the same transaction.
+    #[serde(default)]
+    pub token_gas_credits: BTreeMap<String, u64>,
     pub events: Vec<Event>,
     /// Treasury creations or updates: (owner, token_type, TreasuryCap)
     pub treasuries: Vec<(AccountAddress, String, TreasuryCap)>,
@@ -181,35 +190,20 @@ impl ChangeSet {
         access.read(b"df:*".to_vec());
 
         for input in &self.input_objects {
-            access.read(format!(
-                "object:{}",
-                Self::canonicalize_object_id(&input.object_ref.object_id)
-            ));
+            access.read(Self::object_access_key(&input.object_ref.object_id));
         }
         for input in &self.shared_inputs {
-            access.read(format!(
-                "object:{}",
-                Self::canonicalize_object_id(&input.object_id)
-            ));
+            access.read(Self::object_access_key(&input.object_id));
         }
         for input in &self.immutable_inputs {
-            access.read(format!(
-                "object:{}",
-                Self::canonicalize_object_id(&input.object_id)
-            ));
+            access.read(Self::object_access_key(&input.object_id));
         }
         for input in &self.gas_object_refs {
-            access.write(format!(
-                "object:{}",
-                Self::canonicalize_object_id(&input.object_id)
-            ));
+            access.write(Self::object_access_key(&input.object_id));
         }
         if let Some(payment) = &self.gas_payment {
             for input in &payment.payment_objects {
-                access.write(format!(
-                    "object:{}",
-                    Self::canonicalize_object_id(&input.object_id)
-                ));
+                access.write(Self::object_access_key(&input.object_id));
             }
         }
         for (owner, delta) in &self.owner_deltas {
@@ -234,38 +228,21 @@ impl ChangeSet {
             ));
         }
         for (object_id, _) in &self.created_objects {
-            access.write(format!(
-                "object:{}",
-                Self::canonicalize_object_id(object_id)
-            ));
+            access.write(Self::object_access_key(object_id));
         }
         for object_id in &self.deleted_objects {
-            access.write(format!(
-                "object:{}",
-                Self::canonicalize_object_id(object_id)
-            ));
+            access.write(Self::object_access_key(object_id));
         }
         for change in &self.explicit_object_changes {
-            access.write(format!(
-                "object:{}",
-                Self::canonicalize_object_id(&change.object_ref.object_id)
-            ));
+            access.write(Self::object_access_key(&change.object_ref.object_id));
         }
         for (object_id, name, _) in &self.added_dynamic_fields {
             access.write(b"df:*".to_vec());
-            access.write(format!(
-                "dynamic:{}:{}",
-                Self::canonicalize_object_id(object_id),
-                hex::encode(name)
-            ));
+            access.write(Self::dynamic_field_access_key(object_id, name));
         }
         for (object_id, name) in &self.removed_dynamic_fields {
             access.write(b"df:*".to_vec());
-            access.write(format!(
-                "dynamic:{}:{}",
-                Self::canonicalize_object_id(object_id),
-                hex::encode(name)
-            ));
+            access.write(Self::dynamic_field_access_key(object_id, name));
         }
         for key in self.move_writes.keys() {
             access.write(key.clone());
@@ -354,6 +331,8 @@ impl ChangeSet {
         Self {
             owner_deltas: BTreeMap::new(),
             native_gas_credits: BTreeMap::new(),
+            gas_coin_type: None,
+            token_gas_credits: BTreeMap::new(),
             events: Vec::new(),
             treasuries: Vec::new(),
             nft_caps: Vec::new(),
@@ -415,10 +394,70 @@ impl ChangeSet {
 
     /// Collect gas fees to DAO
     pub fn collect_gas(&mut self, dao_address: AccountAddress, gas_amount: u64) {
-        self.get_or_create_owner_delta(dao_address)
-            .credit(gas_amount);
-        let collected = self.native_gas_credits.entry(dao_address).or_insert(0);
+        self.collect_gas_for_coin(dao_address, kanari_types::gas_coin::GAS_COIN, gas_amount);
+    }
+
+    /// Canonical settlement coin for this changeset (`None` = native KANARI).
+    pub fn gas_coin_type(&self) -> &str {
+        self.gas_coin_type
+            .as_deref()
+            .unwrap_or(kanari_types::gas_coin::GAS_COIN)
+    }
+
+    /// Whether gas settles in native KANARI (legacy accounting path).
+    pub fn is_native_gas(&self) -> bool {
+        self.gas_coin_type
+            .as_deref()
+            .is_none_or(|coin| coin == kanari_types::gas_coin::GAS_COIN)
+    }
+
+    /// Record the settlement coin before collecting fees.
+    pub fn set_gas_coin_type(&mut self, coin_type: &str) {
+        let normalized = CoinModule::normalize_token_type(coin_type);
+        if normalized == kanari_types::gas_coin::GAS_COIN {
+            self.gas_coin_type = None;
+        } else {
+            self.gas_coin_type = Some(normalized);
+        }
+    }
+
+    /// Record gas fees collected for the DAO in any supported coin.
+    ///
+    /// Native KANARI keeps the legacy ledger path (owner delta + native gas
+    /// credits). For other coins, `token_gas_credits` records the sender's
+    /// object debit; the engine adds an equal DAO-owned `Coin<T>` output.
+    pub fn collect_gas_for_coin(
+        &mut self,
+        dao_address: AccountAddress,
+        coin_type: &str,
+        gas_amount: u64,
+    ) {
+        let normalized = CoinModule::normalize_token_type(coin_type);
+        if normalized == kanari_types::gas_coin::GAS_COIN {
+            self.get_or_create_owner_delta(dao_address)
+                .credit(gas_amount);
+            let collected = self.native_gas_credits.entry(dao_address).or_insert(0);
+            *collected = collected.saturating_add(gas_amount);
+            return;
+        }
+        self.set_gas_coin_type(&normalized);
+        let collected = self.token_gas_credits.entry(normalized).or_insert(0);
         *collected = collected.saturating_add(gas_amount);
+        // DAO address is retained in the native credit map with zero effect so
+        // conflict analysis still serializes fee collection per collector.
+        self.native_gas_credits.entry(dao_address).or_insert(0);
+    }
+
+    /// Total gas debited for `coin_type` in this changeset.
+    pub fn gas_debit_for_coin(&self, coin_type: &str) -> u64 {
+        let normalized = CoinModule::normalize_token_type(coin_type);
+        if normalized == kanari_types::gas_coin::GAS_COIN {
+            return self.native_gas_credits.values().copied().sum();
+        }
+        self.token_gas_credits
+            .get(&normalized)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Sets the total gas consumed by this execution.
@@ -436,6 +475,8 @@ impl ChangeSet {
     pub fn is_empty(&self) -> bool {
         self.owner_deltas.is_empty()
             && self.native_gas_credits.is_empty()
+            && self.gas_coin_type.is_none()
+            && self.token_gas_credits.is_empty()
             && self.events.is_empty()
             && self.treasuries.is_empty()
             && self.token_balance_sets.is_empty()
@@ -455,8 +496,13 @@ impl ChangeSet {
             && self.error_message.is_none()
     }
 
-    /// Merge another ChangeSet into this one. Later Move writes replace earlier writes
-    /// for the same canonical key, matching serial transaction execution semantics.
+    /// Merge another owned ChangeSet into this one. Later Move writes replace earlier
+    /// writes for the same canonical key, matching serial transaction execution semantics.
+    ///
+    /// `other` is taken by value so the merge can reuse its vector allocations instead
+    /// of copying them; callers that still need `other` should use [`ChangeSet::merge_from`].
+    /// The two are semantically identical — a change to one must be mirrored in the other,
+    /// which `merge_and_merge_from_produce_identical_changesets` guards.
     pub fn merge(&mut self, mut other: ChangeSet) {
         for (addr, other_change) in other.owner_deltas {
             let existing = self.get_or_create_owner_delta(addr);
@@ -467,6 +513,13 @@ impl ChangeSet {
         }
         for (collector, amount) in other.native_gas_credits {
             let collected = self.native_gas_credits.entry(collector).or_insert(0);
+            *collected = collected.saturating_add(amount);
+        }
+        if self.gas_coin_type.is_none() {
+            self.gas_coin_type = other.gas_coin_type;
+        }
+        for (coin_type, amount) in other.token_gas_credits {
+            let collected = self.token_gas_credits.entry(coin_type).or_insert(0);
             *collected = collected.saturating_add(amount);
         }
         self.events.extend(other.events);
@@ -506,10 +559,10 @@ impl ChangeSet {
 
     /// Merge another ChangeSet by reference.
     ///
-    /// This keeps high-throughput checkpoint preparation from cloning an entire
+    /// This is [`ChangeSet::merge`] with the ownership flipped: high-throughput
+    /// checkpoint preparation keeps the source set alive instead of cloning an entire
     /// vector of transaction effects before the merged batch is actually built.
-    /// Later Move writes still replace earlier writes for the same canonical key,
-    /// matching `merge`.
+    /// Later Move writes still replace earlier writes for the same canonical key.
     pub fn merge_from(&mut self, other: &ChangeSet) {
         self.events.reserve(other.events.len());
         self.treasuries.reserve(other.treasuries.len());
@@ -538,6 +591,13 @@ impl ChangeSet {
         }
         for (collector, amount) in &other.native_gas_credits {
             let collected = self.native_gas_credits.entry(*collector).or_insert(0);
+            *collected = collected.saturating_add(*amount);
+        }
+        if self.gas_coin_type.is_none() {
+            self.gas_coin_type = other.gas_coin_type.clone();
+        }
+        for (coin_type, amount) in &other.token_gas_credits {
+            let collected = self.token_gas_credits.entry(coin_type.clone()).or_insert(0);
             *collected = collected.saturating_add(*amount);
         }
         self.events.extend(other.events.iter().cloned());
@@ -602,6 +662,20 @@ impl ChangeSet {
         AccountAddress::from_hex_literal(object_id)
             .map(|addr| addr.to_hex_literal())
             .unwrap_or_else(|_| object_id.to_string())
+    }
+
+    /// Deterministic-access key for one object record.
+    fn object_access_key(object_id: &str) -> String {
+        format!("object:{}", Self::canonicalize_object_id(object_id))
+    }
+
+    /// Deterministic-access key for one dynamic-field record.
+    fn dynamic_field_access_key(object_id: &str, name: &[u8]) -> String {
+        format!(
+            "dynamic:{}:{}",
+            Self::canonicalize_object_id(object_id),
+            hex::encode(name)
+        )
     }
 
     /// Records a treasury cap creation or update for a token type.

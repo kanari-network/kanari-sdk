@@ -3,9 +3,9 @@
 
 //! Genesis initialization for Kanari blockchain
 //!
-//! This module executes the actual framework bytecode to initialize genesis state.
-//! It loads compiled .mv files from disk, publishes all modules in dependency order,
-//! and calls kanari::init() to mint initial coin supply through Move VM.
+//! This module executes the framework bytecode embedded in the node binary to
+//! initialize genesis state. It publishes modules in dependency order and calls
+//! framework initializers through the Move VM.
 
 use crate::move_runtime::{MoveRuntime, load_system_modules};
 use crate::state::StateManager;
@@ -19,16 +19,7 @@ use std::format;
 pub fn init_genesis(state: &mut StateManager) -> Result<()> {
     log::info!("=== Executing framework modules for genesis ===");
 
-    // Find the framework bytecode directory
-    let bytecode_dir = load_system_modules::find_kanari_system_modules_dir();
-
-    if bytecode_dir.exists() {
-        log::info!("Loading framework modules from: {}", bytecode_dir.display());
-    } else {
-        log::warn!(
-            "Framework bytecode artifacts not found on disk; using embedded framework bytecode"
-        );
-    }
+    log::info!("Loading the system framework bundle embedded in this node binary");
 
     // Build an in-memory runtime and preload framework/system natives.
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()
@@ -38,12 +29,8 @@ pub fn init_genesis(state: &mut StateManager) -> Result<()> {
     let system_addr = KanariAddress::kanari_system_account_address();
 
     // Discover framework modules and publish them in dependency order.
-    let sorted_modules = if bytecode_dir.exists() {
-        load_system_modules::load_system_modules_from_dir(&bytecode_dir)
-    } else {
-        load_system_modules::load_embedded_kanari_system_modules()
-    }
-    .context("Failed to load system modules")?;
+    let sorted_modules = load_system_modules::load_embedded_kanari_system_modules()
+        .context("Failed to load embedded system modules")?;
 
     log::info!("Discovered {} framework modules", sorted_modules.len());
     log::info!(
@@ -105,63 +92,26 @@ pub fn init_genesis(state: &mut StateManager) -> Result<()> {
                 runtime.persist_created_objects(&changeset)?;
                 runtime.persist_deleted_objects(&changeset)?;
 
-                // Run `kanari::init()` after publishing the main kanari module.
+                // Run `kanari::init()` after publishing the main kanari module,
+                // then `usd::init()` to mint the USD stablecoin genesis supply.
+                // Both must run before the system clock prologue commits.
                 if *module_name == "kanari.mv" {
-                    log::info!("   Executing kanari::init() via Move VM...");
-
-                    use move_core_types::account_address::AccountAddress as MoveAccountAddress;
-
-                    let move_system_addr = MoveAccountAddress::from_hex_literal(
-                        system_addr.to_hex_literal().as_str(),
-                    )?;
-
-                    let witness_bytes = Vec::new();
-                    let init_tx_hash = hash_data_blake3(b"KANARI::GENESIS::INIT::KANARI").to_vec();
-
-                    match runtime.execute_init_function_with_context(
-                        move_system_addr,
+                    execute_framework_init(
+                        &runtime,
+                        state,
+                        system_addr,
                         "kanari",
-                        vec![witness_bytes],
-                        Some(0),
-                        Some(init_tx_hash),
-                    ) {
-                        Ok(init_changeset) => {
-                            log::info!(
-                                "   ✓ kanari::init() executed ({} objects created, {} events)",
-                                init_changeset.created_objects.len(),
-                                init_changeset.events.len()
-                            );
-
-                            // Log created objects for genesis diagnostics.
-                            for (obj_id, obj) in &init_changeset.created_objects {
-                                log::info!(
-                                    "      Created object: {} (type: {}, owner: {})",
-                                    obj_id,
-                                    obj.type_,
-                                    obj.owner.to_hex_literal()
-                                );
-                            }
-
-                            // Log emitted events for genesis diagnostics.
-                            if !init_changeset.events.is_empty() {
-                                for event in &init_changeset.events {
-                                    log::info!(
-                                        "      Event: type={}, seq={}",
-                                        event.type_tag,
-                                        event.sequence_number
-                                    );
-                                }
-                            }
-
-                            state.apply_changeset(&init_changeset)?;
-                            runtime.persist_created_objects(&init_changeset)?;
-                            runtime.persist_deleted_objects(&init_changeset)?;
-                        }
-                        Err(e) => {
-                            log::error!("   ❌ Failed to execute kanari::init(): {:?}", e);
-                            return Err(e).context("kanari::init() execution failed");
-                        }
-                    }
+                        b"KANARI::GENESIS::INIT::KANARI",
+                    )?;
+                }
+                if *module_name == "usd.mv" {
+                    execute_framework_init(
+                        &runtime,
+                        state,
+                        system_addr,
+                        "usd",
+                        b"KANARI::GENESIS::INIT::USD",
+                    )?;
                 }
             }
             Err(e) => {
@@ -182,4 +132,70 @@ pub fn init_genesis(state: &mut StateManager) -> Result<()> {
     state.commit()?;
 
     Ok(())
+}
+
+/// Execute a framework module's `init(witness, ctx)` once at genesis.
+///
+/// `module_name` is both the published module and the witness type name
+/// (e.g. `kanari`); `tx_hash_seed` domain-separates the init pseudo
+/// transaction hash so replay tooling can attribute each init separately.
+fn execute_framework_init(
+    runtime: &MoveRuntime,
+    state: &mut StateManager,
+    system_addr: move_core_types::account_address::AccountAddress,
+    module_name: &str,
+    tx_hash_seed: &[u8],
+) -> Result<()> {
+    log::info!("   Executing {module_name}::init() via Move VM...");
+
+    let move_system_addr = system_addr;
+
+    let witness_bytes = Vec::new();
+    let init_tx_hash = hash_data_blake3(tx_hash_seed).to_vec();
+
+    match runtime.execute_init_function_with_context(
+        move_system_addr,
+        module_name,
+        vec![witness_bytes],
+        Some(0),
+        Some(init_tx_hash),
+    ) {
+        Ok(init_changeset) => {
+            log::info!(
+                "   ✓ {module_name}::init() executed ({} objects created, {} events)",
+                init_changeset.created_objects.len(),
+                init_changeset.events.len()
+            );
+
+            // Log created objects for genesis diagnostics.
+            for (obj_id, obj) in &init_changeset.created_objects {
+                log::info!(
+                    "      Created object: {} (type: {}, owner: {})",
+                    obj_id,
+                    obj.type_,
+                    obj.owner.to_hex_literal()
+                );
+            }
+
+            // Log emitted events for genesis diagnostics.
+            if !init_changeset.events.is_empty() {
+                for event in &init_changeset.events {
+                    log::info!(
+                        "      Event: type={}, seq={}",
+                        event.type_tag,
+                        event.sequence_number
+                    );
+                }
+            }
+
+            state.apply_changeset(&init_changeset)?;
+            runtime.persist_created_objects(&init_changeset)?;
+            runtime.persist_deleted_objects(&init_changeset)?;
+            Ok(())
+        }
+        Err(e) => {
+            log::error!("   ❌ Failed to execute {module_name}::init(): {:?}", e);
+            Err(e).context(format!("{module_name}::init() execution failed"))
+        }
+    }
 }
