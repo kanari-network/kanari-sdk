@@ -60,14 +60,13 @@ impl BlockchainEngine {
             clock_id,
             timestamp_ms,
         )?;
-        // Apply without the per-changeset clone, then validate the canonical
-        // object inventory at this checkpoint boundary.
+        // The clock prologue only mutates the system clock; it never touches a
+        // `Coin<T>` object. Strict no-lost validation remains at the checkpoint
+        // boundary before and after execution, so validating here would be a
+        // third redundant full object scan.
         state_write
             .apply_changeset_without_supply_validation(&changeset)
             .context("Failed to apply clock prologue changeset")?;
-        state_write
-            .validate_no_lost_tokens()
-            .context("Supply invariant check failed after clock prologue")?;
 
         if persist_objects {
             runtime.persist_created_objects(&changeset)?;

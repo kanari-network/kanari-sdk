@@ -33,7 +33,7 @@ use rocksdb::WriteBatch;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use smt;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -129,6 +129,14 @@ pub struct StateManager {
     /// is persisted atomically with the overlay but excluded from the state root.
     access_versions: BTreeMap<Vec<u8>, u64>,
     access_epoch: u64,
+
+    /// Derived index lists are buffered during a batch apply: rewriting the
+    /// whole `object_index`/`owner_index` per transaction is quadratic. Objects
+    /// remain the only source of truth; these are write-through caches flushed
+    /// once before strict validation and commit.
+    index_cache: HashMap<Vec<u8>, BTreeSet<String>>,
+    dirty_indexes: BTreeSet<Vec<u8>>,
+    index_batch_depth: usize,
 }
 
 impl StateManager {
@@ -236,6 +244,9 @@ impl StateManager {
             events: Vec::new(),
             access_versions,
             access_epoch: highest_access_epoch,
+            index_cache: HashMap::new(),
+            dirty_indexes: BTreeSet::new(),
+            index_batch_depth: 0,
         };
 
         state.ensure_smt_initialized().context("Failed to initialize state SMT")?;

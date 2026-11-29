@@ -6,20 +6,17 @@
 use super::*;
 
 impl StateManager {
-    fn tracked_fungible_token_types(&self) -> Result<BTreeSet<String>> {
-        let mut token_types = self
-            .compute_wallet_supply_index()?
+    fn tracked_fungible_token_types_from_inventory(
+        &self,
+        inventory: &ObjectSupplyInventory,
+    ) -> Result<BTreeSet<String>> {
+        let mut token_types = inventory
+            .visible
             .keys()
             .map(|token_type| CoinModule::normalize_token_type(token_type))
             .collect::<BTreeSet<_>>();
         token_types.insert(GAS_COIN.to_string());
-
-        // Locked token types come from the canonical inventory, which decodes
-        // embedded `Coin<T>`/`Balance<T>` bytes from holder objects. The stored
-        // object-locked coin key is dropped at startup and never read.
-        let inventory = self.compute_object_supply_inventory()?;
         token_types.extend(inventory.locked.keys().cloned());
-
         Ok(token_types)
     }
 
@@ -56,11 +53,9 @@ impl StateManager {
     /// Enumerate all known fungible token types (tracked + canonical index keys).
     /// Prefer passing an already-computed canonical index when available.
     pub fn known_token_types(&self) -> Result<BTreeSet<String>> {
-        let canonical_index = self.compute_wallet_supply_index()?;
-        Ok(Self::known_token_types_from_index(
-            &canonical_index,
-            &self.tracked_fungible_token_types()?,
-        ))
+        let inventory = self.compute_object_supply_inventory()?;
+        let tracked = self.tracked_fungible_token_types_from_inventory(&inventory)?;
+        Ok(Self::known_token_types_from_index(&inventory.visible, &tracked))
     }
 
     fn known_token_types_from_index(
@@ -81,16 +76,19 @@ impl StateManager {
     }
 
     fn validate_supply_invariants_inner(&self, strict_no_lost: bool) -> Result<()> {
-        let canonical_index = self.compute_wallet_supply_index()?;
-        let tracked = self.tracked_fungible_token_types()?;
-        let token_types = Self::known_token_types_from_index(&canonical_index, &tracked);
+        // One canonical object pass feeds the token list, the visible index
+        // cross-check and every per-token summary. Re-reading the inventory for
+        // each of those made strict checkpoint validation scan objects four
+        // times; all compared numbers are still derived from the same objects.
+        let inventory = self.compute_object_supply_inventory()?;
+        let canonical_index = &inventory.visible;
+        let tracked = self.tracked_fungible_token_types_from_inventory(&inventory)?;
+        let token_types = Self::known_token_types_from_index(canonical_index, &tracked);
 
-        // Batch summaries perform one canonical object pass for every token.
-        // Calling `token_supply_summary` per token repeated that pass and made
-        // checkpoint validation O(tokens * objects). The returned numbers are
-        // identical, so every bound/index/no-lost comparison below is unchanged.
-        let summaries =
-            self.token_supply_summaries(&token_types.into_iter().collect::<Vec<_>>())?;
+        let summaries = self.token_supply_summaries_from_inventory(
+            &token_types.into_iter().collect::<Vec<_>>(),
+            &inventory,
+        )?;
         for summary in summaries {
             let token_type = summary.token_type;
             Self::validate_token_supply_bound(

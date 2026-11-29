@@ -1269,6 +1269,71 @@ fn apply_changeset_rejects_supply_invariant_violation_without_mutating_live_stat
 }
 
 #[test]
+fn batched_index_updates_are_visible_after_flush() -> Result<()> {
+    let owner = AccountAddress::from_hex_literal("0x4242")?;
+    let object_id =
+        "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef".to_string();
+    let canonical_id = crate::common::ids::canonical_object_id_invariant(&object_id);
+    let mut state = StateManager::new_in_memory();
+
+    let mut changeset = ChangeSet::new();
+    changeset
+        .created_objects
+        .push((object_id, address_owned_object(owner, "0x2::test::Thing".to_string(), vec![1], 1)));
+
+    state.begin_index_batch();
+    state.apply_changeset_without_supply_validation_with_audit(&mut changeset)?;
+    // The object is written immediately, but its derived index entry is still
+    // buffered. Genesis may already have initialized the index list itself, so
+    // assert on membership rather than on the key being absent.
+    assert!(
+        !state
+            .load_internal::<Vec<String>>(b"object_index")?
+            .unwrap_or_default()
+            .contains(&canonical_id)
+    );
+
+    state.finish_index_batch()?;
+    assert!(
+        state
+            .load_internal::<Vec<String>>(b"object_index")?
+            .is_some_and(|ids| ids.contains(&canonical_id))
+    );
+    assert!(state.load_index_list(b"object_index")?.contains(&canonical_id));
+    assert!(state.get_owned_objects(&owner)?.contains(&canonical_id));
+    Ok(())
+}
+
+#[test]
+fn batched_owned_changesets_still_fail_closed_on_unbacked_mint() -> Result<()> {
+    let sender = AccountAddress::from_hex_literal("0x1111")?;
+    let recipient = AccountAddress::from_hex_literal("0x2222")?;
+    let mut state = StateManager::new_in_memory();
+
+    state.create_coin_object(sender, GAS_COIN, 500)?;
+    set_native_supply_for_test(&mut state, 400)?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.created_objects.push((
+        "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        address_owned_object(
+            recipient,
+            format!("0x2::coin::Coin<{}>", GAS_COIN),
+            coin_object_data([0xBB; UID_SIZE], 10),
+            1,
+        ),
+    ));
+
+    state.begin_index_batch();
+    state.apply_changeset_without_supply_validation_with_audit(&mut changeset)?;
+    state.finish_index_batch()?;
+
+    let error = state.validate_no_lost_tokens().unwrap_err();
+    assert!(error.to_string().contains("native supply overcount"));
+    Ok(())
+}
+
+#[test]
 fn unrelated_object_creation_preserves_native_balance_cache() -> Result<()> {
     let owner = kanari_types::address::Address::dev_account_address();
     let mut state = StateManager::new_in_memory();

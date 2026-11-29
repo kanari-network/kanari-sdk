@@ -841,12 +841,18 @@ impl DagEngine {
             vertex_count: checkpoint.vertices.len(),
             tx_count: checkpoint.transactions.len(),
         };
+        // `prepare_checkpoint_state` already ran the strict no-lost-token check
+        // after execution on this exact state. Finalize only persists that
+        // verified snapshot and does not mutate canonical objects, so a third
+        // full inventory scan here would be redundant. Externally supplied
+        // checkpoints still go through `apply_checkpoint`, which validates at
+        // finalize.
         self.engine.apply_prepared_checkpoint(
             checkpoint,
             prepared.state,
             prepared.smt_changes,
             requires_runtime_side_effect_persistence,
-            true,
+            false,
         )?;
         info!(
             "[DAG v2] Finalized committed sub-DAG anchor {} as checkpoint {}",

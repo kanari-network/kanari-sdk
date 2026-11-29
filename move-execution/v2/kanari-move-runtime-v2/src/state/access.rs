@@ -13,6 +13,21 @@ impl StateManager {
         key: &[u8],
         value: &T,
     ) -> Result<()> {
+        self.save_internal_without_index_invalidation(key, value)?;
+        // A direct write may be to a derived index key. Drop any cached copy so
+        // later index reads cannot observe stale membership.
+        self.index_cache.remove(key);
+        self.dirty_indexes.remove(key);
+        Ok(())
+    }
+
+    /// Write to the overlay without touching the derived-index cache. Only the
+    /// index flush helper should use this, after it has refreshed the cache.
+    pub(crate) fn save_internal_without_index_invalidation<T: Serialize + ?Sized>(
+        &mut self,
+        key: &[u8],
+        value: &T,
+    ) -> Result<()> {
         let bytes = bcs::to_bytes(value)?;
         std::sync::Arc::make_mut(&mut self.overlay).insert(key.to_vec(), Some(bytes));
         Ok(())

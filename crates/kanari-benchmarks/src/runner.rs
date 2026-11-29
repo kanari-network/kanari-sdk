@@ -6,9 +6,7 @@ use crate::execution::{
     execute_admission_path, execute_immediate, execute_owned_fast_path, execute_production_path,
 };
 use crate::report::HarnessReport;
-use crate::workload::{
-    build_funded_owned_fastpath_workload, build_signed_workload, prepare_engine,
-};
+use crate::workload::{build_funded_owned_fastpath_workload, prepare_engine};
 use anyhow::{Result, bail};
 use kanari_types::env::env_flag;
 use std::time::Instant;
@@ -34,19 +32,9 @@ pub fn run_harness(config: &HarnessConfig) -> Result<HarnessReport> {
 
     let sender_count = configured_sender_count(config);
     eprintln!("Deriving {sender_count} deterministic benchmark senders...");
-    let use_funded_owned_workload =
-        matches!(config.mode, HarnessMode::OwnedFastPath | HarnessMode::Production);
-    if use_funded_owned_workload {
-        eprintln!("Using funded owned-object fanout workload for successful fastpath commits.");
-    } else {
-        eprintln!("Using unfunded native benchmark workload at the minimum gas price.");
-    }
+    eprintln!("Using funded owned-object `Coin<KANARI>` workload for every benchmark mode.");
     eprintln!("Signing transactions...");
-    let signed_txs = if use_funded_owned_workload {
-        build_funded_owned_fastpath_workload(engine, config, sender_count)?
-    } else {
-        build_signed_workload(config, sender_count)?
-    };
+    let signed_txs = build_funded_owned_fastpath_workload(engine, config, sender_count)?;
 
     eprintln!("Starting benchmark...");
     let mut submit_secs = None;

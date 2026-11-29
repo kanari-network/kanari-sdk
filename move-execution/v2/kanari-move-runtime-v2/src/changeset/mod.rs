@@ -74,9 +74,29 @@ pub struct StateAccessSet {
 
 impl StateAccessSet {
     /// Returns true if this access set conflicts with another (writes overlap with reads or writes).
+    ///
+    /// The scheduler compares one transaction against an accumulated batch
+    /// manifest that grows with every member. Iterating the accumulated writes
+    /// every time is quadratic, so both overlap checks iterate the smaller side
+    /// and probe the other set. The predicate is unchanged; only the traversal
+    /// order differs.
     pub fn conflicts_with(&self, other: &Self) -> bool {
-        self.writes.iter().any(|key| other.reads.contains(key) || other.writes.contains(key))
-            || other.writes.iter().any(|key| self.reads.contains(key))
+        let other_reads_and_writes = other.reads.len().saturating_add(other.writes.len());
+        let writes_conflict = if self.writes.len() <= other_reads_and_writes {
+            self.writes.iter().any(|key| other.reads.contains(key) || other.writes.contains(key))
+        } else {
+            other.reads.iter().any(|key| self.writes.contains(key))
+                || other.writes.iter().any(|key| self.writes.contains(key))
+        };
+        if writes_conflict {
+            return true;
+        }
+
+        if other.writes.len() <= self.reads.len() {
+            other.writes.iter().any(|key| self.reads.contains(key))
+        } else {
+            self.reads.iter().any(|key| other.writes.contains(key))
+        }
     }
 
     pub(crate) fn read(&mut self, key: impl Into<Vec<u8>>) {

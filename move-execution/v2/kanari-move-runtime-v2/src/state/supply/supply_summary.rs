@@ -24,12 +24,23 @@ impl StateManager {
         &self,
         token_types: &[String],
     ) -> Result<Vec<TokenSupplySummary>> {
-        let normalized: Vec<String> =
-            token_types.iter().map(|t| CoinModule::normalize_token_type(t)).collect();
         let inventory = self.compute_object_supply_inventory()?;
-        normalized
+        self.token_supply_summaries_from_inventory(token_types, &inventory)
+    }
+
+    /// Summarize tokens from an inventory the caller already computed. Used by
+    /// strict validation so it does not repeat the canonical object scan.
+    pub(crate) fn token_supply_summaries_from_inventory(
+        &self,
+        token_types: &[String],
+        inventory: &ObjectSupplyInventory,
+    ) -> Result<Vec<TokenSupplySummary>> {
+        token_types
             .iter()
-            .map(|token_type| self.summary_from_inventory(token_type, &inventory))
+            .map(|token_type| {
+                let token_type = CoinModule::normalize_token_type(token_type);
+                self.summary_from_inventory(&token_type, inventory)
+            })
             .collect()
     }
 
