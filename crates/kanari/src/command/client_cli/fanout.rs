@@ -123,7 +123,6 @@ impl Fanout {
                 object_inputs: Some(vec![source_input]),
                 gas_limit,
                 gas_price,
-                nonce: None,
                 execute_immediate: Some(true),
             })
             .await

@@ -14,8 +14,6 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OwnerInfo {
     pub owner: String,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub nonce: Option<u64>,
     pub modules: Vec<String>,
     pub balances: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]

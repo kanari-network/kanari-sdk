@@ -98,10 +98,6 @@ pub async fn handle_build_call_function(
             };
         }
     };
-    let nonce = match fresh_nonce(build_data.nonce, owner_info.nonce) {
-        Ok(nonce) => nonce,
-        Err(e) => return internal_error_response(request.id, e.to_string()),
-    };
 
     respond_with_serialize(
         request.id,
@@ -115,7 +111,6 @@ pub async fn handle_build_call_function(
             object_inputs: if object_inputs.is_empty() { None } else { Some(object_inputs) },
             gas_limit: build_data.gas_limit,
             gas_price: effective_gas_price_value,
-            nonce: Some(nonce),
             gas_payment: Some(gas_payment),
             signature: None,
             execute_immediate: build_data.execute_immediate,

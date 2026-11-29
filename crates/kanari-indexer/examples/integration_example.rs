@@ -42,7 +42,6 @@ fn main() -> Result<()> {
         ),
         "0x9999999999999999999999999999999999999999999999999999999999999999".to_string(),
         1000,
-        0,
     ));
     println!("Created sample transfer transaction");
 

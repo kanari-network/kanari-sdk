@@ -88,7 +88,7 @@ fn is_rpc_transport_failure(error: &anyhow::Error) -> bool {
 /// A pending transaction can be acknowledged by one RPC and then be absent
 /// from another replica if the accepting node crashes before dissemination.
 /// Retrying the already-signed payload is safe in this state; the transaction
-/// hash, nonce, object refs, and signature do not change.
+/// hash, object refs, and signature do not change.
 fn is_commit_unobservable(error: &anyhow::Error) -> bool {
     is_rpc_transport_failure(error)
         || format!("{:#}", error).to_ascii_lowercase().contains("transaction not found")
@@ -371,7 +371,6 @@ impl StressTest {
                             gas_limit,
                             gas_price,
                             excluded_object_ids,
-                            nonce: None,
                             execute_immediate: Some(false),
                         })
                         .await
@@ -387,9 +386,6 @@ impl StressTest {
                             )
                         })?;
 
-                    let tx_nonce = prepared
-                        .canonical_nonce()
-                        .map_err(crate::command::rpc_helpers::map_nonce_error)?;
                     let coin_object_id = prepared.coin_object_id.clone();
                     let gas_object_id = prepared
                         .gas_payment
@@ -403,13 +399,7 @@ impl StressTest {
                         .await
                         .context("Failed to submit transaction")?;
 
-                    Ok::<_, anyhow::Error>((
-                        tx_nonce,
-                        coin_object_id,
-                        gas_object_id,
-                        status,
-                        signed,
-                    ))
+                    Ok::<_, anyhow::Error>((coin_object_id, gas_object_id, status, signed))
                 }
                 .await;
 
@@ -512,14 +502,13 @@ impl StressTest {
             };
 
             match result {
-                Ok((tx_nonce, coin_object_id, gas_object_id, status, signed)) => {
+                Ok((coin_object_id, gas_object_id, status, signed)) => {
                     if !status.success || (!status.submitted && !status.committed) {
                         fail_count += 1;
                         eprintln!(
-                            "  [{}/{}] FAILED nonce={} status={} submitted={} committed={} previewed={} hash={}",
+                            "  [{}/{}] FAILED status={} submitted={} committed={} previewed={} hash={}",
                             i + 1,
                             self.count,
-                            tx_nonce,
                             status.status,
                             status.submitted,
                             status.committed,
@@ -553,11 +542,10 @@ impl StressTest {
                             0.0
                         };
                         eprintln!(
-                            "  [{}/{}] hash={} nonce={} tps={:.1}",
+                            "  [{}/{}] hash={} tps={:.1}",
                             i + 1,
                             self.count,
                             &status.hash[..16.min(status.hash.len())],
-                            tx_nonce,
                             tps,
                         );
                     }

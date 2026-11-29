@@ -27,7 +27,7 @@ pub struct CreateWallet {
     /// Number of seed words (12 or 24)
     #[arg(short, long, default_value = "12")]
     pub words: usize,
-    /// BIP32 derivation path (default: m/44'/637'/0'/0/0)
+    /// BIP44-shaped path label (default: m/44'/637'/0'/0/0)
     #[arg(long, default_value = "m/44'/637'/0'/0/0")]
     pub path: String,
 }

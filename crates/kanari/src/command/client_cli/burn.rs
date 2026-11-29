@@ -104,7 +104,6 @@ impl Burn {
                     object_inputs: None,
                     gas_limit,
                     gas_price,
-                    nonce: None,
                     execute_immediate: None,
                 })
                 .await
@@ -126,9 +125,11 @@ impl Burn {
                         .build_native_coin_consolidation(BuildNativeCoinConsolidationRequest {
                             sender: sender_for_tx.clone(),
                             required_amount,
+                            recipient: None,
+                            amount: None,
+                            excluded_object_ids: Vec::new(),
                             gas_limit,
                             gas_price,
-                            nonce: None,
                             execute_immediate: None,
                         })
                         .await

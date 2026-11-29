@@ -55,7 +55,6 @@ impl TokenTransfer {
                 amount: self.amount,
                 gas_limit,
                 gas_price,
-                nonce: None,
                 execute_immediate: None,
             })
             .await
