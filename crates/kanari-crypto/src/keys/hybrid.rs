@@ -6,7 +6,9 @@ use zeroize::Zeroizing;
 
 use super::{
     CurveType, KANAHYBRID_PREFIX, KeyError, KeyPair, classical, constant_time_starts_with,
-    extract_raw_key, mnemonic::derive_mnemonic_seed, pqc,
+    extract_raw_key,
+    mnemonic::{derive_classical_seed, derive_mnemonic_seed},
+    pqc,
 };
 use crate::signatures::ml_dsa_provider::ML_DSA_SEED_BYTES;
 
@@ -35,15 +37,16 @@ pub fn generate_hybrid_k256_dilithium3_keypair() -> Result<KeyPair, KeyError> {
 /// Deterministically build an Ed25519+Dilithium3 hybrid keypair from 64 bytes
 /// of seed material (e.g. a BIP39 seed).
 ///
-/// The classical half reuses the first 32 bytes exactly like standalone
-/// Ed25519 mnemonic derivation, so the classical component matches the plain
-/// Ed25519 key for the same seed. The Dilithium3 half uses domain-separated
-/// seed material so the two halves are cryptographically independent.
+/// The classical half uses the same domain-separated seed as standalone
+/// Ed25519 derivation, so the classical component matches the plain Ed25519
+/// key for the same seed. The Dilithium3 half uses a distinct `/PQC` label
+/// under the unified domain so the two halves stay independent.
 pub(super) fn hybrid_ed25519_dilithium3_from_seed(seed: &[u8]) -> Result<KeyPair, KeyError> {
     if seed.len() < 64 {
         return Err(KeyError::InvalidPrivateKey);
     }
-    let classical_pair = classical::keypair_from_ed25519_raw(&seed[0..32], false)?;
+    let classical_seed = derive_classical_seed(seed, "Ed25519");
+    let classical_pair = classical::keypair_from_ed25519_raw(classical_seed.as_ref(), false)?;
     let pqc_seed = derive_mnemonic_seed(seed, "Hybrid-Ed25519-Dilithium3/PQC", ML_DSA_SEED_BYTES);
     let pqc_pair = pqc::dilithium3_keypair_from_seed(&pqc_seed)?;
     build_hybrid_keypair(
@@ -61,7 +64,8 @@ pub(super) fn hybrid_k256_dilithium3_from_seed(seed: &[u8]) -> Result<KeyPair, K
     if seed.len() < 64 {
         return Err(KeyError::InvalidPrivateKey);
     }
-    let classical_pair = classical::keypair_from_k256_raw(&seed[0..32], false)?;
+    let classical_seed = derive_classical_seed(seed, "K256");
+    let classical_pair = classical::keypair_from_k256_raw(classical_seed.as_ref(), false)?;
     let pqc_seed = derive_mnemonic_seed(seed, "Hybrid-K256-Dilithium3/PQC", ML_DSA_SEED_BYTES);
     let pqc_pair = pqc::dilithium3_keypair_from_seed(&pqc_seed)?;
     build_hybrid_keypair(

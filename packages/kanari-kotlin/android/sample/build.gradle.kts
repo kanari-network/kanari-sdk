@@ -5,15 +5,19 @@ plugins {
 
 android {
     namespace = "com.kanari.sample"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "com.kanari.sample"
         minSdk = 24
         //noinspection OldTargetApi,EditedTargetSdkVersion
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.3.2"
+        versionCode = 2
+        versionName = "0.3.4"
     }
 
     buildTypes {

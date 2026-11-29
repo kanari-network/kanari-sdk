@@ -5,10 +5,11 @@ use sha3::{Digest, Sha3_256};
 
 use p256::{
     SecretKey as P256SecretKey,
-    ecdsa::{Signature as P256Signature, SigningKey, VerifyingKey, signature::Verifier},
+    ecdsa::{
+        Signature as P256Signature, SigningKey, VerifyingKey,
+        signature::hazmat::{PrehashSigner, PrehashVerifier},
+    },
 };
-
-use ed25519_dalek::Signer;
 
 use zeroize::Zeroize;
 
@@ -17,29 +18,32 @@ use crate::{
     signatures::{RAW_XY_LEN, SEC1_COMPRESSED_LEN, SEC1_UNCOMPRESSED_LEN, X_ONLY_LEN},
 };
 
-/// Verify a signature using P256 (secp256r1)
+/// Verify a signature using P256 (secp256r1).
 ///
-/// **⚠️ IMPORTANT: Kanari P256 Uses SHA3-256 Pre-Hashing**
+/// **⚠️ Kanari P256 signs the SHA3-256 prehash directly**
 ///
-/// This verifier expects signatures created with P256 pre-hashing:
-/// - Message was hashed with SHA3-256 before signing
-/// - Verification repeats: `message_hash = SHA3-256(message)` then verifies signature
+/// - `prehash = SHA3-256(message)`
+/// - `verify_prehash(prehash, signature)` — no second SHA-256 digest
+/// - DER, low-S only, P256 rejects the Keccak Move selector
 ///
-/// **Incompatible With:**
-/// ❌ Raw P256 signatures (unsigned message hash)
-/// ❌ NIST ECDSA standard scheme (NIST uses different approaches)
-/// ✅ Only Kanari P256 signatures
-///
-/// **Strategy Match:**
-/// P256 in Kanari uses the SAME pre-hashing as K256 for consistency.
+/// **`verify_prehash` migration (consensus-breaking when deployed):** older
+/// Kanari releases added the curve's SHA-256 digest on top of SHA3 via
+/// `Verifier::verify`. Wallets using this crate follow the new prehash path
+/// automatically; existing chains need coordinated migration of framework
+/// hashes and fixed Move vectors.
 pub fn verify_signature_p256(
     address_hex: &str,
     message: &[u8],
     signature: &[u8],
 ) -> Result<bool, SignatureError> {
-    // Parse the signature
-    let signature = P256Signature::from_der(signature)
+    // Parse the signature. Re-encoding must reproduce the exact input: this
+    // rejects non-minimal length/INTEGER encodings as well as trailing bytes.
+    let raw_signature = signature;
+    let signature = P256Signature::from_der(raw_signature)
         .map_err(|_| SignatureError::InvalidFormat("Invalid signature format".to_string()))?;
+    if signature.to_der().as_bytes() != raw_signature {
+        return Err(SignatureError::InvalidFormat("Non-canonical DER encoding".to_string()));
+    }
 
     if bool::from(p256::elliptic_curve::scalar::IsHigh::is_high(&signature.s())) {
         return Err(SignatureError::InvalidFormat(
@@ -47,10 +51,9 @@ pub fn verify_signature_p256(
         ));
     }
 
-    // ⚠️ KANARI-SPECIFIC: Pre-hash the message with SHA3-256 (must match signing path!)
-    let mut hasher = Sha3_256::default();
-    hasher.update(message);
-    let message_hash = hasher.finalize();
+    // ⚠️ KANARI-SPECIFIC: SHA3-256 prehash, signed/verified directly via the
+    // ECDSA prehash API (no extra SHA-256 digest).
+    let message_hash = Sha3_256::digest(message);
 
     // Normalize and decode the address hex (may be raw sec1 bytes or X/Y without prefix)
     let raw_key = crate::keys::extract_raw_key(address_hex);
@@ -65,10 +68,17 @@ pub fn verify_signature_p256(
     // - 65 bytes: full SEC1 (0x04 || X || Y)
     // - 33 bytes: compressed SEC1 (0x02/0x03 || X)
     // - 64 bytes: raw X||Y (add 0x04)
-    // - 32 bytes: x-only (try 0x02/0x03)
+    //
+    // x-only (32-byte) keys are ambiguous (two possible Y parities), so ECDSA
+    // rejects them instead of trying both.
+    if decoded_hex.len() == X_ONLY_LEN {
+        return Err(SignatureError::InvalidPublicKey(
+            "x-only ECDSA keys are ambiguous; use SEC1".to_string(),
+        ));
+    }
     if decoded_hex.len() == SEC1_UNCOMPRESSED_LEN
         && let Ok(verifying_key) = VerifyingKey::from_sec1_bytes(&decoded_hex)
-        && verifying_key.verify(&message_hash, &signature).is_ok()
+        && verifying_key.verify_prehash(&message_hash, &signature).is_ok()
     {
         return Ok(true);
     }
@@ -77,7 +87,7 @@ pub fn verify_signature_p256(
     if decoded_hex.len() == SEC1_COMPRESSED_LEN {
         if decoded_hex[0] == 0x02 || decoded_hex[0] == 0x03 {
             if let Ok(verifying_key) = VerifyingKey::from_sec1_bytes(&decoded_hex)
-                && verifying_key.verify(&message_hash, &signature).is_ok()
+                && verifying_key.verify_prehash(&message_hash, &signature).is_ok()
             {
                 return Ok(true);
             }
@@ -92,24 +102,7 @@ pub fn verify_signature_p256(
         public_key_bytes.push(0x04);
         public_key_bytes.extend_from_slice(&decoded_hex);
         if let Ok(verifying_key) = VerifyingKey::from_sec1_bytes(&public_key_bytes)
-            && verifying_key.verify(&message_hash, &signature).is_ok()
-        {
-            return Ok(true);
-        }
-    }
-
-    // Try x-only (32 bytes) by attempting both even/odd Y prefixes
-    if decoded_hex.len() == X_ONLY_LEN {
-        let mut public_key_bytes = vec![0x02];
-        public_key_bytes.extend_from_slice(&decoded_hex[0..X_ONLY_LEN]);
-        if let Ok(verifying_key) = VerifyingKey::from_sec1_bytes(&public_key_bytes)
-            && verifying_key.verify(&message_hash, &signature).is_ok()
-        {
-            return Ok(true);
-        }
-        public_key_bytes[0] = 0x03;
-        if let Ok(verifying_key) = VerifyingKey::from_sec1_bytes(&public_key_bytes)
-            && verifying_key.verify(&message_hash, &signature).is_ok()
+            && verifying_key.verify_prehash(&message_hash, &signature).is_ok()
         {
             return Ok(true);
         }
@@ -132,13 +125,11 @@ pub fn verify_signature_p256(
 /// ❌ Wrong:   `sign_message(key, sha256(message), P256)` ← Results in signature mismatch!
 ///
 /// **NOTE: P256 Strategy Matches K256**
-/// Both use SHA3-256 pre-hashing for Kanari domain separation.
-/// This differs from P256-native tools (NIST) that may use different schemes.
+/// Both feed the SHA3-256 digest straight into ECDSA `PrehashSigner` (no extra
+/// SHA-256). `verify_signature_p256` and the Move natives mirror it exactly.
 pub fn sign_message_p256(private_key_hex: &str, message: &[u8]) -> Result<Vec<u8>, SignatureError> {
-    // ⚠️ KANARI-SPECIFIC: Pre-hash the message with SHA3-256 (same as K256 for consistency)
-    let mut hasher = Sha3_256::default();
-    hasher.update(message);
-    let message_hash = hasher.finalize();
+    // ⚠️ KANARI-SPECIFIC: SHA3-256 prehash signed directly, same as K256.
+    let message_hash = Sha3_256::digest(message);
 
     // Convert hex private key to bytes with zeroization
     let mut private_key_bytes = hex::decode(private_key_hex)
@@ -152,8 +143,10 @@ pub fn sign_message_p256(private_key_hex: &str, message: &[u8]) -> Result<Vec<u8
     // Zeroize private key bytes immediately after use
     private_key_bytes.zeroize();
 
-    // Sign and enforce low-S
-    let mut signature: P256Signature = signing_key.sign(&message_hash);
+    // Sign the SHA3 prehash directly and enforce low-S.
+    let mut signature: P256Signature = signing_key
+        .sign_prehash(&message_hash)
+        .map_err(|_| SignatureError::InvalidPrivateKey("Failed to sign prehash".to_string()))?;
     if bool::from(p256::elliptic_curve::scalar::IsHigh::is_high(&signature.s())) {
         let r_bytes = signature.r().to_bytes();
         let s_low = (-signature.s()).to_bytes();

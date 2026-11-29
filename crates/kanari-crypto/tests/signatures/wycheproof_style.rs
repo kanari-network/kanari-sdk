@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use kanari_crypto::{
-    BatchVerificationItem, CurveType, SignatureError, generate_keypair,
+    BatchVerificationItem, CurveType, generate_keypair,
     signatures::{sign_message, verify_batch_with_curve, verify_signature_with_curve},
 };
 
@@ -12,12 +12,129 @@ fn assert_rejects_or_returns_false(
     signature: &[u8],
     curve: CurveType,
 ) {
-    assert!(matches!(
-        verify_signature_with_curve(public_key, message, signature, curve),
-        Err(SignatureError::InvalidFormat(_))
-            | Err(SignatureError::InvalidSignatureLength)
-            | Ok(false)
-    ));
+    // Fail-closed means either a typed rejection or `false`; malformed keys
+    // legitimately produce `InvalidPublicKey` on some curves.
+    let result = verify_signature_with_curve(public_key, message, signature, curve);
+    assert!(
+        matches!(&result, Err(_) | Ok(false)),
+        "curve={curve:?} public_key={public_key} signature={} result={result:?}",
+        hex::encode(signature)
+    );
+}
+
+#[test]
+fn ed25519_weak_key_forgery_is_rejected_by_strict_verification() {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    // Compressed identity point (`A = 0`) and `R = B`, `S = 1`. For a weak key
+    // the verification equation becomes `[S]B = R`, so this signature is
+    // accepted by non-strict verifiers for *any* message.
+    let mut weak_public = [0u8; 32];
+    weak_public[0] = 0x01;
+    let mut forged_signature = [0u8; 64];
+    let base_point =
+        hex::decode("5866666666666666666666666666666666666666666666666666666666666666").unwrap();
+    forged_signature[..32].copy_from_slice(&base_point);
+    forged_signature[32] = 0x01; // S = 1, little-endian
+
+    let verifying_key = VerifyingKey::from_bytes(&weak_public).unwrap();
+    assert!(verifying_key.is_weak());
+    assert!(
+        verifying_key
+            .verify(b"weak key forgery", &Signature::from_bytes(&forged_signature))
+            .is_ok(),
+        "fixture must be accepted by non-strict verification to prove the hardening"
+    );
+
+    // The Kanari API uses `verify_strict` and rejects the weak key.
+    assert!(
+        !verify_signature_with_curve(
+            &hex::encode(weak_public),
+            b"weak key forgery",
+            &forged_signature,
+            CurveType::Ed25519,
+        )
+        .unwrap(),
+        "strict verification must reject the small-order public key"
+    );
+
+    // The batch API is hardened the same way before curve work.
+    let weak_address = hex::encode(weak_public);
+    let item = BatchVerificationItem::new(&weak_address, b"weak key forgery", &forged_signature);
+    assert!(verify_batch_with_curve(&[item], CurveType::Ed25519).is_err());
+}
+
+#[test]
+fn ecdsa_high_s_twin_and_trailing_der_are_rejected() {
+    // DER is canonical and S is normalized low on both curves. Flipping S to
+    // `n - s` must not produce a second accepted signature for the same key.
+    let private_hex = hex::encode([0x42u8; 32]);
+    let message = b"low-s parity";
+
+    let k256_key =
+        kanari_crypto::keys::keypair_from_private_key(&private_hex, CurveType::K256).unwrap();
+    let k256_low = sign_message(&private_hex, message, CurveType::K256).unwrap();
+    let parsed = k256::ecdsa::Signature::from_der(&k256_low).unwrap();
+    let high =
+        k256::ecdsa::Signature::from_scalars(parsed.r().to_bytes(), (-parsed.s()).to_bytes())
+            .unwrap();
+    assert_rejects_or_returns_false(
+        &k256_key.public_key,
+        message,
+        high.to_der().as_bytes(),
+        CurveType::K256,
+    );
+    let mut trailing = k256_low.clone();
+    trailing.push(0x00);
+    assert_rejects_or_returns_false(&k256_key.public_key, message, &trailing, CurveType::K256);
+
+    let p256_key =
+        kanari_crypto::keys::keypair_from_private_key(&private_hex, CurveType::P256).unwrap();
+    let p256_low = sign_message(&private_hex, message, CurveType::P256).unwrap();
+    let parsed = p256::ecdsa::Signature::from_der(&p256_low).unwrap();
+    let high =
+        p256::ecdsa::Signature::from_scalars(parsed.r().to_bytes(), (-parsed.s()).to_bytes())
+            .unwrap();
+    assert_rejects_or_returns_false(
+        &p256_key.public_key,
+        message,
+        high.to_der().as_bytes(),
+        CurveType::P256,
+    );
+    let mut trailing = p256_low;
+    trailing.push(0x00);
+    assert_rejects_or_returns_false(&p256_key.public_key, message, &trailing, CurveType::P256);
+}
+
+#[test]
+fn raw_adversarial_inputs_never_panic_or_verify() {
+    let keypair = generate_keypair(CurveType::K256).unwrap();
+    let message = b"raw adversarial corpus";
+    let public_keys: &[&str] = &[
+        &keypair.public_key,
+        "00",
+        "02",
+        "02ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "04",
+        &hex::encode([0u8; 32]), // x-only is no longer accepted for ECDSA
+        &"ff".repeat(64),
+    ];
+    let signatures: &[&[u8]] = &[
+        &[],
+        &[0x30],
+        &[0x30, 0x00],
+        &[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
+        &[0u8; 64],
+        &[0xffu8; 72],
+    ];
+
+    for public_key in public_keys {
+        for signature in signatures {
+            for curve in [CurveType::K256, CurveType::P256, CurveType::Ed25519] {
+                assert_rejects_or_returns_false(public_key, message, signature, curve);
+            }
+        }
+    }
 }
 
 #[test]
