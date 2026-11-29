@@ -9,10 +9,10 @@
 /// - Fees are *settled* in any whitelisted `Coin<T>` the sender owns, including
 ///   the native `0x2::kanari::KANARI`. Conversion uses integer math only and
 ///   always rounds up so validators never under-collect.
-/// - `PriceTable` is an on-chain shared object. Every validator quotes with the
-///   same committed version, keeping checkpoints deterministic. Transactions
-///   pin `price_version` and a `max_price_per_unit` slippage cap; the backend
-///   (see `kanari-types::gas_market`) mirrors this math in Rust.
+/// - This Move `PriceTable` is the intended dynamic oracle design, but the
+///   transaction executor currently enforces the protocol-fixed version-1
+///   table in Rust instead of reading this object. Do not treat updates here
+///   as active gas pricing until executor integration is implemented.
 ///
 /// Price encoding: `price_usd_micros` = USD value of ONE whole token, scaled by
 /// 1e6. Example: KANARI at $2.00 -> 2_000_000.
@@ -107,6 +107,44 @@ module kanari_system::gas_market {
             prices: vector::empty(),
             max_staleness_checkpoints: 600
         };
+
+        // Seed the same version-1 whitelist the Rust executor enforces, so the
+        // shared PriceTable object is discoverable with both settlement coins
+        // from genesis. The coins' `CoinMetadata<T>` objects remain canonical
+        // objects in `0x2::coin`; this table only stores the gas-market config.
+        vector::push_back(
+            &mut table.configs,
+            GasCoinConfig {
+                coin_type: string::utf8(b"0x2::kanari::KANARI"),
+                decimals: 9,
+                active: true
+            }
+        );
+        vector::push_back(
+            &mut table.prices,
+            PriceTick {
+                price_usd_micros: 2_000_000,
+                updated_at_ms: 0,
+                checkpoint_seq: 0
+            }
+        );
+        vector::push_back(
+            &mut table.configs,
+            GasCoinConfig {
+                coin_type: string::utf8(b"0x2::usd::USD"),
+                decimals: 6,
+                active: true
+            }
+        );
+        vector::push_back(
+            &mut table.prices,
+            PriceTick {
+                price_usd_micros: 1_000_000,
+                updated_at_ms: 0,
+                checkpoint_seq: 0
+            }
+        );
+
         transfer::public_transfer(admin, tx_context::sender(ctx));
         transfer::public_transfer(feeder, tx_context::sender(ctx));
         transfer::share_object(table);

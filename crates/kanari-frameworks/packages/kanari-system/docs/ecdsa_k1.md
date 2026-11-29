@@ -119,7 +119,7 @@ Error if the x only public key is invalid.
 
 <a name="0x2_ecdsa_k1_KECCAK256"></a>
 
-Hash function name that are valid for ecrecover and verify.
+Hash selector for <code>ecrecover</code>; <code>verify</code> consumes it only for ABI parity.
 
 
 <pre><code><b>const</b> <a href="ecdsa_k1.md#0x2_ecdsa_k1_KECCAK256">KECCAK256</a>: u8 = 0;
@@ -359,14 +359,16 @@ otherwise throw error.
 
 ## Function `verify`
 
-@param signature: A 64-bytes signature in form (r, s) that is signed using
-Ecdsa. This is an non-recoverable signature without recovery id.
-@param public_key: A 33-bytes public key that is used to sign messages.
-@param msg: The message that the signature is signed against.
-@param hash: The hash function used to hash the message when signing.
-TODO: @param sigtype: The signature type used to distinguish which signature to be used when verifying.
+@param signature: DER secp256k1 ECDSA over <code>SHA3-256(msg)</code> directly,
+produced by <code>kanari_crypto</code> (<code>PrehashSigner</code>, low-S normalization).
+@param public_key: SEC1 public key (compressed, uncompressed or raw X||Y).
+x-only keys are rejected here to avoid identity ambiguity; BIP-340
+Schnorr has its own x-only branch.
+@param msg: The raw message that the signature is signed against.
+@param hash: Retained for ABI compatibility; verification mirrors the
+wallet scheme in <code>kanari_crypto::signatures</code> exactly.
 
-If the signature is valid to the pubkey and hashed message, return true. Else false.
+If the signature is valid to the pubkey and message, return true. Else false.
 
 
 <pre><code><b>public</b> <b>fun</b> <a href="ecdsa_k1.md#0x2_ecdsa_k1_verify">verify</a>(signature: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, public_key: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, msg: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, <a href="dependencies/move-stdlib/hash.md#0x1_hash">hash</a>: u8): bool
