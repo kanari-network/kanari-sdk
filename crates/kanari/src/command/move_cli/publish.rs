@@ -279,7 +279,6 @@ impl Publish {
                         modules: package_modules.clone(),
                         gas_limit,
                         gas_price,
-                        nonce: None,
                         execute_immediate: Some(true),
                     })
                     .with_context(|| {

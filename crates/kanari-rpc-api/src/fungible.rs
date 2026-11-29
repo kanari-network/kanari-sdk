@@ -37,7 +37,6 @@ pub struct FungibleAssetInfo {
     pub circulating_supply: u64,
     pub object_locked_supply: u64,
     pub accounted_supply: u64,
-    pub untracked_supply: u64,
     pub holders_count: usize,
     pub verified: bool,
 }

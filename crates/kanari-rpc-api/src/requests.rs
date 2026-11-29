@@ -32,22 +32,31 @@ pub struct BuildNativeTransferRequest {
     /// combined with the node's pending access-key snapshot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_object_ids: Vec<String>,
-    /// Preferred replay nonce field. If omitted, RPC generates one from OS randomness.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub nonce: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execute_immediate: Option<bool>,
 }
 
-/// Build one native coin consolidation step that joins another native coin into a primary coin.
+/// Build one native coin consolidation call through `0x2::pay`.
+///
+/// Without `recipient` this prepares `pay::join_vec` (consolidation only).
+/// With `recipient` it prepares `pay::join_vec_and_pay`, using `amount` when
+/// supplied and `required_amount` otherwise for the payment split.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildNativeCoinConsolidationRequest {
     pub sender: String,
     pub required_amount: u64,
+    /// When present, produce a `join_vec_and_pay` call instead of `join_vec`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
+    /// Payment amount for `join_vec_and_pay`; defaults to `required_amount`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<u64>,
+    /// Object ids the caller already has in-flight locally and does not want
+    /// the backend selector to reuse for this build.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_object_ids: Vec<String>,
     pub gas_limit: u64,
     pub gas_price: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub nonce: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execute_immediate: Option<bool>,
 }
@@ -63,9 +72,6 @@ pub struct ObjectTransferData {
     pub amount: u64,
     pub gas_limit: u64,
     pub gas_price: u64,
-    /// Canonical replay nonce.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub nonce: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gas_payment: Option<GasPayment>,
     pub signature: Option<Vec<u8>>,
@@ -76,29 +82,6 @@ pub struct ObjectTransferData {
     pub execute_immediate: Option<bool>,
 }
 
-fn canonical_request_nonce(nonce: Option<u64>) -> Result<u64, String> {
-    if let Some(nonce) = nonce {
-        if nonce == 0 {
-            return Err("Prepared request nonce must be non-zero".to_string());
-        }
-        return Ok(nonce);
-    }
-
-    Err("Prepared request is missing canonical nonce".to_string())
-}
-
-impl ObjectTransferData {
-    pub fn canonical_nonce(&self) -> Result<u64, String> {
-        canonical_request_nonce(self.nonce)
-    }
-
-    pub fn require_nonce(&mut self) -> Result<u64, String> {
-        let nonce = self.canonical_nonce()?;
-        self.nonce = Some(nonce);
-        Ok(nonce)
-    }
-}
-
 /// Publish module request
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishModuleRequest {
@@ -107,26 +90,11 @@ pub struct PublishModuleRequest {
     pub module_name: String,
     pub gas_limit: u64,
     pub gas_price: u64,
-    /// Canonical replay nonce.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub nonce: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gas_payment: Option<GasPayment>,
     pub signature: Option<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execute_immediate: Option<bool>,
-}
-
-impl PublishModuleRequest {
-    pub fn canonical_nonce(&self) -> Result<u64, String> {
-        canonical_request_nonce(self.nonce)
-    }
-
-    pub fn require_nonce(&mut self) -> Result<u64, String> {
-        let nonce = self.canonical_nonce()?;
-        self.nonce = Some(nonce);
-        Ok(nonce)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,26 +110,11 @@ pub struct PublishPackageRequest {
     pub modules: Vec<PublishPackageModule>,
     pub gas_limit: u64,
     pub gas_price: u64,
-    /// Canonical replay nonce.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub nonce: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gas_payment: Option<GasPayment>,
     pub signature: Option<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execute_immediate: Option<bool>,
-}
-
-impl PublishPackageRequest {
-    pub fn canonical_nonce(&self) -> Result<u64, String> {
-        canonical_request_nonce(self.nonce)
-    }
-
-    pub fn require_nonce(&mut self) -> Result<u64, String> {
-        let nonce = self.canonical_nonce()?;
-        self.nonce = Some(nonce);
-        Ok(nonce)
-    }
 }
 
 /// Build publish module request
@@ -172,9 +125,6 @@ pub struct BuildPublishModuleRequest {
     pub module_name: String,
     pub gas_limit: u64,
     pub gas_price: u64,
-    /// Preferred replay nonce field. If omitted, RPC generates one from OS randomness.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub nonce: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execute_immediate: Option<bool>,
 }
@@ -186,9 +136,6 @@ pub struct BuildPublishPackageRequest {
     pub modules: Vec<PublishPackageModule>,
     pub gas_limit: u64,
     pub gas_price: u64,
-    /// Preferred replay nonce field. If omitted, RPC generates one from OS randomness.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub nonce: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execute_immediate: Option<bool>,
 }
@@ -206,25 +153,10 @@ pub struct CallFunctionRequest {
     pub object_inputs: Option<Vec<ObjectInput>>,
     pub gas_limit: u64,
     pub gas_price: u64,
-    /// Canonical replay nonce.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub nonce: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gas_payment: Option<GasPayment>,
     pub signature: Option<Vec<u8>>,
     pub execute_immediate: Option<bool>,
-}
-
-impl CallFunctionRequest {
-    pub fn canonical_nonce(&self) -> Result<u64, String> {
-        canonical_request_nonce(self.nonce)
-    }
-
-    pub fn require_nonce(&mut self) -> Result<u64, String> {
-        let nonce = self.canonical_nonce()?;
-        self.nonce = Some(nonce);
-        Ok(nonce)
-    }
 }
 
 /// Build call function request
@@ -240,9 +172,6 @@ pub struct BuildCallFunctionRequest {
     pub object_inputs: Option<Vec<ObjectInput>>,
     pub gas_limit: u64,
     pub gas_price: u64,
-    /// Preferred replay nonce field. If omitted, RPC generates one from OS randomness.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub nonce: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execute_immediate: Option<bool>,
 }
@@ -263,9 +192,6 @@ pub struct BuildTokenTransferRequest {
     pub amount: u64,
     pub gas_limit: u64,
     pub gas_price: u64,
-    /// Preferred replay nonce field. If omitted, RPC generates one from OS randomness.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub nonce: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execute_immediate: Option<bool>,
 }
@@ -294,8 +220,6 @@ pub struct BuildKrc1155TransferRequest {
     pub gas_limit: u64,
     pub gas_price: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub nonce: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub execute_immediate: Option<bool>,
 }
 
@@ -308,9 +232,6 @@ pub struct BuildNftTransferRequest {
     pub object_id: String,
     pub gas_limit: u64,
     pub gas_price: u64,
-    /// Preferred replay nonce field. If omitted, RPC generates one from OS randomness.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub nonce: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execute_immediate: Option<bool>,
 }

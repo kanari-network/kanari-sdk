@@ -36,7 +36,7 @@ pub mod methods {
     // Owner & Balance
     #[open_rpc_method(
         summary = "Get owner info",
-        description = "Returns owner data including nonce, balances, modules, and owned objects.",
+        description = "Returns owner data including balances, modules, and owned objects.",
         params = [("owner", "Target owner address.", true, schema_string())],
         result = ("owner", "Owner information object.", schema_object()),
         tags = ["owner", "balance"]
@@ -205,7 +205,7 @@ pub mod methods {
     pub const SUBMIT_OBJECT_TRANSFER: &str = "kanari_submitObjectTransfer";
     #[open_rpc_method(
         summary = "Build native transfer transaction",
-        description = "Applies the shared NativeTransferPolicyContract: the backend selects canonical native coin refs, gas payment, and nonce, then returns a canonical unsigned transfer payload. One native coin may cover transfer plus gas; otherwise distinct transfer and gas coins are selected.",
+        description = "Applies the shared NativeTransferPolicyContract: the backend selects canonical native coin refs and gas payment, then returns a canonical unsigned transfer payload. One native coin may cover transfer plus gas; otherwise distinct transfer and gas coins are selected.",
         params = [("transaction", "Unsigned native transfer payload.", true, schema_object())],
         result = ("transaction", "Prepared object-transfer request.", schema_object()),
         tags = ["transaction"]
@@ -313,7 +313,7 @@ pub mod methods {
     pub const UPGRADE_MODULE: &str = "kanari_upgradeModule";
     #[open_rpc_method(
         summary = "Build publish or upgrade module transaction",
-        description = "Resolves nonce and gas payment for a module publication or compatibility-checked upgrade and returns a canonical unsigned request.",
+        description = "Resolves gas payment for a module publication or compatibility-checked upgrade and returns a canonical unsigned request.",
         params = [("module", "Unsigned module publication/upgrade payload.", true, schema_object())],
         result = ("module", "Prepared publish/upgrade-module request.", schema_object()),
         tags = ["module"]
@@ -345,7 +345,7 @@ pub mod methods {
     pub const UPGRADE_PACKAGE: &str = "kanari_upgradePackage";
     #[open_rpc_method(
         summary = "Build publish or upgrade package transaction",
-        description = "Resolves nonce and gas payment for an atomic package publication or compatibility-checked upgrade and returns a canonical unsigned request.",
+        description = "Resolves gas payment for an atomic package publication or compatibility-checked upgrade and returns a canonical unsigned request.",
         params = [("package", "Unsigned package publication/upgrade payload.", true, schema_object())],
         result = ("package", "Prepared publish/upgrade-package request.", schema_object()),
         tags = ["module"]
@@ -405,7 +405,7 @@ pub mod methods {
     pub const CALL_FUNCTION: &str = "kanari_callFunction";
     #[open_rpc_method(
         summary = "Build function call transaction",
-        description = "Resolves object inputs, nonce, and gas payment for a Move entry function call and returns a canonical unsigned request.",
+        description = "Resolves object inputs and gas payment for a Move entry function call and returns a canonical unsigned request.",
         params = [("call", "Unsigned function call payload.", true, schema_object())],
         result = ("call", "Prepared call-function request.", schema_object()),
         tags = ["function"]
@@ -413,7 +413,7 @@ pub mod methods {
     pub const BUILD_CALL_FUNCTION: &str = "kanari_buildCallFunction";
     #[open_rpc_method(
         summary = "Build token transfer transaction",
-        description = "Selects a token coin object, resolves gas and nonce, and returns a canonical unsigned Move call for token transfer.",
+        description = "Selects a token coin object, resolves gas, and returns a canonical unsigned Move call for token transfer.",
         params = [("call", "Unsigned token transfer payload.", true, schema_object())],
         result = ("call", "Prepared token-transfer call request.", schema_object()),
         tags = ["function"]
@@ -421,7 +421,7 @@ pub mod methods {
     pub const BUILD_TOKEN_TRANSFER: &str = "kanari_buildTokenTransfer";
     #[open_rpc_method(
         summary = "Build NFT transfer transaction",
-        description = "Resolves the owned NFT object input, gas, and nonce, and returns a canonical unsigned `0x2::transfer::public_transfer<T>` call.",
+        description = "Resolves the owned NFT object input and gas, and returns a canonical unsigned `0x2::transfer::public_transfer<T>` call.",
         params = [("call", "Unsigned NFT transfer payload.", true, schema_object())],
         result = ("call", "Prepared NFT-transfer call request.", schema_object()),
         tags = ["nft"]
@@ -429,7 +429,7 @@ pub mod methods {
     pub const BUILD_NFT_TRANSFER: &str = "kanari_buildNftTransfer";
     #[open_rpc_method(
         summary = "Build KRC-1155 transfer transaction",
-        description = "Resolves the KRC-1155 Balance object inputs, gas, and nonce, and returns a canonical unsigned `kanari_system::krc_1155::transfer` call. Pass `object_id` to spend one specific Balance object, or `token_type` to have the server select up to three owned Balance objects of that type covering `amount`, using `transfer_two` or `transfer_three` when a single object is short.",
+        description = "Resolves the KRC-1155 Balance object inputs and gas, and returns a canonical unsigned `kanari_system::krc_1155::transfer` call. Pass `object_id` to spend one specific Balance object, or `token_type` to have the server select up to three owned Balance objects of that type covering `amount`, using `transfer_two` or `transfer_three` when a single object is short.",
         params = [("call", "Unsigned KRC-1155 transfer payload.", true, schema_object())],
         result = ("call", "Prepared KRC-1155-transfer call request.", schema_object()),
         tags = ["krc1155"]

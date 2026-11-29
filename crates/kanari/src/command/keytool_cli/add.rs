@@ -26,7 +26,7 @@ pub struct AddWallet {
     /// sphincs-plus-sha256-robust)
     #[arg(short, long, default_value = "ed25519")]
     pub curve: String,
-    /// BIP32 derivation path (default: m/44'/637'/0'/0/0)
+    /// BIP44-shaped path label (default: m/44'/637'/0'/0/0)
     #[arg(long, default_value = "m/44'/637'/0'/0/0")]
     pub path: String,
 }

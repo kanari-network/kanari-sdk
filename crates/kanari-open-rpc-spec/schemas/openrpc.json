@@ -18,7 +18,7 @@
     {
       "name": "kanari_getOwner",
       "summary": "Get owner info",
-      "description": "Returns owner data including nonce, balances, modules, and owned objects.",
+      "description": "Returns owner data including balances, modules, and owned objects.",
       "params": [
         {
           "name": "owner",
@@ -574,7 +574,7 @@
     {
       "name": "kanari_buildNativeTransfer",
       "summary": "Build native transfer transaction",
-      "description": "Applies the shared NativeTransferPolicyContract: the backend selects canonical native coin refs, gas payment, and nonce, then returns a canonical unsigned transfer payload. One native coin may cover transfer plus gas; otherwise distinct transfer and gas coins are selected.",
+      "description": "Applies the shared NativeTransferPolicyContract: the backend selects canonical native coin refs and gas payment, then returns a canonical unsigned transfer payload. One native coin may cover transfer plus gas; otherwise distinct transfer and gas coins are selected.",
       "params": [
         {
           "name": "transaction",
@@ -879,7 +879,7 @@
     {
       "name": "kanari_buildPublishModule",
       "summary": "Build publish or upgrade module transaction",
-      "description": "Resolves nonce and gas payment for a module publication or compatibility-checked upgrade and returns a canonical unsigned request.",
+      "description": "Resolves gas payment for a module publication or compatibility-checked upgrade and returns a canonical unsigned request.",
       "params": [
         {
           "name": "module",
@@ -991,7 +991,7 @@
     {
       "name": "kanari_buildPublishPackage",
       "summary": "Build publish or upgrade package transaction",
-      "description": "Resolves nonce and gas payment for an atomic package publication or compatibility-checked upgrade and returns a canonical unsigned request.",
+      "description": "Resolves gas payment for an atomic package publication or compatibility-checked upgrade and returns a canonical unsigned request.",
       "params": [
         {
           "name": "package",
@@ -1179,7 +1179,7 @@
     {
       "name": "kanari_buildCallFunction",
       "summary": "Build function call transaction",
-      "description": "Resolves object inputs, nonce, and gas payment for a Move entry function call and returns a canonical unsigned request.",
+      "description": "Resolves object inputs and gas payment for a Move entry function call and returns a canonical unsigned request.",
       "params": [
         {
           "name": "call",
@@ -1207,7 +1207,7 @@
     {
       "name": "kanari_buildTokenTransfer",
       "summary": "Build token transfer transaction",
-      "description": "Selects a token coin object, resolves gas and nonce, and returns a canonical unsigned Move call for token transfer.",
+      "description": "Selects a token coin object, resolves gas, and returns a canonical unsigned Move call for token transfer.",
       "params": [
         {
           "name": "call",
@@ -1235,7 +1235,7 @@
     {
       "name": "kanari_buildNftTransfer",
       "summary": "Build NFT transfer transaction",
-      "description": "Resolves the owned NFT object input, gas, and nonce, and returns a canonical unsigned `0x2::transfer::public_transfer<T>` call.",
+      "description": "Resolves the owned NFT object input and gas, and returns a canonical unsigned `0x2::transfer::public_transfer<T>` call.",
       "params": [
         {
           "name": "call",
@@ -1263,7 +1263,7 @@
     {
       "name": "kanari_buildKrc1155Transfer",
       "summary": "Build KRC-1155 transfer transaction",
-      "description": "Resolves the KRC-1155 Balance object inputs, gas, and nonce, and returns a canonical unsigned `kanari_system::krc_1155::transfer` call. Pass `object_id` to spend one specific Balance object, or `token_type` to have the server select up to three owned Balance objects of that type covering `amount`, using `transfer_two` or `transfer_three` when a single object is short.",
+      "description": "Resolves the KRC-1155 Balance object inputs and gas, and returns a canonical unsigned `kanari_system::krc_1155::transfer` call. Pass `object_id` to spend one specific Balance object, or `token_type` to have the server select up to three owned Balance objects of that type covering `amount`, using `transfer_two` or `transfer_three` when a single object is short.",
       "params": [
         {
           "name": "call",

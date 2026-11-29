@@ -205,7 +205,6 @@ fn faucet_build_request(
         object_inputs: Some(vec![cap_input]),
         gas_limit: FAUCET_GAS_LIMIT,
         gas_price: FAUCET_GAS_PRICE,
-        nonce: None,
         execute_immediate: Some(false),
     })
 }
@@ -499,7 +498,6 @@ mod tests {
         let inputs = request.object_inputs.unwrap();
         assert_eq!(inputs.len(), 1);
         assert!(inputs[0].mutable);
-        assert_eq!(request.nonce, None);
         assert_eq!(request.execute_immediate, Some(false));
     }
 }

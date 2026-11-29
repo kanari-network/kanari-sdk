@@ -31,46 +31,56 @@ fn table_column_is_not_null(conn: &Connection, table: &str, column: &str) -> Sql
     Ok(false)
 }
 
-fn ensure_column_exists(
-    conn: &Connection,
-    table: &str,
-    column: &str,
-    definition: &str,
-) -> SqliteResult<()> {
-    if !table_has_column(conn, table, column)? {
-        let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {definition}");
-        conn.execute(&alter, [])?;
-    }
-    Ok(())
-}
+fn drop_transactions_nonce_column(conn: &Connection) -> SqliteResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(transactions)")?;
+    let columns =
+        stmt.query_map([], |row| row.get::<_, String>(1))?.collect::<SqliteResult<Vec<_>>>()?;
+    drop(stmt);
 
-fn migrate_transactions_nonce_schema(conn: &Connection) -> SqliteResult<()> {
-    if !table_has_column(conn, "transactions", "sequence_number")? {
+    if !columns.iter().any(|c| c == "nonce" || c == "sequence_number") {
         return Ok(());
     }
 
-    ensure_column_exists(conn, "transactions", "nonce", "INTEGER")?;
-    conn.execute(
-        "UPDATE transactions SET nonce = COALESCE(nonce, sequence_number) WHERE nonce IS NULL",
-        [],
-    )?;
+    let canonical = [
+        "id",
+        "tx_hash",
+        "block_height",
+        "sender",
+        "tx_type",
+        "gas_limit",
+        "gas_price",
+        "gas_used",
+        "status",
+        "signature",
+        "raw_data",
+        "timestamp",
+        "created_at",
+    ];
+    let selected = canonical
+        .iter()
+        .filter(|column| columns.iter().any(|c| c == **column))
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
 
-    conn.execute_batch(
+    // Dropping the legacy parent table must not cascade-delete indexed events,
+    // and child tables must keep pointing at the canonical `transactions` name.
+    let foreign_keys_enabled =
+        conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))? != 0;
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let migration = conn.execute_batch(&format!(
         "
         DROP INDEX IF EXISTS idx_transactions_hash;
         DROP INDEX IF EXISTS idx_transactions_sender;
         DROP INDEX IF EXISTS idx_transactions_block;
         DROP INDEX IF EXISTS idx_transactions_type;
 
-        ALTER TABLE transactions RENAME TO transactions_legacy_nonce_migration;
-
-        CREATE TABLE transactions (
+        CREATE TABLE transactions_new (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             tx_hash TEXT NOT NULL UNIQUE,
             block_height INTEGER NOT NULL,
             sender TEXT NOT NULL,
             tx_type TEXT NOT NULL,
-            nonce INTEGER NOT NULL,
             gas_limit INTEGER NOT NULL,
             gas_price INTEGER NOT NULL,
             gas_used INTEGER DEFAULT 0,
@@ -82,24 +92,22 @@ fn migrate_transactions_nonce_schema(conn: &Connection) -> SqliteResult<()> {
             FOREIGN KEY (block_height) REFERENCES blocks(height) ON DELETE CASCADE
         );
 
-        INSERT INTO transactions (
-            id, tx_hash, block_height, sender, tx_type, nonce, gas_limit, gas_price,
-            gas_used, status, signature, raw_data, timestamp, created_at
-        )
-        SELECT
-            id, tx_hash, block_height, sender, tx_type, COALESCE(nonce, sequence_number),
-            gas_limit, gas_price, gas_used, status, signature, raw_data, timestamp, created_at
-        FROM transactions_legacy_nonce_migration;
+        INSERT INTO transactions_new ({selected})
+        SELECT {selected} FROM transactions;
 
-        DROP TABLE transactions_legacy_nonce_migration;
+        DROP TABLE transactions;
+        ALTER TABLE transactions_new RENAME TO transactions;
 
         CREATE INDEX IF NOT EXISTS idx_transactions_hash ON transactions(tx_hash);
         CREATE INDEX IF NOT EXISTS idx_transactions_sender ON transactions(sender);
         CREATE INDEX IF NOT EXISTS idx_transactions_block ON transactions(block_height);
         CREATE INDEX IF NOT EXISTS idx_transactions_type ON transactions(tx_type);
-        ",
-    )?;
-
+        "
+    ));
+    if foreign_keys_enabled {
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    }
+    migration?;
     Ok(())
 }
 
@@ -177,7 +185,6 @@ pub fn initialize_schema(conn: &Connection) -> SqliteResult<()> {
             block_height INTEGER NOT NULL,
             sender TEXT NOT NULL,
             tx_type TEXT NOT NULL,
-            nonce INTEGER NOT NULL,
             gas_limit INTEGER NOT NULL,
             gas_price INTEGER NOT NULL,
             gas_used INTEGER DEFAULT 0,
@@ -334,8 +341,106 @@ pub fn initialize_schema(conn: &Connection) -> SqliteResult<()> {
         ",
     )?;
 
-    migrate_transactions_nonce_schema(conn)?;
+    drop_transactions_nonce_column(conn)?;
     migrate_events_tx_hash_schema(conn)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drops_legacy_transaction_nonce_without_losing_events() {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch(
+            "
+            PRAGMA foreign_keys=ON;
+            CREATE TABLE blocks (
+                height INTEGER PRIMARY KEY,
+                hash TEXT NOT NULL,
+                prev_hash TEXT NOT NULL,
+                state_root TEXT NOT NULL,
+                merkle_root TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                tx_count INTEGER NOT NULL,
+                created_at TEXT DEFAULT (datetime('now'))
+            );
+            CREATE TABLE transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tx_hash TEXT NOT NULL UNIQUE,
+                block_height INTEGER NOT NULL,
+                sender TEXT NOT NULL,
+                tx_type TEXT NOT NULL,
+                nonce INTEGER NOT NULL,
+                gas_limit INTEGER NOT NULL,
+                gas_price INTEGER NOT NULL,
+                gas_used INTEGER DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'success',
+                signature TEXT NOT NULL,
+                raw_data BLOB,
+                timestamp INTEGER NOT NULL,
+                created_at TEXT DEFAULT (datetime('now')),
+                FOREIGN KEY (block_height) REFERENCES blocks(height) ON DELETE CASCADE
+            );
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_key TEXT NOT NULL,
+                sequence_number INTEGER NOT NULL,
+                type_tag TEXT NOT NULL,
+                event_data BLOB,
+                tx_hash TEXT,
+                block_height INTEGER NOT NULL,
+                created_at TEXT DEFAULT (datetime('now')),
+                FOREIGN KEY (tx_hash) REFERENCES transactions(tx_hash) ON DELETE CASCADE,
+                FOREIGN KEY (block_height) REFERENCES blocks(height) ON DELETE CASCADE
+            );
+            INSERT INTO blocks (height, hash, prev_hash, state_root, merkle_root, timestamp, tx_count)
+            VALUES (1, 'block', 'genesis', 'state', 'merkle', 1, 1);
+            INSERT INTO transactions
+                (tx_hash, block_height, sender, tx_type, nonce, gas_limit, gas_price, signature, timestamp)
+            VALUES ('0xabc', 1, '0x1', 'transfer', 7, 100, 1, 'sig', 1);
+            INSERT INTO events (event_key, sequence_number, type_tag, tx_hash, block_height)
+            VALUES ('key', 1, 'T', '0xabc', 1);
+            ",
+        )
+        .expect("legacy schema");
+
+        drop_transactions_nonce_column(&conn).expect("nonce migration");
+
+        let columns = {
+            let mut stmt = conn.prepare("PRAGMA table_info(transactions)").expect("pragma");
+            stmt.query_map([], |row| row.get::<_, String>(1))
+                .expect("columns")
+                .collect::<SqliteResult<Vec<_>>>()
+                .expect("columns")
+        };
+        assert!(!columns.iter().any(|column| column == "nonce" || column == "sequence_number"));
+        assert_eq!(
+            conn.query_row(
+                "SELECT gas_limit FROM transactions WHERE tx_hash = '0xabc'",
+                [],
+                |row| { row.get::<_, i64>(0) }
+            )
+            .expect("migrated transaction"),
+            100
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM events", [], |row| row.get::<_, i64>(0))
+                .expect("events preserved"),
+            1
+        );
+        let event_fk = conn
+            .prepare("PRAGMA foreign_key_list(events)")
+            .expect("fk pragma")
+            .query_map([], |row| row.get::<_, String>(2))
+            .expect("fk rows")
+            .collect::<SqliteResult<Vec<_>>>()
+            .expect("fk rows");
+        assert!(event_fk.iter().any(|table| table == "transactions"));
+        let mut fk_check = conn.prepare("PRAGMA foreign_key_check").expect("fk check");
+        let violations = fk_check.query_map([], |_| Ok(())).expect("fk check rows").count();
+        assert_eq!(violations, 0);
+    }
 }

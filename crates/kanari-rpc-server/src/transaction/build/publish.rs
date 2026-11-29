@@ -5,14 +5,13 @@
 
 use super::*;
 
-fn select_build_gas_and_nonce(
+fn select_build_gas(
     state: &RpcServerState,
     request_id: u64,
     sender: &str,
     gas_limit: u64,
     gas_price: u64,
-    nonce: Option<u64>,
-) -> Result<(GasPayment, u64), Box<RpcResponse>> {
+) -> Result<GasPayment, Box<RpcResponse>> {
     parse_hex_address(request_id, sender, "sender address")?;
 
     if let Some(response) = invalid_build_gas_response(request_id, gas_limit, gas_price) {
@@ -44,10 +43,7 @@ fn select_build_gas_and_nonce(
             id: request_id,
         })
     })?;
-    let nonce = fresh_nonce(nonce, owner_info.nonce)
-        .map_err(|error| Box::new(internal_error_response(request_id, error.to_string())))?;
-
-    Ok((gas_payment, nonce))
+    Ok(gas_payment)
 }
 
 pub async fn handle_build_publish_module(
@@ -60,13 +56,12 @@ pub async fn handle_build_publish_module(
             Err(response) => return *response,
         };
 
-    let (gas_payment, nonce) = match select_build_gas_and_nonce(
+    let gas_payment = match select_build_gas(
         state,
         request.id,
         &build_data.sender,
         build_data.gas_limit,
         build_data.gas_price,
-        build_data.nonce,
     ) {
         Ok(prepared) => prepared,
         Err(response) => return *response,
@@ -80,7 +75,6 @@ pub async fn handle_build_publish_module(
             module_name: build_data.module_name,
             gas_limit: build_data.gas_limit,
             gas_price: build_data.gas_price,
-            nonce: Some(nonce),
             gas_payment: Some(gas_payment),
             signature: None,
             execute_immediate: build_data.execute_immediate,
@@ -102,13 +96,12 @@ pub async fn handle_build_publish_package(
         return invalid_params_response(request.id, "Package publish requires at least one module");
     }
 
-    let (gas_payment, nonce) = match select_build_gas_and_nonce(
+    let gas_payment = match select_build_gas(
         state,
         request.id,
         &build_data.sender,
         build_data.gas_limit,
         build_data.gas_price,
-        build_data.nonce,
     ) {
         Ok(prepared) => prepared,
         Err(response) => return *response,
@@ -121,7 +114,6 @@ pub async fn handle_build_publish_package(
             modules: build_data.modules,
             gas_limit: build_data.gas_limit,
             gas_price: build_data.gas_price,
-            nonce: Some(nonce),
             gas_payment: Some(gas_payment),
             signature: None,
             execute_immediate: build_data.execute_immediate,

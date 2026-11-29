@@ -47,8 +47,6 @@ pub struct SmtStatusResponse {
     pub canonical_membership_changed: bool,
     pub runtime_schema_version: Option<u32>,
     pub expected_runtime_schema_version: u32,
-    pub wallet_supply_index_version: Option<u32>,
-    pub expected_wallet_supply_index_version: u32,
     pub audit_requested: bool,
     pub audit_performed: bool,
     pub persisted_leaf_count: Option<usize>,

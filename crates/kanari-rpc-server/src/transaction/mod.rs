@@ -36,7 +36,6 @@ use move_core_types::account_address::AccountAddress;
 use move_core_types::language_storage::TypeTag;
 use std::collections::HashSet;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, error, info};
 
 mod build;
@@ -69,8 +68,8 @@ pub(crate) use details::{
 pub(crate) use error::transaction_error_with_reason;
 pub(crate) use gas_selection::{
     MAX_KRC1155_TRANSFER_OBJECTS, build_call_native_burn_amount, select_coin_object_for_token,
-    select_gas_payment_auto, select_krc1155_balances, select_native_coin_consolidation_step,
-    select_native_gas_payment, select_native_transfer_and_gas_payment,
+    select_gas_payment_auto, select_krc1155_balances, select_native_gas_payment,
+    select_native_transfer_and_gas_payment,
 };
 pub(crate) use object_inputs::{
     build_object_input, coin_token_type_from_object_type, infer_object_inputs,
@@ -97,8 +96,6 @@ pub use view::handle_view_function;
 
 // The unit tests mounted below reach these through this module's namespace;
 // production code uses them directly inside their own submodules.
-#[cfg(test)]
-pub(crate) use build::fresh_nonce;
 #[cfg(test)]
 pub(crate) use details::{base_transaction_details, derive_transaction_state_flags};
 #[cfg(test)]

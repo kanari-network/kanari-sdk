@@ -81,7 +81,6 @@ pub async fn submit_entry(
             object_inputs: Some(object_inputs),
             gas_limit: tx.gas_limit,
             gas_price: tx.gas_price,
-            nonce: None,
             execute_immediate: Some(true),
         })
         .await

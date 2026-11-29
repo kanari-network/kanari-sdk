@@ -33,7 +33,7 @@ use move_core_types::{
         3. Move byte strings:         b\"raw bytes\"  x\"0badc0de\"\n  \
         4. Address literal:           @0x403\n  \
         5. Quoted string:             \"hello\"  (→ vector<u8>)\n  \
-        6. Vector literal:            [1,2,3]  [1u8,2u8]  [\"a\",\"b\"]  [[1,2],[3,4]]  [0x1,0x2]\n  \
+        6. Vector literal:            [1,2,3]  [1u8,2u8]  [\"a\",\"b\"]  [\"2\",\"Rare\"]  [2,Rare]  [[1,2],[3,4]]  [0x1,0x2]\n  \
         7. Number with suffix:        100u8  100u16  100u32  100u64  100u128  100u256  0x10u8\n  \
         8. Address / object id:       0x1  0x403  0xabc...64hex  (auto-padded to 32 bytes)\n  \
         9. Plain integer:             1000  (u64; underscores allowed: 1_000)\n  \
@@ -126,7 +126,6 @@ impl Call {
                 object_inputs: None,
                 gas_limit,
                 gas_price,
-                nonce: None,
                 execute_immediate: Some(true),
             })
             .context("Failed to serialize build call request")?,
@@ -690,13 +689,54 @@ fn parse_address_value(s: &str) -> Result<AccountAddress> {
 /// Each element goes through the full top-level parser (`parse_arg`) minus the
 /// fallback warning, so everything works nested: quoted strings with commas,
 /// nested vectors, typed prefixes (`[u8:1, u8:2]`), suffixed numbers, and
-/// addresses (`[0x1,0x2]` → `vector<address>`).
+/// addresses (`[0x1,0x2]` → `vector<address>`). A bare literal whose elements
+/// parse to mixed kinds is coerced to `vector<String>`.
 fn parse_vector_literal(inner: &str) -> Result<Vec<MoveValue>> {
     let inner = inner.trim();
     if inner.is_empty() {
         return Ok(Vec::new());
     }
-    split_csv(inner).into_iter().map(|part| parse_arg(&part, false)?.require_value()).collect()
+
+    let parts = split_csv(inner);
+    let parsed = parts
+        .iter()
+        .map(|part| parse_arg(part, false)?.require_value())
+        .collect::<Result<Vec<_>>>()?;
+
+    // A mixed literal of bare tokens is almost always `vector<String>`:
+    // bare words fall back to string bytes while bare digits parse as `u64`.
+    // Coerce that case to strings so `[2,Rare,100,5000]` works without forcing
+    // `string:` on every element. Explicit typed/quoted/address elements are
+    // left untouched.
+    let mut saw_string = false;
+    let mut saw_non_string = false;
+    for value in &parsed {
+        match value {
+            MoveValue::Vector(_) => saw_string = true,
+            _ => saw_non_string = true,
+        }
+    }
+    if saw_string && saw_non_string && parts.iter().all(|part| is_bare_vector_token(part)) {
+        return Ok(parts
+            .into_iter()
+            .map(|part| MoveValue::vector_u8(part.trim().as_bytes().to_vec()))
+            .collect());
+    }
+
+    Ok(parsed)
+}
+
+/// Whether a vector element was written as a plain bare token rather than an
+/// explicitly typed, quoted, nested, address, or hex value.
+fn is_bare_vector_token(token: &str) -> bool {
+    let token = token.trim();
+    !token.is_empty()
+        && !token.starts_with('[')
+        && !token.starts_with('"')
+        && !token.starts_with('\'')
+        && !token.starts_with('@')
+        && !token.starts_with("0x")
+        && !token.contains(':')
 }
 
 /// Bracket balance for a vector literal, ignoring brackets that live inside a
@@ -960,6 +1000,19 @@ mod tests {
         assert_eq!(&bytes[AccountAddress::LENGTH - 2..], &[0x04u8, 0x03u8]);
         // `@` followed by a non-address is just a string, not an error.
         assert_eq!(parse("@alice").unwrap(), bcs::to_bytes(&b"@alice".to_vec()).unwrap());
+    }
+
+    #[test]
+    fn mixed_bare_vector_is_coerced_to_strings() {
+        let implicit = parse("[2,Rare,100,5000]").unwrap();
+        let quoted = parse(r#"["2","Rare","100","5000"]"#).unwrap();
+        let explicit = parse(r#"vector<string>:["2","Rare","100","5000"]"#).unwrap();
+        assert_eq!(implicit, quoted);
+        assert_eq!(implicit, explicit);
+        assert_eq!(implicit[0], 4); // ULEB element count
+
+        // Homogeneous numeric vectors keep their numeric encoding.
+        assert_eq!(parse("[1,2,3]").unwrap(), bcs::to_bytes(&vec![1u64, 2, 3]).unwrap());
     }
 
     #[test]

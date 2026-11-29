@@ -67,10 +67,6 @@ impl Tx {
             eprintln!("Sender Address: {}", sender_address);
         }
 
-        if let Some(nonce) = details.nonce {
-            eprintln!("Nonce: {}", nonce);
-        }
-
         eprintln!("Gas Limit: {}", details.gas_limit);
         eprintln!("Gas Price: {}", details.gas_price);
 
