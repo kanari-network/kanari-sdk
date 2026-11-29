@@ -94,6 +94,19 @@ impl StateManager {
         self.apply_changeset_with_options(changeset, true)
     }
 
+    /// Apply a changeset without cloning state or validating supply per
+    /// transaction, while still returning runtime-generated audit events to the
+    /// caller (unlike [`Self::apply_changeset_without_supply_validation`]).
+    ///
+    /// Callers that apply a batch must own the strict boundary check with
+    /// `validate_no_lost_tokens()` before the result is committed.
+    pub fn apply_changeset_without_supply_validation_with_audit(
+        &mut self,
+        changeset: &mut ChangeSet,
+    ) -> Result<()> {
+        self.apply_changeset_with_options(changeset, false)
+    }
+
     /// Apply object effects without the strict pass.
     ///
     /// Used for speculative application, checkpoint replay and host-built

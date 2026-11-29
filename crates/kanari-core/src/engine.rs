@@ -2190,11 +2190,21 @@ impl BlockchainEngine {
         let started_at = std::time::Instant::now();
         match indices {
             [] => Ok(()),
-            [index] => state.apply_changeset_with_audit(&mut changesets[*index]),
+            [index] => {
+                state.apply_changeset_without_supply_validation_with_audit(&mut changesets[*index])
+            }
             _ => {
-                for index in indices {
-                    state.apply_changeset_with_audit(&mut changesets[*index])?;
-                }
+                state.begin_index_batch();
+                let result: Result<()> = (|| {
+                    for index in indices {
+                        state.apply_changeset_without_supply_validation_with_audit(
+                            &mut changesets[*index],
+                        )?;
+                    }
+                    Ok(())
+                })();
+                state.finish_index_batch()?;
+                result?;
                 let applied_at = std::time::Instant::now();
                 if profile {
                     eprintln!(

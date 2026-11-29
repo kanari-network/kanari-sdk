@@ -17,17 +17,15 @@ impl StateManager {
             return Ok(());
         }
 
-        let existing = self.load_index_list(key)?;
-        let mut index: BTreeSet<String> = existing.into_iter().collect();
         let mut changed = false;
-
-        for value in values {
-            changed |= index.insert(value);
+        {
+            let index = self.load_index_set_cached(key)?;
+            for value in values {
+                changed |= index.insert(value);
+            }
         }
-
         if changed {
-            let sorted = index.into_iter().collect::<Vec<_>>();
-            self.save_index_list(key, &sorted)?;
+            self.mark_index_dirty(key)?;
         }
 
         Ok(())

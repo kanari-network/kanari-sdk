@@ -43,6 +43,9 @@ impl StateManager {
         verified_root: Option<[u8; 32]>,
         precomputed_smt_changes: Option<PrecomputedSmtChanges>,
     ) -> Result<()> {
+        // Batched derived-index writes must reach the overlay before any root or
+        // durability work observes it.
+        self.flush_index_updates()?;
         // Derive SMT deltas before writing the overlay so index transitions can
         // compare old persisted membership with the new overlay membership.
         let smt_changes = if self.smt.is_some() {
