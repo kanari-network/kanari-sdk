@@ -11,10 +11,13 @@
 ///
 /// This package MUST NOT compile.
 module tester::deny_list_cap_forgery {
+
     use kanari_system::deny_list::{Self, DenyCap};
     use kanari_system::tx_context::TxContext;
 
     public entry fun forge_denycap<T>(ctx: &mut TxContext): DenyCap<T> {
         deny_list::new_denycap<T>(ctx)
     }
+
 }
+

@@ -79,13 +79,10 @@ The runtime persists schema/version markers, object/index state, supply metadata
 Native operations must preserve:
 
 ```text
-total_supply
-  = circulating_supply
-  + object_locked_supply
-  + untracked_supply
+total_supply = wallet_visible_supply + object_locked_supply
 ```
 
-Correctly tracked mint, burn, transfer, split, merge, gas, and escrow operations finish with `untracked_supply = 0`. Overflow, underflow, stale object state, malformed indexes, or inconsistent treasury data fail closed.
+Both sides are object-derived. Mint, burn, transfer, split, merge, gas, and escrow operations must leave no remainder; strict no-lost validation rejects lost tokens. Overflow, underflow, stale object state, malformed indexes, or inconsistent treasury data fail closed.
 
 ## Gas
 

@@ -2,7 +2,7 @@ use super::*;
 use kanari_types::transaction::ObjectOwnerKind;
 
 fn address_owner(owner: AccountAddress) -> ObjectOwnerKind {
-    ObjectOwnerKind::AddressOwner(owner.to_hex_literal())
+    ObjectOwnerKind::address_owner(&owner)
 }
 
 #[test]
@@ -35,7 +35,6 @@ fn persistent_owner_lookup_prefers_canonical_owned_objects_index() -> Result<()>
             version: 1,
         },
     )?;
-    store.save(&ObjectStorage::legacy_owner_key(&owner), &vec![stale_id.clone()])?;
     store.save(&owned_objects_key(&owner), &vec![canonical_id.clone()])?;
 
     let storage = ObjectStorage::new_with_store(store.clone())?;
@@ -86,41 +85,7 @@ fn persistent_object_load_error_is_not_reported_as_missing() -> Result<()> {
 }
 
 #[test]
-fn legacy_owner_index_is_migrated_to_owned_objects_index() -> Result<()> {
-    let store = Arc::new(PersistentStore::open_in_memory()?);
-    let owner = AccountAddress::from_hex_literal("0x2")?;
-    let object_id =
-        "0x000000000000000000000000000000000000000000000000000000000000cccc".to_string();
-
-    store.save(
-        format!("object:{}", object_id).as_bytes(),
-        &StoredObject {
-            id: object_id.clone(),
-            owner,
-            owner_kind: address_owner(owner),
-            type_name: "0x2::coin::Coin<0x2::kanari::KANARI>".to_string(),
-            data: vec![3],
-            version: 1,
-        },
-    )?;
-    store.save(&ObjectStorage::legacy_owner_key(&owner), &vec![object_id.clone()])?;
-
-    let storage = ObjectStorage::new_with_store(store.clone())?;
-    let objects = storage.get_objects_by_owner(&owner);
-
-    assert_eq!(objects.len(), 1);
-    assert_eq!(objects[0].id, object_id);
-    assert_eq!(
-        ObjectStorage::load_id_index(&store, &owned_objects_key(&owner))?,
-        vec!["0x000000000000000000000000000000000000000000000000000000000000cccc".to_string()]
-    );
-    assert!(store.load::<Vec<String>>(&ObjectStorage::legacy_owner_key(&owner))?.is_none());
-
-    Ok(())
-}
-
-#[test]
-fn ownership_transfer_after_cache_clear_updates_both_owner_indexes() -> Result<()> {
+fn ownership_transfer_after_cache_clear_updates_owner_indexes() -> Result<()> {
     let store = Arc::new(PersistentStore::open_in_memory()?);
     let old_owner = AccountAddress::from_hex_literal("0x11")?;
     let new_owner = AccountAddress::from_hex_literal("0x22")?;

@@ -6,9 +6,9 @@
 use move_core_types::account_address::AccountAddress;
 use move_core_types::language_storage::StructTag;
 
-pub(crate) fn metadata_key(prefix: &[u8], suffix: &str) -> Vec<u8> {
-    let mut key = prefix.to_vec();
-    key.extend_from_slice(suffix.as_bytes());
+pub(crate) fn collection_members_key(collection_id: &str) -> Vec<u8> {
+    let mut key = b"collection_members:".to_vec();
+    key.extend_from_slice(collection_id.as_bytes());
     key
 }
 

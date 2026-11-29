@@ -1,0 +1,26 @@
+module tester::locked_holder {
+
+    use std::option::Option;
+    use kanari_system::coin::Coin;
+    use kanari_system::object::UID;
+
+    struct Vault<CoinType> has key, store {
+        id: UID,
+        funds: Option<Coin<CoinType>>
+    }
+
+    struct Scalar<CoinType> has key, store {
+        id: UID,
+        amount: u64
+    }
+
+    struct Mixed<CoinType> has key, store {
+        id: UID,
+        flag: bool,
+        small: u8,
+        medium: u16,
+        large: u32,
+        funds: Coin<CoinType>
+    }
+
+}

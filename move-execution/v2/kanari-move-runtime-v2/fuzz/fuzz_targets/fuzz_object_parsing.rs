@@ -5,9 +5,8 @@
 
 use arbitrary::Unstructured;
 use kanari_move_runtime_v2::changeset::CreatedObject;
-use kanari_move_runtime_v2::state::OwnerState;
-use kanari_types::balance::BalanceRecord;
 use kanari_types::object::{IDRecord, UIDRecord};
+use kanari_types::package::Package;
 use kanari_types::transaction::ObjectOwnerKind;
 use libfuzzer_sys::fuzz_target;
 use move_core_types::account_address::AccountAddress;
@@ -85,51 +84,32 @@ fuzz_target!(|data: &[u8]| {
         );
     }
 
-    // OwnerState construction, serialization, and cloning.
+    // Immutable Package objects carry published module names.
     if let Ok(address_bytes) = unstructured.arbitrary::<[u8; 32]>() {
-        let address = AccountAddress::new(address_bytes);
-        let mut owner_state = OwnerState::new(address);
-
-        if let Ok(nonce) = unstructured.arbitrary::<u64>() {
-            owner_state.nonce = nonce;
-        }
+        let publisher = AccountAddress::new(address_bytes);
+        let mut package = Package::new(publisher, publisher, Default::default());
 
         if let Ok(module_count) = unstructured.int_in_range(0..=10u32) {
             for i in 0..module_count {
-                owner_state.modules.insert(format!("0x1::module_{}", i));
+                package.modules.insert(format!("module_{i}"));
             }
         }
 
-        if let Ok(token_count) = unstructured.int_in_range(0..=10u32) {
-            for i in 0..token_count {
-                let token_type = format!("0x1::coin::Token{}", i);
-                let amount = unstructured.int_in_range(0..=1000).unwrap_or(0) as u64;
-                owner_state.set_token_balance(token_type, BalanceRecord::new(amount));
-            }
-        }
-
-        if let Ok(serialized) = bcs::to_bytes(&owner_state) {
-            let deserialized: Result<OwnerState, _> = bcs::from_bytes(&serialized);
+        if let Ok(serialized) = bcs::to_bytes(&package) {
+            let deserialized: Result<Package, _> = bcs::from_bytes(&serialized);
             if let Ok(roundtripped) = deserialized {
-                assert_eq!(roundtripped.nonce, owner_state.nonce);
-                assert_eq!(roundtripped.modules, owner_state.modules);
+                assert_eq!(roundtripped.publisher, package.publisher);
+                assert_eq!(roundtripped.modules, package.modules);
             }
         }
 
-        if let Ok(json) = serde_json::to_string(&owner_state) {
-            let _: Result<OwnerState, _> = serde_json::from_str(&json);
+        if let Ok(json) = serde_json::to_string(&package) {
+            let _: Result<Package, _> = serde_json::from_str(&json);
         }
 
-        let cloned = owner_state.clone();
-        assert_eq!(cloned.address, owner_state.address);
-        assert_eq!(cloned.modules, owner_state.modules);
-        for (token_type, _) in &owner_state.token_balances {
-            assert_eq!(
-                cloned.get_token_balance(token_type),
-                owner_state.get_token_balance(token_type),
-                "cloning must preserve the token balance"
-            );
-        }
+        let cloned = package.clone();
+        assert_eq!(cloned.publisher, package.publisher);
+        assert_eq!(cloned.modules, package.modules);
     }
 
     // Every ObjectOwnerKind variant must survive a serde roundtrip.

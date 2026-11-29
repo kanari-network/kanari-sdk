@@ -1,9 +1,7 @@
 #![allow(clippy::print_stdout)]
 
 use anyhow::Result;
-use kanari_move_runtime_v2::{
-    ChangeSet, state::StateManager, storage::persistent_store::PersistentStore,
-};
+use kanari_move_runtime_v2::{state::StateManager, storage::persistent_store::PersistentStore};
 use kanari_types::address::Address;
 use kanari_types::gas_coin::GAS_COIN;
 use std::sync::Arc;
@@ -27,15 +25,11 @@ fn main() -> Result<()> {
     let store1 = Arc::new(PersistentStore::open_with_path(Some(db_path.clone())).unwrap());
     let mut state1 = StateManager::new(store1.clone());
 
-    // Mint 1000 MIST through the canonical supply path. Writing the ledger
-    // directly would create treasury supply that was never issued, which the
-    // fail-closed startup invariant check rejects on re-open.
-    println!("2. Minting 1000 MIST to owner {:?}", addr);
-    let mut changeset = ChangeSet::new();
-    changeset.mint(acc_addr, 1000);
-    state1.apply_changeset(&changeset)?;
+    // Supply is represented only by a real `Coin<KANARI>` object. Re-open
+    // validates that every unit of supply is backed by objects.
+    println!("2. Seeding 1000 MIST to owner {:?}", addr);
+    state1.create_coin_object(acc_addr, GAS_COIN, 1000)?;
 
-    // Commit changes (the mint bumps total_supply and the owner ledger together)
     println!("3. Committing state to disk...");
     state1.commit()?;
 
@@ -57,18 +51,22 @@ fn main() -> Result<()> {
     // Verify owner state and that supply invariants survive the restart
     println!("5. Verifying owner state...");
     assert_eq!(
-        state2.total_supply,
+        state2.issued_supply_for_token(GAS_COIN).unwrap(),
         11_000_000_000_000_000u64 + 1000,
         "total supply should be the genesis supply plus the minted 1000 MIST"
     );
-    let owner_state = state2.get_owner_state(&acc_addr).expect("Owner state should exist");
+    assert_eq!(
+        state2.resolve_owner_token_balance(acc_addr, GAS_COIN)?,
+        1000,
+        "Balance should be 1000"
+    );
+    assert!(
+        state2.owner_modules(acc_addr)?.is_empty(),
+        "ownership is derived from Coin objects, not metadata rows"
+    );
 
-    assert_eq!(owner_state.get_token_balance(GAS_COIN), 1000, "Balance should be 1000");
-    assert_eq!(owner_state.nonce, 0, "Owner sequence is a legacy field and should remain 0");
-
-    println!("   Owner-state verification successful!");
-    println!("   Balance: {}", owner_state.get_token_balance(GAS_COIN));
-    println!("   Nonce: {}", owner_state.nonce);
+    println!("   Object-based ownership verification successful!");
+    println!("   Balance: {}", state2.resolve_owner_token_balance(acc_addr, GAS_COIN)?);
 
     // Verify state root matches
     let root = state2.compute_state_root();

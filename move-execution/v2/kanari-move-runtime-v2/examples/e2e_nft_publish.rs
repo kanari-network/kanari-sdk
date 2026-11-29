@@ -58,8 +58,8 @@ fn main() {
     };
 
     println!(
-        "Publish ChangeSet produced: accounts={}, created_objects={}",
-        publish_cs.owner_deltas.len(),
+        "Publish ChangeSet produced: module_writes={}, created_objects={}",
+        publish_cs.move_writes.len(),
         publish_cs.created_objects.len()
     );
 
@@ -161,8 +161,8 @@ fn main() {
         ) {
             Ok(m_cs) => {
                 println!(
-                    "Mint call ChangeSet produced: accounts={}, created_objects={}, events={}",
-                    m_cs.owner_deltas.len(),
+                    "Mint call ChangeSet produced: module_writes={}, created_objects={}, events={}",
+                    m_cs.move_writes.len(),
                     m_cs.created_objects.len(),
                     m_cs.events.len()
                 );

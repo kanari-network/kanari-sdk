@@ -1,4 +1,5 @@
 module tester::coin_split_transfer {
+
     use kanari_system::balance::{Self, Supply};
     use kanari_system::coin::{Self, Coin};
     use kanari_system::object::{Self, UID};
@@ -14,14 +15,14 @@ module tester::coin_split_transfer {
     /// so no value is ever conjured without a registered supply source.
     struct Faucet has key, store {
         id: UID,
-        supply: Supply<MOCK>,
+        supply: Supply<MOCK>
     }
 
     /// Bootstrap the faucet: transfers it to the transaction sender.
     public entry fun create_faucet(ctx: &mut TxContext) {
         let faucet = Faucet {
             id: object::new(ctx),
-            supply: balance::new_supply(MOCK {}),
+            supply: balance::new_supply(MOCK {})
         };
         object::save_object(&faucet);
         transfer::public_transfer(faucet, tx_context::sender(ctx));
@@ -42,7 +43,7 @@ module tester::coin_split_transfer {
         coin: &mut Coin<MOCK>,
         amount: u64,
         recipient: address,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ) {
         let part = coin::split(coin, amount, ctx);
         transfer::public_transfer(part, recipient);
@@ -52,4 +53,6 @@ module tester::coin_split_transfer {
     public fun value_of(coin: &Coin<MOCK>): u64 {
         coin::value(coin)
     }
+
 }
+

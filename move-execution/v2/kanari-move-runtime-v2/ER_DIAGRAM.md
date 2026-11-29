@@ -106,8 +106,8 @@ The access set contains deterministic read/write keys. A write conflicts with an
 2. A failed changeset cannot partially mutate canonical state.
 3. Mutable object conflicts are ordered, not silently parallelized.
 4. Incremental SMT root equals full recomputation for the same state.
-5. total_supply = circulating_supply + object_locked_supply + untracked_supply.
-6. Correctly tracked operations finish with untracked_supply = 0.
+5. total_supply = wallet_visible_supply + object_locked_supply, both object-derived.
+6. Any remainder is lost tokens and is rejected by strict no-lost validation.
 7. Recovery must converge on checkpoint, root, object indexes, and supply.
 ```
 

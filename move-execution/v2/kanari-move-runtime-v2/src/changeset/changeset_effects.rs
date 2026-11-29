@@ -4,11 +4,12 @@
 //! Object changes, effects, and recorded writes on a changeset.
 
 use crate::changeset::{ChangeSet, CreatedObject};
-use kanari_crypto::hash_data_blake3_array;
-use kanari_types::balance::BalanceRecord;
-use kanari_types::coin::{CoinModule, TreasuryCap};
+use kanari_types::coin::CoinModule;
+use kanari_types::collection::{CollectionModule, NftCapRecord};
 use kanari_types::event::Event;
-use kanari_types::object::{IDRecord, UIDRecord, object_id_for_address};
+use kanari_types::hash::blake3;
+use kanari_types::layout::{MOVE_U64_BYTES, MOVE_UID_BYTES};
+use kanari_types::object::{IDRecord, INITIAL_OBJECT_VERSION, UIDRecord, object_id_for_address};
 use kanari_types::transaction::{
     GasPayment, ObjectChange, ObjectChangeKind, ObjectGraphEdge, ObjectGraphEdgeKind, ObjectInput,
     ObjectOwnerKind, ObjectRef, TransactionEffects,
@@ -73,26 +74,52 @@ impl ChangeSet {
         }
     }
 
-    /// Records a treasury cap creation or update for a token type.
+    /// Creates or updates the canonical `TreasuryCap<T>` object for a token.
+    ///
+    /// Supply is only ever changed by that object. There is no scalar hint: the
+    /// object bytes are the authority read by `issued_supply_for_token()`.
     pub fn add_treasury(&mut self, owner: AccountAddress, token_type: String, total_supply: u64) {
-        self.treasuries.push((owner, token_type, TreasuryCap { total_supply }));
+        let normalized = CoinModule::normalize_token_type(&token_type);
+        let cap_address = CoinModule::treasury_cap_address(&normalized);
+        let object_id = cap_address.to_hex_literal();
+
+        let mut data = Vec::with_capacity(MOVE_UID_BYTES + MOVE_U64_BYTES);
+        data.extend_from_slice(cap_address.as_ref());
+        data.extend_from_slice(&total_supply.to_le_bytes());
+
+        self.add_created_object(
+            owner,
+            CoinModule::treasury_cap_type(&normalized),
+            data,
+            INITIAL_OBJECT_VERSION,
+            None,
+            None,
+            Some(object_id),
+        );
     }
 
-    /// Record an absolute token balance for a given account/token pair. Multiple coin
-    /// fragments observed in one VM session are summed to one absolute owner total.
-    pub fn add_token_balance_set(
-        &mut self,
-        owner: AccountAddress,
-        token_type: String,
-        amount: u64,
-    ) {
-        if let Some((_, _, existing_balance)) =
-            self.token_balance_sets.iter_mut().find(|(o, t, _)| o == &owner && t == &token_type)
-        {
-            *existing_balance = BalanceRecord::new(existing_balance.value().saturating_add(amount));
-        } else {
-            self.token_balance_sets.push((owner, token_type, BalanceRecord::new(amount)));
-        }
+    /// Creates or updates the canonical `NftCap` object for a collection.
+    ///
+    /// The cap is a regular owned object: its `UID` address is the object id,
+    /// its BCS bytes are the object data, and its owner is the address that
+    /// holds minting authority.
+    pub fn add_nft_cap(&mut self, owner: AccountAddress, cap: NftCapRecord) {
+        let object_id = cap.object_id();
+        let mut data = Vec::with_capacity(2 * MOVE_UID_BYTES + 2 * MOVE_U64_BYTES);
+        data.extend_from_slice(cap.id.address().as_ref());
+        data.extend_from_slice(&cap.remaining.to_le_bytes());
+        data.extend_from_slice(&cap.issued_counter.to_le_bytes());
+        data.extend_from_slice(cap.collection_id.as_ref());
+
+        self.add_created_object(
+            owner,
+            CollectionModule::nft_cap_type(),
+            data,
+            INITIAL_OBJECT_VERSION,
+            Some(cap.id.clone()),
+            None,
+            Some(object_id),
+        );
     }
 
     /// Records a newly created object with owner, type, data, and optional UID/ID records.
@@ -116,7 +143,7 @@ impl ChangeSet {
             let mut input = Vec::new();
             input.extend_from_slice(owner.as_ref());
             input.extend_from_slice(type_.as_bytes());
-            let hash = hash_data_blake3_array(&input);
+            let hash = blake3(&input);
             object_id_for_address(&AccountAddress::new(hash))
         };
 
@@ -142,7 +169,7 @@ impl ChangeSet {
                     owner,
                     uid,
                     id,
-                    owner_kind: ObjectOwnerKind::AddressOwner(owner.to_hex_literal()),
+                    owner_kind: ObjectOwnerKind::address_owner(&owner),
                     type_,
                     data,
                     version,
@@ -159,13 +186,14 @@ impl ChangeSet {
         let mut changes = Vec::new();
 
         for (object_id, created) in &self.created_objects {
-            // NOTE: version <= 1 is a heuristic to distinguish Created vs Mutated.
-            // Objects created by parse_move_changeset start at version 0.
+            // NOTE: version <= INITIAL_OBJECT_VERSION is a heuristic to
+            // distinguish Created vs Mutated. Objects created by
+            // parse_move_changeset start at NEW_OBJECT_VERSION_PLACEHOLDER.
             // Objects created by upsert_created_object use existing.version + 1.
-            // A re-created object after deletion would start at version 1 again,
-            // but this is extremely rare in practice. A proper fix would add an
-            // explicit `is_new` flag to CreatedObject.
-            let change_type = if created.version <= 1 {
+            // A re-created object after deletion would start at the initial
+            // version again, but this is extremely rare in practice. A proper
+            // fix would add an explicit `is_new` flag to CreatedObject.
+            let change_type = if created.version <= INITIAL_OBJECT_VERSION {
                 ObjectChangeKind::Created
             } else {
                 ObjectChangeKind::Mutated
@@ -351,6 +379,7 @@ impl ChangeSet {
             transferred,
             causal_edges,
             error_message: self.error_message.clone(),
+            events: Vec::new(),
         }
     }
 

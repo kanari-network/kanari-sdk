@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::changeset::CreatedObject;
+use kanari_types::object::{IDRecord, NEW_OBJECT_VERSION_PLACEHOLDER};
+use kanari_types::package::{Package, PackageModule};
+use std::collections::BTreeSet;
 
 impl MoveRuntime {
     /// Upgrade an existing Move module with compatibility checks.
@@ -116,7 +120,7 @@ impl MoveRuntime {
         // The caller provides these context fields for API compatibility. The
         // bytecode publish path has no TxContext and must not fabricate them;
         // they are forwarded to a module `init` when one runs at publish.
-        let publish_guard = self.module_publish_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let publish_guard = kanari_types::sync::mutex_lock_or_recover(&self.module_publish_lock);
         let compiled = CompiledModule::deserialize_with_defaults(&module_bytes)?;
         let module_id = compiled.self_id();
         self.verify_module_publish_safety(
@@ -228,7 +232,7 @@ impl MoveRuntime {
         intent: ModulePublishIntent,
     ) -> Result<ChangeSet> {
         // Package publishing shares the same context rule as single modules.
-        let publish_guard = self.module_publish_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let publish_guard = kanari_types::sync::mutex_lock_or_recover(&self.module_publish_lock);
 
         // Deserialize the whole package before verifying any of it: a module
         // may depend on a sibling that is published by this same transaction,
@@ -333,9 +337,55 @@ impl MoveRuntime {
         Ok(cs)
     }
 
+    /// Emit the canonical immutable `Package` object for a publish/upgrade.
+    ///
+    /// No `TxContext` is available on this path, so the object id is derived
+    /// deterministically from the publisher and the sorted module names. An
+    /// upgrade of the same package therefore mutates (versions) the same
+    /// object instead of creating a second one.
+    fn record_package_object(
+        cs: &mut ChangeSet,
+        publisher: AccountAddress,
+        module_ids: &[&ModuleId],
+    ) -> Result<()> {
+        if module_ids.is_empty() {
+            return Ok(());
+        }
+        let mut modules = BTreeSet::new();
+        for module_id in module_ids {
+            modules.insert(module_id.name().to_string());
+        }
+
+        let mut seed = PackageModule::OBJECT_ID_DOMAIN.to_vec();
+        seed.extend_from_slice(publisher.as_ref());
+        for name in &modules {
+            seed.extend_from_slice(name.as_bytes());
+            seed.push(0);
+        }
+        let object_id = crate::common::ids::canonical_object_id(
+            &AccountAddress::new(blake3(&seed)).to_hex_literal(),
+        )
+        .context("Derived package object id is invalid")?;
+        let object_address = AccountAddress::from_hex_literal(&object_id)
+            .context("Derived package object address is invalid")?;
+        let data = bcs::to_bytes(&Package::new(object_address, publisher, modules))?;
+        let created = CreatedObject {
+            owner: publisher,
+            owner_kind: ObjectOwnerKind::Immutable,
+            uid: None,
+            id: Some(IDRecord::new(object_address)),
+            type_: PackageModule::type_tag(),
+            data,
+            version: NEW_OBJECT_VERSION_PLACEHOLDER,
+        };
+        cs.created_objects.retain(|(existing_id, _)| existing_id != &object_id);
+        cs.created_objects.push((object_id, created));
+        Ok(())
+    }
+
     /// Shared tail of the single-module and package publish paths: record the
-    /// published modules, parse VM effects, charge publish gas, and optionally
-    /// persist the runtime state.
+    /// published modules as an immutable object, parse VM effects, charge
+    /// publish gas, and optionally persist the runtime state.
     #[allow(clippy::too_many_arguments)]
     fn finish_publish_session<'a>(
         &self,
@@ -349,9 +399,8 @@ impl MoveRuntime {
         gas_info: Option<(u64, u64)>,
         persist_runtime_state: bool,
     ) -> Result<ChangeSet> {
-        for module_id in module_ids {
-            cs.publish_module(sender, module_id.name().to_string());
-        }
+        let module_ids = module_ids.into_iter().collect::<Vec<_>>();
+        Self::record_package_object(&mut cs, sender, &module_ids)?;
         self.parse_move_changeset(&move_changeset, &mut cs);
         self.parse_move_events(events, &mut cs);
 
@@ -374,18 +423,18 @@ impl MoveRuntime {
     fn module_declares_init(compiled: &CompiledModule) -> bool {
         compiled.function_defs().iter().any(|func_def| {
             let handle = compiled.function_handle_at(func_def.function);
-            compiled.identifier_at(handle.name).as_str() == "init"
+            compiled.identifier_at(handle.name).as_str() == GenesisModule::INIT_FUNCTION
         })
     }
 
     fn package_init_tx_hash(base_tx_hash: Option<&[u8]>, module_id: &ModuleId) -> Vec<u8> {
-        let mut input = b"kanari-package-init-v1".to_vec();
+        let mut input = PackageModule::INIT_TX_HASH_DOMAIN.to_vec();
         if let Some(base_tx_hash) = base_tx_hash {
             input.extend_from_slice(base_tx_hash);
         }
         input.extend_from_slice(module_id.address().as_ref());
         input.extend_from_slice(module_id.name().as_bytes());
-        hash_data_blake3(&input).to_vec()
+        blake3(&input).to_vec()
     }
 
     /// Execute a freshly published module's `init` inside an already-open
@@ -415,7 +464,8 @@ impl MoveRuntime {
     ) -> Result<()> {
         use move_core_types::language_storage::TypeTag;
 
-        let ident = IdentStr::new("init").require("Invalid init function name")?;
+        let ident =
+            IdentStr::new(GenesisModule::INIT_FUNCTION).require("Invalid init function name")?;
         let func =
             session.load_function(module_id, ident, &[]).require("Failed to load init function")?;
 

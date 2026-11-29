@@ -5,9 +5,8 @@
 //!
 //! The canonical object-id spelling is defined exactly once in the SDK —
 //! [`kanari_types::object::canonical_object_id`] (full 64-hex lowercase).
-//! This module only delegates to it. There are no alternate spellings, no
-//! lookup variants, and no raw fallbacks: an id that does not canonicalize
-//! never names an object.
+//! This module only delegates to it. There are no alternate spellings and no
+//! lookup variants: an id that does not canonicalize never names an object.
 
 use kanari_types::object as object_ids;
 

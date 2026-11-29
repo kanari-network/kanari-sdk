@@ -14,7 +14,7 @@ impl StateManager {
         value: &T,
     ) -> Result<()> {
         let bytes = bcs::to_bytes(value)?;
-        self.overlay.insert(key.to_vec(), Some(bytes));
+        std::sync::Arc::make_mut(&mut self.overlay).insert(key.to_vec(), Some(bytes));
         Ok(())
     }
 
@@ -64,14 +64,27 @@ impl StateManager {
 
     /// Bump the monotonic version counters for keys written by the access set.
     pub(crate) fn advance_access_versions(&mut self, access: &StateAccessSet) -> Result<()> {
-        let persist_access_versions = std::env::var("KANARI_PERSIST_ACCESS_VERSIONS")
-            .map(|value| !matches!(value.as_str(), "0" | "false" | "FALSE" | "no" | "NO"))
-            .unwrap_or(true);
-        if !access.writes.is_empty() {
-            self.access_epoch =
-                self.access_epoch.checked_add(1).context("State access epoch overflow")?;
+        self.advance_access_versions_for_keys(access.writes.iter().cloned())
+    }
+
+    /// Bump the monotonic version counters for an explicit key iterator.
+    ///
+    /// Equivalent to building a write-only `StateAccessSet`, but batch fast
+    /// paths can pass the keys they already collected without cloning each
+    /// key into another wrapper set.
+    pub(crate) fn advance_access_versions_for_keys<I>(&mut self, keys: I) -> Result<()>
+    where
+        I: IntoIterator<Item = Vec<u8>>,
+    {
+        let writes: BTreeSet<Vec<u8>> = keys.into_iter().collect();
+        if writes.is_empty() {
+            return Ok(());
         }
-        for key in &access.writes {
+        let epoch = self.access_epoch.checked_add(1).context("State access epoch overflow")?;
+        self.access_epoch = epoch;
+
+        let mut batch = BTreeMap::new();
+        for key in &writes {
             let next = self
                 .access_versions
                 .get(key)
@@ -80,12 +93,17 @@ impl StateManager {
                 .checked_add(1)
                 .context("State access version overflow")?;
             self.access_versions.insert(key.clone(), next);
-            if persist_access_versions {
-                let mut persisted_key = ACCESS_VERSION_PREFIX.to_vec();
-                persisted_key.extend_from_slice(key);
-                self.save_internal(&persisted_key, &next)?;
-            }
+            batch.insert(key.clone(), next);
         }
+
+        // Persist one ordered delta blob per batch instead of one overlay
+        // entry per state key. Restart recovery replays batches in epoch order,
+        // so the same versions are restored without amplifying the overlay/root
+        // hot path.
+        let mut batch_key = ACCESS_VERSION_BATCH_PREFIX.to_vec();
+        batch_key.extend_from_slice(&epoch.to_be_bytes());
+        self.save_internal(&batch_key, &batch)?;
+        self.save_internal(ACCESS_EPOCH_KEY, &epoch)?;
         Ok(())
     }
 }

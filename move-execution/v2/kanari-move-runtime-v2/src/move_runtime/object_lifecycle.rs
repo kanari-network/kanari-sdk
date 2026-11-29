@@ -2,15 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use kanari_types::layout::{MOVE_U64_BYTES, MOVE_UID_BYTES};
+use kanari_types::object::INITIAL_OBJECT_VERSION;
 
-/// Whether a host-built changeset's treasury/supply invariants are checked
-/// before it is applied to state.
+/// Whether a host-built changeset's coin/cap invariants are checked before it
+/// is applied to state.
 ///
-/// The distinction is real: changesets carrying treasury and supply entries
-/// produced by Move code must satisfy the invariants, while changesets the
-/// host builds by hand for a single well-known object (system clock,
-/// deny-list singleton) touch no treasury and would only trip the check
-/// spuriously.
+/// Changesets produced by Move code carry `Coin<T>`/`TreasuryCap<T>` objects
+/// and must satisfy the invariants. Host-built changesets for a single
+/// well-known object (system clock, deny-list singleton) touch no coin or cap,
+/// so they use the skip path and still land as ordinary objects.
 pub(crate) enum SupplyValidation {
     /// `StateManager::apply_changeset`: module publishes and framework
     /// `init` results.
@@ -43,30 +44,6 @@ impl MoveRuntime {
     /// Convert an object-id string into an `IDRecord` when possible.
     fn id_from_object_id(object_id: &str) -> Option<kanari_types::object::IDRecord> {
         Self::address_from_object_id(object_id).map(kanari_types::object::IDRecord::new)
-    }
-
-    fn maybe_add_token_balance(
-        &self,
-        cs: &mut ChangeSet,
-        owner: AccountAddress,
-        type_name: &str,
-        data: &[u8],
-        object_id: &str,
-        source: &str,
-    ) {
-        if let Ok(struct_tag) = type_name.parse::<move_core_types::language_storage::StructTag>()
-            && crate::common::balance::is_balance_struct(&struct_tag)
-            && let Some(amount) =
-                crate::common::balance::extract_balance_from_object_bytes(data, &struct_tag)
-            && let Some(token_type) =
-                crate::common::balance::token_type_from_struct_tag(&struct_tag)
-        {
-            cs.add_token_balance_set(owner, token_type.clone(), amount);
-            debug!(
-                "[RUNTIME] Extracted balance from {} object {}: {} = {}",
-                source, object_id, token_type, amount
-            );
-        }
     }
 
     /// Resolve ownership for one `save`/`borrow_global_mut` record and upsert it.
@@ -155,10 +132,8 @@ impl MoveRuntime {
         }
         Ok((
             AccountAddress::ZERO,
-            kanari_types::transaction::ObjectOwnerKind::AddressOwner(
-                AccountAddress::ZERO.to_hex_literal(),
-            ),
-            1,
+            kanari_types::transaction::ObjectOwnerKind::address_owner(&AccountAddress::ZERO),
+            INITIAL_OBJECT_VERSION,
         ))
     }
 
@@ -190,9 +165,8 @@ impl MoveRuntime {
         type_name: &str,
         data: Vec<u8>,
         version: u64,
-        source: &str,
+        _source: &str,
     ) {
-        self.maybe_add_token_balance(cs, owner, type_name, &data, object_id, source);
         let updated_obj =
             Self::build_created_object(owner, owner_kind, object_id, type_name, data, version);
         cs.created_objects.retain(|(k, _)| k != object_id);
@@ -280,60 +254,22 @@ impl MoveRuntime {
     /// collide and the ids stay reproducible on every node.
     fn derive_genesis_object_id(domain_seed: &[u8]) -> Result<AccountAddress> {
         let mut hasher = Sha3_256::new();
-        hasher.update(hash_data_blake3(domain_seed));
-        hasher.update(0u64.to_le_bytes());
+        hasher.update(blake3(domain_seed));
+        hasher.update(GenesisModule::INITIAL_ORDINAL.to_le_bytes());
         let digest = hasher.finalize();
         AccountAddress::from_bytes(&digest[..AccountAddress::LENGTH])
             .context("failed to derive a genesis object id")
     }
 
-    /// Ensure the system clock object exists, creating it via VM or native path as needed.
+    /// Ensure the canonical system clock object exists.
     pub fn ensure_system_clock(&self, state: &mut StateManager) -> Result<AccountAddress> {
         if let Some(id) = state.get_system_clock_object_id()? {
             return Ok(id);
         }
 
-        if !std::env::var("KANARI_CLOCK_CREATE_VM")
-            .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
-            .unwrap_or(false)
-        {
-            return self.ensure_system_clock_native(state);
-        }
-
-        let module_id = ClockModule::get_module_id()?;
-        let func_name = ClockModule::function_names().create;
-
-        let system_sender = AccountAddress::ZERO;
-        let genesis_tx_hash = hash_data_blake3(b"KANARI::GENESIS::CLOCK").to_vec();
-
-        let cs = self.execute_system_function_with_tx_hash_and_persistence(
-            &module_id,
-            func_name,
-            vec![],
-            vec![],
-            Some(system_sender),
-            None,
-            Some(0),
-            Some(genesis_tx_hash),
-            false,
-        )?;
-
-        self.commit_genesis_changeset(state, &cs, SupplyValidation::Skip)?;
-
-        let (object_id, _) = cs
-            .created_objects
-            .iter()
-            .find(|(_, created)| ClockModule::is_clock_type(&created.type_))
-            .require("Clock object was not created by clock::create")?;
-
-        let addr = AccountAddress::from_hex_literal(object_id)?;
-        state.set_system_clock_object_id(addr)?;
-        Ok(addr)
-    }
-
-    fn ensure_system_clock_native(&self, state: &mut StateManager) -> Result<AccountAddress> {
-        let addr = Self::derive_genesis_object_id(b"KANARI::GENESIS::CLOCK")?;
-        let clock = Clock { id: UIDRecord::new(addr), timestamp_ms: 0 };
+        let addr = Self::derive_genesis_object_id(GenesisModule::CLOCK_TX_HASH_SEED)?;
+        let clock =
+            Clock { id: UIDRecord::new(addr), timestamp_ms: GenesisModule::GENESIS_TIMESTAMP_MS };
         let clock_type = {
             let module_id = ClockModule::get_module_id()?;
             format!(
@@ -352,13 +288,33 @@ impl MoveRuntime {
                 uid: Some(clock.id.clone()),
                 id: None,
                 type_: clock_type,
-                data: bcs::to_bytes(&clock).context("Failed to encode native system clock")?,
-                version: 1,
+                data: bcs::to_bytes(&clock).context("Failed to encode system clock")?,
+                version: INITIAL_OBJECT_VERSION,
             },
         ));
         self.commit_genesis_changeset(state, &changeset, SupplyValidation::Skip)?;
         state.set_system_clock_object_id(addr)?;
         Ok(addr)
+    }
+
+    /// Canonical identity and BCS payload of the genesis deny-list singleton.
+    fn deny_list_singleton() -> Result<(AccountAddress, String, String, Vec<u8>)> {
+        let deny_addr = kanari_types::deny_list::DenyListModule::deny_list_object_id()
+            .context("invalid deny-list well-known object id")?;
+        let deny_id_hex = crate::common::ids::object_id_for_address(&deny_addr);
+
+        // Deterministic address for the embedded `Bag` sub-object, domain
+        // separated from the clock so the two never collide.
+        let bag_addr = Self::derive_genesis_object_id(GenesisModule::DENY_LIST_BAG_TX_HASH_SEED)?;
+
+        // `DenyList { id: UID, lists: Bag { id: UID, size: u64 } }`.
+        let mut data = Vec::with_capacity(2 * MOVE_UID_BYTES + MOVE_U64_BYTES);
+        data.extend_from_slice(deny_addr.as_ref());
+        data.extend_from_slice(bag_addr.as_ref());
+        data.extend_from_slice(&GenesisModule::INITIAL_ORDINAL.to_le_bytes());
+
+        let deny_type = kanari_types::deny_list::DenyListModule::type_path();
+        Ok((deny_addr, deny_id_hex, deny_type, data))
     }
 
     /// Ensure the shared deny-list singleton exists at `deny_list_object_id()`
@@ -371,24 +327,10 @@ impl MoveRuntime {
     /// pinned to `0x403`. The embedded `Bag` starts empty; `deny_list::v1_add`
     /// creates the per-type list lazily on first use.
     pub fn ensure_deny_list(&self, state: &mut StateManager) -> Result<AccountAddress> {
-        let deny_addr = kanari_types::deny_list::DenyListModule::deny_list_object_id()
-            .context("invalid deny-list well-known object id")?;
-        let deny_id_hex = crate::common::ids::object_id_for_address(&deny_addr);
+        let (deny_addr, deny_id_hex, deny_type, data) = Self::deny_list_singleton()?;
         if state.get_object(&deny_id_hex)?.is_some() {
             return Ok(deny_addr);
         }
-
-        // Deterministic address for the embedded `Bag` sub-object, domain
-        // separated from the clock so the two never collide.
-        let bag_addr = Self::derive_genesis_object_id(b"KANARI::GENESIS::DENY_LIST::BAG")?;
-
-        // `DenyList { id: UID, lists: Bag { id: UID, size: u64 } }`, BCS-encoded.
-        let mut data = Vec::with_capacity(2 * AccountAddress::LENGTH + 8);
-        data.extend_from_slice(deny_addr.as_ref());
-        data.extend_from_slice(bag_addr.as_ref());
-        data.extend_from_slice(&0u64.to_le_bytes());
-
-        let deny_type = kanari_types::deny_list::DenyListModule::type_path();
 
         let mut changeset = ChangeSet::new();
         changeset.created_objects.push((
@@ -400,7 +342,7 @@ impl MoveRuntime {
                 id: None,
                 type_: deny_type,
                 data,
-                version: 1,
+                version: INITIAL_OBJECT_VERSION,
             },
         ));
         self.commit_genesis_changeset(state, &changeset, SupplyValidation::Skip)?;
@@ -418,24 +360,10 @@ impl MoveRuntime {
     /// directly through the object store since there is no `StateManager`
     /// transaction overlay to commit through.
     pub fn ensure_deny_list_singleton(&self) -> Result<()> {
-        let deny_addr = kanari_types::deny_list::DenyListModule::deny_list_object_id()
-            .context("invalid deny-list well-known object id")?;
-        let deny_id_hex = crate::common::ids::object_id_for_address(&deny_addr);
+        let (_, deny_id_hex, deny_type, data) = Self::deny_list_singleton()?;
         if self.object_storage.get_object(&deny_id_hex)?.is_some() {
             return Ok(());
         }
-
-        // Deterministic address for the embedded `Bag` sub-object, domain
-        // separated from the clock so the two never collide.
-        let bag_addr = Self::derive_genesis_object_id(b"KANARI::GENESIS::DENY_LIST::BAG")?;
-
-        // `DenyList { id: UID, lists: Bag { id: UID, size: u64 } }`, BCS-encoded.
-        let mut data = Vec::with_capacity(2 * AccountAddress::LENGTH + 8);
-        data.extend_from_slice(deny_addr.as_ref());
-        data.extend_from_slice(bag_addr.as_ref());
-        data.extend_from_slice(&0u64.to_le_bytes());
-
-        let deny_type = kanari_types::deny_list::DenyListModule::type_path();
 
         let stored = StoredObject {
             id: deny_id_hex.clone(),
@@ -443,7 +371,7 @@ impl MoveRuntime {
             owner_kind: ObjectOwnerKind::Shared,
             type_name: deny_type,
             data,
-            version: 1,
+            version: INITIAL_OBJECT_VERSION,
         };
         self.object_storage.store_object(stored).map_err(anyhow::Error::new)?;
         Ok(())

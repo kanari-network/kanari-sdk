@@ -1,7 +1,17 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Move VM runtime for Kanari blockchain with native system modules.
+//! Object-centric Move runtime for Kanari v2.
+//!
+//! Layering in this crate:
+//! - [`changeset`] records object mutations and deterministic access keys.
+//! - [`move_runtime`] executes Move and produces those object mutations.
+//! - [`state`] owns canonical state, object indexes and state-root membership.
+//! - [`storage`] persists object bytes and derived indexes.
+//!
+//! Authority lives in objects (`Coin<T>`, `TreasuryCap<T>`, `CoinMetadata<T>`,
+//! `NftCap`, `Collection`, `Package`, `Clock`). Derived indexes and runtime-local
+//! bookkeeping are never a second source of truth.
 
 pub mod scheduler;
 pub use scheduler::TransactionScheduler;
