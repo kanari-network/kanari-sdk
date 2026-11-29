@@ -297,3 +297,27 @@ fun WelcomeScreen(
         }
     }
 }
+
+@androidx.compose.ui.tooling.preview.Preview(showBackground = true)
+@Composable
+fun WelcomeScreenPreview() {
+    val context = LocalContext.current
+    val app = remember(context) {
+        object : android.app.Application() {
+            init {
+                attachBaseContext(context)
+            }
+        }
+    }
+    val viewModel = remember(app) { WalletViewModel(app) }
+    com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            WelcomeScreen(
+                viewModel = viewModel,
+                onNavigateToWalletGen = {},
+                onNavigateToUnlock = {},
+                onLoginSuccess = {}
+            )
+        }
+    }
+}

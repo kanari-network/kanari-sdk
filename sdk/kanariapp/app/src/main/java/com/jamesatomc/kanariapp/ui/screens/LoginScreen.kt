@@ -219,3 +219,27 @@ fun LoginScreen(
         }
     }
 }
+
+@androidx.compose.ui.tooling.preview.Preview(showBackground = true)
+@Composable
+fun LoginScreenPreview() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val app = remember(context) {
+        object : android.app.Application() {
+            init {
+                attachBaseContext(context)
+            }
+        }
+    }
+    val viewModel = remember(app) { com.jamesatomc.kanariapp.wallet.WalletViewModel(app) }
+    com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            LoginScreen(
+                viewModel = viewModel,
+                onLoginSuccess = {},
+                onNavigateToRegister = {},
+                onNavigateToWalletGen = {}
+            )
+        }
+    }
+}

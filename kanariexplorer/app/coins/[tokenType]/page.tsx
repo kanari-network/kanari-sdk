@@ -201,7 +201,6 @@ function AssetInfoPanel({ asset, tokenType, decimals }: { asset: unknown; tokenT
     ["Token Type", tokenType],
     ["Circulating Supply", formatBalance(readString(asset, "circulating_supply", "0"), decimals)],
     ["Accounted Supply", formatBalance(readString(asset, "accounted_supply", "0"), decimals)],
-    ["Untracked Supply", formatBalance(readString(asset, "untracked_supply", "0"), decimals)],
     ["Description", readString(asset, "description", "-")],
     ["Icon URL", readString(asset, "icon_url", "-")],
   ];

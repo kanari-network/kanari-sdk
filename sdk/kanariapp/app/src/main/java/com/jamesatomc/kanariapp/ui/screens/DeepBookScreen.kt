@@ -16,6 +16,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -967,6 +968,28 @@ private fun OrderBookColumn(
                     }
                 }
             }
+        }
+    }
+}
+
+@androidx.compose.ui.tooling.preview.Preview(showBackground = true)
+@Composable
+fun DeepBookScreenPreview() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val app = remember(context) {
+        object : android.app.Application() {
+            init {
+                attachBaseContext(context)
+            }
+        }
+    }
+    val viewModel = remember(app) { com.jamesatomc.kanariapp.wallet.WalletViewModel(app) }
+    com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            DeepBookScreen(
+                viewModel = viewModel,
+                onBack = {}
+            )
         }
     }
 }

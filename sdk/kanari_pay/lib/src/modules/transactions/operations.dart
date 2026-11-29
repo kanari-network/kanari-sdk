@@ -13,7 +13,6 @@ import 'constants.dart';
 class TransactionOperations {
   final String url;
   final http.Client client;
-  static const _bcsWireNonceField = 'nonce';
 
   static final _objectRefBcs = Bcs.struct('ObjectRef', {
     'object_id': Bcs.string(),
@@ -48,7 +47,6 @@ class TransactionOperations {
       'gas_payment': Bcs.option(_gasPaymentBcs),
       'gas_limit': Bcs.u64(),
       'gas_price': Bcs.u64(),
-      _bcsWireNonceField: Bcs.u64(),
     }),
     // Keep this variant even though the current Flutter facade does not
     // publish packages. BCS enum indexes must match the Rust Transaction
@@ -64,7 +62,6 @@ class TransactionOperations {
       'gas_payment': Bcs.option(_gasPaymentBcs),
       'gas_limit': Bcs.u64(),
       'gas_price': Bcs.u64(),
-      _bcsWireNonceField: Bcs.u64(),
     }),
     // Keep these variants even though the current Flutter facade does not
     // expose upgrade calls yet. BCS enum indexes must match the Rust
@@ -78,7 +75,6 @@ class TransactionOperations {
       'gas_payment': Bcs.option(_gasPaymentBcs),
       'gas_limit': Bcs.u64(),
       'gas_price': Bcs.u64(),
-      _bcsWireNonceField: Bcs.u64(),
     }),
     'UpgradePackage': Bcs.struct('UpgradePackage', {
       'sender': Bcs.string(),
@@ -91,7 +87,6 @@ class TransactionOperations {
       'gas_payment': Bcs.option(_gasPaymentBcs),
       'gas_limit': Bcs.u64(),
       'gas_price': Bcs.u64(),
-      _bcsWireNonceField: Bcs.u64(),
     }),
     'ExecuteFunction': Bcs.struct('ExecuteFunction', {
       'sender': Bcs.string(),
@@ -103,7 +98,6 @@ class TransactionOperations {
       'gas_payment': Bcs.option(_gasPaymentBcs),
       'gas_limit': Bcs.u64(),
       'gas_price': Bcs.u64(),
-      _bcsWireNonceField: Bcs.u64(),
     }),
   });
 
@@ -162,29 +156,12 @@ class TransactionOperations {
     }).toList();
   }
 
-  int _preparedNonce(Map<String, dynamic> prepared) {
-    final value = prepared['nonce'];
-    if (value is int && value > 0) {
-      return value;
-    }
-    if (value is num && value > 0) {
-      return value.toInt();
-    }
-    throw Exception('Prepared transaction is missing a valid nonce');
-  }
-
-  Map<String, dynamic> _bcsWireNonceEntry(int nonce) => {
-    _bcsWireNonceField: nonce,
-  };
-
   Map<String, dynamic> _finalizeSignedRequest(
     Map<String, dynamic> prepared,
     Uint8List signature,
   ) {
-    final nonce = _preparedNonce(prepared);
     return {
       ...prepared,
-      'nonce': nonce,
       'signature': signature.toList(),
     };
   }
@@ -262,7 +239,6 @@ class TransactionOperations {
         'gas_payment': _gasPaymentForBcs(prepared['gas_payment']),
         'gas_limit': prepared['gas_limit'],
         'gas_price': prepared['gas_price'],
-        ..._bcsWireNonceEntry(_preparedNonce(prepared)),
       },
     };
 
@@ -286,7 +262,6 @@ class TransactionOperations {
         'gas_payment': _gasPaymentForBcs(prepared['gas_payment']),
         'gas_limit': prepared['gas_limit'],
         'gas_price': prepared['gas_price'],
-        ..._bcsWireNonceEntry(_preparedNonce(prepared)),
       },
     };
 
@@ -326,7 +301,6 @@ class TransactionOperations {
         'gas_payment': _gasPaymentForBcs(prepared['gas_payment']),
         'gas_limit': prepared['gas_limit'],
         'gas_price': prepared['gas_price'],
-        ..._bcsWireNonceEntry(_preparedNonce(prepared)),
       },
     };
 

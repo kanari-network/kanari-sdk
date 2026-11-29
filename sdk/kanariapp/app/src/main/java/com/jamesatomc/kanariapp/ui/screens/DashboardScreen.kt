@@ -783,3 +783,33 @@ fun QuickServiceItem(
         )
     }
 }
+
+@androidx.compose.ui.tooling.preview.Preview(showBackground = true)
+@Composable
+fun DashboardScreenPreview() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val app = remember(context) {
+        object : android.app.Application() {
+            init {
+                attachBaseContext(context)
+            }
+        }
+    }
+    val viewModel = remember(app) { com.jamesatomc.kanariapp.wallet.WalletViewModel(app) }
+    com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            DashboardScreen(
+                viewModel = viewModel,
+                onNavigateToReceive = {},
+                onNavigateToSettings = {},
+                onNavigateToSend = {},
+                onNavigateToWalletGen = {},
+                onNavigateToNfts = {},
+                onNavigateToKrc1155 = {},
+                onNavigateToObjects = {},
+                onNavigateToDeepBook = {},
+                onNavigateToEscrow = {}
+            )
+        }
+    }
+}

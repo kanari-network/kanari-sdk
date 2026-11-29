@@ -54,3 +54,28 @@ fun TemplateScreen(
         }
     }
 }
+
+@androidx.compose.ui.tooling.preview.Preview(showBackground = true)
+@Composable
+fun TemplateScreenPreview() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val app = remember(context) {
+        object : android.app.Application() {
+            init {
+                attachBaseContext(context)
+            }
+        }
+    }
+    val viewModel = remember(app) { WalletViewModel(app) }
+    com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            TemplateScreen(
+                viewModel = viewModel,
+                onBack = {}
+            )
+        }
+    }
+}
+
+
+

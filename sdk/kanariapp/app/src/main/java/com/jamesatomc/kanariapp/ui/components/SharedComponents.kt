@@ -26,7 +26,6 @@ import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -157,7 +156,7 @@ data class PaymentRequest(
     val token: String? = null,
 )
 
-/// Build the QR payload for a receive request. Without an amount this is the
+/// Build the QR payload for a Receive request. Without an amount this is the
 /// bare address, which keeps older app builds scanning it correctly.
 fun buildPaymentUri(address: String, amount: String?, token: String?): String {
     val raw = amount?.trim().orEmpty()
@@ -673,7 +672,6 @@ fun FullScreenDialog(onDismiss: () -> Unit, content: @Composable () -> Unit) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SmartTabRow(
     selectedTabIndex: Int,
@@ -831,7 +829,6 @@ fun SecretRevealCard(
 
 // ---------- Reusable UI (shared across Dashboard/History/Receive) ----------
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun KanariTopBar(
     environmentName: String,

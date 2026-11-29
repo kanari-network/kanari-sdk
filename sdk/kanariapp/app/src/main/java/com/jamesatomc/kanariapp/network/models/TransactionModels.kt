@@ -49,7 +49,6 @@ data class TransactionDetails(
     @SerialName("tx_type") val txType: String,
     val sender: String,
     @SerialName("sender_address") val senderAddress: String? = null,
-    @Serializable(with = LenientULongSerializer::class) val nonce: ULong? = null,
     @Serializable(with = LenientULongSerializer::class) @SerialName("gas_limit") val gasLimit: ULong,
     @Serializable(with = LenientULongSerializer::class) @SerialName("gas_price") val gasPrice: ULong,
     @SerialName("gas_fee") val gasFee: Long? = null,
@@ -153,13 +152,22 @@ object ObjectOwnerKindSerializer : KSerializer<ObjectOwnerKind> {
 }
 
 @Serializable
+data class EventInfo(
+    @SerialName("key") val key: String,
+    @SerialName("sequence_number") val sequenceNumber: Long,
+    @SerialName("type_tag") val typeTag: String,
+    @SerialName("event_data") val eventData: String,
+)
+
+@Serializable
 data class TransactionEffectsInfo(
     val status: String,
     @SerialName("gas_used") val gasUsed: Long,
     @SerialName("object_changes") val objectChanges: List<ObjectChangeInfo> = emptyList(),
     val created: List<ObjectChangeInfo>? = null,
     val mutated: List<ObjectChangeInfo>? = null,
-    val transferred: List<ObjectChangeInfo>? = null
+    val transferred: List<ObjectChangeInfo>? = null,
+    @SerialName("events") val events: List<EventInfo> = emptyList(),
 )
 
 @Serializable
@@ -170,15 +178,14 @@ data class BuildNativeTransferRequest(
     @SerialName("gas_limit") val gasLimit: ULong,
     @SerialName("gas_price") val gasPrice: ULong,
     @SerialName("excluded_object_ids") val excludedObjectIds: List<String> = emptyList(),
-    val nonce: ULong? = null,
     @SerialName("execute_immediate") val executeImmediate: Boolean? = true
 )
 
 /**
  * Lenient ULong serializer that accepts JSON numbers (including > Long.MAX_VALUE)
- * and JSON strings. Needed because `fresh_nonce` is a random u64 (0..2^64-1) which
- * may be serialized as a number beyond signed 64-bit. Serializes as unquoted
- * JSON number via JsonUnquotedLiteral to preserve full precision.
+ * and JSON strings. Needed because u64 fields (0..2^64-1) may be serialized as
+ * numbers beyond signed 64-bit. Serializes as unquoted JSON number via
+ * JsonUnquotedLiteral to preserve full precision.
  */
 @OptIn(ExperimentalSerializationApi::class)
 object LenientULongSerializer : KSerializer<ULong> {
@@ -234,7 +241,6 @@ data class ObjectTransferData(
     @Serializable(with = LenientULongSerializer::class) val amount: ULong,
     @Serializable(with = LenientULongSerializer::class) @SerialName("gas_limit") val gasLimit: ULong,
     @Serializable(with = LenientULongSerializer::class) @SerialName("gas_price") val gasPrice: ULong,
-    @Serializable(with = LenientULongSerializer::class) var nonce: ULong? = null,
     @SerialName("gas_payment") val gasPayment: GasPayment? = null,
     var signature: List<Int>? = null,
     @SerialName("transaction_hash") val transactionHash: List<Int>? = null,
@@ -251,8 +257,7 @@ sealed class KanariTransaction {
         @SerialName("module_name") val moduleName: String,
         @SerialName("gas_payment") val gasPayment: GasPayment? = null,
         @SerialName("gas_limit") val gasLimit: ULong,
-        @SerialName("gas_price") val gasPrice: ULong,
-        val nonce: ULong
+        @SerialName("gas_price") val gasPrice: ULong
     ) : KanariTransaction()
 
     @Serializable
@@ -262,8 +267,7 @@ sealed class KanariTransaction {
         val modules: List<PublishedModule>,
         @SerialName("gas_payment") val gasPayment: GasPayment? = null,
         @SerialName("gas_limit") val gasLimit: ULong,
-        @SerialName("gas_price") val gasPrice: ULong,
-        val nonce: ULong
+        @SerialName("gas_price") val gasPrice: ULong
     ) : KanariTransaction()
 
     @Serializable
@@ -274,8 +278,7 @@ sealed class KanariTransaction {
         @SerialName("module_name") val moduleName: String,
         @SerialName("gas_payment") val gasPayment: GasPayment? = null,
         @SerialName("gas_limit") val gasLimit: ULong,
-        @SerialName("gas_price") val gasPrice: ULong,
-        val nonce: ULong
+        @SerialName("gas_price") val gasPrice: ULong
     ) : KanariTransaction()
 
     @Serializable
@@ -285,8 +288,7 @@ sealed class KanariTransaction {
         val modules: List<PublishedModule>,
         @SerialName("gas_payment") val gasPayment: GasPayment? = null,
         @SerialName("gas_limit") val gasLimit: ULong,
-        @SerialName("gas_price") val gasPrice: ULong,
-        val nonce: ULong
+        @SerialName("gas_price") val gasPrice: ULong
     ) : KanariTransaction()
 
     @Serializable
@@ -300,8 +302,7 @@ sealed class KanariTransaction {
         @SerialName("object_inputs") val objectInputs: List<ObjectInput>,
         @SerialName("gas_payment") val gasPayment: GasPayment?,
         @SerialName("gas_limit") val gasLimit: ULong,
-        @SerialName("gas_price") val gasPrice: ULong,
-        val nonce: ULong
+        @SerialName("gas_price") val gasPrice: ULong
     ) : KanariTransaction()
 }
 
@@ -330,7 +331,6 @@ data class CallFunctionData(
     @SerialName("gas_payment") val gasPayment: GasPayment? = null,
     @Serializable(with = LenientULongSerializer::class) @SerialName("gas_limit") val gasLimit: ULong,
     @Serializable(with = LenientULongSerializer::class) @SerialName("gas_price") val gasPrice: ULong,
-    @Serializable(with = LenientULongSerializer::class) val nonce: ULong? = null,
     var signature: List<Int>? = null,
     @SerialName("execute_immediate") val executeImmediate: Boolean? = true
 )
