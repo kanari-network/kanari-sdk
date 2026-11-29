@@ -12,7 +12,7 @@ Curve metadata, private-key material, and derived address must agree. Malformed 
 
 ## 5.3 RPC boundary
 
-RPC rejects malformed JSON/BCS, invalid signatures, nonce replay, stale object versions/digests, duplicate mutable inputs, gas overlap, oversized requests, and rate-limit abuse. Admin/debug methods require separate deployment controls.
+RPC rejects malformed JSON/BCS, invalid signatures, duplicate transaction hashes, stale object versions/digests, duplicate mutable inputs, gas overlap, oversized requests, and rate-limit abuse. Admin/debug methods require separate deployment controls.
 
 ## 5.4 DeFi authorization
 
@@ -32,7 +32,7 @@ Private keys must use a cryptographically secure RNG, authenticated encryption a
 
 ## 5.8 Adversarial boundary
 
-Treat every RPC, P2P, Move argument, keystore, and backup byte as hostile. Enforce limits before allocation, canonical decoding, signature-domain separation, nonce/replay checks, object digest/version checks, and bounded work per request. A NIST algorithm name or passing unit test is not an independent audit.
+Treat every RPC, P2P, Move argument, keystore, and backup byte as hostile. Enforce limits before allocation, canonical decoding, signature-domain separation, transaction-hash replay checks, object digest/version checks, and bounded work per request. A NIST algorithm name or passing unit test is not an independent audit.
 
 ## 5.9 Authenticated encryption model
 
