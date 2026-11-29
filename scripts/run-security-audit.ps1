@@ -10,8 +10,7 @@ try {
     $auditArgs = @(
         'audit',
         '--ignore', 'RUSTSEC-2026-0118', # hickory-proto optional mDNS lock entry; production default disables p2p-mdns.
-        '--ignore', 'RUSTSEC-2026-0119', # hickory-proto optional mDNS lock entry; production default disables p2p-mdns.
-        '--ignore', 'RUSTSEC-2023-0071'  # rsa Marvin; Kanari runtime uses public-key RS256 verification only, no private-key RSA ops.
+        '--ignore', 'RUSTSEC-2026-0119'  # hickory-proto optional mDNS lock entry; production default disables p2p-mdns.
     )
     if ($NoFetch) {
         $auditArgs += '--no-fetch'
