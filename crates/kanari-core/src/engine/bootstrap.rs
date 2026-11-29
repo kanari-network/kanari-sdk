@@ -11,11 +11,12 @@ impl BlockchainEngine {
             .into_iter()
             .filter_map(|(key, _)| {
                 let key = String::from_utf8(key).ok()?;
-                key.strip_prefix("checkpoint_meta/")
-                    .or_else(|| key.strip_prefix("checkpoint_meta_json_v1/"))
-                    .or_else(|| key.strip_prefix("checkpoint_txs/"))?
-                    .parse::<u64>()
-                    .ok()
+                let sequence = key
+                    .strip_prefix(CHECKPOINT_METADATA_KEY_PREFIX)
+                    .or_else(|| key.strip_prefix(CHECKPOINT_METADATA_JSON_KEY_PREFIX))
+                    .or_else(|| key.strip_prefix(CHECKPOINT_TRANSACTIONS_KEY_PREFIX))
+                    .and_then(|rest| rest.strip_prefix('/'))?;
+                sequence.parse::<u64>().ok()
             })
             .collect::<Vec<_>>();
         sequences.sort_unstable();
@@ -83,10 +84,9 @@ impl BlockchainEngine {
     }
 
     fn persistent_store_has_logical_entries(store: &PersistentStore) -> Result<bool> {
-        Ok(!store
-            .logical_entries()
-            .context("Failed to inspect persistent store before genesis fallback")?
-            .is_empty())
+        store
+            .has_any_logical_entry()
+            .context("Failed to inspect persistent store before genesis initialization")
     }
 
     fn persistent_store_can_use_fresh_genesis_metadata(
@@ -105,15 +105,11 @@ impl BlockchainEngine {
         }
 
         let state = StateManager::try_new(store.clone())
-            .context("Failed to verify existing state before genesis metadata fallback")?;
-        let state_root = state
-            .try_compute_state_root()
-            .context("Failed to compute existing state root before genesis metadata fallback")?;
-        let fresh_state = StateManager::try_new(Arc::new(PersistentStore::open_in_memory()?))
-            .context("Failed to initialize fresh genesis state for fallback comparison")?;
-        let fresh_root = fresh_state
-            .try_compute_state_root()
-            .context("Failed to compute fresh genesis state root for fallback comparison")?;
+            .context("Failed to verify existing state before genesis metadata initialization")?;
+        let state_root = state.try_compute_state_root().context(
+            "Failed to compute existing state root before genesis metadata initialization",
+        )?;
+        let fresh_root = crate::canonical_genesis_root();
         Ok(state_root == fresh_root)
     }
 
@@ -122,12 +118,19 @@ impl BlockchainEngine {
         reason: &str,
         require_recoverable_metadata: bool,
     ) -> Result<Arc<RwLock<Blockchain>>> {
+        // When strict metadata is required, refuse fresh genesis over an existing
+        // non-genesis store to prevent silently orphaning committed state.
         if require_recoverable_metadata
             && !Self::persistent_store_can_use_fresh_genesis_metadata(store)?
         {
             anyhow::bail!(
                 "Refusing to create fresh genesis because persistent store contains state but blockchain metadata could not be recovered: {reason}"
             );
+        }
+        // Non-strict mode: warn but allow (snapshot import writes entries first,
+        // then creates the engine).
+        if Self::persistent_store_has_logical_entries(store)? {
+            tracing::warn!("Creating fresh genesis over existing persistent store state: {reason}");
         }
         if require_recoverable_metadata {
             info!("No recoverable blockchain metadata found. Creating fresh genesis metadata.");
@@ -148,7 +151,7 @@ impl BlockchainEngine {
     }
 
     /// Opens an engine backed by the requested directory without permitting an
-    /// in-memory fallback. Administrative operations such as snapshot export
+    /// in-memory initialization. Administrative operations such as snapshot export
     /// must fail when the source database cannot be opened; otherwise they can
     /// silently export a newly initialized genesis state instead of the real
     /// node state.
@@ -214,7 +217,10 @@ impl BlockchainEngine {
                 .load::<Checkpoint>(Self::pending_checkpoint_commit_key())
                 .context("Failed to load pending checkpoint commit marker")?
         {
-            let mut chain = blockchain.write().unwrap_or_else(|e| e.into_inner());
+            let mut chain = blockchain.write().unwrap_or_else(|poisoned| {
+                log::error!("Blockchain lock poisoned while bootstrapping genesis; recovering...");
+                poisoned.into_inner()
+            });
             match checkpoint.sequence.cmp(&chain.height()) {
                 std::cmp::Ordering::Greater => {
                     chain
@@ -248,13 +254,19 @@ impl BlockchainEngine {
         tracing::info!("Opening state database");
         let state = Self::load_state(&persistent_store)?;
         let shared_runtime_store = {
-            let state_guard = state.read().unwrap_or_else(|e| e.into_inner());
+            let state_guard = state.read().unwrap_or_else(|poisoned| {
+                log::error!("State lock poisoned while bootstrapping schema; recovering...");
+                poisoned.into_inner()
+            });
             state_guard.store()
         };
 
         let workers = Self::runtime_worker_count();
         let mut runtime_pool = Vec::new();
 
+        // Persistent nodes intentionally load framework bytecode from disk so
+        // on-disk framework upgrades take effect. Only in-memory engines use
+        // the embedded snapshot; tests use that snapshot too for determinism.
         let base_runtime = match if persistent_store.is_some() {
             MoveRuntime::new_with_kanari_natives_and_store(shared_runtime_store)
         } else {
@@ -295,20 +307,60 @@ impl BlockchainEngine {
             }
         }
         tracing::info!(workers = runtime_pool.len(), "Move runtime pool ready");
-        state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .repair_persisted_smt()
-            .context("Failed to reconcile state SMT after runtime initialization")?;
+        // Verify committed state against the checkpoint root instead of
+        // updating a DB-backed SMT inline, which made large checkpoints orders of
+        // magnitude slower and is no longer part of the hot commit path.
+        // Genesis is no exception: it pins the same canonical object root.
+        {
+            let (sequence, expected_root) = {
+                let chain = blockchain.read().unwrap_or_else(|e| e.into_inner());
+                let latest = chain.latest_checkpoint();
+                (latest.sequence, latest.state_root.clone())
+            };
+            let computed_root = state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .try_compute_state_root()
+                .context("Failed to compute canonical state root at startup")?;
+            ensure!(
+                computed_root == expected_root,
+                "Persistent state root mismatch at startup (checkpoint={}): computed={} checkpoint={}",
+                sequence,
+                hex::encode(&computed_root),
+                hex::encode(&expected_root)
+            );
+
+            let canonical_root = crate::canonical_genesis_root();
+            let chain = blockchain.read().unwrap_or_else(|e| e.into_inner());
+            let genesis = chain.get_checkpoint(0).context("Genesis checkpoint is missing")?;
+            ensure!(
+                genesis.state_root == canonical_root,
+                "Legacy genesis root detected; rebuild the database instead of migrating roots: persisted={} canonical={}",
+                hex::encode(&genesis.state_root),
+                hex::encode(&canonical_root)
+            );
+            if let Some(first) = chain.get_checkpoint(1) {
+                ensure!(
+                    first.prev_checkpoint_hash == genesis.hash()?,
+                    "Checkpoint one does not chain from the canonical genesis checkpoint"
+                );
+            }
+        }
         tracing::info!("Preparing mempool, proof cache, and authority defaults");
 
         let mempool = Arc::new(RwLock::new(MempoolState::default()));
-        let proof_cache_capacity = NonZeroUsize::new(1000)
+        let proof_cache_capacity = NonZeroUsize::new(DEFAULT_PROOF_CACHE_CAPACITY)
             .ok_or_else(|| anyhow::anyhow!("proof cache capacity must be non-zero"))?;
         let proof_cache = Arc::new(RwLock::new(LruCache::new(proof_cache_capacity)));
 
-        let authority_id = "0xDEFAULT_AUTHORITY".to_string();
+        let authority_id = DEFAULT_AUTHORITY_ID.to_string();
         let authorities = vec![authority_id.clone()];
+
+        tracing::warn!(
+            "SINGLE-AUTHORITY MODE: Only one authority configured. This is suitable for \
+             development and testing only. Production deployments MUST use multiple \
+             authorities with DAG consensus to prevent equivocation and ensure safety."
+        );
 
         let engine = Self {
             blockchain,
@@ -323,6 +375,7 @@ impl BlockchainEngine {
             authorities,
             consensus_signing_key: None,
             consensus_public_keys: BTreeMap::new(),
+            observed_network_height: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
 
         let stats = engine.get_stats();
@@ -337,11 +390,12 @@ impl BlockchainEngine {
     }
 
     fn runtime_worker_count() -> usize {
-        const DEFAULT_MAX_RUNTIME_WORKERS: usize = 4;
-
+        // Runtime workers are a local execution resource knob: results are
+        // collected by canonical input index and state writes are serialized,
+        // so this value cannot change roots, tx order, quorum, or replay.
         if let Ok(raw) = std::env::var("KANARI_RUNTIME_WORKERS") {
             match raw.trim().parse::<usize>() {
-                Ok(value) if value > 0 => return value,
+                Ok(value) if value > 0 => return value.min(MAX_RUNTIME_WORKERS),
                 _ => tracing::warn!(
                     "Ignoring invalid KANARI_RUNTIME_WORKERS='{}'. Using default.",
                     raw
@@ -360,7 +414,7 @@ impl BlockchainEngine {
             match store.load::<Vec<u8>>(Self::blockchain_json_key()) {
                 Ok(Some(json)) => match serde_json::from_slice::<Blockchain>(&json) {
                     Ok(mut blockchain) => {
-                        let repaired_genesis = blockchain.ensure_genesis_retained();
+                        let genesis_restored = blockchain.ensure_genesis_retained();
                         Self::hydrate_blockchain_transactions(store, &mut blockchain);
                         info!(
                             "Successfully loaded JSON blockchain metadata (height: {}, checkpoints: {})",
@@ -368,15 +422,15 @@ impl BlockchainEngine {
                             blockchain.dag_checkpoints.len()
                         );
                         blockchain.rebuild_tx_hash_index();
-                        if repaired_genesis {
+                        if genesis_restored {
                             tracing::warn!(
-                                "Restored deterministic genesis checkpoint evicted by legacy retention"
+                                "Restored deterministic genesis checkpoint missing from persisted retention"
                             );
                             if let Err(error) =
                                 Self::persist_blockchain_snapshot_to_store(store, &blockchain)
                             {
                                 tracing::warn!(
-                                    "Failed to persist repaired genesis checkpoint: {}",
+                                    "Failed to persist restored genesis checkpoint: {}",
                                     error
                                 );
                             }
@@ -393,9 +447,9 @@ impl BlockchainEngine {
                 }
             }
 
-            match store.load::<Blockchain>(b"blockchain") {
+            match store.load::<Blockchain>(BLOCKCHAIN_KEY) {
                 Ok(Some(mut blockchain)) => {
-                    let repaired_genesis = blockchain.ensure_genesis_retained();
+                    let genesis_restored = blockchain.ensure_genesis_retained();
                     Self::hydrate_blockchain_transactions(store, &mut blockchain);
                     info!(
                         "Successfully loaded blockchain from persistent store (height: {}, checkpoints: {})",
@@ -403,15 +457,15 @@ impl BlockchainEngine {
                         blockchain.dag_checkpoints.len()
                     );
                     blockchain.rebuild_tx_hash_index();
-                    if repaired_genesis {
+                    if genesis_restored {
                         tracing::warn!(
-                            "Restored deterministic genesis checkpoint evicted by legacy retention"
+                            "Restored deterministic genesis checkpoint missing from persisted retention"
                         );
                         if let Err(error) =
                             Self::persist_blockchain_snapshot_to_store(store, &blockchain)
                         {
                             tracing::warn!(
-                                "Failed to persist repaired genesis checkpoint: {}",
+                                "Failed to persist restored genesis checkpoint: {}",
                                 error
                             );
                         }

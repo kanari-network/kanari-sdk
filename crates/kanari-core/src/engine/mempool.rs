@@ -1,14 +1,12 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use super::mempool_metadata::VerifiedMempoolTx;
 use super::*;
 use ahash::AHashSet;
 use kanari_crypto::keys::{CurveType, KeyPair};
 use kanari_crypto::signatures::zk_authenticator::record_zklogin_admission;
-
-type VerifiedMempoolTx =
-    (SignedTransaction, Vec<u8>, String, u64, String, String, Vec<String>, usize);
-type MempoolTxMetadata = (Vec<u8>, String, u64, String, String, Vec<String>);
+use kanari_types::env::env_flag;
 
 /// Trait for normalizing address strings used across the engine.
 pub(crate) trait NormalizeAddr {
@@ -17,11 +15,17 @@ pub(crate) trait NormalizeAddr {
 
 impl NormalizeAddr for BlockchainEngine {
     fn normalize_addr(addr: &str) -> String {
-        use std::str::FromStr;
-        KanariAddress::from_str(addr)
-            .map(|a| a.to_hex())
-            .unwrap_or_else(|_| addr.trim_start_matches("0x").to_lowercase())
+        kanari_types::address::normalize_address(addr)
     }
+}
+
+/// Sender metadata derived once per unique sender in a whole admission batch.
+/// Tagged senders are long public keys, so re-normalizing and re-parsing them
+/// for every transaction made a 100k batch repeat the same work 100k times.
+struct CachedSender {
+    sender_address: String,
+    normalized_sender: String,
+    sender_address_valid: bool,
 }
 
 impl BlockchainEngine {
@@ -38,15 +42,13 @@ impl BlockchainEngine {
         }
     }
 
-    /// Returns the estimated memory size of a pending transaction record.
-    pub(crate) fn pending_record_size(
-        signed_tx: &SignedTransaction,
+    fn pending_record_size_from_parts(
+        serialized_signed_tx_bytes: usize,
         metadata: &PendingTransactionMetadata,
     ) -> Result<usize> {
-        let transaction_bytes = bcs::serialized_size(signed_tx)?;
         let effects_bytes =
             metadata.preview_effects.as_ref().map(bcs::serialized_size).transpose()?.unwrap_or(0);
-        transaction_bytes
+        serialized_signed_tx_bytes
             .checked_add(effects_bytes)
             .and_then(|size| size.checked_add(128))
             .context("Pending transaction memory accounting overflow")
@@ -77,6 +79,18 @@ impl BlockchainEngine {
         if signed_txs.is_empty() {
             return Ok(Vec::new());
         }
+        let profile = env_flag("KANARI_MEMPOOL_ADMISSION_PROFILE");
+        let started_at = std::time::Instant::now();
+
+        if self.is_far_behind_observed_network() {
+            let local = self.get_stats().height;
+            let observed = self.observed_network_height();
+            anyhow::bail!(
+                "Node is catching up with network (local_height={}, observed_height={}); retry after sync",
+                local,
+                observed
+            );
+        }
 
         // Early size check to avoid unnecessary work
         let batch_size = signed_txs.len();
@@ -90,101 +104,129 @@ impl BlockchainEngine {
         let mut sender_cache = ahash::AHashMap::with_capacity(batch_size);
         for signed_tx in &signed_txs {
             let sender = signed_tx.transaction.sender_address();
-            sender_cache.entry(sender.to_string()).or_insert_with(|| Self::normalize_addr(sender));
+            if sender_cache.contains_key(sender) {
+                continue;
+            }
+            // Keep the exact failure path: an invalid sender is still rejected
+            // by shape validation below, not by cache construction.
+            sender_cache.insert(
+                sender.to_string(),
+                CachedSender {
+                    sender_address: sender.to_string(),
+                    normalized_sender: Self::normalize_addr(sender),
+                    sender_address_valid: kanari_types::address::Address::parse_to_account_address(
+                        sender,
+                    )
+                    .is_ok(),
+                },
+            );
         }
 
         // Hash, verify, and extract metadata in one parallel pass.
         let mut verified_txs: Vec<VerifiedMempoolTx> = signed_txs
             .into_par_iter()
             .map(|signed_tx| -> Result<VerifiedMempoolTx> {
-                let verified = signed_tx.into_verified()?;
+                // Serialize once and reuse the bytes for signature verification,
+                // shape validation, and memory accounting. All three previously
+                // re-encoded the same transaction independently.
+                let serialized_transaction = bcs::to_bytes(&signed_tx.transaction)?;
+                let serialized_signed_len = serialized_transaction
+                    .len()
+                    .checked_add(bcs::serialized_size(&signed_tx.signature)?)
+                    .context("Signed transaction size overflow")?;
+                let verified =
+                    signed_tx.into_verified_from_serialized_transaction(&serialized_transaction)?;
                 let tx_hash = verified.hash().to_vec();
                 let tx = verified.transaction();
-                // zkLogin: the replay guard lives at THIS admission
-                // boundary, not inside signature verification (which
-                // legitimately re-runs on every fresh deserialized copy:
-                // simulation → mempool, gossip, vertex validation, commit).
-                // First admission records the hash; resubmission inside the
-                // policy TTL is rejected here. See
-                // `record_zklogin_admission`.
-                if let Some((CurveType::ZkLogin, _)) = KeyPair::parse_tagged_address(tx.sender())
-                    && !record_zklogin_admission(&tx_hash)
-                {
-                    anyhow::bail!(
-                        "Signature verification failed: zkLogin replay (transaction already admitted within the replay TTL)"
-                    );
-                }
-                Self::validate_transaction_admission_shape(tx)?;
                 let sender = tx.sender_address();
-                let normalized_sender = sender_cache
-                    .get(sender)
-                    .cloned()
-                    .unwrap_or_else(|| {
+                let uncached;
+                let cached = match sender_cache.get(sender) {
+                    Some(cached) => cached,
+                    None => {
                         log::warn!(
                             "[MEMPOOL] Sender normalization cache miss for verified transaction; normalizing inline"
                         );
-                        Self::normalize_addr(sender)
-                    });
-                let nonce = tx.nonce();
+                        uncached = CachedSender {
+                            sender_address: sender.to_string(),
+                            normalized_sender: Self::normalize_addr(sender),
+                            sender_address_valid:
+                                kanari_types::address::Address::parse_to_account_address(sender)
+                                    .is_ok(),
+                        };
+                        &uncached
+                    }
+                };
+                // Shape-validate first so an invalid tx never lands in the
+                // zkLogin replay guard. record_zklogin_admission is deferred
+                // to the acceptance loop below so a tx that passes shape
+                // validation but later fails lane checks is not locked
+                // out of resubmission.
+                self.validate_transaction_admission_shape_with_parsed_sender(
+                    tx,
+                    serialized_transaction.len(),
+                    cached.sender_address_valid,
+                )?;
+                let normalized_sender = cached.normalized_sender.clone();
+                let sender_address = cached.sender_address.clone();
                 let primary_access_key = tx.primary_access_key();
                 let congestion_access_key = Self::congestion_access_key(tx);
                 let access_keys = tx.object_access_keys();
+                let conflict_keys = tx.get_conflict_keys_with_object_keys(&access_keys);
                 let signed_tx = verified.into_signed_transaction();
-                let size_bytes = Self::pending_record_size(&signed_tx, &metadata)?;
-                Ok((
+                let size_bytes = Self::pending_record_size_from_parts(
+                    serialized_signed_len,
+                    &metadata,
+                )?;
+                Ok(VerifiedMempoolTx {
                     signed_tx,
                     tx_hash,
                     normalized_sender,
-                    nonce,
+                    sender_address,
                     primary_access_key,
                     congestion_access_key,
                     access_keys,
+                    conflict_keys,
                     size_bytes,
-                ))
+                })
             })
             .collect::<Result<Vec<_>>>()?;
+        let verified_at = std::time::Instant::now();
         let batch_bytes = verified_txs.iter().try_fold(0usize, |total, item| {
-            total.checked_add(item.7).context("Mempool batch byte size overflow")
+            total.checked_add(item.size_bytes).context("Mempool batch byte size overflow")
         })?;
 
-        verified_txs.sort_by(|a, b| {
-            a.4.cmp(&b.4)
-                .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| a.3.cmp(&b.3))
-                .then_with(|| a.1.cmp(&b.1))
+        // Comparator is total (tx_hash breaks every tie) and `par_sort_by` is
+        // stable, so the resulting order is identical to the sequential sort.
+        verified_txs.par_sort_by(|a, b| {
+            a.primary_access_key
+                .cmp(&b.primary_access_key)
+                .then_with(|| a.normalized_sender.cmp(&b.normalized_sender))
+                .then_with(|| a.tx_hash.cmp(&b.tx_hash))
         });
-
-        let batch_metadata: Vec<MempoolTxMetadata> = verified_txs
-            .iter()
-            .map(
-                |(_, hash, sender, sequence, primary_access, congestion_access, access_keys, _)| {
-                    (
-                        hash.clone(),
-                        sender.clone(),
-                        *sequence,
-                        primary_access.clone(),
-                        congestion_access.clone(),
-                        access_keys.clone(),
-                    )
-                },
-            )
-            .collect();
+        let sorted_at = std::time::Instant::now();
 
         // Check executed transactions in parallel. Persistent index corruption
         // must fail admission closed instead of making an old transaction look
-        // uncommitted.
-        let executed_hashes = {
-            use rayon::prelude::*;
-            batch_metadata
-                .par_iter()
-                .map(|(tx_hash, _, _, _, _, _)| -> Result<Option<Vec<u8>>> {
-                    Ok(self.try_is_transaction_committed(tx_hash)?.then(|| tx_hash.clone()))
-                })
-                .collect::<Result<Vec<_>>>()?
+        // uncommitted. An empty replay index and no persistent store is a safe
+        // fast path: no hash can possibly be committed yet.
+        let skip_committed_check =
+            self.persistent_store.is_none() && !self.blockchain_read().has_executed_transactions();
+        let executed_hashes = if skip_committed_check {
+            AHashSet::new()
+        } else {
+            // One blockchain read guard for the whole batch instead of one per
+            // transaction. Persistent lookups still fail admission closed.
+            let hashes = verified_txs.iter().map(|item| item.tx_hash.clone()).collect::<Vec<_>>();
+            let committed = self.try_are_transactions_committed(&hashes)?;
+            committed
                 .into_iter()
-                .flatten()
+                .zip(verified_txs.iter())
+                .filter(|(is_committed, _)| *is_committed)
+                .map(|(_, item)| item.tx_hash.clone())
                 .collect::<AHashSet<_>>()
         };
+
+        let checked_at = std::time::Instant::now();
 
         // Account sequence is intentionally not a consensus admission rule. Object refs,
         // gas refs, and duplicate transaction hashes are the canonical replay/double-spend guards.
@@ -202,26 +244,16 @@ impl BlockchainEngine {
         let mut accepted_counts_by_primary_access = ahash::AHashMap::new();
         let mut accepted_counts_by_congestion_access = ahash::AHashMap::new();
 
-        // Per-sender committed nonce watermark (persistent nodes). Any tx whose
-        // nonce is not strictly greater than the sender's highest committed nonce
-        // is a replay of the same or an earlier sequence, regardless of payload.
-        //
-        // Cap at JSON-safe range so legacy huge random nonces don't permanently
-        // lock senders out.
-        const MAX_WATERMARK: u64 = 1u64 << 53;
-        let sender_watermark = self
-            .persistent_store
-            .as_ref()
-            .map(|store| super::BlockchainEngine::load_sender_nonce_watermark(store))
-            .transpose()?
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(k, v)| (k, if v >= MAX_WATERMARK { 0 } else { v }))
-            .collect::<std::collections::BTreeMap<_, _>>();
+        for item in &verified_txs {
+            let tx_hash = &item.tx_hash;
+            let sender = &item.normalized_sender;
+            // zkLogin replay guard needs the tagged sender: `normalize_address`
+            // strips the `ZkLogin:` prefix (and lowercases the rest), so
+            // `parse_tagged_address` on `sender` would silently skip the guard.
+            let tagged_sender = &item.sender_address;
+            let primary_access = &item.primary_access_key;
+            let congestion_access = &item.congestion_access_key;
 
-        for (tx_hash, sender, nonce, primary_access, congestion_access, access_keys) in
-            &batch_metadata
-        {
             if mempool.pending_tx_hashes.contains(tx_hash) || !batch_hashes.insert(tx_hash.clone())
             {
                 let tx_hash_hex = hex::encode(tx_hash);
@@ -231,17 +263,6 @@ impl BlockchainEngine {
                 let tx_hash_hex = hex::encode(tx_hash);
                 anyhow::bail!("Transaction {} already executed", tx_hash_hex);
             }
-            if let Some(max_committed) = sender_watermark.get(sender)
-                && *max_committed >= *nonce
-            {
-                anyhow::bail!(
-                    "Transaction nonce {} for sender {} is stale: max committed nonce for sender is {}",
-                    nonce,
-                    sender,
-                    max_committed
-                );
-            }
-
             let current_sender_depth = mempool
                 .pending_sender_counts
                 .get(sender)
@@ -250,7 +271,7 @@ impl BlockchainEngine {
                 .saturating_add(accepted_counts_by_sender.get(sender).copied().unwrap_or(0));
             if current_sender_depth >= MAX_PENDING_PER_SENDER {
                 anyhow::bail!(
-                    "Sender {} has too many pending transactions: {} pending, max {}",
+                    "Sender {} has too many pending transactions: {} pending, max {} (reputation-adjusted)",
                     sender,
                     current_sender_depth,
                     MAX_PENDING_PER_SENDER
@@ -293,41 +314,33 @@ impl BlockchainEngine {
                 );
             }
 
+            // zkLogin: record admission only after all checks (lane,
+            // congestion) have passed so a valid tx rejected for capacity
+            // reasons is not locked out of resubmission.
+            if let Some((CurveType::ZkLogin, _)) = KeyPair::parse_tagged_address(tagged_sender)
+                && !record_zklogin_admission(tx_hash)
+            {
+                anyhow::bail!(
+                    "Signature verification failed: zkLogin replay (transaction already admitted within the replay TTL)"
+                );
+            }
             accepted_hashes.push(tx_hash.clone());
             *accepted_counts_by_sender.entry(sender.clone()).or_insert(0) += 1;
             *accepted_counts_by_primary_access.entry(primary_access.clone()).or_insert(0) += 1;
             *accepted_counts_by_congestion_access.entry(congestion_access.clone()).or_insert(0) +=
                 1;
             *accepted_counts_by_access.entry(primary_access.clone()).or_insert(0) += 1;
-            for access_key in access_keys {
+            for access_key in &item.access_keys {
                 *accepted_counts_by_access.entry(access_key.clone()).or_insert(0) += 1;
             }
         }
 
+        let accepted_at = std::time::Instant::now();
+
         // Commit admission and all derived indexes under the same lock used for checks.
-        mempool.pending_txs.extend(verified_txs.into_iter().map(
-            |(
-                signed_tx,
-                tx_hash,
-                normalized_sender,
-                _,
-                primary_access_key,
-                congestion_access_key,
-                access_keys,
-                size_bytes,
-            )| {
-                PendingTransactionRecord {
-                    signed_tx,
-                    metadata: metadata.clone(),
-                    tx_hash,
-                    normalized_sender,
-                    primary_access_key,
-                    congestion_access_key,
-                    access_keys,
-                    size_bytes,
-                }
-            },
-        ));
+        mempool.pending_txs.extend(
+            verified_txs.into_iter().map(|item| item.into_pending_record(metadata.clone())),
+        );
         mempool.pending_tx_hashes.extend(accepted_hashes.iter().cloned());
         mempool.pending_bytes = mempool.pending_bytes.saturating_add(batch_bytes);
         for (sender, count) in &accepted_counts_by_sender {
@@ -346,6 +359,19 @@ impl BlockchainEngine {
         for (access_key, count) in &accepted_counts_by_access {
             *mempool.pending_access_counts.entry(access_key.clone()).or_insert(0) += *count;
         }
+        if profile {
+            let committed_at = std::time::Instant::now();
+            eprintln!(
+                "mempool admission profile: txs={} verify={:.6}s sort={:.6}s committed_check={:.6}s accept={:.6}s commit={:.6}s total={:.6}s",
+                batch_size,
+                verified_at.duration_since(started_at).as_secs_f64(),
+                sorted_at.duration_since(verified_at).as_secs_f64(),
+                checked_at.duration_since(sorted_at).as_secs_f64(),
+                accepted_at.duration_since(checked_at).as_secs_f64(),
+                committed_at.duration_since(accepted_at).as_secs_f64(),
+                committed_at.duration_since(started_at).as_secs_f64(),
+            );
+        }
         Ok(accepted_hashes)
     }
 
@@ -357,7 +383,7 @@ impl BlockchainEngine {
         let verified = signed_tx.into_verified()?;
         let tx_hash = verified.hash().to_vec();
         let tx = verified.into_signed_transaction().transaction;
-        Self::validate_transaction_admission_shape(&tx)?;
+        self.validate_transaction_admission_shape(&tx)?;
 
         let changeset = {
             let state_snapshot = self.state_read().clone();
@@ -375,6 +401,7 @@ impl BlockchainEngine {
     }
 
     /// Returns the number of pending transactions for a given sender address.
+    #[cfg(test)]
     pub(crate) fn pending_tx_count_for_sender(&self, sender: &str) -> u64 {
         let normalized_sender = Self::normalize_addr(sender);
         self.mempool_read().pending_sender_counts.get(&normalized_sender).copied().unwrap_or(0)
@@ -502,5 +529,19 @@ impl BlockchainEngine {
         );
         self.record_invalid_pending_drop(removed_transactions.len());
         removed_transactions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn zklogin_replay_guard_must_use_tagged_sender() {
+        // The admission loop keeps both forms: `normalized_sender` for indexing
+        // and `sender_address` for curve detection. Only the latter retains
+        // `ZkLogin:`; parsing the normalized form silently skips the guard.
+        let tagged = "ZkLogin:0x1234567890abcdef";
+        let normalized = kanari_types::address::normalize_address(tagged);
+        assert!(kanari_crypto::keys::KeyPair::parse_tagged_address(tagged).is_some());
+        assert!(kanari_crypto::keys::KeyPair::parse_tagged_address(&normalized).is_none());
     }
 }

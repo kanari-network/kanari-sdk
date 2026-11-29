@@ -85,6 +85,8 @@ pub struct OptionModule;
 
 impl OptionModule {
     pub const MODULE_NAME: &'static str = "option";
+    /// Name of the BCS `Option<T>` struct (`vector<T>` with length 0 or 1).
+    pub const OPTION_STRUCT: &'static str = "Option";
 
     /// Error: Option is set when it should be None
     pub const EOPTION_IS_SET: u64 = 0x40000;
@@ -100,6 +102,17 @@ impl OptionModule {
             Identifier::new(Self::MODULE_NAME).context("Invalid option module name")?;
 
         Ok(ModuleId::new(address, module_name))
+    }
+
+    /// Whether a struct tag is the canonical `std::option::Option<T>`.
+    #[must_use]
+    pub fn is_option_struct_tag(struct_tag: &move_core_types::language_storage::StructTag) -> bool {
+        let Ok(expected) = AccountAddress::from_hex_literal(Address::STD_ADDRESS) else {
+            return false;
+        };
+        struct_tag.address == expected
+            && struct_tag.module.as_str() == Self::MODULE_NAME
+            && struct_tag.name.as_str() == Self::OPTION_STRUCT
     }
 
     /// Get function names

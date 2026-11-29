@@ -7,12 +7,13 @@
 //! This module only defines kanari-specific types such as [`Checkpoint`].
 
 use anyhow::Result;
-use kanari_crypto::hash_data_blake3;
+use kanari_move_runtime_v2::state::StateManager;
+use kanari_types::error::KanariUnwrapExt;
 use kanari_types::transaction::{
     ObjectChange, ObjectGraphEdge, SignedTransaction, TransactionEffects,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// A canonical checkpoint committed to the blockchain.
 ///
@@ -33,7 +34,7 @@ pub struct Checkpoint {
     pub state_root: Vec<u8>,
     pub timestamp: u64,
     pub prev_checkpoint_hash: Vec<u8>,
-    /// Hash schema version. Legacy persisted checkpoints deserialize as version 0.
+    /// Hash schema version. Older persisted checkpoints deserialize as version 0.
     #[serde(default)]
     pub hash_version: u8,
 }
@@ -123,10 +124,17 @@ impl Checkpoint {
                 &self.prev_checkpoint_hash,
             ))?
         };
-        Ok(hash_data_blake3(&serialized))
+        Ok(kanari_types::hash::blake3(&serialized).to_vec())
     }
 
+    /// Checkpoint zero carries the canonical object-derived state root, just
+    /// like every later checkpoint. There is no empty-root genesis exception
+    /// and no root migration path.
     pub fn genesis() -> Self {
+        Self::genesis_with_state_root(canonical_genesis_state_root().to_vec())
+    }
+
+    pub fn genesis_with_state_root(state_root: Vec<u8>) -> Self {
         Self {
             hash_version: 0,
             sequence: 0,
@@ -135,9 +143,25 @@ impl Checkpoint {
             transaction_effects: Vec::new().into(),
             object_changes: Vec::new().into(),
             object_graph_edges: Vec::new().into(),
-            state_root: smt::default_hashes()[0].to_vec(),
+            state_root,
             timestamp: 0,
             prev_checkpoint_hash: vec![0u8; 32],
         }
     }
+}
+
+/// Compute once from a fresh canonical object state. Cached because many
+/// constructors ask for genesis during engine startup and tests.
+fn canonical_genesis_state_root() -> &'static [u8] {
+    static ROOT: OnceLock<Vec<u8>> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        StateManager::new_in_memory()
+            .try_compute_state_root()
+            .invariant("failed to compute canonical genesis state root")
+    })
+}
+
+/// Canonical genesis root for validation outside the checkpoint constructor.
+pub fn canonical_genesis_root() -> Vec<u8> {
+    canonical_genesis_state_root().to_vec()
 }

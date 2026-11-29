@@ -7,6 +7,14 @@ use move_core_types::account_address::AccountAddress;
 use move_core_types::{identifier::Identifier, language_storage::ModuleId};
 use serde::{Deserialize, Serialize};
 
+/// Version used by a changeset entry before the apply pipeline assigns the
+/// canonical initial version. It is deliberately distinct from
+/// [`INITIAL_OBJECT_VERSION`] so callers can tell "unset" from "new".
+pub const NEW_OBJECT_VERSION_PLACEHOLDER: u64 = 0;
+
+/// Initial version assigned to newly created canonical objects.
+pub const INITIAL_OBJECT_VERSION: u64 = 1;
+
 /// UID wrapper used by Move `object::UID` (contains an address)
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct UIDRecord {

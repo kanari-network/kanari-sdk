@@ -58,7 +58,6 @@ fn fund_coin_object(
             version: 1,
         },
     ));
-    create_coin.mint(addr, balance);
     state.apply_changeset_without_supply_validation(&create_coin).unwrap();
 }
 
@@ -76,7 +75,7 @@ fn fund_app_object(
         object_id.to_string(),
         CreatedObject {
             owner,
-            owner_kind: ObjectOwnerKind::AddressOwner(owner.to_hex_literal()),
+            owner_kind: ObjectOwnerKind::address_owner(&owner),
             uid: None,
             id: None,
             type_: type_name.to_string(),
@@ -91,7 +90,6 @@ fn signed_execute(
     sender: &kanari_crypto::keys::KeyPair,
     declared_owner: &str,
     target_ref: ObjectRef,
-    nonce: u64,
 ) -> SignedTransaction {
     let tx = Transaction::ExecuteFunction {
         sender: sender.tagged_address(),
@@ -114,7 +112,6 @@ fn signed_execute(
         }),
         gas_limit: 1_000_000,
         gas_price: 1,
-        nonce,
     };
     let mut signed_tx = SignedTransaction::new(tx);
     signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
@@ -133,7 +130,7 @@ fn mutable_object_input_for_foreign_owned_object_is_rejected() {
     // The attacker declares the input truthfully (stored owner matches the
     // declared owner, metadata complete) but asks for a mutable alias to the
     // victim's object.
-    let signed_tx = signed_execute(&attacker, &victim.address, coin_ref("0xbabe", 1_000_000), 0);
+    let signed_tx = signed_execute(&attacker, &victim.address, coin_ref("0xbabe", 1_000_000));
 
     let err = engine
         .execute_transaction_immediate(signed_tx)
@@ -148,7 +145,7 @@ fn mutable_object_input_for_sender_owned_object_passes_sender_rule() {
 
     fund_coin_object(&engine, &sender.address, "0xaaaa", 1_000_000);
 
-    let signed_tx = signed_execute(&sender, &sender.address, coin_ref("0xaaaa", 1_000_000), 0);
+    let signed_tx = signed_execute(&sender, &sender.address, coin_ref("0xaaaa", 1_000_000));
 
     // Sender-owned mutable inputs remain legal; any later failure must come
     // from entry semantics, never from the sender rule.
@@ -159,6 +156,44 @@ fn mutable_object_input_for_sender_owned_object_passes_sender_rule() {
             "sender-owned mutable input must not trip the sender rule: {err}"
         ),
     }
+}
+
+#[test]
+fn gas_overlap_cannot_bypass_engine_validation_with_padded_object_id() {
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let short_id = "0x1";
+    let padded_id = format!("0x{:064x}", 1);
+    fund_coin_object(&engine, &sender.address, short_id, 1_000_000);
+
+    let tx = Transaction::ExecuteFunction {
+        sender: sender.tagged_address(),
+        module: "0x42::custom".to_string(),
+        function: "mutate_coin".to_string(),
+        type_args: vec![],
+        args: vec![],
+        object_inputs: vec![ObjectInput {
+            object_ref: coin_ref(short_id, 1_000_000),
+            owner: Some(ObjectOwnerKind::AddressOwner(sender.address.clone())),
+            mutable: true,
+        }],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![coin_ref(&padded_id, 1_000_000)],
+            owner: sender.address.clone(),
+            budget: 1_000_000,
+            price: 1,
+            coin_type: None,
+            price_version: None,
+        }),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let state = engine.state.read().unwrap_or_else(|error| error.into_inner());
+    let sender_addr = AccountAddress::from_hex_literal(&sender.address).unwrap();
+
+    let error = BlockchainEngine::validate_transaction_object_access(&state, &tx, sender_addr)
+        .expect_err("canonical-equivalent gas and mutable refs must conflict");
+    assert!(error.to_string().contains("cannot overlap with a mutable object input"));
 }
 
 #[test]
@@ -198,7 +233,6 @@ fn explicit_mutable_application_object_for_foreign_address_owner_is_rejected() {
         }),
         gas_limit: 1_000_000,
         gas_price: 1,
-        nonce: 0,
     };
 
     let state = engine.state.read().unwrap_or_else(|e| e.into_inner());

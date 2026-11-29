@@ -79,6 +79,18 @@ impl TxContextModule {
     /// Length of the transaction hash used to derive fresh object ids.
     pub const TX_HASH_LENGTH: u64 = 32;
 
+    /// Domain separator for pseudo transaction hashes built for `TxContext`.
+    pub const TX_HASH_DOMAIN: &'static [u8] = b"kanari-txctx-v1";
+
+    /// Epoch carried by synthesized `TxContext` values.
+    pub const DEFAULT_EPOCH: u64 = 0;
+
+    /// Default epoch timestamp (milliseconds) for synthesized `TxContext` values.
+    pub const DEFAULT_EPOCH_TIMESTAMP_MS: u64 = 0;
+
+    /// Fresh `TxContext` values start with no ids created.
+    pub const DEFAULT_IDS_CREATED: u64 = 0;
+
     /// Abort codes from `tx_context.move`.
     pub const E_BAD_TX_HASH_LENGTH: u64 = 0;
     pub const E_NO_IDS_CREATED: u64 = 1;

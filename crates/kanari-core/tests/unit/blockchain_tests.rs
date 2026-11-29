@@ -5,13 +5,12 @@ use super::*;
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::transaction::{ObjectRef, Transaction};
 
-fn test_tx(nonce: u64) -> SignedTransaction {
+fn test_tx(coin_object_id: &str) -> SignedTransaction {
     SignedTransaction::new(Transaction::new_transfer_with_object_ref(
         "0x1".to_string(),
-        ObjectRef::new("0xaaaa", Some(1), Some("0xtestdigest".to_string())),
+        ObjectRef::new(coin_object_id, Some(1), Some("0xtestdigest".to_string())),
         "0x2".to_string(),
         1,
-        nonce,
     ))
 }
 
@@ -21,7 +20,7 @@ fn transaction_count_uses_monotonic_lifetime_counter() {
     let checkpoint = Checkpoint::new(
         1,
         vec![[1u8; 32]],
-        vec![test_tx(0), test_tx(1)],
+        vec![test_tx("0xaaaa"), test_tx("0xbbbb")],
         vec![2u8; 32],
         1,
         chain.latest_checkpoint().hash().invariant("checkpoint hash"),
@@ -37,8 +36,8 @@ fn transaction_count_survives_checkpoint_retention_and_index_rebuild() {
     let mut chain = Blockchain::new();
     for sequence in 1..=1_005 {
         let transactions = match sequence {
-            1 => vec![test_tx(1)],
-            2 => vec![test_tx(2)],
+            1 => vec![test_tx("0xbbbb")],
+            2 => vec![test_tx("0xcccc")],
             _ => Vec::new(),
         };
         let checkpoint = Checkpoint::new(
@@ -66,7 +65,7 @@ fn transaction_count_survives_checkpoint_retention_and_index_rebuild() {
 }
 
 #[test]
-fn legacy_snapshot_missing_genesis_is_repaired_without_growing_retention_window() {
+fn snapshot_missing_genesis_is_restored_without_growing_retention_window() {
     let mut chain = Blockchain::new();
     for sequence in 1..=1_000 {
         let checkpoint = Checkpoint::new(
@@ -105,7 +104,7 @@ fn checkpoint_validation_rejects_non_consecutive_sequence() {
     let checkpoint = Checkpoint::new(
         2,
         vec![[1u8; 32]],
-        vec![test_tx(0)],
+        vec![test_tx("0xaaaa")],
         vec![2u8; 32],
         1,
         chain.latest_checkpoint().hash().invariant("checkpoint hash"),
@@ -119,8 +118,14 @@ fn checkpoint_validation_rejects_non_consecutive_sequence() {
 #[test]
 fn checkpoint_validation_rejects_wrong_previous_hash() {
     let mut chain = Blockchain::new();
-    let checkpoint =
-        Checkpoint::new(1, vec![[1u8; 32]], vec![test_tx(0)], vec![2u8; 32], 1, vec![9u8; 32]);
+    let checkpoint = Checkpoint::new(
+        1,
+        vec![[1u8; 32]],
+        vec![test_tx("0xaaaa")],
+        vec![2u8; 32],
+        1,
+        vec![9u8; 32],
+    );
 
     let err = chain.add_checkpoint_with_validation(checkpoint, true).unwrap_err();
 
@@ -133,7 +138,7 @@ fn checkpoint_validation_rejects_wrong_previous_hash() {
 #[test]
 fn checkpoint_validation_rejects_duplicate_transactions_within_checkpoint() {
     let mut chain = Blockchain::new();
-    let tx = test_tx(0);
+    let tx = test_tx("0xaaaa");
     let checkpoint = Checkpoint::new(
         1,
         vec![[1u8; 32]],
@@ -154,7 +159,7 @@ fn checkpoint_validation_rejects_duplicate_transactions_within_checkpoint() {
 #[test]
 fn checkpoint_validation_rejects_replayed_transaction_from_prior_checkpoint() {
     let mut chain = Blockchain::new();
-    let tx = test_tx(0);
+    let tx = test_tx("0xaaaa");
     let checkpoint = Checkpoint::new(
         1,
         vec![[1u8; 32]],
