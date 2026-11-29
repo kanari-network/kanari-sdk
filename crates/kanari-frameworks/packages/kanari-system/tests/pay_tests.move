@@ -75,6 +75,27 @@ module kanari_system::pay_tests {
     }
 
     #[test]
+    fun test_join_vec_and_pay() {
+        let ctx = tx_context::dummy();
+        let (cap, meta) = setup(&mut ctx);
+        let supply_before = coin::total_supply(&cap);
+
+        let coins = vector::empty<Coin<TEST>>();
+        vector::push_back(&mut coins, coin::mint(&mut cap, 600, &mut ctx));
+        vector::push_back(&mut coins, coin::mint(&mut cap, 400, &mut ctx));
+        let supply_after_mint = coin::total_supply(&cap);
+        assert!(supply_after_mint == supply_before + 1000, 0);
+
+        // Joins both coins, splits exactly 300 into the payment coin, saves the
+        // primary once, and transfers the payment to a different receiver.
+        pay::join_vec_and_pay(coins, 300, @0xB, &mut ctx);
+
+        // Consolidation/payment must not mint or burn supply.
+        assert!(coin::total_supply(&cap) == supply_after_mint, 0);
+        cleanup(cap, meta);
+    }
+
+    #[test]
     fun test_divide_and_keep() {
         let ctx = tx_context::dummy();
         let (cap, meta) = setup(&mut ctx);

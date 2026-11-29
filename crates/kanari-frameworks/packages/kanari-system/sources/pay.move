@@ -6,6 +6,7 @@ module kanari_system::pay {
     use kanari_system::tx_context::{Self, TxContext};
     use kanari_system::coin::{Self, Coin};
     use kanari_system::deny_list::DenyList;
+    use kanari_system::object;
     use kanari_system::transfer;
 
     /// For when empty vector is supplied into join function.
@@ -157,6 +158,23 @@ module kanari_system::pay {
         let self = vector::pop_back(&mut coins);
         join_vec(&mut self, coins, ctx);
         transfer::public_transfer(self, receiver)
+    }
+
+    /// Join every coin into one primary object, split exactly `amount` into a
+    /// payment coin, then transfer only that payment to `receiver`. The primary
+    /// is saved once after all joins so its remaining balance is authoritative.
+    public entry fun join_vec_and_pay<T>(
+        coins: vector<Coin<T>>,
+        amount: u64,
+        receiver: address,
+        ctx: &mut TxContext
+    ) {
+        let primary = vector::pop_back(&mut coins);
+        join_vec(&mut primary, coins, ctx);
+        let payment = coin::split(&mut primary, amount, ctx);
+        object::save_object(&primary);
+        keep(primary, ctx);
+        transfer::public_transfer(payment, receiver)
     }
 
     /// Regulated join: like `join_vec_and_transfer`, but aborts `EDENIED` when

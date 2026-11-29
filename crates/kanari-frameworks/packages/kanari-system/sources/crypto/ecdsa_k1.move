@@ -10,7 +10,7 @@ module kanari_system::ecdsa_k1 {
     const ECDSA_K1_COMPRESSED_PUBKEY_LENGTH: u64 = 33;
     const ECDSA_K1_UNCOMPRESSED_PUBKEY_LENGTH: u64 = 65;
 
-    /// Hash function name that are valid for ecrecover and verify.
+    /// Hash selector for `ecrecover`; `verify` consumes it only for ABI parity.
     const KECCAK256: u8 = 0;
     const SHA256: u8 = 1;
 
@@ -92,14 +92,16 @@ module kanari_system::ecdsa_k1 {
     /// otherwise throw error.
     public native fun decompress_pubkey(pubkey: &vector<u8>): vector<u8>;
 
-    /// @param signature: A 64-bytes signature in form (r, s) that is signed using
-    /// Ecdsa. This is an non-recoverable signature without recovery id.
-    /// @param public_key: A 33-bytes public key that is used to sign messages.
-    /// @param msg: The message that the signature is signed against.
-    /// @param hash: The hash function used to hash the message when signing.
-    /// TODO: @param sigtype: The signature type used to distinguish which signature to be used when verifying.
+    /// @param signature: DER secp256k1 ECDSA over `SHA3-256(msg)` directly,
+    /// produced by `kanari_crypto` (`PrehashSigner`, low-S normalization).
+    /// @param public_key: SEC1 public key (compressed, uncompressed or raw X||Y).
+    /// x-only keys are rejected here to avoid identity ambiguity; BIP-340
+    /// Schnorr has its own x-only branch.
+    /// @param msg: The raw message that the signature is signed against.
+    /// @param hash: Retained for ABI compatibility; verification mirrors the
+    /// wallet scheme in `kanari_crypto::signatures` exactly.
     ///
-    /// If the signature is valid to the pubkey and hashed message, return true. Else false.
+    /// If the signature is valid to the pubkey and message, return true. Else false.
     public native fun verify(
         signature: &vector<u8>,
         public_key: &vector<u8>,
@@ -110,8 +112,8 @@ module kanari_system::ecdsa_k1 {
     #[test]
     fun test_verify_ecdsa_success() {
         let msg = x"00010203";
-        let pubkey = x"033e99a541db69bd32040dfe5037fbf5210dafa8151a71e21c5204b05d95ce0a62";
-        let sig = x"416a21d50b3c838328d4f03213f8ef0c3776389a972ba1ecd37b56243734eba208ea6aaa6fc076ad7accd71d355f693a6fe54fe69b3c168eace9803827bc9046";
+        let pubkey = x"0324653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c";
+        let sig = x"304402200171930ef3c07c5fdaf7d0d70bce060a8a0c5f9edaebf663d4ad8030c63565a80220382f59c2a56588b7dd03503d718995563aae371ced059ca7a5bcba9b4955e92a";
         let result = verify(&sig, &pubkey, &msg, SHA256);
         assert!(result, 0);
     }
@@ -129,9 +131,18 @@ module kanari_system::ecdsa_k1 {
     #[expected_failure(location = Self, abort_code = ErrorInvalidSignature)]
     fun test_verify_ecdsa_fails_invalid_sig() {
         let msg = x"00010203";
-        let pubkey = x"033e99a541db69bd32040dfe5037fbf5210dafa8151a71e21c5204b05d95ce0a62";
+        let pubkey = x"0324653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c";
         let sig = x"";
         verify(&sig, &pubkey, &msg, SHA256);
+    }
+
+    #[test]
+    fun test_verify_ecdsa_malformed_signature_returns_false() {
+        // Malformed DER signatures are verification failures, not aborts.
+        let msg = x"00010203";
+        let pubkey = x"0324653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c";
+        let sig = x"0000";
+        assert!(!verify(&sig, &pubkey, &msg, SHA256), 0);
     }
 
     #[test]
@@ -139,7 +150,7 @@ module kanari_system::ecdsa_k1 {
     fun test_verify_ecdsa_fails_invalid_pubkey() {
         let msg = x"00010203";
         let pubkey = x"133e99a541db69bd32040dfe5037fbf5210dafa8151a71e21c5204b05d95ce0a62";
-        let sig = x"416a21d50b3c838328d4f03213f8ef0c3776389a972ba1ecd37b56243734eba208ea6aaa6fc076ad7accd71d355f693a6fe54fe69b3c168eace9803827bc9046";
+        let sig = x"304402200171930ef3c07c5fdaf7d0d70bce060a8a0c5f9edaebf663d4ad8030c63565a80220382f59c2a56588b7dd03503d718995563aae371ced059ca7a5bcba9b4955e92a";
         verify(&sig, &pubkey, &msg, SHA256);
     }
 
@@ -201,7 +212,7 @@ module kanari_system::ecdsa_k1 {
 
     #[test]
     fun test_decompress_pubkey() {
-        let pubkey = x"033e99a541db69bd32040dfe5037fbf5210dafa8151a71e21c5204b05d95ce0a62";
+        let pubkey = x"0324653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c";
         assert!(std::vector::length(&pubkey) == 33, 0);
         let pubkey_decompressed = decompress_pubkey(&pubkey);
         assert!(std::vector::length(&pubkey_decompressed) == 65, 0);
