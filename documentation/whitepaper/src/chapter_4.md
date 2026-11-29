@@ -16,9 +16,9 @@ Checkpoint markers and canonical indexes are persisted with state overlays. Star
 
 For native KANARI:
 
-`total_supply = circulating_supply + object_locked_supply + untracked_supply`
+`total_supply = wallet_visible_supply + object_locked_supply`
 
-Mint, burn, transfer, split, merge, gas, escrow lock, and escrow release preserve this invariant. Correctly tracked operations finish with `untracked_supply = 0`. Invalid treasury/object state fails closed.
+Both sides are derived from canonical `Coin<T>`/`Balance<T>` objects and `TreasuryCap<T>` objects. Any remainder is lost tokens: strict validation rejects it at startup, after apply, and at checkpoint boundaries. Invalid treasury/object state fails closed.
 
 ## 4.5 Payment economics
 
