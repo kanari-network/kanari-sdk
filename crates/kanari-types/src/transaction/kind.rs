@@ -21,7 +21,6 @@ pub enum Transaction {
         gas_payment: Option<GasPayment>,
         gas_limit: u64,
         gas_price: u64,
-        nonce: u64,
     },
     /// Publish a Move package as one atomic transaction.
     PublishPackage {
@@ -30,7 +29,6 @@ pub enum Transaction {
         gas_payment: Option<GasPayment>,
         gas_limit: u64,
         gas_price: u64,
-        nonce: u64,
     },
     /// Upgrade an existing Move module.
     UpgradeModule {
@@ -40,7 +38,6 @@ pub enum Transaction {
         gas_payment: Option<GasPayment>,
         gas_limit: u64,
         gas_price: u64,
-        nonce: u64,
     },
     /// Upgrade an existing Move package as one atomic transaction.
     UpgradePackage {
@@ -49,7 +46,6 @@ pub enum Transaction {
         gas_payment: Option<GasPayment>,
         gas_limit: u64,
         gas_price: u64,
-        nonce: u64,
     },
     /// Execute a Move function
     ExecuteFunction {
@@ -62,7 +58,6 @@ pub enum Transaction {
         gas_payment: Option<GasPayment>,
         gas_limit: u64,
         gas_price: u64,
-        nonce: u64,
     },
 }
 
@@ -78,6 +73,14 @@ impl Transaction {
         hash_data_blake3(&serialized)
     }
 
+    /// Hash transaction bytes that were already serialized from this value.
+    /// Callers on hot paths use this to avoid serializing the same transaction
+    /// multiple times for hashing and size accounting.
+    #[must_use]
+    pub fn hash_from_serialized(serialized: &[u8]) -> Vec<u8> {
+        hash_data_blake3(serialized)
+    }
+
     pub fn sender(&self) -> &str {
         match self {
             Transaction::PublishModule { sender, .. }
@@ -90,16 +93,6 @@ impl Transaction {
 
     pub fn sender_address(&self) -> &str {
         self.sender()
-    }
-
-    pub fn nonce(&self) -> u64 {
-        match self {
-            Transaction::PublishModule { nonce, .. }
-            | Transaction::PublishPackage { nonce, .. }
-            | Transaction::UpgradeModule { nonce, .. }
-            | Transaction::UpgradePackage { nonce, .. } => *nonce,
-            Transaction::ExecuteFunction { nonce, .. } => *nonce,
-        }
     }
 
     pub fn gas_limit(&self) -> u64 {
@@ -125,18 +118,20 @@ impl Transaction {
     /// Get conflict keys for this transaction.
     /// Transactions with overlapping conflict keys must be executed sequentially.
     pub fn get_conflict_keys(&self) -> Vec<String> {
-        let sender_norm = if let Ok(addr) = AccountAddress::from_hex_literal(self.sender()) {
-            addr.to_hex_literal()
-        } else {
-            let s = self.sender();
-            if !s.starts_with("0x") { format!("0x{}", s) } else { s.to_string() }
-        };
+        let object_access_keys = self.object_access_keys();
+        self.get_conflict_keys_with_object_keys(&object_access_keys)
+    }
+
+    /// Same conflict keys as [`Self::get_conflict_keys`], reusing object keys the
+    /// caller already computed for access-lane accounting. Ordering and spelling
+    /// of every key are unchanged.
+    pub fn get_conflict_keys_with_object_keys(&self, object_access_keys: &[String]) -> Vec<String> {
+        let sender_norm = super::access_keys::normalized_sender(self.sender());
 
         let mut keys = Vec::new();
 
-        let object_access_keys = self.object_access_keys();
         if !object_access_keys.is_empty() {
-            keys.extend(object_access_keys);
+            keys.extend(object_access_keys.iter().cloned());
         } else {
             keys.push(format!("owner:{}", sender_norm));
         }
@@ -190,12 +185,38 @@ impl Transaction {
     }
 
     pub fn object_inputs(&self) -> Vec<ObjectInput> {
+        self.object_inputs_ref().to_vec()
+    }
+
+    /// Borrowed object inputs for hot admission paths that only read metadata.
+    pub fn object_inputs_ref(&self) -> &[ObjectInput] {
         match self {
-            Transaction::ExecuteFunction { object_inputs, .. } => object_inputs.clone(),
+            Transaction::ExecuteFunction { object_inputs, .. } => object_inputs.as_slice(),
             Transaction::PublishModule { .. }
             | Transaction::PublishPackage { .. }
             | Transaction::UpgradeModule { .. }
-            | Transaction::UpgradePackage { .. } => Vec::new(),
+            | Transaction::UpgradePackage { .. } => &[],
+        }
+    }
+
+    /// Borrowed gas payment for hot admission paths that only read metadata.
+    pub fn gas_payment_ref(&self) -> Option<&GasPayment> {
+        match self {
+            Transaction::ExecuteFunction { gas_payment, .. }
+            | Transaction::PublishModule { gas_payment, .. }
+            | Transaction::PublishPackage { gas_payment, .. }
+            | Transaction::UpgradeModule { gas_payment, .. }
+            | Transaction::UpgradePackage { gas_payment, .. } => gas_payment.as_ref(),
+        }
+    }
+
+    /// Non-cloning shared-input probe for hot-path eligibility checks.
+    pub fn has_shared_object_input(&self) -> bool {
+        match self {
+            Transaction::ExecuteFunction { object_inputs, .. } => object_inputs
+                .iter()
+                .any(|input| matches!(input.owner, Some(ObjectOwnerKind::Shared))),
+            _ => false,
         }
     }
 
@@ -222,18 +243,18 @@ impl Transaction {
 
     pub fn object_access_keys(&self) -> Vec<String> {
         let mut keys = self
-            .object_inputs()
-            .into_iter()
+            .object_inputs_ref()
+            .iter()
             // Conflict identity is the object itself. Access role must not create a
             // separate namespace, otherwise read/write and gas/input aliases look disjoint.
             .map(|input| format!("object:{}", input.object_ref.object_id))
             .collect::<Vec<_>>();
 
-        if let Some(gas_payment) = self.gas_payment() {
+        if let Some(gas_payment) = self.gas_payment_ref() {
             keys.extend(
                 gas_payment
                     .payment_objects
-                    .into_iter()
+                    .iter()
                     .map(|payment| format!("object:{}", payment.object_id)),
             );
         }
@@ -244,31 +265,29 @@ impl Transaction {
     }
 
     pub fn primary_access_key(&self) -> String {
-        if let Some(key) = self
-            .object_inputs()
-            .into_iter()
-            .find(|input| input.mutable)
-            .map(|input| format!("mut:object:{}", input.object_ref.object_id))
-        {
-            return key;
+        use super::access_keys::PreferredAccess;
+        match super::access_keys::preferred_access(self) {
+            PreferredAccess::MutObject(input) => {
+                format!("mut:object:{}", input.object_ref.object_id)
+            }
+            PreferredAccess::Object(input) => {
+                format!("ro:object:{}", input.object_ref.object_id)
+            }
+            PreferredAccess::GasPayment(payment) => format!("mut:gas:{}", payment.object_id),
+            PreferredAccess::Owner(sender) => format!("owner:{sender}"),
         }
+    }
 
-        if let Some(key) = self.object_inputs().into_iter().next().map(|input| {
-            let mutability = if input.mutable { "mut" } else { "ro" };
-            format!("{mutability}:object:{}", input.object_ref.object_id)
-        }) {
-            return key;
+    /// Congestion key for the hot object touched by this transaction.
+    pub fn congestion_access_key(&self) -> String {
+        use super::access_keys::PreferredAccess;
+        match super::access_keys::preferred_access(self) {
+            PreferredAccess::MutObject(input) | PreferredAccess::Object(input) => {
+                format!("object:{}", input.object_ref.object_id)
+            }
+            PreferredAccess::GasPayment(payment) => format!("object:{}", payment.object_id),
+            PreferredAccess::Owner(sender) => format!("owner:{sender}"),
         }
-
-        if let Some(key) = self
-            .gas_payment()
-            .and_then(|gas_payment| gas_payment.payment_objects.into_iter().next())
-            .map(|payment| format!("mut:gas:{}", payment.object_id))
-        {
-            return key;
-        }
-
-        format!("owner:{}", self.sender())
     }
 
     pub fn native_call(&self) -> Option<NativeCall> {
@@ -326,36 +345,29 @@ impl Transaction {
             return native_call.tx_type_label();
         }
 
+        let names = GasModule::function_names();
         match self {
             Transaction::PublishModule { .. } => "publish_module",
             Transaction::PublishPackage { .. } => "publish_package",
             Transaction::UpgradeModule { .. } => "upgrade_module",
             Transaction::UpgradePackage { .. } => "upgrade_package",
             Transaction::ExecuteFunction { module, function, .. }
-                if module == &GasModule::module_path()
-                    && function == GasModule::function_names().transfer =>
+                if module == &GasModule::module_path() && function == names.transfer =>
             {
-                "transfer"
+                names.transfer
             }
             Transaction::ExecuteFunction { module, function, .. }
-                if module == &GasModule::module_path()
-                    && function == GasModule::function_names().burn =>
+                if module == &GasModule::module_path() && function == names.burn =>
             {
-                "burn"
+                names.burn
             }
             Transaction::ExecuteFunction { .. } => "call",
         }
     }
 
     /// Create an object-input KANARI Move transfer transaction with default gas settings.
-    pub fn new_transfer(
-        from: String,
-        coin_object_id: String,
-        to: String,
-        amount: u64,
-        nonce: u64,
-    ) -> Self {
-        Self::new_transfer_with_gas(from, coin_object_id, to, amount, nonce, 100_000, 1000)
+    pub fn new_transfer(from: String, coin_object_id: String, to: String, amount: u64) -> Self {
+        Self::new_transfer_with_gas(from, coin_object_id, to, amount, 100_000, 1000)
     }
 
     pub fn new_transfer_with_gas(
@@ -363,7 +375,6 @@ impl Transaction {
         coin_object_id: String,
         to: String,
         amount: u64,
-        nonce: u64,
         gas_limit: u64,
         gas_price: u64,
     ) -> Self {
@@ -372,7 +383,6 @@ impl Transaction {
             ObjectRef::new(coin_object_id, None, None),
             to,
             amount,
-            nonce,
             gas_limit,
             gas_price,
         )
@@ -383,17 +393,8 @@ impl Transaction {
         coin_object_ref: ObjectRef,
         to: String,
         amount: u64,
-        nonce: u64,
     ) -> Self {
-        Self::new_transfer_with_object_ref_and_gas(
-            from,
-            coin_object_ref,
-            to,
-            amount,
-            nonce,
-            100_000,
-            1000,
-        )
+        Self::new_transfer_with_object_ref_and_gas(from, coin_object_ref, to, amount, 100_000, 1000)
     }
 
     pub fn new_transfer_with_object_ref_and_gas(
@@ -401,7 +402,6 @@ impl Transaction {
         coin_object_ref: ObjectRef,
         to: String,
         amount: u64,
-        nonce: u64,
         gas_limit: u64,
         gas_price: u64,
     ) -> Self {
@@ -434,22 +434,15 @@ impl Transaction {
             }),
             gas_limit,
             gas_price,
-            nonce,
         }
     }
 
     /// Create a burn transaction with default gas settings
-    pub fn new_burn(from: String, amount: u64, nonce: u64) -> Self {
-        Self::new_burn_with_gas(from, amount, nonce, 100_000, 1000)
+    pub fn new_burn(from: String, amount: u64) -> Self {
+        Self::new_burn_with_gas(from, amount, 100_000, 1000)
     }
 
-    pub fn new_burn_with_gas(
-        from: String,
-        amount: u64,
-        nonce: u64,
-        gas_limit: u64,
-        gas_price: u64,
-    ) -> Self {
+    pub fn new_burn_with_gas(from: String, amount: u64, gas_limit: u64, gas_price: u64) -> Self {
         Self::ExecuteFunction {
             sender: from.clone(),
             module: GasModule::module_path(),
@@ -467,7 +460,6 @@ impl Transaction {
             }),
             gas_limit,
             gas_price,
-            nonce,
         }
     }
 }

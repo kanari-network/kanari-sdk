@@ -43,6 +43,7 @@ use tokio::sync::mpsc;
 
 use crate::consensus::Checkpoint;
 use kanari_types::event::Event;
+use kanari_types::hash::blake3;
 use kanari_types::transaction::SignedTransaction;
 
 use super::*;
@@ -103,6 +104,16 @@ impl DagVertex {
             native_block: Vec::new(),
             cached_serialized_data: None,
         }
+    }
+
+    /// Cache the exact JSON representation once. The field is `#[serde(skip)]`,
+    /// so serializing the vertex to populate it cannot recurse, and sync/size
+    /// checks can reuse the bytes instead of re-encoding the whole vertex.
+    fn cache_serialized_bytes(&mut self) -> anyhow::Result<()> {
+        if self.cached_serialized_data.is_none() {
+            self.cached_serialized_data = Some(serde_json::to_vec(&*self)?);
+        }
+        Ok(())
     }
 }
 
@@ -205,14 +216,15 @@ impl MysticetiBackend {
         let mut vertex = DagVertex::new(
             block.round(),
             author,
-            "kanari-v2-mysticeti".to_string(),
+            DAG_CHAIN_ID.to_string(),
             parents,
             transactions,
-            block.timestamp_ns() / 1_000_000,
+            block.timestamp_ns() / NANOS_PER_MILLISECOND,
         );
         vertex.id = mysticeti_reference_to_vertex_id(block.reference());
         vertex.signature = block.signature().as_ref().to_vec();
         vertex.native_block = block.serialized_bytes().to_vec();
+        vertex.cache_serialized_bytes()?;
         Ok(vertex)
     }
 
@@ -307,13 +319,13 @@ impl MysticetiBackend {
             // The standard Mysticeti NetworkSyncer runs Core::cleanup every
             // ten seconds. This wrapper drives Core directly, so mirror that
             // maintenance task from the first producer tick.
-            last_cleanup: Instant::now() - Duration::from_secs(10),
+            last_cleanup: Instant::now() - Duration::from_secs(DAG_CLEANUP_INTERVAL_SECS),
         })
     }
 
     fn cleanup_if_due(&mut self) {
-        const CLEANUP_INTERVAL: Duration = Duration::from_secs(10);
-        if self.last_cleanup.elapsed() >= CLEANUP_INTERVAL {
+        let cleanup_interval = Duration::from_secs(DAG_CLEANUP_INTERVAL_SECS);
+        if self.last_cleanup.elapsed() >= cleanup_interval {
             self.core.cleanup();
             self.last_cleanup = Instant::now();
         }
@@ -351,7 +363,7 @@ impl MysticetiBackend {
             // The drain moved these transactions into Mysticeti's internal
             // pending queue. Keep the admission markers until commit;
             // re-submitting on every threshold-clock stall fills the bounded
-            // channel with duplicates and can starve DAG repair.
+            // channel with duplicates and can starve DAG rejoins.
             return Ok(None);
         };
         let reference = *block.reference();
@@ -380,7 +392,7 @@ impl MysticetiBackend {
             vertex_id: mysticeti_reference_to_vertex_id(&reference),
             round: block.round(),
             parents,
-            timestamp_ms: block.timestamp_ns() / 1_000_000,
+            timestamp_ms: block.timestamp_ns() / NANOS_PER_MILLISECOND,
             signature: block.signature().as_ref().to_vec(),
             native_block: block.serialized_bytes().to_vec(),
             transactions: block_transactions,
@@ -435,7 +447,7 @@ impl MysticetiBackend {
                 .blocks
                 .iter()
                 .find(|block| block.reference() == &subdag.anchor)
-                .map(|block| block.timestamp_ns() / 1_000_000)
+                .map(|block| block.timestamp_ns() / NANOS_PER_MILLISECOND)
                 .unwrap_or_default();
             let mut transactions = Vec::new();
             let mut vertices = Vec::with_capacity(subdag.blocks.len());
@@ -495,12 +507,18 @@ struct MysticetiBlockSummary {
 
 fn signed_tx_to_mysticeti_transaction(tx: &SignedTransaction) -> Result<MysticetiTransaction> {
     let bytes = bcs::to_bytes(tx).context("Failed to encode transaction for Mysticeti")?;
-    Ok(MysticetiTransaction::new(minibytes::Bytes::copy_from_slice(&bytes)))
+    Ok(MysticetiTransaction::new(minibytes::Bytes::from(bytes)))
 }
 
 pub fn mysticeti_reference_to_vertex_id(reference: &MysticetiBlockReference) -> [u8; 32] {
     let mut id = [0u8; 32];
-    id.copy_from_slice(reference.digest.as_ref());
+    let digest = reference.digest.as_ref();
+    if digest.len() >= 32 {
+        id.copy_from_slice(&digest[..32]);
+    } else {
+        // Defensive: pad short digests instead of panicking on a crafted vertex.
+        id[..digest.len()].copy_from_slice(digest);
+    }
     id
 }
 
@@ -599,11 +617,7 @@ impl DagEngine {
 
         let parent_ids: Vec<[u8; 32]> = mysticeti_blocks
             .iter()
-            .map(|block| {
-                let mut id = [0u8; 32];
-                id.copy_from_slice(block.reference().digest.as_ref());
-                id
-            })
+            .map(|block| mysticeti_reference_to_vertex_id(block.reference()))
             .collect();
 
         let parent_authors: Vec<String> = mysticeti_blocks
@@ -699,7 +713,7 @@ impl DagEngine {
         let mut vertex = DagVertex::new(
             block.round,
             self.authority_id.clone(),
-            "kanari-v2-mysticeti".to_string(),
+            DAG_CHAIN_ID.to_string(),
             block.parents,
             block.transactions,
             block.timestamp_ms,
@@ -707,6 +721,7 @@ impl DagEngine {
         vertex.id = block.vertex_id;
         vertex.signature = block.signature;
         vertex.native_block = block.native_block;
+        vertex.cache_serialized_bytes()?;
         let tx_count = vertex.transactions.len();
 
         if let Some(committed) = self.finalize_ready_commits()? {
@@ -752,12 +767,8 @@ impl DagEngine {
 
         let mut checkpoint_info = None;
         for batch in committed_batches {
-            if let Some(checkpoint) = self.finalize_committed_batch(batch)? {
-                checkpoint_info = Some(CheckpointInfo {
-                    sequence: checkpoint.sequence,
-                    vertex_count: checkpoint.vertices.len(),
-                    tx_count: checkpoint.transactions.len(),
-                });
+            if let Some(info) = self.finalize_committed_batch(batch)? {
+                checkpoint_info = Some(info);
             }
         }
         lock_write(&self.state).mysticeti.ack_committed_batches();
@@ -767,20 +778,33 @@ impl DagEngine {
     fn finalize_committed_batch(
         &self,
         batch: MysticetiCommittedBatch,
-    ) -> Result<Option<Checkpoint>> {
-        if let Some(existing) = lock_read(&self.engine.blockchain)
-            .dag_checkpoints
-            .iter()
-            .find(|checkpoint| checkpoint.vertices == batch.vertices)
-            .cloned()
+    ) -> Result<Option<CheckpointInfo>> {
+        // O(1) duplicate detection via vertex-set hash index instead of O(n)
+        // linear scan of dag_checkpoints comparing full vertex vectors.
+        let vertex_set_hash =
+            blake3(&batch.vertices.iter().flat_map(|v| v.iter().copied()).collect::<Vec<u8>>());
+        let chain = lock_read(&self.engine.blockchain);
+        if let Some(existing_seq) = chain.committed_vertex_sets.get(&vertex_set_hash)
+            && let Some(existing) = chain.get_checkpoint(*existing_seq)
         {
-            return Ok(Some(existing));
+            return Ok(Some(CheckpointInfo {
+                sequence: existing.sequence,
+                vertex_count: existing.vertices.len(),
+                tx_count: existing.transactions.len(),
+            }));
         }
+        drop(chain);
+        // One committed-index lookup for the whole DAG instead of one
+        // persistent get per transaction. Duplicate hashes keep their own
+        // result slots, so the `seen` filter below behaves exactly as before.
+        let hashes =
+            batch.transactions.iter().map(|tx| tx.transaction_hash().to_vec()).collect::<Vec<_>>();
+        let committed = self.engine.try_are_transactions_committed(&hashes)?;
         let mut seen = HashSet::new();
-        let mut transactions = Vec::new();
-        for tx in batch.transactions {
+        let mut transactions = Vec::with_capacity(batch.transactions.len());
+        for (tx, is_committed) in batch.transactions.into_iter().zip(committed) {
             let hash = tx.transaction_hash().to_vec();
-            if seen.insert(hash.clone()) && !self.engine.try_is_transaction_committed(&hash)? {
+            if seen.insert(hash) && !is_committed {
                 transactions.push(tx);
             }
         }
@@ -810,19 +834,26 @@ impl DagEngine {
         let prepared = self.engine.prepare_checkpoint_state(&checkpoint)?;
         checkpoint.state_root = prepared.state_root;
         checkpoint.transaction_effects = prepared.effects.into();
+        let requires_runtime_side_effect_persistence =
+            BlockchainEngine::requires_runtime_side_effect_persistence(&prepared.transactions);
+        let checkpoint_info = CheckpointInfo {
+            sequence: checkpoint.sequence,
+            vertex_count: checkpoint.vertices.len(),
+            tx_count: checkpoint.transactions.len(),
+        };
         self.engine.apply_prepared_checkpoint(
-            checkpoint.clone(),
+            checkpoint,
             prepared.state,
             prepared.smt_changes,
-            prepared.transactions,
+            requires_runtime_side_effect_persistence,
             true,
         )?;
         info!(
             "[DAG v2] Finalized committed sub-DAG anchor {} as checkpoint {}",
             hex::encode(batch.anchor),
-            checkpoint.sequence
+            checkpoint_info.sequence
         );
-        Ok(Some(checkpoint))
+        Ok(Some(checkpoint_info))
     }
 
     /// Returns the latest vertices produced by this authority, up to the given limit.
@@ -857,6 +888,10 @@ impl DagEngine {
     }
 
     /// Returns vertices across all authorities for DAG synchronization, up to the given limit.
+    ///
+    /// Iterates from the newest round downward and stops once `limit` vertices
+    /// are collected, avoiding an unbounded full-history scan that can OOM a
+    /// remote peer on sync.
     pub fn vertices_for_sync(&self, limit: usize) -> Result<Vec<DagVertex>> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -865,24 +900,32 @@ impl DagEngine {
         let state = lock_read(&self.state);
         let reader = state.mysticeti.core.block_reader();
         let highest_round = reader.highest_round();
-        let mut vertices = Vec::new();
-        for round in 1..=highest_round {
-            for block in reader.get_blocks_by_round(round) {
+        let mut vertices = Vec::with_capacity(limit.min(DEFAULT_MAX_SNAPSHOT_ENTRIES));
+        // Walk newest rounds first so we serve recent evidence without scanning
+        // the entire DAG history. `vertices_through_round_for_sync` already
+        // demonstrates this bounded pattern; reuse it here.
+        for round in (1..=highest_round).rev() {
+            let mut blocks = reader.get_blocks_by_round(round);
+            blocks.sort_by_key(|block| block.author().index());
+            for block in blocks {
                 vertices.push(state.mysticeti.block_to_vertex(&block).with_context(|| {
                     format!("Failed to convert Mysticeti block from round {round} for DAG sync")
                 })?);
+                if vertices.len() == limit {
+                    break;
+                }
+            }
+            if vertices.len() == limit {
+                break;
             }
         }
         Self::sort_vertices_for_sync(&mut vertices);
-        if vertices.len() > limit {
-            vertices.drain(..vertices.len() - limit);
-        }
         Ok(vertices)
     }
 
     /// Return a bounded, parent-first slice ending at `target_round`.
     ///
-    /// A repair request names the round it is missing. Serving the newest local
+    /// A rejoin request names the round it is missing. Serving the newest local
     /// vertices instead can never close an older gap and creates retry traffic.
     pub fn vertices_through_round_for_sync(
         &self,
@@ -902,7 +945,7 @@ impl DagEngine {
             blocks.sort_by_key(|block| block.author().index());
             for block in blocks {
                 vertices.push(state.mysticeti.block_to_vertex(&block).with_context(|| {
-                    format!("Failed to convert Mysticeti block from round {round} for DAG repair")
+                    format!("Failed to convert Mysticeti block from round {round} for DAG rejoin")
                 })?);
                 if vertices.len() == limit {
                     break;
@@ -955,29 +998,35 @@ impl DagEngine {
             return Ok(Vec::new());
         }
         anyhow::ensure!(limit > 0, "Checkpoint DAG sync limit must be non-zero");
-        const MAX_SYNC_VERTEX_JSON_BYTES: usize = 4 * 1024 * 1024;
 
         let state = lock_read(&self.state);
         let reader = state.mysticeti.core.block_reader();
         let highest_round = reader.highest_round();
 
-        let mut recent = BTreeMap::new();
-        for round in 1..=highest_round {
-            for block in reader.get_blocks_by_round(round) {
-                let vertex = state.mysticeti.block_to_vertex(&block)?;
-                recent.insert(vertex.id, vertex);
-            }
-        }
-
-        // Traverse breadth-first so every checkpoint root is preferred over old
-        // ancestry when the bounded transport budget is exhausted. Missing old
-        // parents do not weaken checkpoint validation: receivers buffer these
-        // vertices until their own Mysticeti store has the parent, and a remote
-        // checkpoint is never applied before the local DAG commits it.
+        // Resolve each checkpoint vertex by scanning rounds downward (newest
+        // first), bounded by highest_round. Do NOT build an unbounded map of
+        // all vertices in the store — that OOMs remote peers on sync.
         let mut pending = VecDeque::with_capacity(checkpoint_vertices.len());
         let checkpoint_roots = checkpoint_vertices.iter().copied().collect::<HashSet<_>>();
         for vertex_id in checkpoint_vertices {
-            let vertex = recent.get(vertex_id).cloned().ok_or_else(|| {
+            let mut found = None;
+            for round in (1..=highest_round).rev() {
+                for block in reader.get_blocks_by_round(round) {
+                    if mysticeti_reference_to_vertex_id(block.reference()) == *vertex_id {
+                        found = Some(state.mysticeti.block_to_vertex(&block).with_context(|| {
+                            format!(
+                                "Failed to convert Mysticeti block from round {round} for checkpoint sync vertex {}",
+                                hex::encode(vertex_id)
+                            )
+                        })?);
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            let vertex = found.ok_or_else(|| {
                 anyhow::anyhow!(
                     "Checkpoint DAG vertex {} is missing from retained Mysticeti block store (highest_round={}); use snapshot recovery",
                     hex::encode(vertex_id),
@@ -998,9 +1047,12 @@ impl DagEngine {
                 truncated = true;
                 break;
             }
-            let vertex_bytes = serde_json::to_vec(&vertex)
-                .context("Failed to size DAG vertex for checkpoint sync")?
-                .len();
+            let vertex_bytes = match &vertex.cached_serialized_data {
+                Some(bytes) => bytes.len(),
+                None => serde_json::to_vec(&vertex)
+                    .context("Failed to size DAG vertex for checkpoint sync")?
+                    .len(),
+            };
             if !checkpoint_roots.contains(&vertex.id)
                 && encoded_bytes.saturating_add(vertex_bytes) > MAX_SYNC_VERTEX_JSON_BYTES
             {
@@ -1053,8 +1105,6 @@ impl DagEngine {
     /// rather than the local kanari vertex cache, ensuring DAG integrity is
     /// verified against the actual consensus state.
     fn validate_network_vertex(&self, state: &DagEngineState, vertex: &DagVertex) -> Result<()> {
-        const DAG_CHAIN_ID: &str = "kanari-v2-mysticeti";
-
         if vertex.chain_id != DAG_CHAIN_ID {
             anyhow::bail!("Invalid DAG vertex chain id: {}", vertex.chain_id);
         }
@@ -1091,7 +1141,7 @@ impl DagEngine {
             "Mysticeti block signature mismatch"
         );
         anyhow::ensure!(
-            block.timestamp_ns() / 1_000_000 == vertex.timestamp,
+            block.timestamp_ns() / NANOS_PER_MILLISECOND == vertex.timestamp,
             "Mysticeti block timestamp mismatch"
         );
         let canonical_parents = block
@@ -1160,16 +1210,14 @@ impl DagEngine {
 // ---------------------------------------------------------------------------
 
 fn lock_read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(|e| {
+    kanari_types::sync::rw_read_or_recover_with(lock, || {
         log::error!("RwLock poisoned, recovering");
-        e.into_inner()
     })
 }
 
 fn lock_write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(|e| {
+    kanari_types::sync::rw_write_or_recover_with(lock, || {
         log::error!("RwLock poisoned, recovering");
-        e.into_inner()
     })
 }
 

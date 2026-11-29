@@ -12,12 +12,11 @@
 use crate::consensus::Checkpoint;
 use anyhow::Result;
 use kanari_types::error::KanariUnwrapExt;
+use kanari_types::hash::blake3;
+use kanari_types::protocol::{MAX_RETAINED_BLOCKS, MAX_RETAINED_TX_HASHES};
 use kanari_types::transaction::{SignedTransaction, TransactionEffects};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-
-const MAX_RETAINED_BLOCKS: usize = 1000;
-const MAX_RETAINED_TX_HASHES: usize = 2_000_000;
 
 mod serde_vecdeque {
     use super::*;
@@ -60,6 +59,10 @@ pub struct Blockchain {
     tx_location_index: HashMap<Vec<u8>, (u64, usize)>,
     #[serde(default)]
     total_transaction_count: usize,
+    /// Hash of committed vertex sets → checkpoint sequence, for O(1)
+    /// duplicate detection during commit (avoids O(n) linear scan).
+    #[serde(skip)]
+    pub(crate) committed_vertex_sets: HashMap<[u8; 32], u64>,
 }
 
 fn default_dag_checkpoints() -> VecDeque<Checkpoint> {
@@ -77,6 +80,7 @@ impl Blockchain {
             tx_hash_queue: VecDeque::new(),
             tx_location_index: HashMap::new(),
             total_transaction_count: 0,
+            committed_vertex_sets: HashMap::new(),
         }
     }
 
@@ -96,6 +100,11 @@ impl Blockchain {
     /// and is present in the replay-protection index.
     pub fn is_transaction_hash_executed(&self, tx_hash: &[u8]) -> bool {
         self.executed_tx_hashes.contains(tx_hash)
+    }
+
+    /// Whether replay-protection currently holds any committed transaction.
+    pub(crate) fn has_executed_transactions(&self) -> bool {
+        !self.executed_tx_hashes.is_empty()
     }
 
     /// Restore the deterministic genesis checkpoint in snapshots written by
@@ -173,10 +182,51 @@ impl Blockchain {
     /// previous-hash linkage, and absence of duplicate or replayed transactions.
     /// Old checkpoints beyond [`MAX_RETAINED_BLOCKS`] are evicted (genesis is
     /// always retained).
+    /// Collect canonical transaction hashes in checkpoint order before taking
+    /// the chain lock. Keeping the ordered vector lets index updates avoid a
+    /// second transaction walk while preserving exact (sequence, index) pairs.
+    pub(crate) fn checkpoint_transaction_hashes(checkpoint: &Checkpoint) -> Result<Vec<Vec<u8>>> {
+        let mut seen_txs = HashSet::with_capacity(checkpoint.transactions.len());
+        let mut hashes = Vec::with_capacity(checkpoint.transactions.len());
+        for tx in checkpoint.transactions.iter() {
+            let tx_hash = tx.transaction_hash().to_vec();
+            if !seen_txs.insert(tx_hash.clone()) {
+                anyhow::bail!("Duplicate transaction found within checkpoint");
+            }
+            hashes.push(tx_hash);
+        }
+        Ok(hashes)
+    }
+
+    /// Precompute the vertex-set index key outside the chain lock.
+    pub(crate) fn checkpoint_vertex_set_hash(checkpoint: &Checkpoint) -> [u8; 32] {
+        blake3(&checkpoint.vertices.iter().flat_map(|v| v.iter().copied()).collect::<Vec<u8>>())
+    }
+
     pub fn add_checkpoint_with_validation(
         &mut self,
         checkpoint: Checkpoint,
         validate: bool,
+    ) -> Result<()> {
+        let tx_hashes = Self::checkpoint_transaction_hashes(&checkpoint)?;
+        let vertex_set_hash = Self::checkpoint_vertex_set_hash(&checkpoint);
+        self.add_checkpoint_with_prevalidated_hashes(
+            checkpoint,
+            validate,
+            tx_hashes,
+            vertex_set_hash,
+        )
+    }
+
+    /// Hot-path variant: ordered transaction hashes and the vertex-set key are
+    /// prepared by the caller before acquiring `blockchain_write`, leaving only
+    /// the sequence/replay checks and index insertion under the lock.
+    pub(crate) fn add_checkpoint_with_prevalidated_hashes(
+        &mut self,
+        checkpoint: Checkpoint,
+        validate: bool,
+        tx_hashes: Vec<Vec<u8>>,
+        vertex_set_hash: [u8; 32],
     ) -> Result<()> {
         if validate {
             let expected_seq = self.latest_checkpoint().sequence + 1;
@@ -191,19 +241,18 @@ impl Blockchain {
                 anyhow::bail!("Invalid previous checkpoint hash");
             }
 
-            let mut seen_txs = HashSet::new();
-            for tx in checkpoint.transactions.iter() {
-                let tx_hash = tx.transaction_hash().to_vec();
-                if !seen_txs.insert(tx_hash.clone()) {
-                    anyhow::bail!("Duplicate transaction found within checkpoint");
-                }
-                if self.executed_tx_hashes.contains(&tx_hash) {
+            for tx_hash in &tx_hashes {
+                if self.executed_tx_hashes.contains(tx_hash) {
                     anyhow::bail!("Replay attack detected: Transaction already executed");
                 }
             }
         }
 
-        self.track_checkpoint_transactions(&checkpoint);
+        self.track_checkpoint_transactions(&checkpoint, &tx_hashes);
+
+        // Index the vertex set for O(1) duplicate detection during commit.
+        self.committed_vertex_sets.insert(vertex_set_hash, checkpoint.sequence);
+
         self.dag_checkpoints.push_back(checkpoint);
 
         if self.dag_checkpoints.len() > MAX_RETAINED_BLOCKS
@@ -216,14 +265,18 @@ impl Blockchain {
                 let hash = tx.transaction_hash().to_vec();
                 self.tx_location_index.remove(&hash);
             }
+            // Remove evicted checkpoint's vertex set from the index.
+            let evicted_vertex_set_hash = blake3(
+                &evicted.vertices.iter().flat_map(|v| v.iter().copied()).collect::<Vec<u8>>(),
+            );
+            self.committed_vertex_sets.remove(&evicted_vertex_set_hash);
         }
         Ok(())
     }
 
-    fn track_checkpoint_transactions(&mut self, checkpoint: &Checkpoint) {
-        for (index, tx) in checkpoint.transactions.iter().enumerate() {
-            let hash = tx.transaction_hash().to_vec();
-            self.track_one_transaction(hash, checkpoint.sequence, index);
+    fn track_checkpoint_transactions(&mut self, checkpoint: &Checkpoint, tx_hashes: &[Vec<u8>]) {
+        for (index, hash) in tx_hashes.iter().enumerate() {
+            self.track_one_transaction(hash.clone(), checkpoint.sequence, index);
         }
 
         self.evict_retained_tx_hashes();
@@ -247,39 +300,21 @@ impl Blockchain {
     /// Resolves a transaction hash to its signed transaction, checkpoint
     /// sequence, state root, and optional effects.
     ///
-    /// First checks the fast `tx_location_index`, then falls back to a full
-    /// reverse scan of retained checkpoints.
+    /// Only the canonical `tx_location_index` is consulted. An absent index
+    /// entry means the transaction is not retained; no alternate scan is used.
     pub fn get_transaction_location_with_effect(
         &self,
         tx_hash: &[u8],
     ) -> Option<(&SignedTransaction, u64, &[u8], Option<&TransactionEffects>)> {
-        if let Some((sequence, index)) = self.tx_location_index.get(tx_hash)
-            && let Some(checkpoint) = self.get_checkpoint(*sequence)
-            && let Some(tx) = checkpoint.transactions.get(*index)
-        {
-            return Some((
-                tx,
-                checkpoint.sequence,
-                checkpoint.state_root.as_slice(),
-                checkpoint.transaction_effects.get(*index),
-            ));
-        }
-
-        self.dag_checkpoints.iter().rev().find_map(|checkpoint| {
-            checkpoint
-                .transactions
-                .iter()
-                .enumerate()
-                .find(|(_, tx)| tx.transaction_hash() == tx_hash)
-                .map(|(index, tx)| {
-                    (
-                        tx,
-                        checkpoint.sequence,
-                        checkpoint.state_root.as_slice(),
-                        checkpoint.transaction_effects.get(index),
-                    )
-                })
-        })
+        let (sequence, index) = self.tx_location_index.get(tx_hash)?;
+        let checkpoint = self.get_checkpoint(*sequence)?;
+        let tx = checkpoint.transactions.get(*index)?;
+        Some((
+            tx,
+            checkpoint.sequence,
+            checkpoint.state_root.as_slice(),
+            checkpoint.transaction_effects.get(*index),
+        ))
     }
 }
 

@@ -49,6 +49,7 @@ impl PayModule {
             divide_and_keep: "divide_and_keep",
             join: "join",
             join_vec: "join_vec",
+            join_vec_and_pay: "join_vec_and_pay",
             join_vec_and_transfer: "join_vec_and_transfer",
             join_vec_and_transfer_checked: "join_vec_and_transfer_checked",
         }
@@ -73,6 +74,7 @@ pub struct PayFunctions {
     pub divide_and_keep: &'static str,
     pub join: &'static str,
     pub join_vec: &'static str,
+    pub join_vec_and_pay: &'static str,
     pub join_vec_and_transfer: &'static str,
     pub join_vec_and_transfer_checked: &'static str,
 }
@@ -101,6 +103,7 @@ mod tests {
         assert_eq!(names.divide_and_keep, "divide_and_keep");
         assert_eq!(names.join, "join");
         assert_eq!(names.join_vec, "join_vec");
+        assert_eq!(names.join_vec_and_pay, "join_vec_and_pay");
         assert_eq!(names.join_vec_and_transfer, "join_vec_and_transfer");
         assert_eq!(names.join_vec_and_transfer_checked, "join_vec_and_transfer_checked");
         assert_eq!(PayModule::split_and_transfer_path(), "0x2::pay::split_and_transfer");
