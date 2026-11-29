@@ -23,98 +23,61 @@ fn bench<R>(name: &str, iters: u64, mut f: impl FnMut() -> R) {
     println!("{name:32} {:12.1} ns/op", t.elapsed().as_nanos() as f64 / iters as f64);
 }
 
-fn random_32() -> [u8; 32] {
-    use rand::{TryRng, rngs::SysRng};
-    let mut bytes = [0u8; 32];
-    SysRng.try_fill_bytes(&mut bytes).expect("os randomness");
-    bytes
-}
-
 #[test]
 #[ignore]
 fn crypto_calibrate() {
-    use kanari_crypto::cryptos::{
-        NativeEcdsaHash, decompress_secp256k1_pubkey, recover_secp256k1_public_key,
-        verify_ed25519_native, verify_p256_sha256_native, verify_rs256_prehash_native,
-        verify_secp256k1_ecdsa_native,
+    use super::ecdsa_k1::{NativeEcdsaHash, native_ecdsa_message_hash};
+    use kanari_crypto::keys::{CurveType, generate_keypair};
+    use kanari_crypto::signatures::secp256k1_helpers::{
+        decompress_secp256k1_pubkey, recover_secp256k1_public_key,
+    };
+    use kanari_crypto::signatures::{
+        SignatureError, ed25519::verify_signature_ed25519, k256::verify_signature_k256,
+        p256::verify_signature_p256, rs256::verify_signature_rs256, sign_message,
     };
 
     println!("--- crypto verify calibration ---");
     let msg = b"kanari move crypto calibration vector";
 
     // --- secp256k1 (k1): ecrecover / decompress / verify ---
-    let sk = secp256k1::SecretKey::from_secret_bytes(random_32()).unwrap();
-    let pk = secp256k1::PublicKey::from_secret_key(&sk);
-    let digest: [u8; 32] = {
-        use sha2::Digest;
-        sha2::Sha256::digest(msg).into()
-    };
-    let message = secp256k1::Message::from_digest(digest);
-    let rec_sig = secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(message, &sk);
-    let (_, rec_compact) = rec_sig.serialize_compact();
-    // `recover_secp256k1_public_key` returns the 33-byte compressed key
-    // (`PublicKey::serialize`), so compare against the compressed encoding.
-    let expected_c = pk.serialize().to_vec();
-    // Find the recovery id by trial (stable across secp256k1 releases).
-    let mut sig65 = None;
-    for v in 0..=3u8 {
-        let mut cand = [0u8; 65];
-        cand[..64].copy_from_slice(&rec_compact);
-        cand[64] = v;
-        if recover_secp256k1_public_key(&cand, &digest).map(|p| p == expected_c).unwrap_or(false) {
-            sig65 = Some(cand);
-            break;
-        }
-    }
-    let sig65 = sig65.expect("k1 recovery id");
-    let k1_pub_c = pk.serialize().to_vec();
-    let k1_sig64 = rec_compact.to_vec();
-    assert!(recover_secp256k1_public_key(&sig65, &digest).is_ok());
+    // Static vector from `crypto::ecdsa_k1` Move tests; no provider signing is
+    // needed in this crate.
+    let recover_msg = b"Hello, world!";
+    let digest = native_ecdsa_message_hash(recover_msg, NativeEcdsaHash::Keccak256);
+    let sig65: [u8; 65] = hex::decode("7e4237ebfbc36613e166bfc5f6229360a9c1949242da97ca04867e4de57b2df30c8340bcb320328cf46d71bda51fcb519e3ce53b348eec62de852e350edbd88600")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let k1_pub_c =
+        hex::decode("02337cca2171fdbfcfd657fa59881f46269f1e590b5ffab6023686c7ad2ecc2c1c").unwrap();
+    assert_eq!(recover_secp256k1_public_key(&sig65, &digest).unwrap(), k1_pub_c);
     bench("k1_ecrecover", 2_000, || {
         recover_secp256k1_public_key(black_box(&sig65), black_box(&digest)).unwrap()
     });
     bench("k1_decompress", 2_000, || decompress_secp256k1_pubkey(black_box(&k1_pub_c)).unwrap());
-    assert!(
-        verify_secp256k1_ecdsa_native(&k1_pub_c, &k1_sig64, msg, NativeEcdsaHash::Sha256).unwrap()
-    );
-    bench("k1_verify", 2_000, || {
-        verify_secp256k1_ecdsa_native(
-            black_box(&k1_pub_c),
-            black_box(&k1_sig64),
-            black_box(msg),
-            NativeEcdsaHash::Sha256,
-        )
-        .unwrap()
-    });
-
-    // --- P-256 (r1) ---
-    let r1_sk = p256::ecdsa::SigningKey::from_slice(&random_32())
-        .unwrap_or_else(|_| p256::ecdsa::SigningKey::from_slice(&[0x42u8; 32]).unwrap());
-    let r1_pub = r1_sk.verifying_key().to_sec1_point(false).as_bytes().to_vec();
-    let r1_sig = {
-        use p256::ecdsa::signature::Signer;
-        let sig: p256::ecdsa::Signature = r1_sk.sign(msg);
-        sig.to_der().as_bytes().to_vec()
-    };
-    assert!(verify_p256_sha256_native(&r1_pub, &r1_sig, msg).unwrap());
-    bench("r1_verify", 2_000, || {
-        verify_p256_sha256_native(black_box(&r1_pub), black_box(&r1_sig), black_box(msg)).unwrap()
-    });
-
-    // --- Ed25519 (raw native path) ---
-    let ed_sk = ed25519_dalek::SigningKey::from_bytes(&random_32());
-    let ed_pub = ed_sk.verifying_key().to_bytes().to_vec();
-    let ed_sig = {
-        use ed25519_dalek::Signer;
-        ed_sk.sign(msg).to_bytes().to_vec()
-    };
-    assert!(verify_ed25519_native(&ed_pub, &ed_sig, msg));
-    bench("ed25519_verify", 5_000, || {
-        verify_ed25519_native(black_box(&ed_pub), black_box(&ed_sig), black_box(msg))
-    });
+    // --- Classical verify paths via `kanari_crypto::signatures` ---
+    // (same pattern as pqc.rs: sign with the wallet scheme, verify through the
+    //  shared verifier functions used by the Move natives)
+    let classical_cases: &[(
+        &str,
+        CurveType,
+        fn(&str, &[u8], &[u8]) -> Result<bool, SignatureError>,
+        u64,
+    )] = &[
+        ("k1_verify", CurveType::K256, verify_signature_k256, 2_000),
+        ("r1_verify", CurveType::P256, verify_signature_p256, 2_000),
+        ("ed25519_verify", CurveType::Ed25519, verify_signature_ed25519, 5_000),
+    ];
+    for (name, curve, verify, iters) in classical_cases {
+        let kp = generate_keypair(*curve).expect("classical keygen");
+        let sig = sign_message(&kp.private_key, msg, *curve).expect("classical sign");
+        assert!(verify(&kp.public_key, msg, &sig).unwrap_or(false), "{name} fixture");
+        bench(name, *iters, || {
+            verify(black_box(&kp.public_key), black_box(msg), black_box(&sig)).unwrap()
+        });
+    }
 
     // --- Post-quantum + hybrids via wallet-compatible KeyPairs ---
-    use kanari_crypto::keys::{CurveType, generate_keypair};
     // (gas field, curve, sign fn, verify fn, iters)
     let pqc_cases: &[(
         &str,
@@ -216,9 +179,9 @@ fn crypto_calibrate() {
         // RFC 7515 signing input (ASCII).
         let rfc_msg = b"eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ";
         let rfc_hash = sha2::Sha256::digest(rfc_msg).to_vec();
-        assert!(verify_rs256_prehash_native(&n, &e, &rfc_hash, &sig));
+        assert!(verify_signature_rs256(&n, &e, &rfc_hash, &sig));
         bench("rs256_verify_rfc", 500, || {
-            verify_rs256_prehash_native(
+            verify_signature_rs256(
                 black_box(&n),
                 black_box(&e),
                 black_box(&rfc_hash),
@@ -256,94 +219,9 @@ fn crypto_calibrate() {
         });
     }
 
-    // --- zkLogin JWT full path (mint once with deterministic RSA key) ---
-    {
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        use kanari_crypto::signatures::zklogin::{
-            ISS_GOOGLE, JwksDocument, compute_nonce, derive_zklogin_address_v2,
-            verify_jwt_with_jwks,
-        };
-
-        struct Xor(u64);
-        impl rsa::rand_core::TryRng for Xor {
-            type Error = rsa::rand_core::Infallible;
-            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-                Ok(self.try_next_u64()? as u32)
-            }
-            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-                let mut x = self.0 | 1;
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                self.0 = x;
-                Ok(x)
-            }
-            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
-                let mut i = 0;
-                while i < dest.len() {
-                    let b = self.try_next_u64()?.to_le_bytes();
-                    let n = core::cmp::min(8, dest.len() - i);
-                    dest[i..i + n].copy_from_slice(&b[..n]);
-                    i += n;
-                }
-                Ok(())
-            }
-        }
-        impl rsa::rand_core::TryCryptoRng for Xor {}
-        use rsa::pkcs1::EncodeRsaPrivateKey as _;
-        use rsa::traits::PublicKeyParts as _;
-
-        let mut rng = Xor(0xBEEF);
-        let sk = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
-        let pk = sk.to_public_key();
-        let n_b64 = URL_SAFE_NO_PAD.encode(&pk.n().to_be_bytes());
-        let e_b64 = URL_SAFE_NO_PAD.encode(&pk.e().to_be_bytes());
-        let der = sk.to_pkcs1_der().unwrap().as_bytes().to_vec();
-
-        // Nonce binds a fixed ephemeral session (same shape as login flow).
-        let eph_pub = [42u8; 32];
-        let nonce = compute_nonce(&eph_pub, 1000, &[7u8; 32]);
-        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
-        header.kid = Some("bench-1".to_string());
-        let claims = serde_json::json!({
-            "iss": ISS_GOOGLE,
-            "aud": "kanari-test-client",
-            "sub": "1234",
-            "exp": 2000000000u64,
-            "nonce": nonce,
-        });
-        let key = jsonwebtoken::EncodingKey::from_rsa_der(&der);
-        let jwt = jsonwebtoken::encode(&header, &claims, &key).unwrap();
-        let jwks: JwksDocument = serde_json::from_str(&format!(
-            "{{\"keys\":[{{\"kty\":\"RSA\",\"kid\":\"bench-1\",\"alg\":\"RS256\",\"n\":\"{n_b64}\",\"e\":\"{e_b64}\"}}]}}"
-        ))
-        .unwrap();
-        assert!(
-            verify_jwt_with_jwks(
-                &jwt,
-                &jwks,
-                ISS_GOOGLE,
-                "kanari-test-client",
-                Some(&nonce),
-                1_700_000_000
-            )
-            .is_ok()
-        );
-        // Sanity: address derivation agrees (proves fixture coherence).
-        let _addr = derive_zklogin_address_v2(ISS_GOOGLE, "kanari-test-client", "1234", &[9u8; 32])
-            .unwrap();
-        bench("zklogin_jwt_verify", 200, || {
-            verify_jwt_with_jwks(
-                black_box(&jwt),
-                black_box(&jwks),
-                black_box(ISS_GOOGLE),
-                black_box("kanari-test-client"),
-                Some(black_box(&nonce)),
-                black_box(1_700_000_000),
-            )
-            .unwrap()
-        });
-    }
+    // zkLogin JWT calibration was removed with the RSA keygen fixture: this
+    // crate performs no RSA private-key operations. RS256 public verification
+    // and the Groth16 path are still calibrated above/below.
 
     // --- Groth16 binding-circuit verify (setup once, time verify only) ---
     {

@@ -139,7 +139,7 @@ pub struct VerifiedZkLogin {
 /// - `replay_ttl_secs`: TTL of the process-global admission replay guard
 ///   ([`record_zklogin_admission`], consulted at mempool admission);
 ///   `0` disables it. Durable replay safety still comes from the mempool
-///   pending-duplicate check, the sender-nonce watermark, and the
+///   pending-duplicate check, object/gas reference versions, and the
 ///   committed-transaction index.
 #[derive(Debug, Clone)]
 pub struct ZkLoginAdmissionPolicy {
@@ -634,9 +634,9 @@ pub fn check_max_epoch(max_epoch: u64, current_epoch: u64) -> Result<(), Signatu
 /// Keyed by `SHA256(tx_hash)` with per-entry expiry; [`ReplayCache::check_and_insert`]
 /// reports whether a transaction is fresh. Best-effort in-memory layer for
 /// the admission path: it bounds rapid resubmission, but a restart wipes
-/// it — the execution layer MUST additionally reject re-execution (object
-/// versions / sender nonce), and JWT/proof lifetimes bound the residual
-/// window.
+/// it — the execution layer MUST additionally reject re-execution (object/gas
+/// reference versions or duplicate transaction hash), and JWT/proof
+/// lifetimes bound the residual window.
 pub struct ReplayCache {
     /// Digest -> expiry (unix secs). Swept lazily on insert.
     seen: std::collections::HashMap<[u8; 32], u64>,

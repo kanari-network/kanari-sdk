@@ -132,7 +132,6 @@
 pub mod audit;
 pub mod backup;
 pub mod compression;
-pub mod cryptos;
 pub mod encryption;
 pub mod hashs;
 pub mod hd_wallet;

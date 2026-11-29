@@ -10,7 +10,7 @@
 //!   verifying key + public inputs. Private witnesses (`sub`/`salt`) never
 //!   reach the chain when the circuit keeps them private.
 
-use kanari_crypto::cryptos::verify_ed25519_native;
+use kanari_crypto::signatures::ed25519::verify_signature_ed25519;
 use kanari_crypto::signatures::groth16::{MAX_PROOF_BYTES, MAX_VK_BYTES, verify_groth16_proof};
 use kanari_crypto::signatures::zklogin::{
     JwksDocument, compute_nonce, decode_jwt_claims, derive_zklogin_address_v2, verify_jwt_with_jwks,
@@ -120,8 +120,10 @@ fn make_verify_ephemeral_native(gas_cost: InternalGas) -> NativeFunction {
         if msg.len() > MAX_MSG_BYTES {
             return Ok(NR::ok(context.gas_used(), smallvec![Value::bool(false)]));
         }
-        let ok =
-            std::panic::catch_unwind(|| verify_ed25519_native(&pk, &sig, &msg)).unwrap_or_default();
+        let ok = std::panic::catch_unwind(|| {
+            verify_signature_ed25519(&hex::encode(&pk), &msg, &sig).unwrap_or(false)
+        })
+        .unwrap_or_default();
         Ok(NR::ok(context.gas_used(), smallvec![Value::bool(ok)]))
     })
 }

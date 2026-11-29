@@ -1,19 +1,20 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Hierarchical Deterministic (HD) Wallet utilities (BIP-32 / BIP-44 helpers)
+//! Deterministic HD-wallet path helpers.
 //!
-//! Small helpers to derive child private keys and produce KeyPairs compatible
-//! with the rest of the crate.
+//! Paths keep a familiar BIP44-like shape as a *label only*; no BIP32 key
+//! derivation is used. Every curve binds the path under a single
+//! `Kanari-HD-v2` SHAKE256 domain with a per-curve label, so one path never
+//! reuses scalar material across curves and no legacy derivation remains.
 
 use crate::keys::keypair_from_seed;
-use crate::keys::{CurveType, KANARI_KEY_PREFIX, KeyPair, keypair_from_private_key};
-use bip32::{DerivationPath, XPrv};
+use crate::keys::{CurveType, KeyPair};
 use bip39::{Language, Mnemonic};
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::Mutex;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 // Maximum entries in rate limiter before cleanup (prevent memory leak)
 const MAX_RATE_LIMITER_ENTRIES: usize = 1000;
@@ -39,72 +40,64 @@ pub enum HdError {
     RateLimitExceeded(String),
 }
 
+const HD_DOMAIN: &str = "Kanari-HD-v2";
+
+/// Validate a BIP44-shaped path used only as a domain-separation label.
+///
+/// No BIP32 arithmetic is performed; this only rejects malformed labels.
+fn validate_derivation_path(path: &str) -> Result<(), HdError> {
+    let Some(components) = path.strip_prefix("m/") else {
+        return Err(HdError::InvalidDerivationPath("path must start with m/".to_string()));
+    };
+    if components.is_empty() {
+        return Err(HdError::InvalidDerivationPath("empty path".to_string()));
+    }
+    for component in components.split('/') {
+        let index = component.strip_suffix('\'').unwrap_or(component);
+        if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(HdError::InvalidDerivationPath(format!(
+                "invalid path component: {component}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Derive a child private key from the mnemonic at the given derivation path
 /// and return a `KeyPair` for the requested curve.
+///
+/// The path is a BIP44-shaped label fed into
+/// `SHAKE256("Kanari-HD-v2" || 0x00 || curve || 0x00 || path || 0x00 || seed)`.
+/// BIP32 scalars and all v1 domains are gone: one path never reuses key
+/// material across curves.
 pub fn derive_keypair_from_path(
     mnemonic_phrase: &str,
     password: &str,
     derivation_path: &str,
     curve: CurveType,
 ) -> Result<KeyPair, HdError> {
-    // Post-quantum / hybrid curves cannot use BIP32 (secp256k1-specific), so
-    // derive path-bound seed material with SHAKE256 instead and build the
-    // keypair deterministically from it. Different paths yield different keys.
-    if curve.is_post_quantum() {
-        use zeroize::Zeroizing;
+    validate_derivation_path(derivation_path)?;
 
-        let mnemonic = Mnemonic::parse_in(Language::English, mnemonic_phrase)
-            .map_err(|e| HdError::InvalidMnemonic(e.to_string()))?;
-        let seed = mnemonic.to_seed(password);
-        let material = Zeroizing::new(crate::hashs::hash_data_shake256_custom_chunks(
-            &[
-                b"Kanari-HD-PQC-v1".as_ref(),
-                curve.to_string().as_bytes(),
-                derivation_path.as_bytes(),
-                seed.as_ref(),
-            ],
-            64,
-        ));
-        return keypair_from_seed(material.as_ref(), curve)
-            .map_err(|e| HdError::DerivationFailed(e.to_string()));
-    }
     let mnemonic = Mnemonic::parse_in(Language::English, mnemonic_phrase)
         .map_err(|e| HdError::InvalidMnemonic(e.to_string()))?;
+    let seed = Zeroizing::new(mnemonic.to_seed(password));
+    let curve_label = curve.to_string();
 
-    let seed = mnemonic.to_seed(password);
+    let material = Zeroizing::new(crate::hashs::hash_data_shake256_custom_chunks(
+        &[
+            HD_DOMAIN.as_bytes(),
+            &[0u8],
+            curve_label.as_bytes(),
+            &[0u8],
+            derivation_path.as_bytes(),
+            &[0u8],
+            seed.as_ref(),
+        ],
+        64,
+    ));
 
-    // Create master extended private key
-    let xprv = XPrv::new(seed.as_ref()).map_err(|e| HdError::DerivationFailed(e.to_string()))?;
-
-    // Parse the requested derivation path
-    let path = DerivationPath::from_str(derivation_path)
-        .map_err(|e| HdError::InvalidDerivationPath(e.to_string()))?;
-
-    // Iteratively derive along the path (derive_child accepts a ChildNumber)
-    let mut derived = xprv;
-    for cn in path.into_iter() {
-        derived = derived.derive_child(cn).map_err(|e| HdError::DerivationFailed(e.to_string()))?;
-    }
-
-    // Extract private key bytes (32 bytes) and format as hex
-    let priv_bytes = derived.private_key().to_bytes();
-
-    // Prepend kanari prefix (keys module expects this format)
-    let mut formatted = format!("{}{}", KANARI_KEY_PREFIX, hex::encode(priv_bytes));
-
-    // Zeroize sensitive data immediately
-    use zeroize::Zeroize;
-    let mut priv_bytes_mut = priv_bytes.to_vec();
-    priv_bytes_mut.zeroize();
-
-    // Build KeyPair using existing helper
-    let result = keypair_from_private_key(&formatted, curve)
-        .map_err(|e| HdError::DerivationFailed(e.to_string()));
-
-    // Zeroize the formatted string before returning
-    formatted.zeroize();
-
-    result
+    keypair_from_seed(material.as_ref(), curve)
+        .map_err(|e| HdError::DerivationFailed(e.to_string()))
 }
 
 #[allow(clippy::items_after_test_module)]
