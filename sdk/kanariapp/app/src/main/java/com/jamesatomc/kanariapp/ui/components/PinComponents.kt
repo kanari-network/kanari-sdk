@@ -3,7 +3,6 @@ package com.jamesatomc.kanariapp.ui.components
 import android.annotation.SuppressLint
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.ExperimentalAnimationApi
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,7 +21,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -191,7 +189,6 @@ private fun NumberButton(number: String, onClick: (String) -> Unit) {
     }
 }
 
-@OptIn(ExperimentalAnimationApi::class)
 @Composable
 fun PinEntryHeader(
     title: String,
@@ -345,7 +342,6 @@ fun PinVerificationContent(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChangePinFullScreenContent(
     onDismiss: () -> Unit,
@@ -432,7 +428,6 @@ fun ChangePinFullScreenContent(
 }
 
 /** Full-screen PIN gate shared by authentication and sensitive settings flows. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PinGateDialog(
     title: String,
@@ -476,7 +471,6 @@ fun PinGateDialog(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CreatePinDialog(
     onPinCreated: (String) -> Unit,

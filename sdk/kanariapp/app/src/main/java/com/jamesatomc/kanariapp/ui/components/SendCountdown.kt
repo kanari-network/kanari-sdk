@@ -23,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * Countdown confirmation gate for irreversible sends (tokens and NFTs).
@@ -53,7 +54,7 @@ fun SendCountdownDialog(
     }
     LaunchedEffect(Unit) {
         while (remaining > 0) {
-            delay(1_000L)
+            delay(1_000L.milliseconds)
             remaining -= 1
         }
         fire()

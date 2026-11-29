@@ -225,3 +225,25 @@ private fun RequirementRow(text: String, isValid: Boolean) {
         )
     }
 }
+
+@androidx.compose.ui.tooling.preview.Preview(showBackground = true)
+@Composable
+fun RegisterScreenPreview() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val app = remember(context) {
+        object : android.app.Application() {
+            init {
+                attachBaseContext(context)
+            }
+        }
+    }
+    val viewModel = remember(app) { com.jamesatomc.kanariapp.wallet.WalletViewModel(app) }
+    com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            RegisterScreen(
+                onRegisterSuccess = {},
+                onNavigateToLogin = {}
+            )
+        }
+    }
+}

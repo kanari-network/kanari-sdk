@@ -134,7 +134,6 @@ class TransactionDetails extends Equatable {
   final String txType;
   final String sender;
   final String? senderAddress;
-  final int nonce;
   final int gasLimit;
   final int gasPrice;
   final List<TransferEntry>? transfers;
@@ -152,7 +151,6 @@ class TransactionDetails extends Equatable {
     required this.txType,
     required this.sender,
     this.senderAddress,
-    required this.nonce,
     required this.gasLimit,
     required this.gasPrice,
     this.transfers,
@@ -179,7 +177,6 @@ class TransactionDetails extends Equatable {
       txType: json['tx_type']?.toString() ?? '',
       sender: json['sender']?.toString() ?? '',
       senderAddress: json['sender_address']?.toString(),
-      nonce: _jsonInt(json['nonce']),
       gasLimit: _jsonInt(json['gas_limit']),
       gasPrice: _jsonInt(json['gas_price']),
       transfers: rawTransfers is List
@@ -210,7 +207,6 @@ class TransactionDetails extends Equatable {
     'tx_type': txType,
     'sender': sender,
     'sender_address': senderAddress,
-    'nonce': nonce,
     'gas_limit': gasLimit,
     'gas_price': gasPrice,
     'transfers': transfers?.map((item) => item.toJson()).toList(),
@@ -230,7 +226,6 @@ class TransactionDetails extends Equatable {
     txType,
     sender,
     senderAddress,
-    nonce,
     gasLimit,
     gasPrice,
     transfers,
