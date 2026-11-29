@@ -41,15 +41,10 @@ impl From<PropAccountAddress> for AccountAddress {
     }
 }
 
-fn build_random_changeset(unstructured: &mut Unstructured) -> ChangeSet {
-    let mut cs = ChangeSet::new();
-    if let Ok(owner_bytes) = unstructured.arbitrary::<[u8; 32]>() {
-        let owner: AccountAddress = PropAccountAddress { bytes: owner_bytes }.into();
-        let token_type = "0x1::coin::KANARI".to_string();
-        let balance = unstructured.int_in_range(0..=10000).unwrap_or(0) as u64;
-        cs.add_token_balance_set(owner, token_type, balance);
-    }
-    cs
+fn build_random_changeset(_unstructured: &mut Unstructured) -> ChangeSet {
+    // Object-only changesets have no owner-side balance entries. Object payloads
+    // are covered by the dedicated object fuzz targets.
+    ChangeSet::new()
 }
 
 // ============================================================================
@@ -65,7 +60,6 @@ fn prop_fuzz_changeset_roundtrip() {
         if let Ok(serialized) = bcs::to_bytes(&cs)
             && let Ok(deserialized) = bcs::from_bytes::<ChangeSet>(&serialized) {
                 prop_assert_eq!(deserialized.created_objects.len(), cs.created_objects.len());
-                prop_assert_eq!(deserialized.token_balance_sets.len(), cs.token_balance_sets.len());
             }
     });
 }

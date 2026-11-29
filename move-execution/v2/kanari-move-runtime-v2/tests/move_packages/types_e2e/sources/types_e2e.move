@@ -4,6 +4,7 @@
 /// runtime persists claims and aborts double claims even across
 /// transactions), which only a runtime-level test can observe.
 module tester::types_e2e {
+
     use kanari_system::types;
 
     /// Follows the one-time-witness convention: named after this module in
@@ -44,4 +45,5 @@ module tester::types_e2e {
         let w = NOT_WITNESS {};
         types::is_one_time_witness(&w)
     }
+
 }

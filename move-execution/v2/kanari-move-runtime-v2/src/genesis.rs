@@ -11,8 +11,10 @@ use crate::ChangeSet;
 use crate::move_runtime::{MoveRuntime, SupplyValidation, load_system_modules};
 use crate::state::StateManager;
 use anyhow::{Context, Result};
-use kanari_crypto::hash_data_blake3;
 use kanari_types::address::Address as KanariAddress;
+use kanari_types::gas_market::GasMarketModule;
+use kanari_types::genesis::GenesisModule;
+use kanari_types::hash::blake3;
 use move_core_types::account_address::AccountAddress;
 
 use std::format;
@@ -30,20 +32,31 @@ struct GenesisInit {
 }
 
 /// `kanari::init(witness, ctx)` and `usd::init(witness, ctx)` run after their
-/// modules are published; both take an empty witness encoding.
+/// modules are published and take an empty witness encoding. `gas_market::init(ctx)`
+/// seeds the shared `PriceTable` with the protocol-fixed native and USD configs.
 fn system_inits() -> Vec<GenesisInit> {
     vec![
         GenesisInit {
-            file_name: format!("{}.mv", kanari_types::gas_coin::GasModule::GAS_MODULE),
+            file_name: GenesisModule::module_file_name(
+                kanari_types::gas_coin::GasModule::GAS_MODULE,
+            ),
             module_name: kanari_types::gas_coin::GasModule::GAS_MODULE,
-            args: vec![Vec::new()],
-            tx_hash_seed: b"KANARI::GENESIS::INIT::KANARI",
+            args: GenesisModule::witness_args(),
+            tx_hash_seed: GenesisModule::KANARI_INIT_TX_HASH_SEED,
         },
         GenesisInit {
-            file_name: format!("{}.mv", kanari_types::usd_coin::UsdModule::USD_MODULE),
+            file_name: GenesisModule::module_file_name(
+                kanari_types::usd_coin::UsdModule::USD_MODULE,
+            ),
             module_name: kanari_types::usd_coin::UsdModule::USD_MODULE,
-            args: vec![Vec::new()],
-            tx_hash_seed: b"KANARI::GENESIS::INIT::USD",
+            args: GenesisModule::witness_args(),
+            tx_hash_seed: GenesisModule::USD_INIT_TX_HASH_SEED,
+        },
+        GenesisInit {
+            file_name: GenesisModule::module_file_name(GasMarketModule::GAS_MARKET_MODULE),
+            module_name: GasMarketModule::GAS_MARKET_MODULE,
+            args: GenesisModule::no_args(),
+            tx_hash_seed: GenesisModule::GAS_MARKET_INIT_TX_HASH_SEED,
         },
     ]
 }
@@ -51,10 +64,12 @@ fn system_inits() -> Vec<GenesisInit> {
 /// `governance::init(ctx)` takes no witness, hence empty args.
 fn governance_inits() -> Vec<GenesisInit> {
     vec![GenesisInit {
-        file_name: format!("{}.mv", kanari_types::governance::GovernanceModule::GOVERNANCE_MODULE),
+        file_name: GenesisModule::module_file_name(
+            kanari_types::governance::GovernanceModule::GOVERNANCE_MODULE,
+        ),
         module_name: kanari_types::governance::GovernanceModule::GOVERNANCE_MODULE,
-        args: vec![],
-        tx_hash_seed: b"KANARI::GENESIS::INIT::GOVERNANCE",
+        args: GenesisModule::no_args(),
+        tx_hash_seed: GenesisModule::GOVERNANCE_INIT_TX_HASH_SEED,
     }]
 }
 
@@ -68,6 +83,16 @@ pub fn init_genesis(state: &mut StateManager) -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()
         .context("MoveRuntime initialization failed")?;
     log::info!("✓ MoveRuntime initialized with system modules");
+
+    // Genesis must publish every module that a node will later load into its
+    // runtime, including the Move stdlib. Otherwise startup silently adds
+    // canonical module leaves and the genesis checkpoint root no longer
+    // matches the object state it is supposed to pin.
+    let stdlib_addr = KanariAddress::std_account_address();
+    let stdlib_modules = load_system_modules::load_embedded_move_stdlib_modules()
+        .context("Failed to load embedded Move stdlib modules")?;
+    log::info!("Publishing {} Move stdlib modules in dependency order", stdlib_modules.len());
+    publish_framework_bundle(&runtime, state, stdlib_addr, &stdlib_modules, &[])?;
 
     let system_addr = KanariAddress::kanari_system_account_address();
 
@@ -215,13 +240,13 @@ fn execute_framework_init(
 
     let move_module_addr = module_addr;
 
-    let init_tx_hash = hash_data_blake3(tx_hash_seed).to_vec();
+    let init_tx_hash = blake3(tx_hash_seed).to_vec();
 
     match runtime.execute_init_function_with_context(
         move_module_addr,
         module_name,
         args,
-        Some(0),
+        Some(GenesisModule::GENESIS_TIMESTAMP_MS),
         Some(init_tx_hash),
     ) {
         Ok(init_changeset) => {

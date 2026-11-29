@@ -4,9 +4,10 @@
 //! Sparse Merkle tree maintenance: schema, consistency, and overlay deltas.
 
 use super::*;
+use kanari_types::env::env_flag;
 
 impl StateManager {
-    pub(crate) fn migrate_runtime_state_schema(&mut self) -> Result<()> {
+    pub(crate) fn ensure_runtime_state_schema(&mut self) -> Result<()> {
         let persisted = self.load_internal::<u32>(RUNTIME_STATE_SCHEMA_KEY)?.unwrap_or(0);
         ensure!(
             persisted <= RUNTIME_STATE_SCHEMA_VERSION,
@@ -58,12 +59,12 @@ impl StateManager {
 
     pub(crate) fn ensure_smt_consistent(&self) -> Result<()> {
         ensure!(self.overlay.is_empty(), "Cannot verify SMT with a pending overlay");
-        self.repair_persisted_smt().map(|_| ())
+        self.sync_persisted_smt().map(|_| ())
     }
 
-    /// Reconcile the persisted SMT base after a component writes canonical
+    /// Synchronize the persisted SMT base after a component writes canonical
     /// Move modules directly to the shared store.
-    pub fn repair_persisted_smt(&self) -> Result<bool> {
+    pub fn sync_persisted_smt(&self) -> Result<bool> {
         let Some(smt) = &self.smt else {
             return Ok(false);
         };
@@ -160,7 +161,7 @@ impl StateManager {
     }
 
     /// Return read-only SMT status. When `audit` is true this also performs the
-    /// expensive full canonical leaf/root comparison; it never repairs state.
+    /// expensive full canonical leaf/root comparison; it never mutates state.
     pub fn smt_diagnostics(&self, audit: bool) -> Result<SmtDiagnostics> {
         let (updates, deletes) = self.smt_changes_from_overlay()?;
         let enabled = self.smt.is_some();
@@ -194,8 +195,6 @@ impl StateManager {
             canonical_membership_changed: self.canonical_membership_changed()?,
             runtime_schema_version: self.load_internal(RUNTIME_STATE_SCHEMA_KEY)?,
             expected_runtime_schema_version: RUNTIME_STATE_SCHEMA_VERSION,
-            wallet_supply_index_version: self.load_internal(WALLET_SUPPLY_INDEX_VERSION_KEY)?,
-            expected_wallet_supply_index_version: WALLET_SUPPLY_INDEX_VERSION,
             audit_requested: audit,
             audit_performed,
             persisted_leaf_count,
@@ -218,16 +217,25 @@ impl StateManager {
         }
         if let Some(object_id) = key.strip_prefix(b"object:")
             && let Ok(object_id) = std::str::from_utf8(object_id)
-            && let object = bcs::from_bytes::<StoredObject>(value)
-                .with_context(|| format!("Malformed object record {object_id}"))?
-            && matches!(object.owner_kind, ObjectOwnerKind::AddressOwner(_))
         {
+            let object = bcs::from_bytes::<StoredObject>(value)
+                .with_context(|| format!("Malformed object record {object_id}"))?;
             let canonical_id = canonical_object_id(object_id)
                 .ok_or_else(|| anyhow::anyhow!("Invalid canonical object id {object_id}"))?;
-            return Ok(self
-                .load_index_list(&owned_objects_key(&object.owner))?
-                .binary_search(&canonical_id)
-                .is_ok());
+            if matches!(object.owner_kind, ObjectOwnerKind::AddressOwner(_)) {
+                return Ok(self
+                    .load_index_list(&owned_objects_key(&object.owner))?
+                    .binary_search(&canonical_id)
+                    .is_ok());
+            }
+            if matches!(object.owner_kind, ObjectOwnerKind::Immutable)
+                && kanari_types::package::PackageModule::is_package_type(&object.type_name)
+            {
+                return Ok(self
+                    .package_index_ids()?
+                    .iter()
+                    .any(|id| canonical_object_id(id).as_deref() == Some(canonical_id.as_str())));
+            }
         }
         Ok(false)
     }
@@ -236,7 +244,7 @@ impl StateManager {
         let mut updates = Vec::new();
         let mut deletes = Vec::new();
 
-        for (key, value_opt) in &self.overlay {
+        for (key, value_opt) in self.overlay.iter() {
             match value_opt {
                 Some(value) => {
                     let canonical = if let Some(object_id) = key.strip_prefix(b"object:")
@@ -244,10 +252,21 @@ impl StateManager {
                     {
                         let object = bcs::from_bytes::<StoredObject>(value)
                             .with_context(|| format!("Malformed object record {object_id}"))?;
-                        if matches!(object.owner_kind, ObjectOwnerKind::AddressOwner(_)) {
-                            canonical_object_id(object_id).ok_or_else(|| {
-                                anyhow::anyhow!("Invalid canonical object id {object_id}")
-                            })? == object_id
+                        let canonical_id = canonical_object_id(object_id).ok_or_else(|| {
+                            anyhow::anyhow!("Invalid canonical object id {object_id}")
+                        })?;
+                        if canonical_id != object_id {
+                            false
+                        } else if matches!(object.owner_kind, ObjectOwnerKind::AddressOwner(_)) {
+                            true
+                        } else if matches!(object.owner_kind, ObjectOwnerKind::Immutable)
+                            && kanari_types::package::PackageModule::is_package_type(
+                                &object.type_name,
+                            )
+                        {
+                            self.package_index_ids()?
+                                .iter()
+                                .any(|id| canonical_object_id(id).as_deref() == Some(object_id))
                         } else {
                             false
                         }
@@ -312,6 +331,42 @@ impl StateManager {
             }
         }
 
+        // Immutable Package objects become canonical SMT leaves through the
+        // package index, so index membership changes must produce leaf deltas
+        // even when the object bytes are not themselves in the overlay.
+        if let Some(value_opt) = self.overlay.get(PACKAGE_INDEX_KEY) {
+            let old_ids = self
+                .store
+                .load::<Vec<String>>(PACKAGE_INDEX_KEY)?
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|id| canonical_object_id(&id))
+                .collect::<BTreeSet<_>>();
+            let new_ids = value_opt
+                .as_ref()
+                .map(|bytes| {
+                    bcs::from_bytes::<Vec<String>>(bytes).context("Malformed pending package index")
+                })
+                .transpose()?
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|id| canonical_object_id(&id))
+                .collect::<BTreeSet<_>>();
+
+            for removed in old_ids.difference(&new_ids) {
+                deletes.push(object_key(removed));
+            }
+            for added in new_ids.difference(&old_ids) {
+                let key = object_key(added);
+                if let Some(object) = self.load_internal::<StoredObject>(&key)?
+                    && matches!(object.owner_kind, ObjectOwnerKind::Immutable)
+                    && kanari_types::package::PackageModule::is_package_type(&object.type_name)
+                {
+                    updates.push((key, bcs::to_bytes(&object)?));
+                }
+            }
+        }
+
         updates.sort_by(|left, right| left.0.cmp(&right.0));
         updates.dedup_by(|left, right| left.0 == right.0);
         let updated_keys = updates.iter().map(|(key, _)| key.as_slice()).collect::<HashSet<_>>();
@@ -323,8 +378,11 @@ impl StateManager {
     }
 
     pub(crate) fn canonical_membership_changed(&self) -> Result<bool> {
-        for (key, value_opt) in &self.overlay {
-            if key != b"module_index" && !key.starts_with(b"owned_objects:") {
+        for (key, value_opt) in self.overlay.iter() {
+            if key != b"module_index"
+                && key != PACKAGE_INDEX_KEY
+                && !key.starts_with(b"owned_objects:")
+            {
                 continue;
             }
             let old = self.store.load::<Vec<String>>(key)?;
@@ -353,10 +411,7 @@ impl StateManager {
     pub fn try_compute_state_root_with_smt_changes(
         &self,
     ) -> Result<(Vec<u8>, Option<PrecomputedSmtChanges>)> {
-        let profile_root = matches!(
-            std::env::var("KANARI_STATE_ROOT_PROFILE").as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES")
-        );
+        let profile_root = env_flag("KANARI_STATE_ROOT_PROFILE");
         let started_at = std::time::Instant::now();
         if let Some(smt) = &self.smt {
             let (updates, deletes) = self.smt_changes_from_overlay()?;
@@ -379,7 +434,7 @@ impl StateManager {
         let logical_count = entries.len();
         let logical_at = std::time::Instant::now();
 
-        for (key, value_opt) in &self.overlay {
+        for (key, value_opt) in self.overlay.iter() {
             if let Some(value) = value_opt {
                 entries.insert(key.clone(), value.clone());
             } else {
@@ -410,13 +465,13 @@ impl StateManager {
         Ok((root, None))
     }
 
-    /// Legacy convenience API. Consensus and RPC paths must use
+    /// Infallible convenience API. Consensus and RPC paths must use
     /// `try_compute_state_root` so persistent-state faults are returned rather
     /// than converted into a different root.
     pub fn compute_state_root(&self) -> Vec<u8> {
         self.try_compute_state_root().unwrap_or_else(|e| {
-            // Use a distinct sentinel so callers can distinguish a corrupted
-            // fallback from a genuinely empty state root (all zeros).
+            // Use a distinct sentinel so callers can distinguish a corrupt
+            // result from a genuinely empty state root (all zeros).
             log::error!(
                 "CRITICAL: Failed to compute state root - storage may be corrupted: {}. \
                  Returning sentinel root [0xFF; 32] to signal corruption.",
@@ -431,7 +486,7 @@ impl StateManager {
         let mut entries: BTreeMap<Vec<u8>, Vec<u8>> =
             self.store.logical_entries()?.into_iter().collect();
 
-        for (key, value_opt) in &self.overlay {
+        for (key, value_opt) in self.overlay.iter() {
             if let Some(value) = value_opt {
                 entries.insert(key.clone(), value.clone());
             } else {
@@ -450,7 +505,7 @@ impl StateManager {
                 "CRITICAL: Failed to compute canonical state snapshot - storage may be corrupted: {}",
                 e
             );
-            // Return empty snapshot as fallback instead of panicking
+            // Return an empty snapshot instead of panicking.
             BTreeMap::new()
         })
     }
@@ -460,7 +515,7 @@ impl StateManager {
         Ok(self.load_owner_index_ids()?.len())
     }
 
-    /// Legacy convenience API for callers that cannot return errors. Consensus,
+    /// Infallible convenience API for callers that cannot return errors. Consensus,
     /// diagnostics, and RPC paths should prefer `try_owner_count`.
     pub fn owner_count(&self) -> usize {
         match self.try_owner_count() {

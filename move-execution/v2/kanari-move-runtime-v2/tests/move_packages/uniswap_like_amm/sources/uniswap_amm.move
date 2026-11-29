@@ -250,4 +250,3 @@ module tester::uniswap_amm {
         (amount_out as u64)
     }
 }
-

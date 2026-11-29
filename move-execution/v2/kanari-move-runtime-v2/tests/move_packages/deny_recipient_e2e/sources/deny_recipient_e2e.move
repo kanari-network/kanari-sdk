@@ -6,6 +6,7 @@
 /// denied recipient. Other entries set-up a regulated currency and drive
 /// the deny list through the production `coin` wrappers.
 module tester::deny_recipient_e2e {
+
     use std::option;
     use kanari_system::coin::{Self, Coin, TreasuryCap};
     use kanari_system::deny_list::{DenyCap, DenyList};
@@ -27,7 +28,7 @@ module tester::deny_recipient_e2e {
             b"Recipient E2E Token",
             b"deny recipient enforcement fixture",
             option::none<url::Url>(),
-            ctx,
+            ctx
         );
         transfer::public_transfer(treasury, sender);
         transfer::public_transfer(metadata, sender);
@@ -44,7 +45,7 @@ module tester::deny_recipient_e2e {
         dl: &mut DenyList,
         cap: &DenyCap<TOKEN>,
         addr: address,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ) {
         coin::deny_list_add(dl, cap, addr, ctx);
     }
@@ -56,7 +57,7 @@ module tester::deny_recipient_e2e {
         dl: &mut DenyList,
         cap: &DenyCap<TOKEN>,
         addrs: vector<address>,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ) {
         let i = 0;
         let n = vector::length(&addrs);
@@ -79,9 +80,11 @@ module tester::deny_recipient_e2e {
         coin: &mut Coin<TOKEN>,
         amount: u64,
         to: address,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ) {
         let piece = coin::split(coin, amount, ctx);
         transfer::public_transfer(piece, to);
     }
+
 }
+

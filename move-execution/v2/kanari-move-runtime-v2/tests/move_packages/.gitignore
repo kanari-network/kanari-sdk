@@ -1,0 +1,2 @@
+# Move compiler output from tests that compile fixtures in place
+build/

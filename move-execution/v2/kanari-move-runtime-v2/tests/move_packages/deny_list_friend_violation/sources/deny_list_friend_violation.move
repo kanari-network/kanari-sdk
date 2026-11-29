@@ -12,6 +12,7 @@
 ///
 /// This package MUST NOT compile.
 module tester::deny_list_friend_violation {
+
     use kanari_system::deny_list::{Self, DenyList};
     use kanari_system::tx_context::TxContext;
 
@@ -20,7 +21,7 @@ module tester::deny_list_friend_violation {
         per_type_index: u64,
         `type`: vector<u8>,
         addr: address,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ) {
         deny_list::v1_add(dl, per_type_index, `type`, addr, ctx);
     }
@@ -29,7 +30,7 @@ module tester::deny_list_friend_violation {
         dl: &mut DenyList,
         per_type_index: u64,
         `type`: vector<u8>,
-        addr: address,
+        addr: address
     ) {
         deny_list::v1_remove(dl, per_type_index, `type`, addr);
     }
@@ -38,7 +39,7 @@ module tester::deny_list_friend_violation {
         dl: &mut DenyList,
         per_type_index: u64,
         `type`: vector<u8>,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ) {
         deny_list::v2_enable_global_pause(dl, per_type_index, `type`, ctx);
     }
@@ -46,8 +47,10 @@ module tester::deny_list_friend_violation {
     public entry fun unpause_without_cap(
         dl: &mut DenyList,
         per_type_index: u64,
-        `type`: vector<u8>,
+        `type`: vector<u8>
     ) {
         deny_list::v2_disable_global_pause(dl, per_type_index, `type`);
     }
+
 }
+

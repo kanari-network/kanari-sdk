@@ -1,24 +1,19 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! MoveRuntime is the core runtime for executing Move transactions in Kanari. It provides an interface for executing Move entry functions, publishing and upgrading modules, and managing the state of Move objects. The runtime handles the interaction between the Move VM, the underlying storage, and the Kanari-specific extensions such as object ownership and event handling.
+//! Move execution front end.
 //!
-//! The MoveRuntime is designed to be thread-safe and supports concurrent execution of transactions. It maintains a cache of published modules and provides mechanisms for validating module compatibility during upgrades. The runtime also includes utilities for parsing Move changesets into Kanari-specific state changes, ensuring that the effects of Move transactions are correctly reflected in the Kanari state model.
+//! Responsibilities, kept deliberately narrow:
+//! - execute entry functions and module publish/upgrade through the Move VM;
+//! - resolve modules, resources and objects from canonical state;
+//! - translate VM write-sets into [`crate::changeset::ChangeSet`] object effects;
+//! - enforce object input ownership and object id canonicalization.
 //!
-//! The main components of the MoveRuntime include:
-//! - `MoveVM`: The Move virtual machine instance used for executing Move bytecode.
-//! - `KanariMoveResolver`: A resolver that provides access to Move modules and resources stored in the Kanari state.
-//! - `ObjectStorage`: An abstraction for storing and retrieving Move objects, supporting both in-memory and persistent storage backends.
-//!
-//! The MoveRuntime provides a high-level API for executing transactions, publishing modules, and managing state, while encapsulating the complexities of the underlying Move VM and storage mechanisms.
-//!
-//! The MoveRuntime is intended to be used by higher-level components such as the TransactionScheduler, which orchestrates the execution of transactions and manages the overall state of the blockchain.
-//!
-//! The MoveRuntime is also responsible for ensuring that transactions are executed in a manner consistent with the Kanari protocol, including enforcing ownership semantics, validating object inputs, and applying changesets to the state. It provides a robust foundation for building applications and services on top of the Kanari blockchain platform.
+//! Monetary authority is not duplicated here. Gas, supply and fees are read
+//! from `Coin<T>` / `TreasuryCap<T>` objects after the changeset is applied.
 use crate::state::default_owner_kind_for_type;
 use crate::storage::resolver::KanariMoveResolver;
 use anyhow::{Context, Result, ensure};
-use kanari_crypto::hash_data_blake3;
 use kanari_system_natives::child::ChildIndexExt;
 use kanari_system_natives::dynamic_field::{DynamicFieldOp, DynamicFieldsExt};
 use kanari_system_natives::event::CapturedEvent;
@@ -30,10 +25,11 @@ use kanari_system_natives::object::{
 use kanari_system_natives::transfer_natives::{TransferredObject, TransferredObjectsExt};
 use kanari_system_natives::types::ClaimedWitnessesExt;
 use kanari_types::clock::{Clock, ClockModule};
+use kanari_types::hash::{blake3, blake3_hex_0x};
 
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::event::Event;
-use log::debug;
+use kanari_types::genesis::GenesisModule;
 use move_binary_format::file_format::CompiledModule;
 use move_core_types::account_address::AccountAddress;
 use move_core_types::identifier::{IdentStr, Identifier};
@@ -358,7 +354,7 @@ impl MoveRuntime {
     }
 
     fn object_digest(data: &[u8]) -> String {
-        format!("0x{}", hex::encode(hash_data_blake3(data)))
+        blake3_hex_0x(data)
     }
 
     fn load_object_by_ref_checked(&self, object_ref: &ObjectRef) -> Result<StoredObject> {
@@ -443,5 +439,9 @@ impl MoveRuntime {
 mod binding_tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/vector_coin_binding_tests.rs"]
+mod vector_coin_binding_tests;
+
+#[cfg(test)]
 #[path = "../../tests/unit/move_runtime_tests.rs"]
-mod move_runtime_tests;
+pub(crate) mod move_runtime_tests;

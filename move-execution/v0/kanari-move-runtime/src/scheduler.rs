@@ -101,7 +101,6 @@ mod tests {
             gas_payment: None,
             gas_limit: 1000,
             gas_price: 1,
-            nonce: 0,
         };
         SignedTransaction::new(tx)
     }

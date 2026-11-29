@@ -1,6 +1,8 @@
-import KanariMoveRuntime.Model.State
-import KanariMoveRuntime.Model.Balance
-import KanariMoveRuntime.Model.Treasury
+module
+
+public import KanariMoveRuntime.Model.State
+public import KanariMoveRuntime.Model.Balance
+public import KanariMoveRuntime.Model.Treasury
 open KanariMoveRuntime
 
 /-
@@ -23,6 +25,8 @@ total supply of USD.
 Statements and definitions only; proofs live in Proof.lean, Trace.lean and
 Counterexample.lean.
 -/
+
+@[expose] public section
 
 namespace KanariMoveRuntime
 
@@ -63,8 +67,8 @@ def SupplyInvariant (st : State)
 
 /-- The stronger bound `validate_token_supply_bound` actually checks:
 wallet-visible supply plus object-locked supply must fit inside the
-treasury-cap total. `locked` is the object-locked supply of the token
-(`object_locked_supply_for_token`). -/
+treasury-cap total. `locked` is the token's object-locked supply decoded from
+`Coin<T>`/`Balance<T>` bytes by `compute_object_supply_inventory()`. -/
 def AccountedInvariant (st : State)
     (coins : List Coin)
     (capOf : TokenType → Option TreasuryCap)

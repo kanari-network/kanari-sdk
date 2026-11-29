@@ -72,13 +72,10 @@ pub struct StoredObject {
 impl StoredObject {
     /// Returns the current address owner recorded by `owner_kind`.
     pub fn current_address_owner(&self) -> Option<AccountAddress> {
-        match &self.owner_kind {
-            ObjectOwnerKind::AddressOwner(owner) => AccountAddress::from_hex_literal(owner).ok(),
-            ObjectOwnerKind::Shared | ObjectOwnerKind::Immutable => None,
-        }
+        self.owner_kind.address_account_strict()
     }
 
-    /// Keeps the legacy owner field aligned with the canonical ownership tag.
+    /// Keeps the owner field aligned with the canonical ownership tag.
     pub fn normalize_owner(&mut self) {
         if let Some(owner) = self.current_address_owner() {
             self.owner = owner;
@@ -103,12 +100,6 @@ pub struct ObjectStorage {
 impl ObjectStorage {
     const OBJECT_INDEX_KEY: &'static str = "object_index";
 
-    fn legacy_owner_key(owner: &AccountAddress) -> Vec<u8> {
-        let mut key = b"owner_index:".to_vec();
-        key.extend_from_slice(owner.as_ref());
-        key
-    }
-
     fn load_id_index(
         store: &PersistentStore,
         key: &[u8],
@@ -117,16 +108,6 @@ impl ObjectStorage {
         ids.sort();
         ids.dedup();
         Ok(ids)
-    }
-
-    #[cfg(test)]
-    fn save_id_index(
-        store: &PersistentStore,
-        key: &[u8],
-        ids: &[String],
-    ) -> Result<(), ObjectStorageError> {
-        store.save(key, ids)?;
-        Ok(())
     }
 
     fn encode_update<T: Serialize + ?Sized>(
@@ -138,46 +119,11 @@ impl ObjectStorage {
         Ok((key, bytes))
     }
 
-    fn load_owned_object_ids_for_batch(
-        store: &PersistentStore,
-        owner: &AccountAddress,
-        deletes: &mut Vec<Vec<u8>>,
-    ) -> Result<Vec<String>, ObjectStorageError> {
-        let canonical_key = owned_objects_key(owner);
-        let canonical_ids = Self::load_id_index(store, &canonical_key)?;
-        if !canonical_ids.is_empty() {
-            return Ok(canonical_ids);
-        }
-
-        let legacy_key = Self::legacy_owner_key(owner);
-        let legacy_ids = Self::load_id_index(store, &legacy_key)?;
-        if !legacy_ids.is_empty() {
-            deletes.push(legacy_key);
-        }
-        Ok(legacy_ids)
-    }
-
-    #[cfg(test)]
     fn load_owned_object_ids(
         store: &PersistentStore,
         owner: &AccountAddress,
     ) -> Result<Vec<String>, ObjectStorageError> {
-        let canonical_key = owned_objects_key(owner);
-        let canonical_ids = Self::load_id_index(store, &canonical_key)?;
-        if !canonical_ids.is_empty() {
-            return Ok(canonical_ids);
-        }
-
-        let legacy_key = Self::legacy_owner_key(owner);
-        let legacy_ids = Self::load_id_index(store, &legacy_key)?;
-        if legacy_ids.is_empty() {
-            return Ok(legacy_ids);
-        }
-
-        // One-time lazy migration from the old owner index format.
-        Self::save_id_index(store, &canonical_key, &legacy_ids)?;
-        store.delete(&legacy_key)?;
-        Ok(legacy_ids)
+        Self::load_id_index(store, &owned_objects_key(owner))
     }
 
     fn add_index_id(ids: &mut Vec<String>, id: &str) -> bool {
@@ -260,7 +206,7 @@ impl ObjectStorage {
         let transaction_guard = self.persistent.as_ref().map(|store| store.transaction_guard());
 
         {
-            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let state = kanari_types::sync::rw_read_or_recover(&self.state);
             if let Some(existing) = state.objects.get(&id) {
                 old_owner = Some(existing.current_address_owner().unwrap_or(existing.owner));
                 old_owner_kind = Some(existing.owner_kind.clone());
@@ -279,7 +225,6 @@ impl ObjectStorage {
         if let Some(store) = &self.persistent {
             let mut updates =
                 vec![Self::encode_update(crate::common::keys::object_key(&id), &obj)?];
-            let mut deletes = Vec::new();
 
             let new_is_owned = matches!(obj.owner_kind, ObjectOwnerKind::AddressOwner(_));
             if let Some(old) = old_owner {
@@ -295,8 +240,7 @@ impl ObjectStorage {
 
                     if new_is_owned {
                         let new_key = owned_objects_key(&owner);
-                        let mut new_ids =
-                            Self::load_owned_object_ids_for_batch(store, &owner, &mut deletes)?;
+                        let mut new_ids = Self::load_owned_object_ids(store, &owner)?;
                         if Self::add_index_id(&mut new_ids, &id) {
                             updates.push(Self::encode_update(new_key, &new_ids)?);
                         }
@@ -305,8 +249,7 @@ impl ObjectStorage {
             } else {
                 if new_is_owned {
                     let new_key = owned_objects_key(&owner);
-                    let mut new_ids =
-                        Self::load_owned_object_ids_for_batch(store, &owner, &mut deletes)?;
+                    let mut new_ids = Self::load_owned_object_ids(store, &owner)?;
                     if Self::add_index_id(&mut new_ids, &id) {
                         updates.push(Self::encode_update(new_key, &new_ids)?);
                     }
@@ -318,11 +261,11 @@ impl ObjectStorage {
                 updates
                     .push(Self::encode_update(Self::OBJECT_INDEX_KEY.as_bytes().to_vec(), &ids)?);
             }
-            store.apply_raw_changes(&updates, &deletes)?;
+            store.apply_raw_changes(&updates, &[])?;
         }
 
         // Publish to the live cache only after every persistent write succeeded.
-        self.state.write().unwrap_or_else(|e| e.into_inner()).objects.insert(id, obj);
+        kanari_types::sync::rw_write_or_recover(&self.state).objects.insert(id, obj);
 
         drop(transaction_guard);
         Ok(())
@@ -334,7 +277,7 @@ impl ObjectStorage {
     fn refresh_cached_object(&self, mut obj: StoredObject) {
         obj.normalize_owner();
         let id = obj.id.clone();
-        self.state.write().unwrap_or_else(|e| e.into_inner()).objects.insert(id, obj);
+        kanari_types::sync::rw_write_or_recover(&self.state).objects.insert(id, obj);
     }
 
     fn get_object(&self, id: &str) -> Result<Option<StoredObject>, ObjectStorageError> {
@@ -344,7 +287,7 @@ impl ObjectStorage {
             return Ok(None);
         };
         {
-            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let state = kanari_types::sync::rw_read_or_recover(&self.state);
             if let Some(obj) = state.objects.get(&canonical_id) {
                 let mut obj = obj.clone();
                 obj.normalize_owner();
@@ -357,7 +300,7 @@ impl ObjectStorage {
                 store.load::<StoredObject>(&crate::common::keys::object_key(&canonical_id))?
         {
             obj.normalize_owner();
-            let mut write_state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let mut write_state = kanari_types::sync::rw_write_or_recover(&self.state);
             write_state.objects.insert(canonical_id, obj.clone());
             return Ok(Some(obj));
         }
@@ -378,7 +321,7 @@ impl ObjectStorage {
             return results;
         }
 
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let state = kanari_types::sync::rw_read_or_recover(&self.state);
         let mut results: Vec<_> = state
             .objects
             .values()
@@ -394,7 +337,7 @@ impl ObjectStorage {
         let transaction_guard = self.persistent.as_ref().map(|store| store.transaction_guard());
 
         {
-            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let state = kanari_types::sync::rw_read_or_recover(&self.state);
             if let Some(obj) = state.objects.get(id) {
                 old_object = Some(obj.clone());
             }
@@ -426,7 +369,7 @@ impl ObjectStorage {
         }
 
         // Keep the old cache entry available if persistence failed above.
-        self.state.write().unwrap_or_else(|e| e.into_inner()).objects.remove(id);
+        kanari_types::sync::rw_write_or_recover(&self.state).objects.remove(id);
 
         drop(transaction_guard);
         Ok(())
@@ -434,11 +377,11 @@ impl ObjectStorage {
 
     #[cfg(test)]
     fn count(&self) -> usize {
-        self.state.read().unwrap_or_else(|e| e.into_inner()).objects.len()
+        kanari_types::sync::rw_read_or_recover(&self.state).objects.len()
     }
 
     fn clear(&self) -> Result<(), ObjectStorageError> {
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut state = kanari_types::sync::rw_write_or_recover(&self.state);
         state.objects.clear();
         Ok(())
     }

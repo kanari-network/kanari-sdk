@@ -1,5 +1,7 @@
-import KanariMoveRuntime.Supply.Statement
-import KanariMoveRuntime.Supply.Proof
+module
+
+public import KanariMoveRuntime.Supply.Statement
+public import KanariMoveRuntime.Supply.Proof
 open KanariMoveRuntime
 
 /-
@@ -10,21 +12,21 @@ lookup is more involved:
 
 ```text
 issued_supply_for_token(T):
-  if T == GAS_COIN:            native total_supply
-  else if supply_key(T) is a TreasuryCap:      cap.total_supply
-  else if supply_key(T) is a u64 record:       record
-  else if supply_key_raw(T) is a TreasuryCap:  cap.total_supply
-  else if supply_key_raw(T) is a u64 record:   record
-  else:                        global_token_supplies[T]   -- fallback
+  scan canonical objects for TreasuryCap<T>
+  exactly one -> cap.total_supply
+  duplicates   -> protocol error (fail closed)
+  none         -> 0
 ```
 
-(`state/supply/supply_store.rs:77`.) `validate_token_supply_bound` also uses
-`u64::checked_add` for the accounted supply, and
-`object_locked_supply_for_token` sums object-locked records with the same
-checked addition (`state/supply/supply_repairs.rs:119`).
+(`state/supply/supply_store.rs:47`.) `validate_no_lost_tokens()` uses
+`u64::checked_add` for `wallet_visible + object_locked`, where both sides are
+derived by `compute_object_supply_inventory()` from canonical `Coin<T>` /
+`Balance<T>` objects, including values decoded from holder object bytes
+(`state/supply/supply_balances.rs:144`).
 
-This module mirrors that exactly, so the proofs below apply to the real
-decision procedure rather than to a simplified one:
+The generic `SupplyStore.issuedSupply` model below keeps a fallback branch for
+the proof library; that branch is not reachable in the v2 runtime, where a
+missing `TreasuryCap<T>` means zero issued supply and never a cached hint.
 
 * `rustTokenBound` — `checked_add` plus the two `<=` conjuncts;
 * `SupplyStore.issuedSupply` — the lookup precedence above;
@@ -44,6 +46,8 @@ looked up through `supply:...` must appear in `tracked` (in Rust that is the
 `treasury_index`; `tracked_fungible_token_types` unions it with the cache,
 the gas coin and all coin records).
 -/
+
+@[expose] public section
 
 namespace KanariMoveRuntime
 
@@ -101,8 +105,9 @@ theorem rustTokenBound_complete {total wallet locked : Nat}
   rw [hc]
   simp [hwallet, haccounted]
 
-/-- A value loaded from the `supply:<token>` key: either a `TreasuryCap` object
-or a legacy `u64` record. -/
+/-- Generic-model value for an old `supply:<token>` key: either a `TreasuryCap`
+object or a legacy `u64` record. The v2 runtime reads cap objects only, so the
+`legacy` arm is not reachable in the current database format. -/
 inductive PersistedSupply where
   | treasury (cap : TreasuryCap)
   | legacy (amount : Nat)

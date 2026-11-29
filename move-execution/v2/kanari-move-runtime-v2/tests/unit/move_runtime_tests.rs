@@ -5,13 +5,8 @@ use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::{StructTag, TypeTag};
 use move_package::BuildConfig;
 use serde::Deserialize;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use tempfile::tempdir;
-
-#[path = "../support/move_manifest.rs"]
-mod move_manifest;
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 struct SerializedTxContext {
@@ -75,7 +70,7 @@ fn tx_context_uses_canonical_timestamp_and_hash() -> Result<()> {
 #[test]
 fn native_hash_can_trigger_out_of_gas_end_to_end() -> Result<()> {
     let runtime = new_runtime_with_metered_sha2_native()?;
-    let package_dir = create_hash_test_package()?;
+    let package_dir = hash_test_package_dir()?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
 
     runtime.load_system_modules()?;
@@ -102,7 +97,7 @@ fn native_hash_can_trigger_out_of_gas_end_to_end() -> Result<()> {
 #[test]
 fn native_event_emit_can_trigger_out_of_gas_end_to_end() -> Result<()> {
     let runtime = new_runtime_with_metered_event_native()?;
-    let package_dir = create_event_test_package()?;
+    let package_dir = event_test_package_dir()?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
 
     runtime.load_system_modules()?;
@@ -129,7 +124,7 @@ fn native_event_emit_can_trigger_out_of_gas_end_to_end() -> Result<()> {
 #[test]
 fn native_save_object_can_trigger_out_of_gas_end_to_end() -> Result<()> {
     let runtime = new_runtime_with_metered_save_object_native()?;
-    let package_dir = create_save_object_test_package()?;
+    let package_dir = save_object_test_package_dir()?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
 
     runtime.load_system_modules()?;
@@ -156,7 +151,7 @@ fn native_save_object_can_trigger_out_of_gas_end_to_end() -> Result<()> {
 #[test]
 fn native_public_transfer_can_trigger_out_of_gas_end_to_end() -> Result<()> {
     let runtime = new_runtime_with_metered_transfer_native()?;
-    let package_dir = create_transfer_test_package()?;
+    let package_dir = transfer_test_package_dir()?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
 
     runtime.load_system_modules()?;
@@ -183,7 +178,7 @@ fn native_public_transfer_can_trigger_out_of_gas_end_to_end() -> Result<()> {
 #[test]
 fn production_runtime_hash_native_can_trigger_out_of_gas() -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
-    let package_dir = create_hash_test_package()?;
+    let package_dir = hash_test_package_dir()?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
 
     let _ = runtime
@@ -209,7 +204,7 @@ fn production_runtime_hash_native_can_trigger_out_of_gas() -> Result<()> {
 #[test]
 fn production_runtime_event_native_can_trigger_out_of_gas() -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
-    let package_dir = create_event_test_package()?;
+    let package_dir = event_test_package_dir()?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
 
     let _ = runtime
@@ -235,7 +230,7 @@ fn production_runtime_event_native_can_trigger_out_of_gas() -> Result<()> {
 #[test]
 fn production_runtime_save_object_native_can_trigger_out_of_gas() -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
-    let package_dir = create_save_object_test_package()?;
+    let package_dir = save_object_test_package_dir()?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
 
     let _ = runtime
@@ -260,7 +255,7 @@ fn production_runtime_save_object_native_can_trigger_out_of_gas() -> Result<()> 
 #[test]
 fn production_runtime_transfer_native_can_trigger_out_of_gas() -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
-    let package_dir = create_transfer_test_package()?;
+    let package_dir = transfer_test_package_dir()?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
 
     let _ = runtime
@@ -294,7 +289,7 @@ fn kanari_transfer_keeps_distinct_sender_gas_coin_objects() -> Result<()> {
     let coin_type = format!("0x2::coin::Coin<{}>", kanari_types::gas_coin::GAS_COIN);
     let transfer_coin_id = "0x15fd69ee1ac3b3e43b0348b5c59202059404f529a23d4c054d56841193fdb45a";
     let gas_coin_id = "0xdfa10cddb4fb9b10fdb5083fe6bc1e03970cbdd891b1e31e894070c33462e672";
-    let owner_kind = ObjectOwnerKind::AddressOwner(sender.to_hex_literal());
+    let owner_kind = ObjectOwnerKind::address_owner(&sender);
     let transfer_coin = StoredObject {
         id: transfer_coin_id.to_string(),
         owner: sender,
@@ -329,7 +324,7 @@ fn kanari_transfer_keeps_distinct_sender_gas_coin_objects() -> Result<()> {
                     Some(transfer_coin.version),
                     None,
                 ),
-                owner: Some(ObjectOwnerKind::AddressOwner(sender.to_hex_literal())),
+                owner: Some(ObjectOwnerKind::address_owner(&sender)),
                 mutable: true,
             }],
             sender: Some(sender),
@@ -375,7 +370,7 @@ fn kanari_transfer_keeps_distinct_sender_gas_coin_objects() -> Result<()> {
 fn entry_can_borrow_coin_id_after_string_address_and_u64_args() -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
     seed_deny_singleton(&runtime)?;
-    let package_dir = create_escrow_like_test_package()?;
+    let package_dir = escrow_like_test_package_dir()?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
 
     let _ = runtime
@@ -391,7 +386,7 @@ fn entry_can_borrow_coin_id_after_string_address_and_u64_args() -> Result<()> {
     let coin = StoredObject {
         id: coin_id.to_string(),
         owner: sender,
-        owner_kind: ObjectOwnerKind::AddressOwner(sender.to_hex_literal()),
+        owner_kind: ObjectOwnerKind::address_owner(&sender),
         type_name: coin_type,
         data: coin_data(coin_id, 1_000_000_000)?,
         version: 1,
@@ -455,7 +450,7 @@ fn entry_can_borrow_coin_id_after_string_address_and_u64_args() -> Result<()> {
 fn entry_cannot_mutably_borrow_address_owned_coin_from_other_owner() -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
     seed_deny_singleton(&runtime)?;
-    let package_dir = create_escrow_like_test_package()?;
+    let package_dir = escrow_like_test_package_dir()?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
 
     let _ = runtime
@@ -474,7 +469,7 @@ fn entry_cannot_mutably_borrow_address_owned_coin_from_other_owner() -> Result<(
     runtime.object_storage.store_object(StoredObject {
         id: coin_id.to_string(),
         owner: other_owner,
-        owner_kind: ObjectOwnerKind::AddressOwner(other_owner.to_hex_literal()),
+        owner_kind: ObjectOwnerKind::address_owner(&other_owner),
         type_name: coin_type,
         data: coin_data(coin_id, 1_000_000_000)?,
         version: 1,
@@ -525,7 +520,7 @@ fn run_gas_transfer(
     runtime.object_storage.store_object(StoredObject {
         id: coin_id.to_string(),
         owner: sender,
-        owner_kind: ObjectOwnerKind::AddressOwner(sender.to_hex_literal()),
+        owner_kind: ObjectOwnerKind::address_owner(&sender),
         type_name: coin_type,
         data: coin_data(coin_id, 1_000_000_000)?,
         version: 1,
@@ -540,7 +535,7 @@ fn run_gas_transfer(
             EntryFunctionObjectContext {
                 object_inputs: vec![ObjectInput {
                     object_ref: ObjectRef::new(coin_id.to_string(), Some(1), None),
-                    owner: Some(ObjectOwnerKind::AddressOwner(sender.to_hex_literal())),
+                    owner: Some(ObjectOwnerKind::address_owner(&sender)),
                     mutable: true,
                 }],
                 sender: Some(sender),
@@ -615,7 +610,7 @@ fn deny_policy_rejects_corrupt_singleton() -> Result<()> {
 #[test]
 fn raw_address_arg_cannot_mutably_borrow_non_coin_object_from_other_owner() -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
-    let package_dir = create_escrow_like_test_package()?;
+    let package_dir = escrow_like_test_package_dir()?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
 
     let _ = runtime
@@ -630,7 +625,7 @@ fn raw_address_arg_cannot_mutably_borrow_non_coin_object_from_other_owner() -> R
     runtime.object_storage.store_object(StoredObject {
         id: marker_id.to_string(),
         owner: other_owner,
-        owner_kind: ObjectOwnerKind::AddressOwner(other_owner.to_hex_literal()),
+        owner_kind: ObjectOwnerKind::address_owner(&other_owner),
         type_name: format!(
             "{}::escrow_like_object_input::Marker",
             module_id.address().to_hex_literal()
@@ -670,7 +665,7 @@ fn raw_address_arg_cannot_mutably_borrow_non_coin_object_from_other_owner() -> R
 fn explicit_object_input_cannot_mutably_borrow_address_owned_defi_object_from_other_owner()
 -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
-    let package_dir = create_escrow_like_test_package()?;
+    let package_dir = escrow_like_test_package_dir()?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
 
     let _ = runtime
@@ -685,7 +680,7 @@ fn explicit_object_input_cannot_mutably_borrow_address_owned_defi_object_from_ot
     runtime.object_storage.store_object(StoredObject {
         id: marker_id.to_string(),
         owner: other_owner,
-        owner_kind: ObjectOwnerKind::AddressOwner(other_owner.to_hex_literal()),
+        owner_kind: ObjectOwnerKind::address_owner(&other_owner),
         type_name: format!(
             "{}::escrow_like_object_input::Marker",
             module_id.address().to_hex_literal()
@@ -703,7 +698,7 @@ fn explicit_object_input_cannot_mutably_borrow_address_owned_defi_object_from_ot
             EntryFunctionObjectContext {
                 object_inputs: vec![ObjectInput {
                     object_ref: ObjectRef::new(marker_id.to_string(), Some(1), None),
-                    owner: Some(ObjectOwnerKind::AddressOwner(other_owner.to_hex_literal())),
+                    owner: Some(ObjectOwnerKind::address_owner(&other_owner)),
                     mutable: true,
                 }],
                 sender: Some(sender),
@@ -840,57 +835,30 @@ fn new_runtime_with_metered_transfer_native() -> Result<MoveRuntime> {
     MoveRuntime::new_with_natives_in_memory(natives)
 }
 
-fn create_hash_test_package() -> Result<PathBuf> {
-    create_test_package(
-        "GasMeterHashE2E",
-        "0x44",
-        "gas_meter_hash_e2e.move",
-        include_str!("../move_packages/gas_meter_hash_e2e/sources/gas_meter_hash_e2e.move"),
-    )
+fn hash_test_package_dir() -> Result<PathBuf> {
+    test_move_package_dir("gas_meter_hash_e2e")
 }
 
-fn create_event_test_package() -> Result<PathBuf> {
-    create_test_package(
-        "GasMeterEventE2E",
-        "0x45",
-        "gas_meter_event_e2e.move",
-        include_str!("../move_packages/gas_meter_event_e2e/sources/gas_meter_event_e2e.move"),
-    )
+fn event_test_package_dir() -> Result<PathBuf> {
+    test_move_package_dir("gas_meter_event_e2e")
 }
 
-fn create_save_object_test_package() -> Result<PathBuf> {
-    create_test_package(
-        "GasMeterSaveObjectE2E",
-        "0x46",
-        "gas_meter_save_object_e2e.move",
-        include_str!(
-            "../move_packages/gas_meter_save_object_e2e/sources/gas_meter_save_object_e2e.move"
-        ),
-    )
+fn save_object_test_package_dir() -> Result<PathBuf> {
+    test_move_package_dir("gas_meter_save_object_e2e")
 }
 
-fn create_transfer_test_package() -> Result<PathBuf> {
-    create_test_package(
-        "GasMeterTransferE2E",
-        "0x47",
-        "gas_meter_transfer_e2e.move",
-        include_str!("../move_packages/gas_meter_transfer_e2e/sources/gas_meter_transfer_e2e.move"),
-    )
+fn transfer_test_package_dir() -> Result<PathBuf> {
+    test_move_package_dir("gas_meter_transfer_e2e")
 }
 
-fn create_value_test_package() -> Result<PathBuf> {
-    create_test_package(
-        "EntryReturnValue",
-        "0x49",
-        "entry_return_value.move",
-        include_str!("../move_packages/entry_return_value/sources/entry_return_value.move"),
-    )
+fn value_test_package_dir() -> Result<PathBuf> {
+    test_move_package_dir("entry_return_value")
 }
 
 #[test]
 fn entry_function_returns_pure_values_to_caller() -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
-    let package_dir = create_value_test_package()?;
+    let package_dir = value_test_package_dir()?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
 
     runtime.load_system_modules()?;
@@ -918,28 +886,18 @@ fn entry_function_returns_pure_values_to_caller() -> Result<()> {
     Ok(())
 }
 
-fn create_init_test_package() -> Result<PathBuf> {
-    create_test_package(
-        "InitE2E",
-        "0x4A",
-        "init_e2e.move",
-        include_str!("../move_packages/init_e2e/sources/init_e2e.move"),
-    )
+fn init_test_package_dir() -> Result<PathBuf> {
+    test_move_package_dir("init_e2e")
 }
 
-fn create_init_v2_test_package() -> Result<PathBuf> {
-    create_test_package(
-        "InitE2EV2",
-        "0x4A",
-        "init_e2e.move",
-        include_str!("../move_packages/init_e2e_v2/sources/init_e2e.move"),
-    )
+fn init_v2_test_package_dir() -> Result<PathBuf> {
+    test_move_package_dir("init_e2e_v2")
 }
 
 #[test]
 fn publish_runs_module_init_effects() -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
-    let package_dir = create_init_test_package()?;
+    let package_dir = init_test_package_dir()?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
 
     runtime.load_system_modules()?;
@@ -961,19 +919,14 @@ fn publish_runs_module_init_effects() -> Result<()> {
     Ok(())
 }
 
-fn create_witness_init_test_package() -> Result<PathBuf> {
-    create_test_package(
-        "WitnessInitE2E",
-        "0x4B",
-        "witness_init_e2e.move",
-        include_str!("../move_packages/witness_init_e2e/sources/witness_init_e2e.move"),
-    )
+fn witness_init_test_package_dir() -> Result<PathBuf> {
+    test_move_package_dir("witness_init_e2e")
 }
 
 #[test]
 fn publish_runs_witness_style_init() -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
-    let package_dir = create_witness_init_test_package()?;
+    let package_dir = witness_init_test_package_dir()?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
 
     runtime.load_system_modules()?;
@@ -998,7 +951,7 @@ fn publish_runs_witness_style_init() -> Result<()> {
 #[test]
 fn upgrade_never_reruns_module_init() -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
-    let package_dir = create_init_test_package()?;
+    let package_dir = init_test_package_dir()?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
 
     runtime.load_system_modules()?;
@@ -1011,7 +964,7 @@ fn upgrade_never_reruns_module_init() -> Result<()> {
         true,
     )?;
 
-    let v2_dir = create_init_v2_test_package()?;
+    let v2_dir = init_v2_test_package_dir()?;
     let (v2_id, v2_bytes) = compile_test_module(&v2_dir)?;
     assert_eq!(v2_id, module_id);
     let changeset = runtime.upgrade_module_with_context_and_persistence(
@@ -1032,39 +985,17 @@ fn upgrade_never_reruns_module_init() -> Result<()> {
     Ok(())
 }
 
-fn create_escrow_like_test_package() -> Result<PathBuf> {
-    create_test_package(
-        "EscrowLikeObjectInput",
-        "0x48",
-        "escrow_like_object_input.move",
-        include_str!(
-            "../move_packages/escrow_like_object_input/sources/escrow_like_object_input.move"
-        ),
-    )
+fn escrow_like_test_package_dir() -> Result<PathBuf> {
+    test_move_package_dir("escrow_like_object_input")
 }
 
-fn create_test_package(
-    package_name: &str,
-    tester_addr: &str,
-    module_filename: &str,
-    source: &str,
-) -> Result<PathBuf> {
-    let dir = tempdir()?;
-    let package_dir = dir.keep();
-    fs::create_dir_all(package_dir.join("sources"))?;
-
-    let dependency_path = move_manifest::kanari_system_package_path()?;
-    let manifest = format!(
-        "[package]\nname = \"{package_name}\"\n\n[dependencies]\nKanariSystem = {{ local = \"{}\" }}\n\n[addresses]\ntester = \"{tester_addr}\"\n",
-        dependency_path,
-    );
-    fs::write(package_dir.join("Move.toml"), manifest)?;
-    fs::write(package_dir.join("sources").join(module_filename), source)?;
-
-    Ok(package_dir)
+/// Resolve a committed Move package fixture. Tests compile the fixture in
+/// place; they no longer copy source into a temp dir or synthesize `Move.toml`.
+pub(crate) fn test_move_package_dir(package_name: &str) -> Result<PathBuf> {
+    Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/move_packages").join(package_name))
 }
 
-fn compile_test_module(package_dir: &Path) -> Result<(ModuleId, Vec<u8>)> {
+pub(crate) fn compile_test_module(package_dir: &Path) -> Result<(ModuleId, Vec<u8>)> {
     let package = BuildConfig::default().compile_package(package_dir, &mut Vec::new())?;
     let unit =
         package.root_modules().next().context("compiled package should contain a root module")?;
