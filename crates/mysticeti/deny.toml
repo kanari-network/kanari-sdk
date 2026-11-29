@@ -4,7 +4,6 @@
 [advisories]
 version = 2
 ignore = [
-  "RUSTSEC-2023-0071",
   # difference 2.0.0 is unmaintained
   "RUSTSEC-2020-0095",
   # rust-yaml is not maintained, but is a dependency in many of our packages.
