@@ -97,6 +97,17 @@ enum ModulePublishIntent {
 type LoadedMutableObject =
     (usize, String, AccountAddress, kanari_types::transaction::ObjectOwnerKind, String, u64);
 
+/// Pre-state bytes captured while preloading an object for execution.
+///
+/// Policy gates reuse these snapshots instead of re-reading the same objects
+/// from storage. The bytes come from the same state/overlay as the VM preload,
+/// so deny/pause decisions stay unchanged.
+#[derive(Clone, Debug)]
+pub(crate) struct PolicyObjectSnapshot {
+    pub type_name: String,
+    pub data: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ObjectParamBindingRequirement {
     param_index: usize,

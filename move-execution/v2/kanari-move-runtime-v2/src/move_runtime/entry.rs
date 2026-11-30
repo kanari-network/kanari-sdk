@@ -181,7 +181,7 @@ impl MoveRuntime {
             .into_bytes()]);
 
         // Preload object arguments so native object borrows can resolve them from extensions.
-        self.preload_objects_for_execution(
+        let input_policy_snapshots = self.preload_objects_for_execution(
             &mut session,
             &object_inputs,
             sender,
@@ -204,25 +204,55 @@ impl MoveRuntime {
         let ident = IdentStr::new(function_name).require("Invalid function name")?;
 
         let mut final_args = Self::preprocess_entry_args(args);
-        deterministic_reads.extend(
-            final_args.iter().filter(|arg| arg.len() == AccountAddress::LENGTH).filter_map(|arg| {
-                kanari_types::object::object_id_from_address_bytes(arg)
-                    .map(|id| format!("object:{id}").into_bytes())
-            }),
-        );
-        self.preload_object_ids_from_args(
-            &mut session,
-            &final_args,
-            sender,
-            state_overlay.as_deref(),
-        )?;
+        // Derive canonical object ids for resolver traces once. Preloading
+        // still works from the raw args so it can zero-pad display forms that
+        // dropped leading zero bytes.
+        let arg_object_ids = final_args
+            .iter()
+            .filter(|arg| arg.len() == AccountAddress::LENGTH)
+            .filter_map(|arg| kanari_types::object::object_id_from_address_bytes(arg))
+            .collect::<Vec<_>>();
+        deterministic_reads
+            .extend(arg_object_ids.iter().map(|id| format!("object:{id}").into_bytes()));
         // Well-known singletons (deny list) resolve without being declared.
-        self.preload_well_known_singletons(&mut session, state_overlay.as_deref())?;
+        let singleton_policy_snapshot =
+            self.preload_well_known_singletons(&mut session, state_overlay.as_deref())?;
         let tx_context_bytes = self.build_tx_context_bytes(sender, timestamp, Some(&tx_hash))?;
 
         let mut loaded_mutable_objects: Vec<LoadedMutableObject> = Vec::new();
 
         if let Ok(func) = session.load_function(module_id, ident, &ty_args_loaded) {
+            // Skip storage lookups for scalar parameters whose BCS bytes can
+            // never be object ids. The remaining arguments keep the prior
+            // zero-padding behavior for stripped display forms.
+            let scalar_primitive_args = {
+                let probe = ParamProbe::new(&session, &ty_args_loaded);
+                func.parameters
+                    .iter()
+                    .map(|param_type| {
+                        matches!(
+                            probe.type_tag_for_param(param_type),
+                            Some(
+                                TypeTag::Bool
+                                    | TypeTag::U8
+                                    | TypeTag::U16
+                                    | TypeTag::U32
+                                    | TypeTag::U64
+                                    | TypeTag::U128
+                                    | TypeTag::U256
+                            )
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let arg_policy_snapshots = self.preload_object_ids_from_args(
+                &mut session,
+                &final_args,
+                &scalar_primitive_args,
+                sender,
+                state_overlay.as_deref(),
+            )?;
+
             // Protocol-level regulated-coin input policy: denied senders and
             // paused coin types cannot use Coin objects as transaction inputs,
             // no matter which entry function is called. Evaluated here (from
@@ -231,9 +261,9 @@ impl MoveRuntime {
             self.enforce_coin_input_policy(
                 &mut session,
                 sender,
-                &object_inputs,
-                &final_args,
-                state_overlay.as_deref(),
+                &input_policy_snapshots,
+                &arg_policy_snapshots,
+                singleton_policy_snapshot.as_ref(),
                 bypass_entry_check,
             )?;
             // KRC-721 has `store` for composability, so a package can call
@@ -243,9 +273,9 @@ impl MoveRuntime {
             self.enforce_krc721_input_policy(
                 &mut session,
                 sender,
-                &object_inputs,
-                &final_args,
-                state_overlay.as_deref(),
+                &input_policy_snapshots,
+                &arg_policy_snapshots,
+                singleton_policy_snapshot.as_ref(),
                 bypass_entry_check,
             )?;
 
