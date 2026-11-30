@@ -637,8 +637,10 @@ impl BlockchainEngine {
             object_balance
         );
 
-        // Burn amount is derived from the canonical coin object inventory by
-        // `StateManager`; no supply-delta hint is recorded here.
+        // The native burn amount is explicit, protocol-level evidence: it was
+        // checked against this canonical coin object's balance above. Record it
+        // so `StateManager` can lower the cap without deriving a burn from an
+        // incomplete coin inventory.
 
         // Multi-coin path with a non-zero remainder: leave the gas object
         // untouched here. `StateManager::apply_changeset` debits exactly
@@ -689,6 +691,10 @@ impl BlockchainEngine {
                 amount: None,
             });
             changeset.created_objects.push((object_id.to_string(), created));
+        }
+
+        if gas_coin == GAS_COIN {
+            changeset.record_native_burn(amount);
         }
 
         Ok(object_changes)

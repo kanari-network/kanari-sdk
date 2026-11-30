@@ -190,23 +190,19 @@ impl StateManager {
 
     /// Core changeset application (no validation clone).
     ///
-    /// Flow: snapshot touched `Coin<T>` balances, resolve gas context, apply
-    /// deletions and created objects, debit declared gas objects, refresh
-    /// derived indexes, adjust the native `TreasuryCap<KANARI>` for burns,
-    /// optionally run the strict object-derived audit, then apply Move writes,
-    /// dynamic fields and access versions. No scalar supply, metadata or
-    /// NFT-cap state is produced.
+    /// Flow: resolve gas context, apply deletions and created objects, debit
+    /// declared gas objects, refresh derived indexes, apply an explicit native
+    /// burn amount when the engine proved one, optionally run the strict
+    /// object-derived audit, then apply Move writes, dynamic fields and access
+    /// versions. `TreasuryCap<T>` updates arrive as ordinary Move-written
+    /// objects; supply is never guessed from an incomplete coin inventory. No
+    /// scalar supply, metadata or NFT-cap state is produced.
     fn apply_changeset_core(
         &mut self,
         changeset: &mut ChangeSet,
         profile_apply: bool,
         apply_started_at: std::time::Instant,
     ) -> Result<()> {
-        // Burn is derived from the canonical coin inventory, never from a
-        // caller hint. Snapshot only the objects this changeset can touch.
-        let touched_native_coins = Self::touched_native_coin_ids(changeset);
-        let native_inventory_before = self.native_coin_inventory(&touched_native_coins)?;
-
         // Resolve gas context from gas objects and DAO fee coin objects.
         // Fee coin objects are materialized by the engine; there is no fee ledger.
         let gas_debit_total = changeset.gas_fee_total();
@@ -281,19 +277,15 @@ impl StateManager {
         owner_index_additions.extend(object_owner_index_additions);
         self.add_many_to_index_list(OWNER_INDEX_KEY, owner_index_additions)?;
         let indexes_at = std::time::Instant::now();
-        let burn_at = std::time::Instant::now();
-
-        // A smaller native coin inventory is a burn. Reduce the canonical
-        // `TreasuryCap<KANARI>` object by exactly that amount so strict supply
-        // validation still fails closed on unbacked mints. Mint-side increases
-        // stay anchored to an explicit cap object update.
-        let native_inventory_after = self.native_coin_inventory(&touched_native_coins)?;
-        let native_burn = native_inventory_before.saturating_sub(native_inventory_after);
-        self.apply_object_derived_native_burn(native_burn)?;
 
         // No locked-supply table is maintained here. Locked amounts are decoded
         // from `Coin<T>`/`Balance<T>` bytes embedded in holder objects whenever
         // supply is queried or validated.
+        let native_cap_updated = changeset.created_objects.iter().any(|(_, created)| {
+            CoinModule::treasury_cap_token_type(&created.type_)
+                .is_some_and(|token| CoinModule::normalize_token_type(&token) == GAS_COIN)
+        });
+        self.apply_explicit_native_burn(changeset.native_burn_amount, native_cap_updated)?;
 
         // Optional strict object-derived audit (diagnostic only).
         // Checkpoint prepare performs strict object-derived supply validation on
@@ -317,7 +309,7 @@ impl StateManager {
         // Emit the optional apply profile.
         if profile_apply {
             eprintln!(
-                "state apply profile: objects_created={} gas_refs={} move_write_records={} setup={:.6}s deletions={:.6}s created_objects={:.6}s gas_objects={:.6}s indexes={:.6}s burn={:.6}s move_writes={:.6}s dynamic={:.6}s access_versions={:.6}s total={:.6}s",
+                "state apply profile: objects_created={} gas_refs={} move_write_records={} setup={:.6}s deletions={:.6}s created_objects={:.6}s gas_objects={:.6}s indexes={:.6}s move_writes={:.6}s dynamic={:.6}s access_versions={:.6}s total={:.6}s",
                 changeset.created_objects.len(),
                 changeset.gas_object_refs.len(),
                 changeset.move_writes.len(),
@@ -326,8 +318,7 @@ impl StateManager {
                 created_objects_at.duration_since(deletions_at).as_secs_f64(),
                 gas_objects_at.duration_since(created_objects_at).as_secs_f64(),
                 indexes_at.duration_since(gas_objects_at).as_secs_f64(),
-                burn_at.duration_since(indexes_at).as_secs_f64(),
-                move_writes_at.duration_since(burn_at).as_secs_f64(),
+                move_writes_at.duration_since(indexes_at).as_secs_f64(),
                 dynamic_fields_at.duration_since(move_writes_at).as_secs_f64(),
                 access_versions_at.duration_since(dynamic_fields_at).as_secs_f64(),
                 access_versions_at.duration_since(apply_started_at).as_secs_f64(),
@@ -349,70 +340,6 @@ impl StateManager {
     ) -> Result<u64> {
         let enabled = explicit_gas_object || ctx.enabled(owner);
         Ok(if enabled { ctx.total } else { 0 })
-    }
-
-    /// Canonical ids of the native `Coin<T>` objects this changeset can change.
-    /// `Balance<T>` is embedded in those objects, so only these ids need a
-    /// before/after read to derive a burn.
-    fn touched_native_coin_ids(changeset: &ChangeSet) -> BTreeSet<String> {
-        let mut ids = changeset
-            .deleted_objects
-            .iter()
-            .chain(changeset.gas_fee_coins.iter())
-            .map(|id| Self::canonical_owned_object_id(id))
-            .collect::<BTreeSet<_>>();
-        ids.extend(
-            changeset
-                .gas_object_refs
-                .iter()
-                .map(|reference| Self::canonical_owned_object_id(&reference.object_id)),
-        );
-        ids.extend(changeset.created_objects.iter().filter_map(|(id, created)| {
-            let is_native = Self::balance_token_amount(&created.type_, &created.data).is_some_and(
-                |(token_type, _)| CoinModule::normalize_token_type(&token_type) == GAS_COIN,
-            );
-            is_native.then(|| Self::canonical_owned_object_id(id))
-        }));
-        ids
-    }
-
-    /// Total the balances encoded in the given canonical `Coin<KANARI>` objects.
-    /// Missing or malformed objects contribute zero.
-    fn native_coin_inventory(&self, ids: &BTreeSet<String>) -> Result<u64> {
-        let mut total = 0u64;
-        for object_id in ids {
-            let Some((_, stored)) = self.load_stored_object_by_any_id(object_id)? else {
-                continue;
-            };
-            let Some((token_type, balance)) =
-                Self::balance_token_amount(&stored.type_name, &stored.data)
-            else {
-                continue;
-            };
-            if CoinModule::normalize_token_type(&token_type) != GAS_COIN {
-                continue;
-            }
-            total = total.checked_add(balance).require("Native coin inventory overflow")?;
-        }
-        Ok(total)
-    }
-
-    /// Reduce issuance by an object-derived burn amount. No caller-supplied
-    /// supply delta is trusted: an increase in native coin inventory must be
-    /// backed by an explicit `TreasuryCap<KANARI>` object update and is left for
-    /// strict validation to reject when unbacked.
-    fn apply_object_derived_native_burn(&mut self, burn_amount: u64) -> Result<()> {
-        if burn_amount == 0 {
-            return Ok(());
-        }
-        let issued = self.issued_supply_for_token(GAS_COIN)?;
-        ensure!(
-            issued >= burn_amount,
-            "Native TreasuryCap underflow: object burn {} exceeds issued {}",
-            burn_amount,
-            issued
-        );
-        self.save_native_total_supply(issued - burn_amount)
     }
 
     /// Write created objects: versioning, gas `Coin` adjustments, canonical
