@@ -6,6 +6,26 @@
 use super::*;
 
 impl StateManager {
+    /// Raw checkpoint metadata is normally disjoint from canonical objects. If a
+    /// caller ever supplies a raw change that can alter the supply inventory,
+    /// drop the cached view instead of validating against stale object bytes.
+    fn raw_changes_affect_supply_inventory(
+        updates: &[(Vec<u8>, Vec<u8>)],
+        deletes: &[Vec<u8>],
+    ) -> bool {
+        fn supply_key(key: &[u8]) -> bool {
+            key == b"object_index"
+                || key == b"module_index"
+                || key == PACKAGE_INDEX_KEY
+                || key.starts_with(b"object:")
+                || key.starts_with(b"module:")
+                || key.starts_with(b"resource:")
+                || key.starts_with(b"df:")
+                || key.starts_with(b"system:")
+        }
+        updates.iter().any(|(key, _)| supply_key(key)) || deletes.iter().any(|key| supply_key(key))
+    }
+
     /// Commit pending overlay changes to the persistent store and update SMT
     pub fn commit(&mut self) -> Result<()> {
         self.commit_with_raw_updates(Vec::new())
@@ -43,6 +63,9 @@ impl StateManager {
         verified_root: Option<[u8; 32]>,
         precomputed_smt_changes: Option<PrecomputedSmtChanges>,
     ) -> Result<()> {
+        if Self::raw_changes_affect_supply_inventory(&updates, &deletes) {
+            self.invalidate_supply_inventory_cache();
+        }
         // Batched derived-index writes must reach the overlay before any root or
         // durability work observes it.
         self.flush_index_updates()?;

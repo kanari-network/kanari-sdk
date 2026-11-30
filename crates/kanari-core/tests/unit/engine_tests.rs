@@ -433,6 +433,7 @@ fn backend_native_burn_uses_prepared_gas_coin_and_reduces_supply() {
     let changeset = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -481,6 +482,7 @@ fn backend_native_transfer_partial_split_indexes_output_coin() {
     let changeset = engine
         .execute_transaction_with_runtime_internal(
             &signed_tx.transaction,
+            signed_tx.transaction_hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -533,6 +535,7 @@ fn backend_native_transfer_auto_splits_amount_into_distinct_outputs() {
     let changeset = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -612,6 +615,7 @@ fn backend_native_transfer_allows_same_canonical_coin_for_gas_and_transfer() {
     let changeset = engine
         .execute_transaction_with_runtime_internal(
             &signed_tx.transaction,
+            signed_tx.transaction_hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -648,6 +652,7 @@ fn native_transfer_rejects_same_coin_with_noncanonical_gas_id_alias() {
     let changeset = engine
         .execute_transaction_with_runtime_internal(
             &signed_tx.transaction,
+            signed_tx.transaction_hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -903,6 +908,7 @@ proptest! {
         let transfer_cs = engine
             .execute_transaction_with_runtime_internal(
                 &transfer_tx.transaction,
+                transfer_tx.transaction_hash(),
                 &engine.runtime_pool[0],
                 &engine.state,
                 false,
@@ -938,6 +944,7 @@ proptest! {
         let burn_cs = engine
             .execute_transaction_with_runtime_internal(
                 &burn_tx.transaction,
+                burn_tx.transaction_hash(),
                 &engine.runtime_pool[0],
                 &engine.state,
                 false,
@@ -1107,6 +1114,7 @@ proptest! {
             let changeset = engine
                 .execute_transaction_with_runtime_internal(
                     &tx,
+                    &tx.hash(),
                     &engine.runtime_pool[0],
                     &engine.state,
                     false,
@@ -2155,7 +2163,7 @@ fn gas_application_creates_dao_coin_object_without_ledger_credit() {
         10,
         10,
         kanari_types::gas_coin::GAS_COIN,
-        &tx,
+        &tx.hash(),
     )
     .unwrap();
 
@@ -3148,6 +3156,7 @@ fn usd_shared_cap_mint_pays_out_twice_to_any_recipient() {
         let changeset = engine
             .execute_transaction_with_runtime_internal(
                 &tx,
+                &tx.hash(),
                 &engine.runtime_pool[0],
                 &engine.state,
                 false,
@@ -3258,6 +3267,7 @@ fn usd_shared_cap_mint_leg(
     let changeset = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -3726,6 +3736,7 @@ fn publish_module_end_to_end() {
     let changeset = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -3760,6 +3771,7 @@ fn upgrade_module_end_to_end() {
     let changeset = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -3777,6 +3789,7 @@ fn upgrade_module_end_to_end() {
     let changeset = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -3807,6 +3820,7 @@ fn publish_module_rejects_existing_module() {
     let changeset1 = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -3824,6 +3838,7 @@ fn publish_module_rejects_existing_module() {
     let changeset2 = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -3877,6 +3892,7 @@ fn custom_gas_coin_is_rejected_for_move_execution() {
     let error = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -3911,6 +3927,7 @@ fn native_transfer_rejects_custom_gas_coin() {
     let error = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,

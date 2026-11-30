@@ -10,9 +10,12 @@
 //! enter committed state.
 
 use super::*;
+use kanari_types::address::Address as KanariAddress;
+use kanari_types::clock::ClockModule;
 use kanari_types::coin::CoinModule;
 use kanari_types::collection::CollectionModule;
 use kanari_types::env::env_flag;
+use kanari_types::layout::MOVE_UID_BYTES;
 use kanari_types::object::{INITIAL_OBJECT_VERSION, NEW_OBJECT_VERSION_PLACEHOLDER};
 use kanari_types::transaction::ObjectOwnerKind;
 
@@ -118,6 +121,42 @@ impl StateManager {
     ) -> Result<()> {
         let mut changeset = changeset.clone();
         self.apply_changeset_with_options(&mut changeset, false)
+    }
+
+    /// Apply the native consensus-clock prologue while retaining a previously
+    /// validated supply inventory.
+    ///
+    /// The prologue is host-built and may only rewrite the `Clock` object. A
+    /// changeset carrying any other object mutation, dynamic field, Move write
+    /// or gas effect is rejected instead of silently carrying a stale inventory.
+    pub fn apply_clock_prologue_without_supply_validation(
+        &mut self,
+        changeset: &ChangeSet,
+    ) -> Result<()> {
+        ensure!(
+            changeset.created_objects.len() == 1
+                && changeset.deleted_objects.is_empty()
+                && changeset.added_dynamic_fields.is_empty()
+                && changeset.removed_dynamic_fields.is_empty()
+                && changeset.move_writes.is_empty()
+                && changeset.resolver_reads.is_empty()
+                && changeset.shared_inputs.is_empty()
+                && changeset.immutable_inputs.is_empty()
+                && changeset.gas_object_refs.is_empty()
+                && changeset.gas_fee_coins.is_empty()
+                && ClockModule::is_clock_type(&changeset.created_objects[0].1.type_)
+                && CoinModule::treasury_cap_token_type(&changeset.created_objects[0].1.type_)
+                    .is_none(),
+            "Clock prologue changeset contains a non-clock object effect"
+        );
+        let cached = self.cached_object_supply_inventory();
+        let result = self.apply_changeset_without_supply_validation(changeset);
+        if result.is_ok()
+            && let Some(inventory) = cached
+        {
+            self.set_object_supply_inventory_cache(inventory);
+        }
+        result
     }
 
     /// Entry point for changeset application. With `validate_supply`, apply to a
@@ -257,8 +296,9 @@ impl StateManager {
         // supply is queried or validated.
 
         // Optional strict object-derived audit (diagnostic only).
-        // Checkpoint finalize already performs strict object-derived supply
-        // validation; keep this full scan opt-in to avoid hot-path overhead.
+        // Checkpoint prepare performs strict object-derived supply validation on
+        // the candidate before commit; keep this full scan opt-in to avoid
+        // hot-path overhead.
         let post_apply_audit = env_flag("KANARI_POST_APPLY_SUPPLY_AUDIT");
         if post_apply_audit && let Err(error) = self.validate_no_lost_tokens() {
             log::warn!("Post-apply supply audit: {}", error);
@@ -755,6 +795,10 @@ impl StateManager {
             })
             .collect::<Vec<_>>();
 
+        // A valid burn lowers both `TreasuryCap<KANARI>` and the visible coin
+        // inventory by the same derived amount. Only a previously validated
+        // inventory may be carried forward; otherwise the caller rescans.
+        let mut cached_inventory = self.cached_object_supply_inventory();
         let mut object_writes = Vec::with_capacity(prepared.len());
         let mut written_keys = Vec::with_capacity(prepared.len());
         let mut burn_total = 0u64;
@@ -786,9 +830,401 @@ impl StateManager {
         for (key, bytes) in object_writes {
             std::sync::Arc::make_mut(&mut self.overlay).insert(key, Some(bytes));
         }
+        if let Some(inventory) = cached_inventory.as_mut() {
+            let visible = inventory.visible.entry(GAS_COIN.to_string()).or_insert(0);
+            *visible = visible
+                .checked_sub(burn_total)
+                .context("Native owned batch burned more than the cached visible supply")?;
+            self.set_object_supply_inventory_cache(inventory.clone());
+        }
         // The rewritten coin objects are the canonical balance; holder lookups
         // are derived from those objects on demand.
         self.advance_access_versions_for_keys(written_keys)?;
+        Ok(true)
+    }
+
+    /// Strict parser for the canonical `Coin<KANARI>` layout used by the owned
+    /// pay fast path. A host-created fee coin may carry a zero embedded UID
+    /// because its id is supplied explicitly; Move-created coins must carry
+    /// their own object id, otherwise a phantom `0x0` object could be written.
+    fn owned_pay_coin_balance(
+        object_id: &str,
+        type_name: &str,
+        data: &[u8],
+        allow_zero_uid: bool,
+    ) -> Option<u64> {
+        if !CoinModule::is_coin_type_for(type_name, GAS_COIN)
+            || data.len() != MOVE_UID_BYTES + MOVE_U64_BYTES
+        {
+            return None;
+        }
+        let canonical = crate::common::ids::canonical_object_id(object_id)?;
+        let expected = AccountAddress::from_hex_literal(&canonical).ok()?;
+        let embedded: &[u8] = expected.as_ref();
+        if data[..MOVE_UID_BYTES] != embedded[..]
+            && (!allow_zero_uid || data[..MOVE_UID_BYTES].iter().any(|byte| *byte != 0))
+        {
+            return None;
+        }
+        let balance: [u8; MOVE_U64_BYTES] = data[MOVE_UID_BYTES..].try_into().ok()?;
+        Some(u64::from_le_bytes(balance))
+    }
+
+    /// Fast-path apply for the canonical object-centric `0x2::pay::split_and_transfer`
+    /// shape used by owned workloads.
+    ///
+    /// Every effect must write exactly four canonical `Coin<KANARI>` objects:
+    /// the declared mutable source coin, a new recipient coin, a new DAO fee
+    /// coin and the explicitly declared gas coin. Balances must conserve value
+    /// (source decrease == recipient increase, gas decrease == fee increase),
+    /// so this path neither mints nor burns. The caller still owns the strict
+    /// `validate_no_lost_tokens()` boundary before commit.
+    pub fn try_apply_owned_pay_split_batch_without_supply_validation(
+        &mut self,
+        changesets: &[ChangeSet],
+    ) -> Result<bool> {
+        if changesets.is_empty() {
+            return Ok(true);
+        }
+        use rayon::prelude::*;
+
+        struct PaySplitUpdate {
+            object_ids: [String; 4],
+            object_keys: [Vec<u8>; 4],
+            object_bytes: [Vec<u8>; 4],
+            owner_hexes: [String; 4],
+            new_owned: [(AccountAddress, String); 2],
+        }
+        type ExistingStates = (Option<(StoredObject, StoredObject)>, Vec<bool>);
+
+        // Read the pre-state once, before any overlay write. Applying happens
+        // only after every changeset has been validated, so all transactions in
+        // this batch observe the same canonical snapshot.
+        // Sui's scheduler prepares read sets before it mutates state. These
+        // reads are independent and only touch the immutable pre-state view, so
+        // prepare them in parallel with the same rayon pool used below rather
+        // than serially issuing 5N object lookups on the apply critical path.
+        let existing_states = changesets
+            .par_iter()
+            .map(|changeset| -> Result<ExistingStates> {
+                if changeset.input_objects.len() != 1 || changeset.gas_object_refs.len() != 1 {
+                    return Ok((None, Vec::new()));
+                }
+                let Some(source_id) = crate::common::ids::canonical_object_id(
+                    &changeset.input_objects[0].object_ref.object_id,
+                ) else {
+                    return Ok((None, Vec::new()));
+                };
+                let source = self.load_stored_object_by_any_id(&source_id)?;
+                let gas =
+                    self.load_stored_object_by_any_id(&changeset.gas_object_refs[0].object_id)?;
+                // A newly created recipient/fee coin must not overwrite an
+                // existing object: that would invalidate the balance
+                // conservation proof without changing the canonical supply cap.
+                let created_presence = changeset
+                    .created_objects
+                    .iter()
+                    .map(|(object_id, _)| -> Result<bool> {
+                        let Some(canonical_id) = crate::common::ids::canonical_object_id(object_id)
+                        else {
+                            return Ok(true);
+                        };
+                        if canonical_id == source_id {
+                            return Ok(false);
+                        }
+                        Ok(self.load_stored_object_by_any_id(&canonical_id)?.is_some())
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((
+                    match (source, gas) {
+                        (Some((_, source)), Some((_, gas))) => Some((source, gas)),
+                        _ => None,
+                    },
+                    created_presence,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let dao_owner = AccountAddress::from_hex_literal(KanariAddress::DAO_ADDRESS)?;
+        let dao_hex = dao_owner.to_hex_literal();
+        let prepared = changesets
+            .par_iter()
+            .zip(existing_states.into_par_iter())
+            .map(|(changeset, (existing_states, created_presence))| -> Result<Option<PaySplitUpdate>> {
+                let (Some((source_existing, gas_existing)), true) =
+                    (existing_states, changeset.success)
+                else {
+                    return Ok(None);
+                };
+                if created_presence.iter().any(|exists| *exists) {
+                    return Ok(None);
+                }
+                if !changeset.events.is_empty()
+                    || !changeset.shared_inputs.is_empty()
+                    || !changeset.immutable_inputs.is_empty()
+                    || !changeset.deleted_objects.is_empty()
+                    || changeset.explicit_object_changes.len() != changeset.created_objects.len()
+                    || !changeset.added_dynamic_fields.is_empty()
+                    || !changeset.removed_dynamic_fields.is_empty()
+                    || !changeset.move_writes.is_empty()
+                    || changeset.created_objects.len() != 3
+                    || changeset.gas_fee_coins.len() != 1
+                    || changeset.gas_object_refs.len() != 1
+                    || changeset.input_objects.len() != 1
+                    || !changeset.input_objects[0].mutable
+                    || CoinModule::normalize_token_type(changeset.gas_coin_type()) != GAS_COIN
+                {
+                    return Ok(None);
+                }
+                let Some(payment) = &changeset.gas_payment else {
+                    return Ok(None);
+                };
+                if payment.payment_objects.len() != 1 || changeset.gas_fee_total() == 0 {
+                    return Ok(None);
+                }
+                let Some(payment_owner) = payment.owner_account_strict() else {
+                    return Ok(None);
+                };
+                let Some(source_id) = crate::common::ids::canonical_object_id(
+                    &changeset.input_objects[0].object_ref.object_id,
+                ) else {
+                    return Ok(None);
+                };
+                let Some(gas_id) = crate::common::ids::canonical_object_id(
+                    &changeset.gas_object_refs[0].object_id,
+                ) else {
+                    return Ok(None);
+                };
+                let Some(fee_id) =
+                    crate::common::ids::canonical_object_id(&changeset.gas_fee_coins[0])
+                else {
+                    return Ok(None);
+                };
+                let Some(payment_id) =
+                    crate::common::ids::canonical_object_id(&payment.payment_objects[0].object_id)
+                else {
+                    return Ok(None);
+                };
+                if source_id == gas_id
+                    || source_id == fee_id
+                    || gas_id == fee_id
+                    || payment_id != gas_id
+                {
+                    return Ok(None);
+                }
+                if source_existing.owner != payment_owner || gas_existing.owner != payment_owner {
+                    return Ok(None);
+                }
+
+                let mut source_created = None;
+                let mut recipient_created = None;
+                let mut fee_created = None;
+                let mut created_ids = BTreeSet::new();
+                for (raw_id, created) in &changeset.created_objects {
+                    let Some(canonical_id) = crate::common::ids::canonical_object_id(raw_id) else {
+                        return Ok(None);
+                    };
+                    created_ids.insert(canonical_id.clone());
+                    let allow_zero_uid = canonical_id == fee_id;
+                    let Some(balance) = Self::owned_pay_coin_balance(
+                        &canonical_id,
+                        &created.type_,
+                        &created.data,
+                        allow_zero_uid,
+                    ) else {
+                        return Ok(None);
+                    };
+                    if canonical_id == source_id {
+                        if source_created.is_some() {
+                            return Ok(None);
+                        }
+                        source_created = Some((canonical_id, created, balance));
+                    } else if canonical_id == fee_id {
+                        if fee_created.is_some() {
+                            return Ok(None);
+                        }
+                        fee_created = Some((canonical_id, created, balance));
+                    } else if canonical_id == gas_id {
+                        return Ok(None);
+                    } else if recipient_created.is_none() {
+                        recipient_created = Some((canonical_id, created, balance));
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                for change in &changeset.explicit_object_changes {
+                    let Some(change_id) =
+                        crate::common::ids::canonical_object_id(&change.object_ref.object_id)
+                    else {
+                        return Ok(None);
+                    };
+                    if !created_ids.contains(&change_id) {
+                        return Ok(None);
+                    }
+                }
+                let (
+                    Some((source_id, source_created, source_balance)),
+                    Some((recipient_id, recipient_created, recipient_balance)),
+                    Some((fee_id, fee_created, fee_balance)),
+                ) = (source_created, recipient_created, fee_created)
+                else {
+                    return Ok(None);
+                };
+
+                let Some(source_existing_balance) = Self::owned_pay_coin_balance(
+                    &source_id,
+                    &source_existing.type_name,
+                    &source_existing.data,
+                    false,
+                ) else {
+                    return Ok(None);
+                };
+                let Some(gas_existing_balance) = Self::owned_pay_coin_balance(
+                    &gas_id,
+                    &gas_existing.type_name,
+                    &gas_existing.data,
+                    false,
+                ) else {
+                    return Ok(None);
+                };
+                if source_created.owner != payment_owner
+                    || source_created.owner != source_existing.owner
+                    || source_created.owner_kind != source_existing.owner_kind
+                    || source_created.version != source_existing.version.saturating_add(1)
+                    || fee_created.owner != dao_owner
+                    || !matches!(fee_created.owner_kind, ObjectOwnerKind::AddressOwner(_))
+                    || !matches!(recipient_created.owner_kind, ObjectOwnerKind::AddressOwner(_))
+                    || fee_balance != changeset.gas_fee_total()
+                    || source_balance > source_existing_balance
+                    || source_existing_balance - source_balance != recipient_balance
+                    || gas_existing_balance < fee_balance
+                {
+                    return Ok(None);
+                }
+
+                let mut gas_data = gas_existing.data.clone();
+                gas_data[MOVE_UID_BYTES..]
+                    .copy_from_slice(&(gas_existing_balance - fee_balance).to_le_bytes());
+
+                let object_bytes = [
+                    bcs::to_bytes(&StoredObject {
+                        id: source_id.clone(),
+                        owner: source_created.owner,
+                        owner_kind: source_created.owner_kind.clone(),
+                        type_name: source_created.type_.clone(),
+                        data: source_created.data.clone(),
+                        version: source_created.version,
+                    })?,
+                    bcs::to_bytes(&StoredObject {
+                        id: recipient_id.clone(),
+                        owner: recipient_created.owner,
+                        owner_kind: recipient_created.owner_kind.clone(),
+                        type_name: recipient_created.type_.clone(),
+                        data: recipient_created.data.clone(),
+                        version: if recipient_created.version == NEW_OBJECT_VERSION_PLACEHOLDER {
+                            INITIAL_OBJECT_VERSION
+                        } else {
+                            recipient_created.version
+                        },
+                    })?,
+                    bcs::to_bytes(&StoredObject {
+                        id: fee_id.clone(),
+                        owner: fee_created.owner,
+                        owner_kind: fee_created.owner_kind.clone(),
+                        type_name: fee_created.type_.clone(),
+                        data: fee_created.data.clone(),
+                        version: if fee_created.version == NEW_OBJECT_VERSION_PLACEHOLDER {
+                            INITIAL_OBJECT_VERSION
+                        } else {
+                            fee_created.version
+                        },
+                    })?,
+                    bcs::to_bytes(&StoredObject {
+                        id: gas_id.clone(),
+                        owner: gas_existing.owner,
+                        owner_kind: gas_existing.owner_kind.clone(),
+                        type_name: gas_existing.type_name.clone(),
+                        data: gas_data,
+                        version: gas_existing.version.saturating_add(1),
+                    })?,
+                ];
+                let object_keys = [
+                    object_key(&source_id),
+                    object_key(&recipient_id),
+                    object_key(&fee_id),
+                    object_key(&gas_id),
+                ];
+                // source/gas owners are already proven equal to `payment_owner`
+                // above, and fee owner is the DAO. Re-serializing the same
+                // address four times per transaction only fed the derived owner
+                // index; clone the validated hex instead.
+                let sender_hex = payment_owner.to_hex_literal();
+                Ok(Some(PaySplitUpdate {
+                    object_ids: [source_id, recipient_id.clone(), fee_id.clone(), gas_id],
+                    object_keys,
+                    object_bytes,
+                    owner_hexes: [
+                        sender_hex.clone(),
+                        recipient_created.owner.to_hex_literal(),
+                        dao_hex.clone(),
+                        sender_hex,
+                    ],
+                    new_owned: [
+                        (recipient_created.owner, recipient_id),
+                        (fee_created.owner, fee_id),
+                    ],
+                }))
+            })
+            .collect::<Vec<_>>();
+
+        let mut object_writes = Vec::with_capacity(prepared.len() * 4);
+        let mut object_index_additions = Vec::with_capacity(prepared.len() * 4);
+        let mut owner_index_additions = Vec::with_capacity(prepared.len() * 4);
+        let mut owned_by_owner: BTreeMap<AccountAddress, Vec<String>> = BTreeMap::new();
+        let mut written_ids = BTreeSet::new();
+
+        for entry in prepared {
+            let Some(update) = entry? else {
+                return Ok(false);
+            };
+            // The parallel preparation reads the pre-state snapshot. A repeated
+            // object id would make those reads stale for later writes, so such
+            // a batch must fall back to the ordered generic apply.
+            if !update.object_ids.iter().all(|id| written_ids.insert(id.clone())) {
+                return Ok(false);
+            }
+            for (key, bytes) in update.object_keys.into_iter().zip(update.object_bytes) {
+                object_writes.push((key, bytes));
+            }
+            object_index_additions.extend(update.object_ids.iter().cloned());
+            owner_index_additions.extend(update.owner_hexes);
+            for (owner, id) in update.new_owned {
+                owned_by_owner.entry(owner).or_default().push(id);
+            }
+        }
+
+        for (key, bytes) in object_writes {
+            std::sync::Arc::make_mut(&mut self.overlay).insert(key, Some(bytes));
+        }
+
+        self.begin_index_batch();
+        let index_result = (|| -> Result<()> {
+            for (owner, ids) in owned_by_owner {
+                self.add_many_owned_object_index(owner, ids)?;
+            }
+            self.add_many_to_index_list(b"object_index", object_index_additions)?;
+            self.add_many_to_index_list(OWNER_INDEX_KEY, owner_index_additions)?;
+            Ok(())
+        })();
+        self.finish_index_batch()?;
+        index_result?;
+
+        // Every canonical object write bumps access versions. One ordered delta
+        // covers the whole owned batch instead of one blob per transaction.
+        // The duplicate-check set already holds every canonical object id in
+        // this batch. Derive the access-version keys from it instead of cloning
+        // each 34-byte object key into a second vector during the aggregate loop.
+        self.advance_access_versions_for_keys(written_ids.into_iter().map(|id| object_key(&id)))?;
         Ok(true)
     }
 }

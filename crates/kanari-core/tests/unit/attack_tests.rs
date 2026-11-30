@@ -654,6 +654,7 @@ fn attack_republish_existing_module_rejected() {
     let cs1 = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -686,6 +687,7 @@ fn attack_republish_existing_module_rejected() {
     let cs2 = engine
         .execute_transaction_with_runtime_internal(
             &tx2,
+            &tx2.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,

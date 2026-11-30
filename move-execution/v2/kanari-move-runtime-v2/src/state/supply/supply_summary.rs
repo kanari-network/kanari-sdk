@@ -49,7 +49,10 @@ impl StateManager {
         token_type: &str,
         inventory: &ObjectSupplyInventory,
     ) -> Result<TokenSupplySummary> {
-        let total_supply = self.issued_supply_for_token(token_type)?;
+        // `issued` came from the same canonical object pass as `visible`/`locked`.
+        // Calling `issued_supply_for_token()` here would rescan every object for
+        // each token, which is the redundant pass Sui's accumulator avoids.
+        let total_supply = inventory.issued.get(token_type).copied().unwrap_or(0);
         let wallet_visible_supply = inventory.visible.get(token_type).copied().unwrap_or(0);
         let object_locked_supply = inventory.locked.get(token_type).copied().unwrap_or(0);
         let accounted_supply = wallet_visible_supply

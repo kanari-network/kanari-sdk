@@ -61,11 +61,11 @@ impl BlockchainEngine {
             timestamp_ms,
         )?;
         // The clock prologue only mutates the system clock; it never touches a
-        // `Coin<T>` object. Strict no-lost validation remains at the checkpoint
-        // boundary before and after execution, so validating here would be a
-        // third redundant full object scan.
+        // `Coin<T>` object. Strict no-lost validation runs at startup and again
+        // after execution before commit, so validating here would be a
+        // redundant full object scan.
         state_write
-            .apply_changeset_without_supply_validation(&changeset)
+            .apply_clock_prologue_without_supply_validation(&changeset)
             .context("Failed to apply clock prologue changeset")?;
 
         if persist_objects {
@@ -123,10 +123,10 @@ impl BlockchainEngine {
     ) -> Result<PreparedCheckpointState> {
         let profile = Self::env_flag_enabled("KANARI_CHECKPOINT_PREPARE_PROFILE");
         let started_at = std::time::Instant::now();
+        // The inherited state was validated strictly at startup, and the exact
+        // post-execution candidate is validated below before it can be committed.
+        // A third scan here would only duplicate that canonical object pass.
         let state_snapshot = self.state_read().clone();
-        state_snapshot
-            .validate_no_lost_tokens()
-            .context("Supply invariant check failed before checkpoint state execution")?;
         let state_arc = Arc::new(RwLock::new(state_snapshot));
         let cloned_at = std::time::Instant::now();
         let candidate_txs =
@@ -169,9 +169,9 @@ impl BlockchainEngine {
         let executed_at = std::time::Instant::now();
 
         {
-            let state_write = state_arc.write().unwrap_or_else(|e| e.into_inner());
+            let mut state_write = state_arc.write().unwrap_or_else(|e| e.into_inner());
             state_write
-                .validate_no_lost_tokens()
+                .validate_no_lost_tokens_cached()
                 .context("Supply invariant check failed after checkpoint state execution")?;
         }
         let supply_validated_at = std::time::Instant::now();
@@ -211,7 +211,7 @@ impl BlockchainEngine {
     fn finalize_checkpoint(
         &self,
         checkpoint: Checkpoint,
-        new_state: StateManager,
+        mut new_state: StateManager,
         precomputed_smt_changes: Option<PrecomputedSmtChanges>,
         validate_supply: bool,
     ) -> Result<()> {
@@ -240,8 +240,9 @@ impl BlockchainEngine {
         let (validation_result, (metadata_result, marker_result)) = rayon::join(
             || {
                 if validate_supply {
-                    // Single canonical scan: bounds, index consistency, and no-lost-tokens.
-                    new_state.validate_no_lost_tokens().context(
+                    // Reuse the validated inventory only when every intervening
+                    // object effect proved conservation; otherwise this rescans.
+                    new_state.validate_no_lost_tokens_cached().context(
                         "Supply invariants failed before checkpoint commit (lost/overcount/index mismatch)",
                     )
                 } else {
@@ -262,6 +263,14 @@ impl BlockchainEngine {
                         }
                     },
                     || -> Result<Vec<u8>> {
+                        // The marker only exists for durable recovery. An
+                        // in-memory engine never writes raw changes, so BCS
+                        // encoding a checkpoint with 10k effects here was
+                        // pure hot-path overhead (Sui keeps the durable
+                        // marker and the execution cache on separate paths).
+                        if self.persistent_store.is_none() {
+                            return Ok(Vec::new());
+                        }
                         bcs::to_bytes(&checkpoint)
                             .context("Failed to serialize durable checkpoint commit marker")
                     },
@@ -273,7 +282,9 @@ impl BlockchainEngine {
         validation_result?;
         let (mut raw_updates, raw_deletes) = metadata_result?;
         let marker = marker_result?;
-        raw_updates.push((Self::pending_checkpoint_commit_key().to_vec(), marker));
+        if !marker.is_empty() {
+            raw_updates.push((Self::pending_checkpoint_commit_key().to_vec(), marker));
+        }
         let validated_at = std::time::Instant::now();
 
         {

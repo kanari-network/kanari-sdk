@@ -253,6 +253,15 @@ impl BlockchainEngine {
         }
         tracing::info!("Opening state database");
         let state = Self::load_state(&persistent_store)?;
+        {
+            // Startup is the canonical fail-closed boundary for inherited state.
+            // Checkpoint execution re-checks after apply; repeating the same
+            // full inventory scan before every checkpoint only adds latency.
+            let mut state_guard = state.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state_guard
+                .validate_no_lost_tokens_and_cache()
+                .context("Startup state violates the no-lost-token invariant")?;
+        }
         let shared_runtime_store = {
             let state_guard = state.read().unwrap_or_else(|poisoned| {
                 log::error!("State lock poisoned while bootstrapping schema; recovering...");

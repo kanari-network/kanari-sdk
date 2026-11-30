@@ -350,12 +350,12 @@ impl ChangeSet {
             (
                 a.source_object_ref.object_id.as_str(),
                 a.target_object_ref.object_id.as_str(),
-                format!("{:?}", a.relation),
+                a.relation.sort_key(),
             )
                 .cmp(&(
                     b.source_object_ref.object_id.as_str(),
                     b.target_object_ref.object_id.as_str(),
-                    format!("{:?}", b.relation),
+                    b.relation.sort_key(),
                 ))
         });
         causal_edges.dedup();
