@@ -11,6 +11,34 @@ impl StateManager {
         crate::common::ids::canonical_object_id_invariant(object_id)
     }
 
+    /// Lower the native cap for an explicitly authorised native burn.
+    ///
+    /// The amount comes from the native burn path, which proved it against the
+    /// canonical `Coin<KANARI>` object. A concurrent Move-written cap update is
+    /// a second authority for the same supply and must fail closed instead of
+    /// being applied twice.
+    pub(crate) fn apply_explicit_native_burn(
+        &mut self,
+        burn_amount: u64,
+        native_cap_updated: bool,
+    ) -> Result<()> {
+        if burn_amount == 0 {
+            return Ok(());
+        }
+        ensure!(
+            !native_cap_updated,
+            "Explicit native burn conflicts with a TreasuryCap<KANARI> object update"
+        );
+        let issued = self.issued_supply_for_token(GAS_COIN)?;
+        ensure!(
+            issued >= burn_amount,
+            "Native TreasuryCap underflow: explicit burn {} exceeds issued {}",
+            burn_amount,
+            issued
+        );
+        self.save_native_total_supply(issued - burn_amount)
+    }
+
     /// Remove one object from the owner's index using its single canonical
     /// spelling (plus the stored record's id when it differs).
     pub(crate) fn remove_owned_object_index_variants(

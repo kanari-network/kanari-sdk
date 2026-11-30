@@ -149,12 +149,19 @@ pub struct ChangeSet {
     pub gas_used: u64,
     pub success: bool,
     pub error_message: Option<String>,
+    /// Explicit amount destroyed by the native burn path. This is protocol
+    /// evidence, not an inventory-derived guess: the engine proves the amount
+    /// against the canonical `Coin<KANARI>` object before recording it. Kept
+    /// last so older BCS payloads still decode with the default zero.
+    #[serde(default)]
+    pub native_burn_amount: u64,
 }
 
 impl ChangeSet {
     fn with_status(gas_used: u64, success: bool, error_message: Option<String>) -> Self {
         Self {
             gas_fee_coins: Vec::new(),
+            native_burn_amount: 0,
             events: Vec::new(),
             input_objects: Vec::new(),
             shared_inputs: Vec::new(),
@@ -180,9 +187,17 @@ impl ChangeSet {
         Self::with_status(0, true, None)
     }
 
+    /// Record an explicit native burn after the engine has proved the amount
+    /// against a canonical `Coin<KANARI>` object. Only the native burn path may
+    /// call this; Move burns lower the `TreasuryCap` through object writes.
+    pub fn record_native_burn(&mut self, amount: u64) {
+        self.native_burn_amount = self.native_burn_amount.saturating_add(amount);
+    }
+
     /// Returns true if this ChangeSet contains no side effects.
     pub fn is_empty(&self) -> bool {
         self.gas_fee_coins.is_empty()
+            && self.native_burn_amount == 0
             && self.events.is_empty()
             && self.input_objects.is_empty()
             && self.shared_inputs.is_empty()

@@ -578,6 +578,222 @@ fn validate_supply_invariants_allows_native_supply_locked_in_objects() -> Result
 }
 
 #[test]
+fn moving_native_coin_into_holder_preserves_treasury_cap() -> Result<()> {
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let module_address = publish_locked_holder_module(&mut state)?;
+    let base = state.token_supply_summary(GAS_COIN)?;
+    let escrowed = 500u64;
+
+    // `coin::into_balance` deletes the `Coin` object and embeds its `Balance`
+    // in a holder object. That transfer must not look like a burn: the cap stays
+    // unchanged while wallet-visible balance becomes object-locked balance.
+    set_native_supply_for_test(&mut state, base.total_supply + escrowed)?;
+    let coin_id = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        coin_id.clone(),
+        address_owned_object(
+            alice,
+            CoinModule::coin_type(GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], escrowed),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
+
+    let mut escrow = ChangeSet::new();
+    escrow.deleted_objects.push(coin_id);
+    escrow.created_objects.push((
+        "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        address_owned_object(
+            alice,
+            format!("{}::locked_holder::Vault<{}>", module_address, GAS_COIN),
+            locked_vault_data([0xbb; UID_SIZE], &coin_object_data([0xcc; UID_SIZE], escrowed)),
+            1,
+        ),
+    ));
+    state.apply_changeset(&escrow)?;
+
+    let summary = state.token_supply_summary(GAS_COIN)?;
+    assert_eq!(summary.total_supply, base.total_supply + escrowed);
+    assert_eq!(summary.wallet_visible_supply, base.wallet_visible_supply);
+    assert_eq!(summary.object_locked_supply, escrowed);
+    assert_eq!(summary.accounted_supply, summary.total_supply);
+    state.validate_no_lost_tokens()?;
+
+    Ok(())
+}
+
+#[test]
+fn explicit_native_cap_burn_is_not_derived_twice() -> Result<()> {
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let base = state.token_supply_summary(GAS_COIN)?;
+    let minted = 500u64;
+    let burned = minted;
+
+    set_native_supply_for_test(&mut state, base.total_supply + minted)?;
+    let coin_id = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        coin_id.clone(),
+        address_owned_object(
+            alice,
+            CoinModule::coin_type(GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], minted),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
+
+    // `coin::burn` writes the already-decremented `TreasuryCap` as an ordinary
+    // Move object. Apply must honour that authority instead of deriving a
+    // second burn from the deleted coin inventory.
+    let cap_type = CoinModule::treasury_cap_type(GAS_COIN);
+    let caps = state.query_objects(None, None, Some(&cap_type), None, None)?;
+    let (cap_id, cap) = caps.into_iter().next().require("native TreasuryCap object")?;
+    let expected_supply = base.total_supply + minted - burned;
+    let mut cap_data = cap.data.clone();
+    cap_data[UID_SIZE..UID_SIZE + U64_SIZE].copy_from_slice(&expected_supply.to_le_bytes());
+
+    let mut burn = ChangeSet::new();
+    burn.deleted_objects.push(coin_id);
+    burn.created_objects.push((
+        cap_id,
+        CreatedObject {
+            owner: cap.owner,
+            owner_kind: cap.owner_kind,
+            uid: cap.uid,
+            id: cap.id,
+            type_: cap.type_,
+            data: cap_data,
+            version: cap.version.saturating_add(1),
+        },
+    ));
+    state.apply_changeset(&burn)?;
+
+    let summary = state.token_supply_summary(GAS_COIN)?;
+    assert_eq!(summary.total_supply, expected_supply);
+    assert_eq!(summary.wallet_visible_supply, base.wallet_visible_supply + minted - burned);
+    assert_eq!(summary.accounted_supply, summary.total_supply);
+    state.validate_no_lost_tokens()?;
+
+    Ok(())
+}
+
+#[test]
+fn explicit_native_burn_amount_decrements_cap_once() -> Result<()> {
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let base = state.token_supply_summary(GAS_COIN)?;
+    let minted = 500u64;
+    let burned = 200u64;
+
+    set_native_supply_for_test(&mut state, base.total_supply + minted)?;
+    let coin_id = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        coin_id.clone(),
+        address_owned_object(
+            alice,
+            CoinModule::coin_type(GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], minted),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
+
+    // The native burn path proved `burned` against the coin object and records
+    // it explicitly. Apply must lower the cap by that amount only.
+    let mut burn = ChangeSet::new();
+    burn.created_objects.push((
+        coin_id,
+        address_owned_object(
+            alice,
+            CoinModule::coin_type(GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], minted - burned),
+            2,
+        ),
+    ));
+    burn.record_native_burn(burned);
+    state.apply_changeset(&burn)?;
+
+    let summary = state.token_supply_summary(GAS_COIN)?;
+    assert_eq!(summary.total_supply, base.total_supply + minted - burned);
+    assert_eq!(summary.wallet_visible_supply, base.wallet_visible_supply + minted - burned);
+    assert_eq!(summary.accounted_supply, summary.total_supply);
+    state.validate_no_lost_tokens()?;
+
+    Ok(())
+}
+
+#[test]
+fn explicit_native_burn_rejects_a_second_cap_authority() -> Result<()> {
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let base = state.token_supply_summary(GAS_COIN)?;
+    let minted = 500u64;
+    let burned = 200u64;
+
+    set_native_supply_for_test(&mut state, base.total_supply + minted)?;
+    let coin_id = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        coin_id.clone(),
+        address_owned_object(
+            alice,
+            CoinModule::coin_type(GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], minted),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
+    let root_before = state.compute_state_root();
+
+    let cap_type = CoinModule::treasury_cap_type(GAS_COIN);
+    let caps = state.query_objects(None, None, Some(&cap_type), None, None)?;
+    let (cap_id, cap) = caps.into_iter().next().require("native TreasuryCap object")?;
+    let mut cap_data = cap.data.clone();
+    cap_data[UID_SIZE..UID_SIZE + U64_SIZE]
+        .copy_from_slice(&(base.total_supply + minted - burned).to_le_bytes());
+
+    let mut burn = ChangeSet::new();
+    burn.created_objects.push((
+        coin_id,
+        address_owned_object(
+            alice,
+            CoinModule::coin_type(GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], minted - burned),
+            2,
+        ),
+    ));
+    burn.created_objects.push((
+        cap_id,
+        CreatedObject {
+            owner: cap.owner,
+            owner_kind: cap.owner_kind,
+            uid: cap.uid,
+            id: cap.id,
+            type_: cap.type_,
+            data: cap_data,
+            version: cap.version.saturating_add(1),
+        },
+    ));
+    burn.record_native_burn(burned);
+
+    let error = state.apply_changeset(&burn).unwrap_err();
+    assert!(
+        error.to_string().contains("conflicts with a TreasuryCap"),
+        "unexpected error: {}",
+        error
+    );
+    assert_eq!(state.compute_state_root(), root_before);
+
+    Ok(())
+}
+
+#[test]
 fn native_supply_summary_counts_objects_when_owner_index_is_stale() -> Result<()> {
     let dao = AccountAddress::from_hex_literal("0x2222")?;
     let mut state = StateManager::new_in_memory();

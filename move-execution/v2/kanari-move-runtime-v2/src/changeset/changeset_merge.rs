@@ -15,6 +15,7 @@ impl ChangeSet {
     /// which `merge_and_merge_from_produce_identical_changesets` guards.
     pub fn merge(&mut self, mut other: ChangeSet) {
         self.gas_fee_coins.append(&mut other.gas_fee_coins);
+        self.native_burn_amount = self.native_burn_amount.saturating_add(other.native_burn_amount);
         self.events.extend(other.events);
         self.input_objects.append(&mut other.input_objects);
         self.shared_inputs.append(&mut other.shared_inputs);
@@ -63,6 +64,7 @@ impl ChangeSet {
 
         self.gas_fee_coins.reserve(other.gas_fee_coins.len());
         self.gas_fee_coins.extend(other.gas_fee_coins.iter().cloned());
+        self.native_burn_amount = self.native_burn_amount.saturating_add(other.native_burn_amount);
         self.events.extend(other.events.iter().cloned());
         self.input_objects.extend(other.input_objects.iter().cloned());
         self.shared_inputs.extend(other.shared_inputs.iter().cloned());
