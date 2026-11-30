@@ -107,7 +107,7 @@ fn preload_resolves_zero_stripped_object_ids() {
     let vm_guard = runtime.read_vm();
     let mut session = runtime.create_session_with_storage_ext(&vm_guard);
     runtime
-        .preload_object_ids_from_args(&mut session, &[stripped], Some(owner), None)
+        .preload_object_ids_from_args(&mut session, &[stripped], &[], Some(owner), None)
         .invariant("preload succeeds");
 
     let loaded = session.get_native_extensions().get_mut::<LoadedObjectsExt>();

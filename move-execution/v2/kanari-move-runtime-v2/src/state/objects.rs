@@ -68,7 +68,8 @@ impl StateManager {
     ) -> Result<()> {
         let mut canonical_object_keys = ahash::AHashSet::new();
         let mut canonical_module_keys = ahash::AHashSet::new();
-        let mut canonical_object_refs: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut package_object_ids: Vec<String> = Vec::new();
+        let mut owned_object_ids: Vec<String> = Vec::new();
 
         for (key, value) in entries.iter() {
             if key == b"module_index" {
@@ -81,26 +82,38 @@ impl StateManager {
                         .map(String::into_bytes),
                 );
             } else if key == PACKAGE_INDEX_KEY {
-                let package_ids = bcs::from_bytes::<Vec<String>>(value)
+                package_object_ids = bcs::from_bytes::<Vec<String>>(value)
                     .context("Malformed canonical package index")?;
-                for id in package_ids {
-                    let id = canonical_object_id(&id).ok_or_else(|| {
-                        anyhow::anyhow!("Invalid object id in package index: {id}")
-                    })?;
-                    canonical_object_keys.insert(object_key(&id));
-                }
             } else if key.starts_with(b"owned_objects:") {
-                let object_ids = bcs::from_bytes::<Vec<String>>(value).with_context(|| {
-                    format!("Malformed owned-object index {:?}", String::from_utf8_lossy(key))
-                })?;
-                for id in object_ids {
-                    let id = canonical_object_id(&id).ok_or_else(|| {
-                        anyhow::anyhow!("Invalid object id in owned-object index: {id}")
-                    })?;
-                    canonical_object_refs.push((id.clone(), object_key(&id)));
-                }
+                owned_object_ids.extend(bcs::from_bytes::<Vec<String>>(value).with_context(
+                    || format!("Malformed owned-object index {:?}", String::from_utf8_lossy(key)),
+                )?);
             }
         }
+
+        // Canonicalizing ~40k index ids is the largest serial part of the root
+        // filter. Rayon's indexed collect keeps error order deterministic while
+        // the exact same canonical spelling feeds the same object keys.
+        canonical_object_keys.extend(
+            package_object_ids
+                .into_par_iter()
+                .map(|id| -> Result<Vec<u8>> {
+                    let canonical = canonical_object_id(&id).ok_or_else(|| {
+                        anyhow::anyhow!("Invalid object id in package index: {id}")
+                    })?;
+                    Ok(object_key(&canonical))
+                })
+                .collect::<Result<Vec<_>>>()?,
+        );
+        let canonical_object_refs = owned_object_ids
+            .into_par_iter()
+            .map(|id| -> Result<(String, Vec<u8>)> {
+                let canonical = canonical_object_id(&id).ok_or_else(|| {
+                    anyhow::anyhow!("Invalid object id in owned-object index: {id}")
+                })?;
+                Ok((canonical.clone(), object_key(&canonical)))
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         // Every referenced object must still be present and well-formed. The
         // records are independent, so decode them in parallel while collecting

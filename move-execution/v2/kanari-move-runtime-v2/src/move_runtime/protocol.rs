@@ -166,9 +166,9 @@ impl MoveRuntime {
             crate::storage::resolver::KanariMoveResolver,
         >,
         sender: Option<AccountAddress>,
-        object_inputs: &[ObjectInput],
-        raw_args: &[Vec<u8>],
-        overlay: Option<&std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+        input_snapshots: &[PolicyObjectSnapshot],
+        arg_snapshots: &[PolicyObjectSnapshot],
+        singleton_snapshot: Option<&PolicyObjectSnapshot>,
         bypass_entry_check: bool,
     ) -> Result<()> {
         if bypass_entry_check {
@@ -179,25 +179,9 @@ impl MoveRuntime {
         };
 
         let mut collections = Vec::new();
-        for input in object_inputs {
-            if let Some(stored) =
-                self.get_object_for_execution(&input.object_ref.object_id, overlay)?
-                && let Some(collection) =
-                    Self::krc721_collection_candidate(&stored.type_name, &stored.data)?
-            {
-                collections.push(collection);
-            }
-        }
-        for arg in raw_args {
-            if arg.len() != AccountAddress::LENGTH {
-                continue;
-            }
-            let Some(object_id) = kanari_types::object::object_id_from_address_bytes(arg) else {
-                continue;
-            };
-            if let Some(stored) = self.get_object_for_execution(&object_id, overlay)?
-                && let Some(collection) =
-                    Self::krc721_collection_candidate(&stored.type_name, &stored.data)?
+        for snapshot in input_snapshots.iter().chain(arg_snapshots.iter()) {
+            if let Some(collection) =
+                Self::krc721_collection_candidate(&snapshot.type_name, &snapshot.data)?
             {
                 collections.push(collection);
             }
@@ -208,9 +192,7 @@ impl MoveRuntime {
             return Ok(());
         }
 
-        let Some(singleton) =
-            self.get_object_for_execution(&Self::deny_list_singleton_full_id(), overlay)?
-        else {
+        let Some(singleton) = singleton_snapshot else {
             anyhow::bail!(
                 "KRC-721 policy: shared deny-list singleton {} is missing; refusing NFT movement",
                 Self::deny_list_singleton_full_id(),
@@ -281,9 +263,9 @@ impl MoveRuntime {
             crate::storage::resolver::KanariMoveResolver,
         >,
         sender: Option<AccountAddress>,
-        object_inputs: &[ObjectInput],
-        raw_args: &[Vec<u8>],
-        overlay: Option<&std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+        input_snapshots: &[PolicyObjectSnapshot],
+        arg_snapshots: &[PolicyObjectSnapshot],
+        singleton_snapshot: Option<&PolicyObjectSnapshot>,
         bypass_entry_check: bool,
     ) -> Result<()> {
         use std::str::FromStr;
@@ -299,24 +281,8 @@ impl MoveRuntime {
         // args resolving to stored Coin objects (undeclared reads bind
         // through the same path, so they must be policed too).
         let mut coin_types: Vec<String> = Vec::new();
-        for input in object_inputs {
-            if let Some(stored) =
-                self.get_object_for_execution(&input.object_ref.object_id, overlay)?
-                && let Some(inner) = CoinModule::inner_type(&stored.type_name)
-            {
-                coin_types.push(inner);
-            }
-        }
-        for arg in raw_args {
-            if arg.len() != AccountAddress::LENGTH {
-                continue;
-            }
-            let Some(object_id) = kanari_types::object::object_id_from_address_bytes(arg) else {
-                continue;
-            };
-            if let Some(stored) = self.get_object_for_execution(&object_id, overlay)?
-                && let Some(inner) = CoinModule::inner_type(&stored.type_name)
-            {
+        for snapshot in input_snapshots.iter().chain(arg_snapshots.iter()) {
+            if let Some(inner) = CoinModule::inner_type(&snapshot.type_name) {
                 coin_types.push(inner);
             }
         }
@@ -326,9 +292,7 @@ impl MoveRuntime {
             return Ok(());
         }
 
-        let Some(singleton) =
-            self.get_object_for_execution(&Self::deny_list_singleton_full_id(), overlay)?
-        else {
+        let Some(singleton) = singleton_snapshot else {
             // Fail closed: deny state must be verifiable for any coin
             // movement. A missing singleton after genesis is corruption.
             anyhow::bail!(
