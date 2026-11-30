@@ -49,6 +49,13 @@ impl StateManager {
         Ok(None)
     }
 
+    /// Read a canonical object without rebuilding the RPC-facing `CreatedObject`
+    /// view (UID/ID parsing, owner normalization). Hot execution paths that only
+    /// need the stored type and payload use this to avoid per-object parsing.
+    pub fn read_stored_object(&self, object_id: &str) -> Result<Option<StoredObject>> {
+        Ok(self.load_stored_object_by_any_id(object_id)?.map(|(_, stored)| stored))
+    }
+
     pub(crate) fn is_canonical_state_root_key(key: &[u8]) -> bool {
         key != GENESIS_INITIALIZED_KEY
             && (key.starts_with(b"resource:")

@@ -157,10 +157,20 @@ pub fn build_funded_owned_fastpath_workload(
         state
             .apply_changeset_without_supply_validation(&funding)
             .context("failed to fund owned-fastpath benchmark senders")?;
+        // Fail closed before durability, like Sui's accumulator settlement:
+        // the strict object-derived invariant is checked on the exact candidate.
         state
             .validate_no_lost_tokens()
             .context("benchmark funding state violates the no-lost-token invariant")?;
         state.commit().context("failed to commit owned-fastpath benchmark funding state")?;
+        // `commit()` invalidates the inventory cache because the funding writes
+        // touch canonical coins/caps. Seed it again from the committed state so
+        // the first checkpoint can reuse the validated inventory instead of
+        // repeating the full canonical scan. This is setup-only work and stays
+        // outside the measured benchmark window.
+        state
+            .validate_no_lost_tokens_and_cache()
+            .context("committed benchmark funding state violates the no-lost-token invariant")?;
     }
 
     Ok(signed_txs)

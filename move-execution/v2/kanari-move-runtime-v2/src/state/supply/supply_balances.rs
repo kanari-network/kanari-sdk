@@ -14,6 +14,7 @@ use kanari_types::stdlib::OptionModule;
 use move_binary_format::file_format::{CompiledModule, SignatureToken, StructFieldInformation};
 use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::TypeTag;
+use rayon::prelude::*;
 
 const MAX_DECODE_DEPTH: usize = 64;
 const MAX_VECTOR_ELEMENTS: usize = 1_000_000;
@@ -144,7 +145,48 @@ impl StateManager {
     /// holder type, so an unrelated scalar field with the same number cannot be
     /// mistaken for a balance.
     pub(crate) fn compute_object_supply_inventory(&self) -> Result<ObjectSupplyInventory> {
-        let objects = self.query_objects(None, None, None, None, None)?;
+        // Strict validation only needs the canonical type and payload. Going
+        // through `query_objects` would additionally parse every object id into
+        // UID/ID records and normalize every owner for all ~N objects on every
+        // checkpoint. Read the canonical `StoredObject` bytes directly from the
+        // derived object index instead; a missing or malformed entry still fails
+        // closed exactly as `query_objects` would.
+        let object_ids = self.load_index_list(b"object_index")?;
+        // The reads are independent and order-insensitive; rayon's indexed
+        // collect preserves the canonical index order for deterministic errors.
+        let objects = object_ids
+            .into_par_iter()
+            .map(|object_id| -> Result<(String, StoredObject)> {
+                let canonical_id = canonical_object_id(&object_id).ok_or_else(|| {
+                    anyhow::anyhow!("Object index references invalid object {object_id}")
+                })?;
+                let stored =
+                    self.load_internal::<StoredObject>(&object_key(&canonical_id))?.ok_or_else(
+                        || anyhow::anyhow!("Object index references missing object {object_id}"),
+                    )?;
+                Ok((canonical_id, stored))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // Derive total issued supply from the same canonical object pass. Sui's
+        // accumulator design keeps this running value instead of re-reading the
+        // object store once per token during validation. Duplicate caps remain
+        // a protocol error, so a stale or ambiguous authority cannot pass.
+        let mut issued = BTreeMap::<String, u64>::new();
+        for (object_id, object) in &objects {
+            let Some((cap_token, cap_supply)) =
+                Self::treasury_cap_token_supply(&object.type_name, &object.data)
+            else {
+                continue;
+            };
+            let token_type = CoinModule::normalize_token_type(&cap_token);
+            ensure!(
+                issued.insert(token_type.clone(), cap_supply).is_none(),
+                "Duplicate TreasuryCap objects for token {}: {object_id}",
+                token_type
+            );
+        }
+
         let mut standalone_coins = BTreeMap::<String, (String, u64, Vec<u8>)>::new();
         let mut standalone_balances =
             BTreeMap::<String, (String, u64, [u8; MOVE_U64_BYTES])>::new();
@@ -153,12 +195,12 @@ impl StateManager {
 
         for (object_id, object) in &objects {
             let Some((token_type, amount)) =
-                Self::balance_token_amount(&object.type_, &object.data)
+                Self::balance_token_amount(&object.type_name, &object.data)
             else {
                 continue;
             };
             let canonical_id = Self::canonical_owned_object_id(object_id);
-            let struct_tag = StructTag::from_str(&object.type_)
+            let struct_tag = StructTag::from_str(&object.type_name)
                 .context("Malformed canonical coin object type")?;
             if CoinModule::is_coin_struct_tag(&struct_tag) {
                 let blob = object
@@ -183,22 +225,22 @@ impl StateManager {
         let mut module_cache = ModuleCache::new();
         let mut locked_values: Vec<LockedValue> = Vec::new();
         for (object_id, object) in &objects {
-            if Self::balance_token_amount(&object.type_, &object.data).is_some()
+            if Self::balance_token_amount(&object.type_name, &object.data).is_some()
                 // Package objects are runtime metadata, not Move structs with a
                 // published field layout. They cannot hold a coin.
-                || kanari_types::package::PackageModule::is_package_type(&object.type_)
-                || !Self::is_object_locked_coin_holder_type(&object.type_)
+                || kanari_types::package::PackageModule::is_package_type(&object.type_name)
+                || !Self::is_object_locked_coin_holder_type(&object.type_name)
             {
                 continue;
             }
-            let holder_types = Self::holder_token_types(&object.type_);
+            let holder_types = Self::holder_token_types(&object.type_name);
             let has_embedded_coin =
                 coin_blobs.iter().any(|blob| contains_bytes(&object.data, blob));
             let has_embedded_balance =
                 balance_values.iter().any(|value| contains_bytes(&object.data, value));
             let decoded = self.decode_locked_values(
                 object_id,
-                &object.type_,
+                &object.type_name,
                 &object.data,
                 &holder_types,
                 &mut module_cache,
@@ -211,7 +253,7 @@ impl StateManager {
                     return Err(error).with_context(|| {
                         format!(
                             "Fail-closed decode of holder object {object_id} ({})",
-                            object.type_
+                            object.type_name
                         )
                     });
                 }
@@ -269,7 +311,7 @@ impl StateManager {
             }
         }
 
-        let mut inventory = ObjectSupplyInventory::default();
+        let mut inventory = ObjectSupplyInventory { issued, ..Default::default() };
         for (object_id, (token_type, amount, _)) in standalone_coins {
             let target = if locked_object_ids.contains(&object_id) {
                 &mut inventory.locked

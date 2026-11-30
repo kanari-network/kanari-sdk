@@ -162,6 +162,35 @@ pub enum ObjectGraphEdgeKind {
     OwnershipTransfer,
 }
 
+impl ObjectGraphEdgeKind {
+    /// Stable sort key equal to the former `Debug` string ordering, without
+    /// allocating one `String` per comparison on the effects hot path.
+    pub fn sort_key(&self) -> &'static str {
+        match self {
+            Self::InputCreate => "InputCreate",
+            Self::InputMutate => "InputMutate",
+            Self::InputDelete => "InputDelete",
+            Self::InputTransfer => "InputTransfer",
+            Self::SharedInputCreate => "SharedInputCreate",
+            Self::SharedInputMutate => "SharedInputMutate",
+            Self::SharedInputDelete => "SharedInputDelete",
+            Self::SharedInputTransfer => "SharedInputTransfer",
+            Self::ImmutableInputCreate => "ImmutableInputCreate",
+            Self::ImmutableInputMutate => "ImmutableInputMutate",
+            Self::ImmutableInputDelete => "ImmutableInputDelete",
+            Self::ImmutableInputTransfer => "ImmutableInputTransfer",
+            Self::GasCreate => "GasCreate",
+            Self::GasMutate => "GasMutate",
+            Self::GasDelete => "GasDelete",
+            Self::GasTransfer => "GasTransfer",
+            Self::CallContextCreate => "CallContextCreate",
+            Self::VersionSuccessor => "VersionSuccessor",
+            Self::Delete => "Delete",
+            Self::OwnershipTransfer => "OwnershipTransfer",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectGraphEdge {
     pub source_object_ref: ObjectRef,

@@ -27,6 +27,7 @@ impl StateManager {
                 };
 
             std::sync::Arc::make_mut(&mut self.overlay).insert(obj_key, None);
+            self.invalidate_supply_inventory_cache();
             if let Some(stored_id) = &stored_id {
                 self.remove_from_index_list(b"object_index", stored_id)?;
             }
@@ -78,6 +79,7 @@ impl StateManager {
                 Some(bytes) => self.save_internal(key, bytes)?,
                 None => {
                     std::sync::Arc::make_mut(&mut self.overlay).insert(key.clone(), None);
+                    self.invalidate_supply_inventory_cache();
                 }
             }
 
@@ -108,6 +110,7 @@ impl StateManager {
             let df_key = dynamic_field_key(object_id, name_bytes);
             // Record as None so commit() will delete it from RocksDB
             std::sync::Arc::make_mut(&mut self.overlay).insert(df_key, None);
+            self.invalidate_supply_inventory_cache();
         }
         Ok(())
     }

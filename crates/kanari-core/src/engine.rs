@@ -20,6 +20,7 @@ use kanari_types::env::{
 };
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::gas_coin::GAS_COIN;
+use kanari_types::hash::blake3_hex_0x;
 use kanari_types::object::object_id_for_address;
 
 use kanari_types::transaction::{
@@ -540,10 +541,10 @@ impl BlockchainEngine {
                     .iter()
                     .filter_map(|payment_ref| {
                         state
-                            .get_object(&payment_ref.object_id)
+                            .read_stored_object(&payment_ref.object_id)
                             .ok()
                             .flatten()
-                            .filter(|object| Self::is_gas_coin_type(&object.type_, gas_coin))
+                            .filter(|object| Self::is_gas_coin_type(&object.type_name, gas_coin))
                             .and_then(|object| CoinModule::read_balance(&object.data))
                     })
                     .fold(0u64, |sum, amount| sum.saturating_add(amount))
@@ -2093,6 +2094,30 @@ impl BlockchainEngine {
         })
     }
 
+    /// Narrow shape handled by the owned `0x2::pay::split_and_transfer` fast
+    /// apply. The runtime path still revalidates every object before writing,
+    /// so anything outside this shape falls back to the generic apply.
+    fn is_owned_pay_split_fast_apply_shape(changesets: &[ChangeSet]) -> bool {
+        changesets.iter().all(|changeset| {
+            changeset.success
+                && changeset.events.is_empty()
+                && changeset.shared_inputs.is_empty()
+                && changeset.immutable_inputs.is_empty()
+                && changeset.deleted_objects.is_empty()
+                && changeset.explicit_object_changes.len() == changeset.created_objects.len()
+                && changeset.added_dynamic_fields.is_empty()
+                && changeset.removed_dynamic_fields.is_empty()
+                && changeset.move_writes.is_empty()
+                && changeset.created_objects.len() == 3
+                && changeset.gas_fee_coins.len() == 1
+                && changeset.gas_object_refs.len() == 1
+                && changeset.input_objects.len() == 1
+                && changeset.input_objects[0].mutable
+                && changeset.gas_payment.is_some()
+                && CoinModule::normalize_token_type(changeset.gas_coin_type()) == GAS_COIN
+        })
+    }
+
     /// Exact conservative conflict check over precomputed change manifests.
     fn access_sets_conflict(access_sets: &[StateAccessSet]) -> bool {
         let mut reserved_reads = BTreeSet::new();
@@ -2194,6 +2219,9 @@ impl BlockchainEngine {
                 state.apply_changeset_without_supply_validation_with_audit(&mut changesets[*index])
             }
             _ => {
+                // Keep access-version deltas per changeset. Coalescing them into
+                // one huge BTreeMap/overlay blob looked cheaper on paper but
+                // measured ~0.7s slower per 10k owned-object changesets.
                 state.begin_index_batch();
                 let result: Result<()> = (|| {
                     for index in indices {
@@ -2284,6 +2312,7 @@ impl BlockchainEngine {
                 let runtime = &self.runtime_pool[i % self.runtime_pool.len()];
                 self.execute_transaction_with_runtime_overlay(
                     &signed_tx.transaction,
+                    signed_tx.transaction_hash(),
                     runtime,
                     state_arc,
                     false,
@@ -2312,12 +2341,15 @@ impl BlockchainEngine {
             && Self::owned_conflict_keys_are_disjoint(transactions, selection_already_validated);
         let native_fast_apply =
             conflict_keys_ok && Self::is_native_owned_fast_apply_shape(&changesets);
+        let pay_split_fast_apply =
+            conflict_keys_ok && Self::is_owned_pay_split_fast_apply_shape(&changesets);
+        let structured_fast_apply = native_fast_apply || pay_split_fast_apply;
 
-        // Native burn/transfer batches have a dedicated apply path and do not
-        // need change manifests. Every other owned-object shape still stays on
-        // the parallel path: derive its manifest once, require it to be
+        // Structured owned batches have dedicated apply paths and do not need
+        // change manifests. Every other owned-object shape still stays on the
+        // parallel path: derive its manifest once, require it to be
         // conflict-free, and hand the same manifest to the apply scheduler.
-        let access_sets = if native_fast_apply {
+        let access_sets = if structured_fast_apply {
             None
         } else {
             if !conflict_keys_ok || changesets.iter().any(|cs| !cs.shared_inputs.is_empty()) {
@@ -2368,6 +2400,15 @@ impl BlockchainEngine {
                 ),
                 Err(error) => Err(error),
             }
+        } else if pay_split_fast_apply {
+            match candidate.try_apply_owned_pay_split_batch_without_supply_validation(&changesets) {
+                Ok(true) => Ok((usize::from(!changesets.is_empty()), changesets.len())),
+                Ok(false) => Self::apply_single_changeset_batch_without_supply_validation(
+                    &mut candidate,
+                    &mut changesets,
+                ),
+                Err(error) => Err(error),
+            }
         } else {
             Self::apply_dependency_aware_changesets_without_supply_validation(
                 &mut candidate,
@@ -2377,21 +2418,21 @@ impl BlockchainEngine {
         };
         let merged_applied_at = std::time::Instant::now();
         let apply_batches = apply_result.as_ref().map(|(batches, _)| *batches).unwrap_or(0);
-        let validate_result = if native_fast_apply {
-            // Native owned batches are applied without the per-changeset clone,
-            // then checked with the strict object-derived invariant whenever
-            // this opt-in debug scan is enabled.
+        // `prepare_checkpoint_state_inner` owns the strict supply boundary: it
+        // validates the exact candidate after this executor returns and before
+        // the state is committed. Applying the same full object inventory scan
+        // here would make every checkpoint validate twice, so neither scan is
+        // removed from the boundary — the duplicate one is.
+        let validate_result = if structured_fast_apply {
             let validate_owned_fastpath =
                 Self::env_flag_enabled("KANARI_VALIDATE_OWNED_FASTPATH_SUPPLY");
             if validate_owned_fastpath {
-                apply_result.map(|_| ()).and_then(|_| candidate.validate_no_lost_tokens())
+                apply_result.map(|_| ()).and_then(|_| candidate.validate_no_lost_tokens_cached())
             } else {
                 apply_result.map(|_| ())
             }
         } else {
-            // General owned objects use the same strict canonical supply
-            // comparison; only redundant manifest/serial work was removed.
-            apply_result.map(|_| ()).and_then(|_| candidate.validate_no_lost_tokens())
+            apply_result.map(|_| ())
         };
         let validated_at = std::time::Instant::now();
         if validate_result.is_err() {
@@ -2483,6 +2524,7 @@ impl BlockchainEngine {
                 let persist_runtime_state = persist_objects;
                 let changeset = self.execute_transaction_with_runtime_internal(
                     &signed_tx.transaction,
+                    signed_tx.transaction_hash(),
                     &self.runtime_pool[0],
                     state_arc,
                     false,
@@ -2599,6 +2641,7 @@ impl BlockchainEngine {
                     .map(|signed_tx| {
                         self.execute_transaction_with_runtime_overlay(
                             &signed_tx.transaction,
+                            signed_tx.transaction_hash(),
                             &self.runtime_pool[0],
                             state_arc,
                             false,
@@ -2615,6 +2658,7 @@ impl BlockchainEngine {
                         let runtime = &self.runtime_pool[i % self.runtime_pool.len()];
                         self.execute_transaction_with_runtime_overlay(
                             &signed_tx.transaction,
+                            signed_tx.transaction_hash(),
                             runtime,
                             state_arc,
                             false,
@@ -2744,6 +2788,7 @@ impl BlockchainEngine {
             for signed_tx in &wave {
                 let result = self.execute_transaction_with_runtime_internal(
                     &signed_tx.transaction,
+                    signed_tx.transaction_hash(),
                     &self.runtime_pool[0],
                     state_arc,
                     false,
@@ -2907,7 +2952,7 @@ impl BlockchainEngine {
             gas_cost,
             base_units,
             &gas_coin,
-            tx,
+            tx.hash().as_slice(),
         )?;
         let state = state_arc.read().unwrap_or_else(|poisoned| {
             error!("State lock poisoned while annotating failed-tx effects; recovering...");
@@ -2944,14 +2989,14 @@ impl BlockchainEngine {
         gas_cost: u64,
         gas_used: u64,
         gas_coin: &str,
-        tx: &Transaction,
+        tx_hash: &[u8],
     ) -> Result<()> {
         // Every fee is a real DAO-owned `Coin<T>` object. The state layer only
         // reads that object to debit the declared gas coin; there is no fee
         // amount, recipient or settlement-coin metadata on the changeset.
         if gas_cost > 0 {
             let dao_addr = AccountAddress::from_hex_literal(KanariAddress::DAO_ADDRESS)?;
-            changeset.add_gas_fee_coin_object(dao_addr, gas_coin, gas_cost, tx.hash().as_slice());
+            changeset.add_gas_fee_coin_object(dao_addr, gas_coin, gas_cost, tx_hash);
         }
         changeset.set_gas_used(gas_used);
         Ok(())
@@ -3101,8 +3146,15 @@ impl BlockchainEngine {
         state_arc: &Arc<RwLock<StateManager>>,
         timestamp: Option<u64>,
     ) -> Result<ChangeSet> {
+        let tx_hash = tx.hash();
         self.execute_transaction_with_runtime_internal(
-            tx, runtime, state_arc, true, timestamp, false,
+            tx,
+            tx_hash.as_slice(),
+            runtime,
+            state_arc,
+            true,
+            timestamp,
+            false,
         )
     }
 
@@ -3110,6 +3162,7 @@ impl BlockchainEngine {
     pub(crate) fn execute_transaction_with_runtime_internal(
         &self,
         tx: &Transaction,
+        tx_hash: &[u8],
         runtime: &kanari_move_runtime_v2::move_runtime::MoveRuntime,
         state_arc: &Arc<RwLock<StateManager>>,
         _validate_sequence: bool,
@@ -3125,6 +3178,7 @@ impl BlockchainEngine {
         };
         self.execute_transaction_with_runtime_overlay(
             tx,
+            tx_hash,
             runtime,
             state_arc,
             _validate_sequence,
@@ -3138,6 +3192,7 @@ impl BlockchainEngine {
     fn execute_transaction_with_runtime_overlay(
         &self,
         tx: &Transaction,
+        tx_hash: &[u8],
         runtime: &kanari_move_runtime_v2::move_runtime::MoveRuntime,
         state_arc: &Arc<RwLock<StateManager>>,
         _validate_sequence: bool,
@@ -3188,7 +3243,18 @@ impl BlockchainEngine {
         };
         Self::validate_transaction_object_access(&state, tx, sender_addr)?;
         if max_gas_cost > 0 {
-            let balance = state.resolve_owner_token_balance(sender_addr, &gas_coin).unwrap_or(0);
+            // Explicit gas payment objects are the canonical source for this
+            // transaction. When they already cover the maximum charge, skip the
+            // owner-wide balance walk (which re-reads every Coin owned by the
+            // sender for every transaction). If they cannot cover it, fall back
+            // to the previous owner-wide check so acceptance semantics stay the
+            // same for wallets that spread funds across owned objects.
+            let payment_object_balance = Self::gas_payment_object_balance(&state, tx, &gas_coin);
+            let balance = if payment_object_balance >= max_gas_cost {
+                payment_object_balance
+            } else {
+                state.resolve_owner_token_balance(sender_addr, &gas_coin).unwrap_or(0)
+            };
             if balance < max_gas_cost {
                 let msg = format!(
                     "Insufficient balance for maximum gas: need {}, have {}",
@@ -3201,7 +3267,7 @@ impl BlockchainEngine {
                     base_gas_cost.min(balance),
                     gas_meter.gas_used,
                     &gas_coin,
-                    tx,
+                    tx_hash,
                 )?;
                 Self::annotate_changeset_object_effects(&state, &mut changeset)?;
                 return Ok(changeset);
@@ -3209,25 +3275,22 @@ impl BlockchainEngine {
             // Non-native fees settle at the gas-object level: the designated
             // payment objects must cover the maximum, otherwise apply would
             // fail the whole checkpoint instead of failing just this tx.
-            if gas_coin != GAS_COIN {
-                let object_balance = Self::gas_payment_object_balance(&state, tx, &gas_coin);
-                if object_balance < max_gas_cost {
-                    let msg = format!(
-                        "Insufficient gas object balance for maximum gas: need {}, have {}",
-                        max_gas_cost, object_balance
-                    );
-                    changeset.mark_failed(msg);
-                    Self::apply_gas_and_sequence(
-                        &mut changeset,
-                        sender_addr,
-                        base_gas_cost.min(object_balance),
-                        gas_meter.gas_used,
-                        &gas_coin,
-                        tx,
-                    )?;
-                    Self::annotate_changeset_object_effects(&state, &mut changeset)?;
-                    return Ok(changeset);
-                }
+            if gas_coin != GAS_COIN && payment_object_balance < max_gas_cost {
+                let msg = format!(
+                    "Insufficient gas object balance for maximum gas: need {}, have {}",
+                    max_gas_cost, payment_object_balance
+                );
+                changeset.mark_failed(msg);
+                Self::apply_gas_and_sequence(
+                    &mut changeset,
+                    sender_addr,
+                    base_gas_cost.min(payment_object_balance),
+                    gas_meter.gas_used,
+                    &gas_coin,
+                    tx_hash,
+                )?;
+                Self::annotate_changeset_object_effects(&state, &mut changeset)?;
+                return Ok(changeset);
             }
         }
 
@@ -3329,7 +3392,7 @@ impl BlockchainEngine {
                         base_gas_cost,
                         gas_meter.gas_used,
                         &gas_coin,
-                        tx,
+                        tx_hash,
                     )?;
                     Self::annotate_changeset_object_effects(&state, &mut changeset)?;
                     return Ok(changeset);
@@ -3358,7 +3421,7 @@ impl BlockchainEngine {
                         base_gas_cost,
                         gas_meter.gas_used,
                         &gas_coin,
-                        tx,
+                        tx_hash,
                     )?;
                     if let (true, Some(object_changes)) = (gas_coin == GAS_COIN, burn_succeeded) {
                         // The native fast path already knows the previous and
@@ -3400,7 +3463,7 @@ impl BlockchainEngine {
                             sender: Some(sender_addr),
                             gas_info: Some((tx.gas_limit(), unit_price)),
                             timestamp,
-                            tx_hash: Some(tx.hash()),
+                            tx_hash: Some(tx_hash.to_vec()),
                             persist_runtime_state,
                             state_overlay: state_overlay.clone(),
                         },
@@ -3430,7 +3493,7 @@ impl BlockchainEngine {
             charged_gas_cost,
             charged_gas_units,
             &gas_coin,
-            tx,
+            tx_hash,
         )?;
         Self::annotate_changeset_object_effects(&state, &mut changeset)?;
         Ok(changeset)
@@ -3444,10 +3507,14 @@ impl BlockchainEngine {
 
         for (object_id, created) in &changeset.created_objects {
             let next_ref = created.object_ref(object_id);
-            if let Some(existing) = state.get_object(object_id)? {
-                let previous_owner = existing.owner_kind();
+            if let Some(existing) = state.read_stored_object(object_id)? {
+                let previous_owner = existing.owner_kind;
                 let next_owner = created.owner_kind();
-                let previous_ref = existing.object_ref(object_id);
+                let previous_ref = ObjectRef::new(
+                    object_id.clone(),
+                    Some(existing.version),
+                    Some(blake3_hex_0x(&existing.data)),
+                );
                 let moved = existing.owner != created.owner;
                 let change_type =
                     if moved { ObjectChangeKind::Transferred } else { ObjectChangeKind::Mutated };
@@ -3486,11 +3553,15 @@ impl BlockchainEngine {
 
         for object_id in &changeset.deleted_objects {
             let (previous_owner, previous_version, previous_object_ref) =
-                if let Some(existing) = state.get_object(object_id)? {
+                if let Some(existing) = state.read_stored_object(object_id)? {
                     (
-                        Some(existing.owner_kind()),
+                        Some(existing.owner_kind),
                         Some(existing.version),
-                        Some(existing.object_ref(object_id)),
+                        Some(ObjectRef::new(
+                            object_id.clone(),
+                            Some(existing.version),
+                            Some(blake3_hex_0x(&existing.data)),
+                        )),
                     )
                 } else {
                     (None, None, None)
@@ -3760,6 +3831,7 @@ impl BlockchainEngine {
         for signed_tx in transactions {
             let changeset = match self.execute_transaction_with_runtime_internal(
                 &signed_tx.transaction,
+                signed_tx.transaction_hash(),
                 &self.runtime_pool[0],
                 &state_arc,
                 false,

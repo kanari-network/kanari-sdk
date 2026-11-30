@@ -100,11 +100,14 @@ pub struct SmtDiagnostics {
 
 /// Object-derived supply view. Wallet-visible and object-locked balances are
 /// both read from canonical `Coin<T>`/`Balance<T>` objects; the latter are
-/// identified by appearing inside a holder object's byte payload.
+/// identified by appearing inside a holder object's byte payload. `issued` is
+/// derived from the same canonical object pass via `TreasuryCap<T>`, so
+/// validation never needs a second full scan to read total supply.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ObjectSupplyInventory {
     pub(crate) visible: BTreeMap<String, u64>,
     pub(crate) locked: BTreeMap<String, u64>,
+    pub(crate) issued: BTreeMap<String, u64>,
 }
 
 /// Global state manager for accounts and balances
@@ -137,6 +140,13 @@ pub struct StateManager {
     index_cache: HashMap<Vec<u8>, BTreeSet<String>>,
     dirty_indexes: BTreeSet<Vec<u8>>,
     index_batch_depth: usize,
+
+    /// Object-derived supply inventory cached after a full strict scan. The
+    /// `Arc` is copy-on-write so a cloned state never observes another clone's
+    /// cache update. Any ordinary object write invalidates it; only a narrow
+    /// conservation-proof fast path may carry it across a batch. `None` always
+    /// forces a fresh scan, so a stale cache can never authorize tokens.
+    supply_inventory_cache: Arc<Option<ObjectSupplyInventory>>,
 }
 
 impl StateManager {
@@ -247,6 +257,7 @@ impl StateManager {
             index_cache: HashMap::new(),
             dirty_indexes: BTreeSet::new(),
             index_batch_depth: 0,
+            supply_inventory_cache: Arc::new(None),
         };
 
         state.ensure_smt_initialized().context("Failed to initialize state SMT")?;
