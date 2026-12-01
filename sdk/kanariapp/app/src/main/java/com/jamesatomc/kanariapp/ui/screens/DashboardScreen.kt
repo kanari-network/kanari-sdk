@@ -1,7 +1,6 @@
-@file:OptIn(ExperimentalMaterial3Api::class, androidx.compose.animation.ExperimentalAnimationApi::class)
-
 package com.jamesatomc.kanariapp.ui.screens
 
+import android.app.Application
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -17,12 +16,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.layout.ContentScale
-import coil3.compose.AsyncImage
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -36,15 +34,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.jamesatomc.kanariapp.ui.components.*
+import com.jamesatomc.kanariapp.network.models.TokenBalance
+import com.jamesatomc.kanariapp.ui.theme.KanariAppTheme
 import com.jamesatomc.kanariapp.ui.theme.KanariColors
 import com.jamesatomc.kanariapp.ui.theme.LocalKanariGradients
 import com.jamesatomc.kanariapp.wallet.WalletRecord
 import com.jamesatomc.kanariapp.wallet.WalletViewModel
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun DashboardScreen(
     viewModel: WalletViewModel,
@@ -79,7 +77,7 @@ fun DashboardScreen(
     // selection. The active wallet can be restored to wallet 2; switching to
     // page 0 during the initial composition races the scroll to that wallet.
     LaunchedEffect(pagerState, wallets) {
-        androidx.compose.runtime.snapshotFlow { pagerState.settledPage }
+        snapshotFlow { pagerState.settledPage }
             .drop(1)
             .collect { page ->
                 if (page in wallets.indices) viewModel.switchWallet(wallets[page])
@@ -149,8 +147,7 @@ fun DashboardScreen(
                     Modifier
                         .fillMaxWidth()
                         .padding(16.dp)
-                        .horizontalScroll(scrollState)
-                    ,
+                        .horizontalScroll(scrollState),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     QuickServiceItem(
@@ -203,7 +200,7 @@ fun DashboardScreen(
                     horizontalArrangement = Arrangement.Absolute.Left
                 ) {
                     QuickServiceItem(
-                        icon = Icons.Default.TrendingUp,
+                        icon = Icons.AutoMirrored.Filled.TrendingUp,
                         label = "DeepBook",
                         containerColor = KanariColors.Lime,
                         contentColor = KanariColors.Ink,
@@ -277,7 +274,7 @@ fun DashboardScreen(
 @Composable
 fun WalletCard(
     wallet: WalletRecord,
-    tokenBalances: List<com.jamesatomc.kanariapp.network.models.TokenBalance>,
+    tokenBalances: List<TokenBalance>,
     onViewDetails: () -> Unit
 ) {
     val curveInfo = remember(wallet.curveType) { getCurveInfo(wallet.curveType) }
@@ -469,7 +466,7 @@ fun AddWalletCard(onClick: () -> Unit) {
 }
 
 @Composable
-fun AssetItem(token: com.jamesatomc.kanariapp.network.models.TokenBalance) {
+fun AssetItem(token: TokenBalance) {
     val displayType = remember(token.tokenType) {
         val parts = token.tokenType.split("::")
         if (parts.size >= 3) "${parts[parts.size - 2]}::${parts.last()}" else token.tokenType
@@ -481,12 +478,6 @@ fun AssetItem(token: com.jamesatomc.kanariapp.network.models.TokenBalance) {
     ) {
         ListItem(
             leadingContent = { TokenIcon(token) },
-            headlineContent = {
-                Text(
-                    token.symbol,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
-                )
-            },
             supportingContent = {
                 Text(
                     displayType,
@@ -509,25 +500,15 @@ fun AssetItem(token: com.jamesatomc.kanariapp.network.models.TokenBalance) {
                 )
             },
             colors = ListItemDefaults.colors(containerColor = Color.Transparent)
-        )
+        ) {
+            Text(
+                token.symbol,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+            )
+        }
     }
 }
 
-@Composable
-fun ObjectItem(obj: com.jamesatomc.kanariapp.network.models.ObjectInfo) {
-    ListItem(
-        headlineContent = { Text(obj.getEffectiveType().split("::").last()) },
-        supportingContent = {
-            Text(
-                obj.id,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        },
-        leadingContent = { Icon(Icons.Default.Public, contentDescription = null) })
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WalletDetailFullScreen(
     wallet: WalletRecord,
@@ -670,7 +651,7 @@ fun WalletDetailFullScreen(
                     if (!hasPrivateKey) {
                         Text(
                             "Session wallet — no private key exists. " +
-                                    "Transfers are authorized automatically with your Google zkLogin session.",
+                                    "Transfers are authorized automatically with your Google sign-in session.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -787,16 +768,16 @@ fun QuickServiceItem(
 @androidx.compose.ui.tooling.preview.Preview(showBackground = true)
 @Composable
 fun DashboardScreenPreview() {
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
     val app = remember(context) {
-        object : android.app.Application() {
+        object : Application() {
             init {
                 attachBaseContext(context)
             }
         }
     }
-    val viewModel = remember(app) { com.jamesatomc.kanariapp.wallet.WalletViewModel(app) }
-    com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
+    val viewModel = remember(app) { WalletViewModel(app) }
+    KanariAppTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
             DashboardScreen(
                 viewModel = viewModel,

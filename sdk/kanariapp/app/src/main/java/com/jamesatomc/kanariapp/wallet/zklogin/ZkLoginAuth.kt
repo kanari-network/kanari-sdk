@@ -3,7 +3,6 @@ package com.jamesatomc.kanariapp.wallet.zklogin
 import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Build
-import androidx.annotation.RequiresApi
 import androidx.credentials.CredentialManager
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
@@ -12,6 +11,7 @@ import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -45,7 +45,7 @@ import java.net.URL
  */
 object ZkLoginAuth {
 
-    const val GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs"
+    const val GOOGLE_JSON_WEB_KEY_SET_URL = "https://www.googleapis.com/oauth2/v3/certs"
 
     // WEB client ID of this project (becomes the JWT `aud`). Do NOT put the
     // Android-type client ID here: Credential Manager needs the Web ID as
@@ -70,9 +70,10 @@ object ZkLoginAuth {
         val maxEpoch: Long,
         val randomnessHex: String,
         val idToken: String,
-        // Provider JWKS at login time, embedded in every zkLogin bundle so
+        // Provider key set at login time, embedded in each zero-knowledge sign-in bundle so
         // the chain can verify the JWT without dialing out.
-        val jwksJson: String = "",
+        @Suppress("SpellCheckingInspection")
+        @SerialName("jwksJson") val jsonWebKeySetJson: String = "",
         val obtainedAtSecs: Long,
         val idTokenExpSecs: Long?,
     )
@@ -109,14 +110,21 @@ object ZkLoginAuth {
         val nonce = prep.nonce
 
         val idToken = requestGoogleIdToken(context, clientId, nonce)
-        val jwksJson = httpGet(GOOGLE_JWKS_URL)
+        val jsonWebKeySetJson = httpGet(GOOGLE_JSON_WEB_KEY_SET_URL)
         val nowSecs = System.currentTimeMillis() / 1000
         // Nonce bound inside Rust (fail-closed); no separate check here.
         val claims =
-            ffi.zkLoginVerifyJwt(idToken, jwksJson, ZkLoginCrypto.ISS_GOOGLE, clientId, nonce, nowSecs)
+            ffi.zkLoginVerifyJwt(
+                idToken,
+                jsonWebKeySetJson,
+                ZkLoginCrypto.ISS_GOOGLE,
+                clientId,
+                nonce,
+                nowSecs
+            )
         // Address-salt: ONLY the kanari-crypto standard, deterministic per
         // (iss, aud, sub) — identical to `kanari zklogin` on desktop, stable
-        // across reinstalls and devices. Nothing is stored on device (any
+        // after reinstalling the app and across devices. Nothing is stored on device (any
         // legacy `_salts.json` was purged above), so there is nothing to
         // lose and the wallet address can never rotate.
         val finalSalt = ffi.zkLoginDeterministicSalt(claims.iss, clientId, claims.sub)
@@ -133,7 +141,7 @@ object ZkLoginAuth {
             maxEpoch = maxEpoch,
             randomnessHex = ZkLoginCrypto.hex(randomness),
             idToken = idToken,
-            jwksJson = jwksJson,
+            jsonWebKeySetJson = jsonWebKeySetJson,
             obtainedAtSecs = nowSecs,
             idTokenExpSecs = claims.exp,
         )
@@ -204,7 +212,7 @@ object ZkLoginAuth {
         val pkg = context.packageName
 
         @Suppress("DEPRECATION")
-        val sigs = if (Build.VERSION.SDK_INT >= 28) {
+        val signers = if (Build.VERSION.SDK_INT >= 28) {
             context.packageManager
                 .getPackageInfo(pkg, android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES)
                 .signingInfo?.apkContentsSigners
@@ -214,7 +222,7 @@ object ZkLoginAuth {
                 .getPackageInfo(pkg, android.content.pm.PackageManager.GET_SIGNATURES)
                 .signatures
         } ?: emptyArray()
-        val sha1 = sigs.firstOrNull()?.toByteArray()?.let { cert ->
+        val sha1 = signers.firstOrNull()?.toByteArray()?.let { cert ->
             val digest =
                 java.security.MessageDigest.getInstance("SHA-1").digest(cert)
             digest.joinToString(":") { "%02X".format(it) }

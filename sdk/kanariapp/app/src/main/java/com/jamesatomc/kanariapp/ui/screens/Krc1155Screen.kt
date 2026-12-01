@@ -1,29 +1,29 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
-
 package com.jamesatomc.kanariapp.ui.screens
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.jamesatomc.kanariapp.network.models.OwnedKrc1155Balance
+import com.jamesatomc.kanariapp.ui.components.CollectibleCard
+import com.jamesatomc.kanariapp.ui.components.CollectibleDetailDialog
+import com.jamesatomc.kanariapp.ui.components.CollectibleEmptyState
+import com.jamesatomc.kanariapp.ui.components.CollectibleGrid
+import com.jamesatomc.kanariapp.ui.components.ErrorBanner
 import com.jamesatomc.kanariapp.ui.components.LoadingButton
 import com.jamesatomc.kanariapp.ui.components.RecipientAddressField
 import com.jamesatomc.kanariapp.ui.components.SendCountdownDialog
 import com.jamesatomc.kanariapp.ui.components.SendSuccessOverlay
+import com.jamesatomc.kanariapp.ui.components.WalletSelector
 import com.jamesatomc.kanariapp.ui.theme.KanariColors
 import com.jamesatomc.kanariapp.wallet.WalletViewModel
 import kotlinx.coroutines.launch
@@ -31,7 +31,9 @@ import kotlinx.coroutines.launch
 data class Krc1155Group(
     val tokenType: String?,
     val name: String?,
+    val description: String?,
     val imageUrl: String?,
+    val totalSupply: Long?,
     val maxSupply: Long?,
     val balances: List<OwnedKrc1155Balance>,
 ) {
@@ -44,9 +46,11 @@ fun Krc1155Screen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val balances by viewModel.ownedKrc1155Balances.collectAsState()
-    val wallets by viewModel.wallets.collectAsState()
-    val isLoading by viewModel.isLoading.collectAsState()
+    val balances by viewModel.ownedKrc1155Balances.collectAsStateWithLifecycle()
+    val activeWallet by viewModel.activeWallet.collectAsStateWithLifecycle()
+    val wallets by viewModel.wallets.collectAsStateWithLifecycle()
+    val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
+    val error by viewModel.error.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
 
     val groups = remember(balances) {
@@ -55,13 +59,16 @@ fun Krc1155Screen(
                 Krc1155Group(
                     tokenType = key,
                     name = list.firstOrNull()?.name,
+                    description = list.firstOrNull()?.description,
                     imageUrl = list.firstOrNull()?.imageUrl,
+                    totalSupply = list.firstOrNull()?.totalSupply,
                     maxSupply = list.firstOrNull()?.maxSupply,
                     balances = list,
                 )
             }
     }
 
+    var selectedGroup by remember { mutableStateOf<Krc1155Group?>(null) }
     var sendingGroup by remember { mutableStateOf<Krc1155Group?>(null) }
     var recipientInput by remember { mutableStateOf("") }
     var amountInput by remember { mutableStateOf("") }
@@ -69,8 +76,8 @@ fun Krc1155Screen(
     var sendStatus by remember { mutableStateOf<String?>(null) }
     var pendingSend by remember { mutableStateOf<Triple<String, Long, Krc1155Group>?>(null) }
     var success by remember { mutableStateOf<String?>(null) }
-
     Scaffold(
+        modifier = modifier,
         topBar = {
             TopAppBar(
                 title = { Text("KRC-1155 Balances") },
@@ -78,9 +85,13 @@ fun Krc1155Screen(
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
-                }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                )
             )
-        }
+        },
+        containerColor = MaterialTheme.colorScheme.background
     ) { padding ->
         Column(
             Modifier
@@ -88,21 +99,109 @@ fun Krc1155Screen(
                 .padding(padding)
                 .padding(16.dp)
         ) {
-            if (balances.isEmpty()) {
-                Text(if (isLoading) "Loading..." else "No KRC-1155 balances found.")
-            } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(2),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(bottom = 24.dp)
+            WalletSelector(wallets, activeWallet) { wallet ->
+                selectedGroup = null
+                sendingGroup = null
+                sendStatus = null
+                viewModel.switchWallet(wallet)
+            }
+            error?.let { ErrorBanner(error = it) }
+
+            when {
+                activeWallet == null ->
+                    CollectibleEmptyState("No wallet selected — create or unlock a wallet first")
+
+                isLoading && balances.isEmpty() -> Box(
+                    Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
                 ) {
-                    items(groups, key = { it.tokenType ?: "" }) { group ->
-                        Krc1155Card(group) {
-                            sendingGroup = group
-                            recipientInput = ""
-                            amountInput = group.totalAmount.toString()
-                            sendStatus = null
+                    CircularProgressIndicator()
+                }
+
+                groups.isEmpty() -> CollectibleEmptyState("No KRC-1155 balances found.")
+
+                else -> {
+                    CollectibleGrid(
+                        items = groups,
+                        key = { it.tokenType ?: it.balances.firstOrNull()?.objectId ?: "" }
+                    ) { group ->
+                        CollectibleCard(
+                            imageUrl = group.imageUrl,
+                            imageDescription = group.name,
+                            badge = "KRC-1155",
+                            title = group.name ?: "KRC-1155 Token",
+                            onClick = { selectedGroup = group },
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    "TOTAL",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    group.totalAmount.toString(),
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            if (group.maxSupply != null) {
+                                Text(
+                                    "Max supply · ${group.maxSupply}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    selectedGroup?.let { group ->
+        CollectibleDetailDialog(
+            title = group.name ?: "KRC-1155 Token",
+            imageUrl = group.imageUrl,
+            typeLabel = group.tokenType ?: "KRC-1155",
+            description = group.description,
+            onDismiss = { selectedGroup = null },
+            onSend = {
+                selectedGroup = null
+                sendingGroup = group
+                recipientInput = ""
+                amountInput = group.totalAmount.toString()
+                sendStatus = null
+            }
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Your balance", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            group.totalAmount.toString(),
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    group.totalSupply?.let { totalSupply ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("Total supply", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(totalSupply.toString(), fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    group.maxSupply?.let { maxSupply ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("Max supply", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(maxSupply.toString(), fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -173,7 +272,7 @@ fun Krc1155Screen(
     pendingSend?.let { (to, amount, balance) ->
         SendCountdownDialog(
             title = "Confirm KRC-1155 send",
-            detail = "Sending ${amount} of ${balance.name ?: balance.tokenType ?: ""} to " +
+            detail = "Sending $amount of ${balance.name ?: balance.tokenType ?: ""} to " +
                     "${to.take(12)}…${to.takeLast(6)}",
             onCancel = { pendingSend = null },
             onConfirmed = {
@@ -195,7 +294,7 @@ fun Krc1155Screen(
                             sendingGroup = null
                             recipientInput = ""
                             amountInput = ""
-                            success = "${amount} sent to ${to.take(10)}…${to.takeLast(6)}"
+                            success = "$amount sent to ${to.take(10)}…${to.takeLast(6)}"
                         } else {
                             sendStatus = viewModel.error.value ?: "Transfer failed"
                             isSending = false
@@ -214,55 +313,6 @@ fun Krc1155Screen(
     }
 }
 
-@Composable
-private fun Krc1155Card(group: Krc1155Group, onClick: () -> Unit) {
-    Card(
-        onClick = onClick,
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column {
-            val img = group.imageUrl
-            if (!img.isNullOrBlank()) {
-                AsyncImage(
-                    model = img,
-                    contentDescription = group.name,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxWidth().aspectRatio(1f)
-                )
-            } else {
-                Box(
-                    Modifier.fillMaxWidth().aspectRatio(1f),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("1155", style = MaterialTheme.typography.headlineMedium)
-                }
-            }
-            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    group.name ?: "KRC-1155",
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    "Total: ${group.totalAmount}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (group.maxSupply != null) {
-                    Text(
-                        "Max supply: ${group.maxSupply}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-    }
-}
-
 @androidx.compose.ui.tooling.preview.Preview(showBackground = true)
 @Composable
 fun Krc1155ScreenPreview() {
@@ -274,7 +324,7 @@ fun Krc1155ScreenPreview() {
             }
         }
     }
-    val viewModel = remember(app) { com.jamesatomc.kanariapp.wallet.WalletViewModel(app) }
+    val viewModel = remember(app) { WalletViewModel(app) }
     com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
             Krc1155Screen(

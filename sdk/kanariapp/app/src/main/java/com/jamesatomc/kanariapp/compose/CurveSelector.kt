@@ -22,7 +22,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.kanari.kanari_crypto.model.CurveInfoModel
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CurveSelector(
     curves: List<CurveInfoModel>,

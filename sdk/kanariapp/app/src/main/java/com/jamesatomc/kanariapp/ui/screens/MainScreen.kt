@@ -189,7 +189,6 @@ fun MainScreen(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SendScreenContent(viewModel: WalletViewModel, onBack: () -> Unit) {
     val tokenBalances by viewModel.tokenBalances.collectAsState()
@@ -408,18 +407,32 @@ private fun sendCoinBalances(account: AccountInfo?, tokenType: String): List<ULo
     }.sorted()
 }
 
-private fun maxSpendableAmount(token: TokenBalance, account: AccountInfo?): Long {
+internal fun maxSpendableAmount(token: TokenBalance, account: AccountInfo?): Long {
     val total = token.getEffectiveAmount().coerceAtLeast(0L)
     val isNative = token.symbol.equals("KANARI", true) ||
             token.tokenType.contains("::kanari::kanari", true)
     if (!isNative) {
         val isUsd = token.symbol.equals("USD", true) ||
                 token.tokenType.endsWith("::usd::USD", ignoreCase = true)
-        return if (isUsd) {
-            (total - DEFAULT_GAS_RESERVE_USD.toLong()).coerceAtLeast(0L)
-        } else {
-            total
+        if (account?.ownedObjects == null) {
+            return if (isUsd) {
+                (total - DEFAULT_GAS_RESERVE_USD.toLong()).coerceAtLeast(0L)
+            } else {
+                total
+            }
         }
+        val nativeGasAvailable = sendCoinBalances(account, "0x2::kanari::KANARI")
+            .any { it >= DEFAULT_GAS_RESERVE_MIST }
+        if (nativeGasAvailable) return total
+
+        val usdGasCoin = sendCoinBalances(account, "0x2::usd::USD")
+            .firstOrNull { it >= DEFAULT_GAS_RESERVE_USD }
+        if (isUsd) {
+            if (usdGasCoin == null) return 0L
+            return (total - usdGasCoin.coerceAtMost(total.toULong()).toLong()).coerceAtLeast(0L)
+        }
+
+        return if (usdGasCoin != null) total else 0L
     }
 
     val coins = sendCoinBalances(account, token.tokenType)
@@ -461,7 +474,7 @@ fun MainScreenPreview() {
             }
         }
     }
-    val viewModel = remember(app) { com.jamesatomc.kanariapp.wallet.WalletViewModel(app) }
+    val viewModel = remember(app) { WalletViewModel(app) }
     val navController = androidx.navigation.compose.rememberNavController()
     com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
         Surface(modifier = Modifier.fillMaxSize()) {

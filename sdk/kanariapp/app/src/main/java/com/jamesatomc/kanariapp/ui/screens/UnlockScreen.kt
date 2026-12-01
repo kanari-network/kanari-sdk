@@ -12,13 +12,7 @@ import com.jamesatomc.kanariapp.ui.components.findFragmentActivity
 import com.jamesatomc.kanariapp.ui.components.rememberBiometricAvailable
 import com.jamesatomc.kanariapp.ui.components.rememberBiometricPromptLauncher
 import com.jamesatomc.kanariapp.wallet.WalletViewModel
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.Button
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.ui.unit.dp
 
 @Composable
 fun UnlockScreen(viewModel: WalletViewModel, onUnlockSuccess: () -> Unit, onBack: () -> Unit) {
@@ -52,7 +46,7 @@ fun UnlockScreen(viewModel: WalletViewModel, onUnlockSuccess: () -> Unit, onBack
 @androidx.compose.ui.tooling.preview.Preview(showBackground = true)
 @Composable
 fun UnlockScreenPreview() {
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
     val app = remember(context) {
         object : android.app.Application() {
             init {
@@ -60,7 +54,7 @@ fun UnlockScreenPreview() {
             }
         }
     }
-    val viewModel = remember(app) { com.jamesatomc.kanariapp.wallet.WalletViewModel(app) }
+    val viewModel = remember(app) { WalletViewModel(app) }
     com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
             UnlockScreen(

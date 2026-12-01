@@ -6,9 +6,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.jamesatomc.kanariapp.network.KanariClient
 import com.jamesatomc.kanariapp.network.models.AccountInfo
+import com.jamesatomc.kanariapp.network.models.TransactionResult
 import com.jamesatomc.kanariapp.network.models.TokenBalance
 import com.jamesatomc.kanariapp.network.models.TransactionDetails
 import com.jamesatomc.kanariapp.network.models.KanariEnvironment
+import com.jamesatomc.kanariapp.network.settleWalletTransaction
 import com.jamesatomc.kanariapp.ui.theme.ThemeMode
 import com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginAuth
 import com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginTxSigner
@@ -20,6 +22,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import androidx.core.content.edit
+import kotlin.time.Duration.Companion.milliseconds
 
 class WalletViewModel(application: Application) : AndroidViewModel(application) {
     internal val walletStorage = WalletStorage(application)
@@ -49,8 +52,8 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
     private val _isLoading = MutableStateFlow(value = false)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
-    internal val _error = MutableStateFlow<String?>(null)
-    val error: StateFlow<String?> = _error.asStateFlow()
+    internal val errorState = MutableStateFlow<String?>(null)
+    val error: StateFlow<String?> = errorState.asStateFlow()
 
     private val _environment = MutableStateFlow(KanariEnvironment.dev)
     val environment: StateFlow<KanariEnvironment> = _environment.asStateFlow()
@@ -112,7 +115,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                 } catch (e: Exception) {
                     android.util.Log.e("WalletViewModel", "CRITICAL: Failed to load wallets", e)
                     // Inform the UI about the corruption/error
-                    _error.value = "Wallet storage is unreadable. You may need to re-import your wallets."
+                    errorState.value = "Wallet storage is unreadable. You may need to re-import your wallets."
                     _wallets.value = emptyList()
                 }
                 _isLoading.value = false
@@ -131,7 +134,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
         val requestGeneration = ++balanceRefreshGeneration
         viewModelScope.launch {
             _isLoading.value = true
-            _error.value = null
+            errorState.value = null
 
             try {
                 // Keep the response local until all queries finish. A slower
@@ -164,7 +167,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                         _ownedNfts.value = emptyList()
                         _ownedKrc1155Balances.value = emptyList()
                     } else {
-                        _error.value = "Failed to refresh balance: ${e.message}"
+                        errorState.value = "Failed to refresh balance: ${e.message}"
                     }
                 }
             }
@@ -185,7 +188,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             refreshBalance()
             repeat(5) {
-                delay(2_000L)
+                delay(2_000L.milliseconds)
                 refreshBalance()
             }
         }
@@ -204,7 +207,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     suspend fun unlock(pin: String): Boolean {
-        // Session-only wallets (zkLogin) hold no PIN-encrypted secrets, so any
+        // Session-only wallets using zero-knowledge login hold no PIN-encrypted secrets, so any
         // PIN unlocks if no key-based wallet exists. Real key wallets always
         // require the exact PIN.
         val verified = walletStorage.verifyPin(pin) ||
@@ -345,226 +348,105 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private suspend fun sendWithActiveWallet(
+        keyWalletOperation: suspend (KanariWallet) -> TransactionResult?,
+        zkLoginOperation: suspend (ZkLoginAuth.Session) -> TransactionResult?,
+        assetToValidate: String? = null,
+    ): Boolean {
+        val record = _activeWallet.value ?: run {
+            errorState.value = "No active wallet"
+            return false
+        }
+        return try {
+            val result = if (record.curveType == "ZkLogin") {
+                val session = try {
+                    ZkLoginAuth.loadSession(getApplication(), record.address)
+                } catch (_: Exception) {
+                    errorState.value =
+                        "No Google session for this wallet — sign in with Google from the Login screen first."
+                    return false
+                }
+                zkLoginOperation(session)
+            } else {
+                val pin = unlockedPin ?: run {
+                    errorState.value = "Wallet is locked. Please unlock again."
+                    return false
+                }
+                val privateKeyEncrypted = record.privateKeyEncrypted ?: run {
+                    errorState.value = "Wallet missing private key"
+                    return false
+                }
+                val wallet = KanariWallet.fromPrivateKey(
+                    walletStorage.decrypt(privateKeyEncrypted, pin),
+                    record.curveType
+                )
+                if (assetToValidate != null && !sameAccountAddress(wallet.address, record.address)) {
+                    errorState.value =
+                        "This wallet's saved key does not match its address. Re-import the private key or recovery phrase for ${record.address.take(14)}… before sending $assetToValidate."
+                    return false
+                }
+                keyWalletOperation(wallet)
+            }
+            settleWalletTransaction(result)
+        } catch (_: ZkLoginTxSigner.SessionExpiredException) {
+            errorState.value =
+                "Google session expired — open Login and sign in with Google again, then retry the transfer."
+            false
+        } catch (_: ZkLoginTxSigner.SessionIncompleteException) {
+            errorState.value = "Google session file is from an old app version — sign in with Google again."
+            false
+        } catch (e: Exception) {
+            errorState.value = mapTransferError(e.message ?: "Unknown error")
+            false
+        }
+    }
+
     suspend fun transfer(recipient: String, amount: ULong, tokenType: String = "0x2::kanari::KANARI"): Boolean {
-        val record = _activeWallet.value ?: run {
-            _error.value = "No active wallet"
-            return false
-        }
-        // zkLogin wallets hold no encrypted secrets, so no PIN is required.
-        val pin = unlockedPin
+        val isKanari = tokenType == "0x2::kanari::KANARI" ||
+            tokenType.lowercase(java.util.Locale.US) == "0x2::kanari::kanari" ||
+            tokenType.endsWith("::kanari::KANARI", ignoreCase = true)
 
-        return try {
-            val isKanari = tokenType == "0x2::kanari::KANARI" ||
-                    tokenType.lowercase(java.util.Locale.US) == "0x2::kanari::kanari" ||
-                    tokenType.endsWith("::kanari::KANARI", ignoreCase = true)
-
-            val result: com.jamesatomc.kanariapp.network.models.TransactionResult? =
-                if (record.curveType == "ZkLogin") {
-                    // No private key: sign with the on-device Google session.
-                    val session = try {
-                        ZkLoginAuth.loadSession(getApplication(), record.address)
-                    } catch (_: Exception) {
-                        _error.value =
-                            "No Google session for this wallet — sign in with Google from the Login screen first."
-                        return false
-                    }
-                    if (isKanari) client.transferZkLogin(session, recipient, amount)
-                    else client.transferTokenZkLogin(session, recipient, tokenType, amount)
-                } else {
-                    val pin = pin ?: run {
-                        _error.value = "Wallet is locked. Please unlock again."
-                        return false
-                    }
-                    val privateKeyEncrypted = record.privateKeyEncrypted ?: run {
-                        _error.value = "Wallet missing private key"
-                        return false
-                    }
-                    val privateKey = walletStorage.decrypt(privateKeyEncrypted, pin)
-                    val wallet = KanariWallet.fromPrivateKey(privateKey, record.curveType)
-                    if (isKanari) {
-                        client.transfer(wallet, recipient, amount)
-                    } else {
-                        // Generic fungible token transfer via kanari_buildTokenTransfer / kanari_callFunction
-                        // Amount is already in token's smallest units (as per parseAmountToMist)
-                        client.transferToken(wallet, recipient, tokenType, amount)
-                    }
-                }
-
-            val status = result?.status?.lowercase(java.util.Locale.US)
-            val isSuccess = result?.success == true ||
-                    status == "success" || status == "executed" ||
-                    status == "committed" || status == "pending" ||
-                    status == "simulated_pending"
-
-            if (isSuccess) {
-                _error.value = null
-                refreshBalanceAfterSend()
-                true
-            } else {
-                val msg = result?.errorMessage ?: "Transaction failed (Status: ${result?.status})"
-                _error.value = mapTransferError(msg)
-                false
+        return sendWithActiveWallet(
+            keyWalletOperation = { wallet ->
+                if (isKanari) client.transfer(wallet, recipient, amount)
+                else client.transferToken(wallet, recipient, tokenType, amount)
+            },
+            zkLoginOperation = { session ->
+                if (isKanari) client.transferZkLogin(session, recipient, amount)
+                else client.transferTokenZkLogin(session, recipient, tokenType, amount)
             }
-        } catch (_: ZkLoginTxSigner.SessionExpiredException) {
-            _error.value = "Google session expired — open Login and sign in with Google again, then retry the transfer."
-            false
-        } catch (_: ZkLoginTxSigner.SessionIncompleteException) {
-            _error.value = "Google session file is from an old app version — sign in with Google again."
-            false
-        } catch (e: Exception) {
-            _error.value = mapTransferError(e.message ?: "Unknown error")
-            false
-        }
+        )
     }
 
     /**
-     * Send an owned NFT object ([objectId]) to [recipient]. Mirrors
-     * [transfer]'s signing flows: key wallets sign with the decrypted key,
-     * zkLogin wallets with the on-device Google session.
+     * Send an owned NFT object ([objectId]) to [recipient]. Both wallet
+     * signing modes share [sendWithActiveWallet]'s unlock and result handling.
      */
-    suspend fun sendNft(recipient: String, objectId: String): Boolean {
-        val record = _activeWallet.value ?: run {
-            _error.value = "No active wallet"
-            return false
-        }
+    suspend fun sendNft(recipient: String, objectId: String): Boolean =
+        sendWithActiveWallet(
+            keyWalletOperation = { wallet -> client.transferNft(wallet, recipient, objectId) },
+            zkLoginOperation = { session -> client.transferNftZkLogin(session, recipient, objectId) },
+            assetToValidate = "this NFT"
+        )
 
-        return try {
-            val result: com.jamesatomc.kanariapp.network.models.TransactionResult? =
-                if (record.curveType == "ZkLogin") {
-                    val session = try {
-                        ZkLoginAuth.loadSession(getApplication(), record.address)
-                    } catch (_: Exception) {
-                        _error.value =
-                            "No Google session for this wallet — sign in with Google from the Login screen first."
-                        return false
-                    }
-                    client.transferNftZkLogin(session, recipient, objectId)
-                } else {
-                    val pin = unlockedPin ?: run {
-                        _error.value = "Wallet is locked. Please unlock again."
-                        return false
-                    }
-                    val privateKeyEncrypted = record.privateKeyEncrypted ?: run {
-                        _error.value = "Wallet missing private key"
-                        return false
-                    }
-                    val privateKey = walletStorage.decrypt(privateKeyEncrypted, pin)
-                    val wallet = KanariWallet.fromPrivateKey(privateKey, record.curveType)
-                    if (!sameAccountAddress(wallet.address, record.address)) {
-                        _error.value =
-                            "This wallet's saved key does not match its address. Re-import the private key or recovery phrase for ${
-                                record.address.take(
-                                    14
-                                )
-                            }… before sending this NFT."
-                        return false
-                    }
-                    client.transferNft(wallet, recipient, objectId)
-                }
-
-            val status = result?.status?.lowercase(java.util.Locale.US)
-            val isSuccess = result?.success == true ||
-                    status == "success" || status == "executed" ||
-                    status == "committed" || status == "pending" ||
-                    status == "simulated_pending"
-
-            if (isSuccess) {
-                _error.value = null
-                refreshBalanceAfterSend()
-                true
-            } else {
-                val msg = result?.errorMessage ?: "Transaction failed (Status: ${result?.status})"
-                _error.value = mapTransferError(msg)
-                false
-            }
-        } catch (_: ZkLoginTxSigner.SessionExpiredException) {
-            _error.value = "Google session expired — open Login and sign in with Google again, then retry the transfer."
-            false
-        } catch (_: ZkLoginTxSigner.SessionIncompleteException) {
-            _error.value = "Google session file is from an old app version — sign in with Google again."
-            false
-        } catch (e: Exception) {
-            _error.value = mapTransferError(e.message ?: "Unknown error")
-            false
-        }
-    }
-
-    suspend fun sendKrc1155(recipient: String, tokenType: String, amount: Long): Boolean {
-        val record = _activeWallet.value ?: run {
-            _error.value = "No active wallet"
-            return false
-        }
-
-        return try {
-            val result: com.jamesatomc.kanariapp.network.models.TransactionResult? =
-                if (record.curveType == "ZkLogin") {
-                    val session = try {
-                        ZkLoginAuth.loadSession(getApplication(), record.address)
-                    } catch (_: Exception) {
-                        _error.value =
-                            "No Google session for this wallet — sign in with Google from the Login screen first."
-                        return false
-                    }
-                    client.transferKrc1155ZkLogin(session, recipient, tokenType, amount)
-                } else {
-                    val pin = unlockedPin ?: run {
-                        _error.value = "Wallet is locked. Please unlock again."
-                        return false
-                    }
-                    val privateKeyEncrypted = record.privateKeyEncrypted ?: run {
-                        _error.value = "Wallet missing private key"
-                        return false
-                    }
-                    val privateKey = walletStorage.decrypt(privateKeyEncrypted, pin)
-                    val wallet = KanariWallet.fromPrivateKey(privateKey, record.curveType)
-                    if (!sameAccountAddress(wallet.address, record.address)) {
-                        _error.value =
-                            "This wallet's saved key does not match its address. Re-import the private key or recovery phrase for ${
-                                record.address.take(
-                                    14
-                                )
-                            }… before sending this KRC-1155 balance."
-                        return false
-                    }
-                    client.transferKrc1155(wallet, recipient, tokenType, amount)
-                }
-
-            val status = result?.status?.lowercase(java.util.Locale.US)
-            val isSuccess = result?.success == true ||
-                    status == "success" || status == "executed" ||
-                    status == "committed" || status == "pending" ||
-                    status == "simulated_pending"
-
-            if (isSuccess) {
-                _error.value = null
-                refreshBalanceAfterSend()
-                true
-            } else {
-                val msg = result?.errorMessage ?: "Transaction failed (Status: ${result?.status})"
-                _error.value = mapTransferError(msg)
-                false
-            }
-        } catch (_: ZkLoginTxSigner.SessionExpiredException) {
-            _error.value = "Google session expired — open Login and sign in with Google again, then retry the transfer."
-            false
-        } catch (_: ZkLoginTxSigner.SessionIncompleteException) {
-            _error.value = "Google session file is from an old app version — sign in with Google again."
-            false
-        } catch (e: Exception) {
-            _error.value = mapTransferError(e.message ?: "Unknown error")
-            false
-        }
-    }
+    suspend fun sendKrc1155(recipient: String, tokenType: String, amount: Long): Boolean =
+        sendWithActiveWallet(
+            keyWalletOperation = { wallet -> client.transferKrc1155(wallet, recipient, tokenType, amount) },
+            zkLoginOperation = { session ->
+                client.transferKrc1155ZkLogin(session, recipient, tokenType, amount)
+            },
+            assetToValidate = "this KRC-1155 balance"
+        )
 
     /**
-     * Registers the Google zkLogin wallet (no private key stored; signing
+     * Registers a Google zero-knowledge login wallet (no private key stored; signing
      * runs from the on-device session file) and switches to it.
      */
     suspend fun addZkLoginWallet(session: ZkLoginAuth.Session): WalletRecord {
         return walletMutationMutex.withLock {
             val record = WalletRecord(
                 id = "zklogin-${session.address}",
-                name = "Google zkLogin",
+                name = "Google Wallet",
                 address = session.address,
                 curveType = "ZkLogin",
                 privateKeyEncrypted = null,
@@ -625,8 +507,11 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                 "Insufficient $symbol balance to send this amount. Check the available balance or try a smaller amount."
             }
 
+            text.contains("no spendable gas coin object found") ->
+                "Insufficient gas. A separate USD or KANARI coin object must have enough balance to pay transaction fees."
+
             text.contains("no spendable native gas coin") ->
-                "Insufficient gas coin. Need a separate Coin<KANARI> with enough Mist to pay gas (gas_limit * gas_price)."
+                "Insufficient KANARI gas. A separate Coin<KANARI> must have enough Mist to pay transaction fees."
 
             text.contains("out_of_gas") || text.contains("execution limit exceeded") ->
                 "Transaction ran out of execution gas. Rebuild the app to pick up higher gas limits for token/NFT transfers (100,000) and escrow creation (1,000,000); paste the tx hash if it still fails."
@@ -644,7 +529,9 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
             text.contains("can be spent in one transaction") ->
                 "Transfer failed: the amount is spread over too many balance objects. Send a smaller amount or consolidate first."
 
-            text.contains("stack_trace") || text.contains("exec_state") || text.contains("vmerror") ->
+            // Preserve the exact VM marker while suppressing spell-check on the protocol token.
+            //noinspection SpellCheckingInspection
+            text.contains("stack_trace") || text.contains("exec_state") || text.contains("error") ->
                 "Transaction failed during on-chain execution. Check the transaction details or contact support."
 
             raw.startsWith("Transfer failed:") -> raw

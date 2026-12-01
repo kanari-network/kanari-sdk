@@ -1,171 +1,40 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-package com.jamesatomc.kanariapp.wallet
+package com.jamesatomc.kanariapp.network.escrow
 
-import com.jamesatomc.kanariapp.network.models.ObjectInfo
-import com.jamesatomc.kanariapp.network.models.RpcRequest
-
-import android.app.Application
-import com.jamesatomc.kanariapp.network.KanariClient
-import com.jamesatomc.kanariapp.network.buildEscrowCreateDeal
 import com.jamesatomc.kanariapp.network.callViewFunction
-import com.jamesatomc.kanariapp.network.toViewULong
+import com.jamesatomc.kanariapp.network.activeWalletOrError
+import com.jamesatomc.kanariapp.network.buildObjectInput
+import com.jamesatomc.kanariapp.network.settleWalletTransaction
+import com.jamesatomc.kanariapp.network.submitWalletTransaction
 import com.jamesatomc.kanariapp.network.toViewAddress
-import com.jamesatomc.kanariapp.network.buildEscrowConfirmDelivery
-import com.jamesatomc.kanariapp.network.buildEscrowReleaseFunds
-import com.jamesatomc.kanariapp.network.buildEscrowRaiseDispute
-import com.jamesatomc.kanariapp.network.submitEscrowTx
-import com.jamesatomc.kanariapp.network.submitEscrowTxZkLogin
-import com.jamesatomc.kanariapp.network.models.TransactionResult
-import com.jamesatomc.kanariapp.network.models.ObjectOwnerKind
-import com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginAuth
-import com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginTxSigner
-import com.jamesatomc.kanariapp.network.ESCROW_MODULE
+import com.jamesatomc.kanariapp.network.toViewULong
+import com.jamesatomc.kanariapp.network.models.ObjectInfo
+import com.jamesatomc.kanariapp.wallet.WalletViewModel
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import java.util.Locale
-
-private suspend fun WalletViewModel.unlockedEscrowWallet(record: com.jamesatomc.kanariapp.wallet.WalletRecord): KanariWallet? {
-    val pin = unlockedPin ?: run {
-        _error.value = "Wallet is locked. Please unlock again."
-        return null
-    }
-    val privateKeyEncrypted = record.privateKeyEncrypted ?: run {
-        _error.value = "Wallet missing private key"
-        return null
-    }
-    return try {
-        KanariWallet.fromPrivateKey(walletStorage.decrypt(privateKeyEncrypted, pin), record.curveType)
-    } catch (e: Exception) {
-        _error.value = "Failed to unlock wallet: ${e.message}"
-        null
-    }
-}
-
-private fun WalletViewModel.settleEscrowResult(result: TransactionResult?): Boolean {
-    val status = result?.status?.lowercase(Locale.US)
-    val isSuccess = result?.success == true ||
-            status == "success" || status == "executed" ||
-            status == "committed" || status == "pending" ||
-            status == "simulated_pending"
-    return if (isSuccess) {
-        _error.value = null
-        refreshBalanceAfterSend()
-        true
-    } else {
-        val msg = result?.errorMessage ?: "Transaction failed (Status: ${result?.status})"
-        _error.value = mapTransferError(msg)
-        false
-    }
-}
-
-suspend fun WalletViewModel.createEscrowDeal(
-    dealId: String,
-    sellerAddress: String,
-    amount: Long,
-    description: String,
-    tokenType: String,
-    coinObjectId: String = ""
-): Boolean {
-    val record = activeWallet.value ?: run {
-        _error.value = "No active wallet"
-        return false
-    }
-    val effectiveCoin = if (coinObjectId.isNotBlank()) coinObjectId else {
-        accountInfo.value?.ownedObjects.orEmpty()
-            .firstOrNull { it.getEffectiveType().contains(tokenType) }?.id ?: run {
-            _error.value = "No coin found for $tokenType"
-            return false
-        }
-    }
-    return try {
-        val result = if (record.curveType == "ZkLogin") {
-            val session = try {
-                ZkLoginAuth.loadSession(getApplication<Application>(), record.address)
-            } catch (_: Exception) {
-                _error.value = "No Google session - sign in with Google first."
-                return false
-            }
-            val prepared = client.buildEscrowCreateDeal(
-                "ZkLogin:${session.address}",
-                environment.value.escrow.packageId,
-                dealId,
-                sellerAddress,
-                amount,
-                description,
-                effectiveCoin,
-                tokenType
-            )
-            client.submitEscrowTxZkLogin(session, prepared)
-        } else {
-            val wallet = unlockedEscrowWallet(record) ?: return false
-            val prepared = client.buildEscrowCreateDeal(
-                wallet.taggedAddress,
-                environment.value.escrow.packageId,
-                dealId,
-                sellerAddress,
-                amount,
-                description,
-                effectiveCoin,
-                tokenType
-            )
-            client.submitEscrowTx(wallet, prepared)
-        }
-        settleEscrowResult(result)
-    } catch (_: ZkLoginTxSigner.SessionExpiredException) {
-        _error.value = "Google session expired - sign in again."
-        false
-    } catch (_: ZkLoginTxSigner.SessionIncompleteException) {
-        _error.value = "Google session file is from an old app version - sign in again."
-        false
-    } catch (e: Exception) {
-        _error.value = mapTransferError("Escrow create failed: ${e.message}")
-        false
-    }
-}
+import kotlin.time.Duration.Companion.milliseconds
 
 suspend fun WalletViewModel.confirmEscrowDelivery(
     dealObjectId: String,
     proofObjectId: String,
     coinType: String
 ): Boolean {
-    val record = activeWallet.value ?: run {
-        _error.value = "No active wallet"
-        return false
-    }
-    return try {
-        val result = if (record.curveType == "ZkLogin") {
-            val session = try {
-                ZkLoginAuth.loadSession(getApplication<Application>(), record.address)
-            } catch (_: Exception) {
-                _error.value = "No Google session - sign in with Google first."
-                return false
-            }
-            val prepared = client.buildEscrowConfirmDelivery(
-                "ZkLogin:${session.address}", environment.value.escrow.packageId, dealObjectId, proofObjectId, coinType
+    val record = activeWalletOrError() ?: return false
+    val result = submitWalletTransaction(
+        record,
+        "Escrow confirm",
+        build = { sender ->
+            client.buildEscrowConfirmDelivery(
+                sender, environment.value.escrow, dealObjectId, proofObjectId, coinType
             )
-            client.submitEscrowTxZkLogin(session, prepared)
-        } else {
-            val wallet = unlockedEscrowWallet(record) ?: return false
-            val prepared = client.buildEscrowConfirmDelivery(
-                wallet.taggedAddress, environment.value.escrow.packageId, dealObjectId, proofObjectId, coinType
-            )
-            client.submitEscrowTx(wallet, prepared)
-        }
-        settleEscrowResult(result)
-    } catch (_: ZkLoginTxSigner.SessionExpiredException) {
-        _error.value = "Google session expired - sign in again."
-        false
-    } catch (_: ZkLoginTxSigner.SessionIncompleteException) {
-        _error.value = "Google session file is from an old app version - sign in again."
-        false
-    } catch (e: Exception) {
-        _error.value = mapTransferError("Escrow confirm failed: ${e.message}")
-        false
-    }
+        },
+        formatFailure = { mapTransferError(it) }
+    )
+    return settleWalletTransaction(result)
 }
 
 suspend fun WalletViewModel.releaseEscrowFunds(
@@ -173,40 +42,18 @@ suspend fun WalletViewModel.releaseEscrowFunds(
     proofObjectId: String,
     coinType: String
 ): Boolean {
-    val record = activeWallet.value ?: run {
-        _error.value = "No active wallet"
-        return false
-    }
-    return try {
-        val result = if (record.curveType == "ZkLogin") {
-            val session = try {
-                ZkLoginAuth.loadSession(getApplication<Application>(), record.address)
-            } catch (_: Exception) {
-                _error.value = "No Google session - sign in with Google first."
-                return false
-            }
-            val prepared = client.buildEscrowReleaseFunds(
-                "ZkLogin:${session.address}", environment.value.escrow.packageId, dealObjectId, proofObjectId, coinType
+    val record = activeWalletOrError() ?: return false
+    val result = submitWalletTransaction(
+        record,
+        "Escrow release",
+        build = { sender ->
+            client.buildEscrowReleaseFunds(
+                sender, environment.value.escrow, dealObjectId, proofObjectId, coinType
             )
-            client.submitEscrowTxZkLogin(session, prepared)
-        } else {
-            val wallet = unlockedEscrowWallet(record) ?: return false
-            val prepared = client.buildEscrowReleaseFunds(
-                wallet.taggedAddress, environment.value.escrow.packageId, dealObjectId, proofObjectId, coinType
-            )
-            client.submitEscrowTx(wallet, prepared)
-        }
-        settleEscrowResult(result)
-    } catch (_: ZkLoginTxSigner.SessionExpiredException) {
-        _error.value = "Google session expired - sign in again."
-        false
-    } catch (_: ZkLoginTxSigner.SessionIncompleteException) {
-        _error.value = "Google session file is from an old app version - sign in again."
-        false
-    } catch (e: Exception) {
-        _error.value = mapTransferError("Escrow release failed: ${e.message}")
-        false
-    }
+        },
+        formatFailure = { mapTransferError(it) }
+    )
+    return settleWalletTransaction(result)
 }
 
 suspend fun WalletViewModel.raiseEscrowDispute(
@@ -215,45 +62,18 @@ suspend fun WalletViewModel.raiseEscrowDispute(
     reason: String,
     coinType: String
 ): Boolean {
-    val record = activeWallet.value ?: run {
-        _error.value = "No active wallet"
-        return false
-    }
-    return try {
-        val result = if (record.curveType == "ZkLogin") {
-            val session = try {
-                ZkLoginAuth.loadSession(getApplication<Application>(), record.address)
-            } catch (_: Exception) {
-                _error.value = "No Google session - sign in with Google first."
-                return false
-            }
-            val prepared = client.buildEscrowRaiseDispute(
-                "ZkLogin:${session.address}",
-                environment.value.escrow.packageId,
-                dealObjectId,
-                proofObjectId,
-                reason,
-                coinType
+    val record = activeWalletOrError() ?: return false
+    val result = submitWalletTransaction(
+        record,
+        "Escrow dispute",
+        build = { sender ->
+            client.buildEscrowRaiseDispute(
+                sender, environment.value.escrow, dealObjectId, proofObjectId, reason, coinType
             )
-            client.submitEscrowTxZkLogin(session, prepared)
-        } else {
-            val wallet = unlockedEscrowWallet(record) ?: return false
-            val prepared = client.buildEscrowRaiseDispute(
-                wallet.taggedAddress, environment.value.escrow.packageId, dealObjectId, proofObjectId, reason, coinType
-            )
-            client.submitEscrowTx(wallet, prepared)
-        }
-        settleEscrowResult(result)
-    } catch (_: ZkLoginTxSigner.SessionExpiredException) {
-        _error.value = "Google session expired - sign in again."
-        false
-    } catch (_: ZkLoginTxSigner.SessionIncompleteException) {
-        _error.value = "Google session file is from an old app version - sign in again."
-        false
-    } catch (e: Exception) {
-        _error.value = mapTransferError("Escrow dispute failed: ${e.message}")
-        false
-    }
+        },
+        formatFailure = { mapTransferError(it) }
+    )
+    return settleWalletTransaction(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -270,28 +90,11 @@ suspend fun WalletViewModel.getEscrowDealState(
         // and call `get_state_ref` through object_inputs.
         val obj = client.getObject(dealObjectId)
         val effectiveCoin = extractCoinType(obj.getEffectiveType()) ?: coinType
-        val objectInput = kotlinx.serialization.json.buildJsonObject {
-            put("object_ref", kotlinx.serialization.json.buildJsonObject {
-                put("object_id", kotlinx.serialization.json.JsonPrimitive(client.normalizeAddress(obj.id)))
-                put("version", kotlinx.serialization.json.JsonPrimitive(obj.version))
-                put("digest", kotlinx.serialization.json.JsonPrimitive(obj.digest ?: ""))
-            })
-            when (val owner = obj.ownerKind) {
-                ObjectOwnerKind.Shared -> put("owner", kotlinx.serialization.json.JsonPrimitive("Shared"))
-                ObjectOwnerKind.Immutable -> put("owner", kotlinx.serialization.json.JsonPrimitive("Immutable"))
-                is ObjectOwnerKind.AddressOwner -> put("owner", kotlinx.serialization.json.buildJsonObject {
-                    put(
-                        "AddressOwner",
-                        kotlinx.serialization.json.JsonPrimitive(client.normalizeAddress(owner.address))
-                    )
-                })
-
-                null -> put("owner", kotlinx.serialization.json.buildJsonObject {
-                    put("AddressOwner", kotlinx.serialization.json.JsonPrimitive(client.normalizeAddress(obj.owner)))
-                })
-            }
-            put("mutable", kotlinx.serialization.json.JsonPrimitive(false))
-        }
+        val objectInput = client.buildObjectInput(
+            obj = obj,
+            mutable = false,
+            includeEmptyDigest = true
+        )
         client.callViewFunction(
             environment.value.escrow.packageId, ESCROW_MODULE, "get_state_ref",
             listOf(effectiveCoin),
@@ -311,28 +114,21 @@ suspend fun WalletViewModel.createEscrowDealAndGetId(
     tokenType: String,
     coinObjectId: String = ""
 ): String? {
-    val record = activeWallet.value ?: run {
-        _error.value = "No active wallet"
-        return null
-    }
-    val effectiveCoin = if (coinObjectId.isNotBlank()) coinObjectId else {
+    val record = activeWalletOrError() ?: return null
+    val effectiveCoin = coinObjectId.ifBlank {
         accountInfo.value?.ownedObjects.orEmpty()
             .firstOrNull { it.getEffectiveType().contains(tokenType) }?.id ?: run {
-            _error.value = "No coin found for $tokenType"
+            errorState.value = "No coin found for $tokenType"
             return null
         }
     }
-    return try {
-        val result = if (record.curveType == "ZkLogin") {
-            val session = try {
-                ZkLoginAuth.loadSession(getApplication<Application>(), record.address)
-            } catch (_: Exception) {
-                _error.value = "No Google session - sign in with Google first."
-                return null
-            }
-            val prepared = client.buildEscrowCreateDeal(
-                "ZkLogin:${session.address}",
-                environment.value.escrow.packageId,
+    val result = submitWalletTransaction(
+        record,
+        "Escrow create",
+        build = { sender ->
+            client.buildEscrowCreateDeal(
+                sender,
+                environment.value.escrow,
                 dealId,
                 sellerAddress,
                 amount,
@@ -340,70 +136,39 @@ suspend fun WalletViewModel.createEscrowDealAndGetId(
                 effectiveCoin,
                 tokenType
             )
-            client.submitEscrowTxZkLogin(session, prepared)
-        } else {
-            val wallet = unlockedEscrowWallet(record) ?: return null
-            val prepared = client.buildEscrowCreateDeal(
-                wallet.taggedAddress,
-                environment.value.escrow.packageId,
-                dealId,
-                sellerAddress,
-                amount,
-                description,
-                effectiveCoin,
-                tokenType
-            )
-            client.submitEscrowTx(wallet, prepared)
-        }
-        val status = result?.status?.lowercase(java.util.Locale.US)
-        val isSuccess = result?.success == true ||
-                status == "success" || status == "executed" ||
-                status == "committed" || status == "pending" ||
-                status == "simulated_pending"
-        if (isSuccess) {
-            _error.value = null
-            refreshBalanceAfterSend()
-            // Effects may not be populated on the first (pending) response;
-            // retry fetching the transaction until they arrive (like kanari_pay).
-            var effects = result?.effects
-            if (effects?.objectChanges.isNullOrEmpty()) {
-                for (i in 0 until 10) {
-                    kotlinx.coroutines.delay(500)
-                    try {
-                        val txResp = client.rpcService.getTransaction(
-                            com.jamesatomc.kanariapp.network.models.RpcRequest(
-                                method = "kanari_getTransaction",
-                                params = kotlinx.serialization.json.buildJsonObject {
-                                    put("hash", kotlinx.serialization.json.JsonPrimitive(result?.hash ?: ""))
-                                }
-                            )
-                        )
-                        if (txResp.result?.effects != null) {
-                            effects = txResp.result.effects
-                            if (!effects?.objectChanges.isNullOrEmpty()) break
+        },
+        formatFailure = { mapTransferError(it) }
+    ) ?: return null
+    if (!settleWalletTransaction(result)) return null
+
+    // Effects may not be populated on the first (pending) response; retry
+    // fetching the transaction until they arrive (like kanari_pay).
+    var effects = result.effects
+    if (effects?.objectChanges.isNullOrEmpty()) {
+        var attempts = 0
+        while (attempts < 10) {
+            attempts++
+            kotlinx.coroutines.delay(500.milliseconds)
+            try {
+                val txResp = client.rpcService.getTransaction(
+                    com.jamesatomc.kanariapp.network.models.RpcRequest(
+                        method = "kanari_getTransaction",
+                        params = kotlinx.serialization.json.buildJsonObject {
+                            put("hash", JsonPrimitive(result.hash))
                         }
-                    } catch (_: Exception) {
-                    }
+                    )
+                )
+                if (txResp.result?.effects != null) {
+                    effects = txResp.result.effects
+                    if (effects.objectChanges.isNotEmpty()) break
                 }
+            } catch (_: Exception) {
             }
-            val dealChange =
-                effects?.objectChanges?.firstOrNull { ((it.type ?: it.typeAlternative) ?: "").contains("EscrowDeal") }
-            dealChange?.objectRef?.objectId
-        } else {
-            val msg = result?.errorMessage ?: "Transaction failed (Status: ${result?.status})"
-            _error.value = mapTransferError(msg)
-            null
         }
-    } catch (_: ZkLoginTxSigner.SessionExpiredException) {
-        _error.value = "Google session expired - sign in again."
-        null
-    } catch (_: ZkLoginTxSigner.SessionIncompleteException) {
-        _error.value = "Google session file is from an old app version - sign in again."
-        null
-    } catch (e: Exception) {
-        _error.value = mapTransferError("Escrow create failed: ${e.message}")
-        null
     }
+    val dealChange =
+        effects?.objectChanges?.firstOrNull { ((it.type ?: it.typeAlternative) ?: "").contains("EscrowDeal") }
+    return dealChange?.objectRef?.objectId
 }
 // ---------------------------------------------------------------------------
 // Auto-discovery of deals owned by a buyer (like kanari_pay getAllDeals)
@@ -422,7 +187,7 @@ private suspend fun WalletViewModel.ownedEscrowObjects(owner: String): List<Obje
         val request = com.jamesatomc.kanariapp.network.models.RpcRequest(
             method = "kanari_getOwnedObjects",
             params = kotlinx.serialization.json.buildJsonObject {
-                put("owner", kotlinx.serialization.json.JsonPrimitive(client.normalizeAddress(owner)))
+                put("owner", JsonPrimitive(client.normalizeAddress(owner)))
             }
         )
         val response = client.rpcService.getOwnedObjects(request)
@@ -434,7 +199,7 @@ private suspend fun WalletViewModel.ownedEscrowObjects(owner: String): List<Obje
         val request = com.jamesatomc.kanariapp.network.models.RpcRequest(
             method = "kanari_getObjects",
             params = kotlinx.serialization.json.buildJsonObject {
-                put("owner", kotlinx.serialization.json.JsonPrimitive(client.normalizeAddress(owner)))
+                put("owner", JsonPrimitive(client.normalizeAddress(owner)))
             }
         )
         val response = client.rpcService.getObjects(request)
@@ -469,7 +234,7 @@ private fun extractCoinType(objectType: String?): String? {
     val end = objectType.lastIndexOf('>')
     if (start == -1 || end == -1 || end <= start) return null
     val ct = objectType.substring(start + 1, end).trim()
-    return if (ct.isEmpty()) null else ct
+    return ct.ifEmpty { null }
 }
 
 suspend fun WalletViewModel.getAllEscrowDeals(): List<Map<String, Any>> {
@@ -521,25 +286,11 @@ private suspend fun WalletViewModel.getEscrowDealDetails(
     dealObjectId: String,
     coinType: String
 ): Triple<String, String, ULong>? {
-    val obj = client.getObject(dealObjectId)
-    val objectInput = kotlinx.serialization.json.buildJsonObject {
-        put("object_ref", kotlinx.serialization.json.buildJsonObject {
-            put("object_id", kotlinx.serialization.json.JsonPrimitive(client.normalizeAddress(obj.id)))
-            put("version", kotlinx.serialization.json.JsonPrimitive(obj.version))
-            put("digest", kotlinx.serialization.json.JsonPrimitive(obj.digest ?: ""))
-        })
-        when (val owner = obj.ownerKind) {
-            ObjectOwnerKind.Shared -> put("owner", kotlinx.serialization.json.JsonPrimitive("Shared"))
-            ObjectOwnerKind.Immutable -> put("owner", kotlinx.serialization.json.JsonPrimitive("Immutable"))
-            is ObjectOwnerKind.AddressOwner -> put("owner", kotlinx.serialization.json.buildJsonObject {
-                put("AddressOwner", kotlinx.serialization.json.JsonPrimitive(client.normalizeAddress(owner.address)))
-            })
-            null -> put("owner", kotlinx.serialization.json.buildJsonObject {
-                put("AddressOwner", kotlinx.serialization.json.JsonPrimitive(client.normalizeAddress(obj.owner)))
-            })
-        }
-        put("mutable", kotlinx.serialization.json.JsonPrimitive(false))
-    }
+    val objectInput = client.buildObjectInput(
+        objectId = dealObjectId,
+        mutable = false,
+        includeEmptyDigest = true
+    )
     val result = client.callViewFunction(
         environment.value.escrow.packageId,
         ESCROW_MODULE,
@@ -560,17 +311,16 @@ private fun canonicalEscrowAddress(address: String): String? {
     return hex.lowercase(Locale.US).padStart(64, '0')
 }
 
-private fun decodeObjectDealLabel(obj: com.jamesatomc.kanariapp.network.models.ObjectInfo): String? {
+private fun decodeObjectDealLabel(obj: ObjectInfo): String? {
     val data = obj.data
     if (data.size < 32) return null
-    val bytes = data
     var offset = 32
-    // uleb128 length prefix then the string
+    // Variable-length integer prefix, followed by the UTF-8 string.
     var len = 0
     var shift = 0
     var ok = false
-    while (offset < bytes.size) {
-        val b = bytes[offset++]
+    while (offset < data.size) {
+        val b = data[offset++]
         len = len or ((b and 0x7f) shl shift)
         if ((b and 0x80) == 0) {
             ok = true; break
@@ -578,7 +328,7 @@ private fun decodeObjectDealLabel(obj: com.jamesatomc.kanariapp.network.models.O
         shift += 7
         if (shift > 28) return null
     }
-    if (!ok || len < 0 || offset + len > bytes.size) return null
-    val lit = IntArray(len) { i -> bytes[offset + i] }
+    if (!ok || len < 0 || offset + len > data.size) return null
+    val lit = IntArray(len) { i -> data[offset + i] }
     return lit.map { it.toByte() }.toByteArray().toString(Charsets.UTF_8)
 }

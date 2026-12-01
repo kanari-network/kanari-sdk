@@ -30,7 +30,7 @@ class ZkLoginCryptoTest {
     fun pkce_matches_rfc7636_vector() {
         assertEquals(
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
-            ZkLoginCrypto.pkceChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+            ZkLoginCrypto.proofKeyChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
         )
     }
 

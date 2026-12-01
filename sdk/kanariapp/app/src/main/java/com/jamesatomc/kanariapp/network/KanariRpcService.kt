@@ -20,9 +20,6 @@ interface KanariRpcService {
     suspend fun getTransaction(@Body request: RpcRequest): RpcResponse<TransactionDetails>
 
     @POST("rpc")
-    suspend fun executeTransaction(@Body request: RpcRequest): RpcResponse<TransactionResult>
-
-    @POST("rpc")
     suspend fun buildNativeTransfer(@Body request: RpcRequest): RpcResponse<ObjectTransferData>
 
     @POST("rpc")
@@ -61,7 +58,7 @@ interface KanariRpcService {
     @POST("rpc")
     suspend fun buildKrc1155Transfer(@Body request: RpcRequest): RpcResponse<CallFunctionData>
 
-    // Generic call function builder for modules like deepbook
+    // Generic call function builder for modules like DeepBook
     @POST("rpc")
     suspend fun buildCallFunction(@Body request: RpcRequest): RpcResponse<CallFunctionData>
 }

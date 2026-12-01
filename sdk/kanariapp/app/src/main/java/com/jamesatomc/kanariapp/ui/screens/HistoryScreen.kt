@@ -127,14 +127,6 @@ fun HistoryItem(
     onClick: () -> Unit
 ) {
     ListItem(
-        headlineContent = {
-            Text(
-                tx.txType,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        },
         supportingContent = {
             Text(
                 if (isIncoming) "From: ${tx.sender.take(12)}..." else "Sent • ${tx.status}",
@@ -171,7 +163,7 @@ fun HistoryItem(
                 transferAmt?.toLong() ?: (tx.gasFee ?: tx.effects?.gasUsed ?: tx.gasUsed ?: 0L)
             val displayToken =
                 if (showingGasFee) tx.gasPayment?.coinType ?: "0x2::kanari::KANARI"
-                else firstTransfer?.transferTokenType
+                else firstTransfer.transferTokenType
             // Decimals source order: transfer entry (on-chain CoinMetadata),
             // then the wallet's balance metadata for the same token, then
             // protocol constants for the settlement coin. Never invent
@@ -179,7 +171,7 @@ fun HistoryItem(
             val displayDecimals: Int? = if (showingGasFee) {
                 settlementDecimalsOrNull(displayToken)
             } else {
-                firstTransfer?.transferDecimals
+                firstTransfer.transferDecimals
                     ?: displayToken?.lowercase()?.let { decimalsByType[it] }
             }
             val tokenSymbol = displayToken?.split("::")?.lastOrNull() ?: "KANARI"
@@ -205,7 +197,14 @@ fun HistoryItem(
             }
         },
         modifier = Modifier.clickable(onClick = onClick)
-    )
+    ) {
+        Text(
+            tx.txType,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
 }
 
 @Composable
@@ -366,7 +365,7 @@ private fun CopyableDetailRow(label: String, value: String) {
 @androidx.compose.ui.tooling.preview.Preview(showBackground = true)
 @Composable
 fun HistoryScreenPreview() {
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
     val app = remember(context) {
         object : android.app.Application() {
             init {
@@ -374,7 +373,7 @@ fun HistoryScreenPreview() {
             }
         }
     }
-    val viewModel = remember(app) { com.jamesatomc.kanariapp.wallet.WalletViewModel(app) }
+    val viewModel = remember(app) { WalletViewModel(app) }
     com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
             HistoryScreen(
