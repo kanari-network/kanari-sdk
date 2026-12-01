@@ -6,9 +6,11 @@
 // - `native`: [`NativeCall`] fast-path for native KANARI transfers/burns.
 // - `objects`: object/effect types (`ObjectRef`, `ObjectChange`, ...).
 // - `kind`: the [`Transaction`] enum and its behavior.
+// - `access_keys`: shared conflict/access-key resolution used by `kind`.
 //
 // Every name previously available as `kanari_types::transaction::X` is
 // re-exported here, so downstream imports keep working unchanged.
+mod access_keys;
 mod kind;
 mod native;
 mod objects;

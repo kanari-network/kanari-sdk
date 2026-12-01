@@ -15,11 +15,13 @@
 -  [Function `join`](#0x2_pay_join)
 -  [Function `join_vec`](#0x2_pay_join_vec)
 -  [Function `join_vec_and_transfer`](#0x2_pay_join_vec_and_transfer)
+-  [Function `join_vec_and_pay`](#0x2_pay_join_vec_and_pay)
 -  [Function `join_vec_and_transfer_checked`](#0x2_pay_join_vec_and_transfer_checked)
 
 
 <pre><code><b>use</b> <a href="../../dependencies/kanari-system/coin.md#0x2_coin">0x2::coin</a>;
 <b>use</b> <a href="../../dependencies/kanari-system/deny_list.md#0x2_deny_list">0x2::deny_list</a>;
+<b>use</b> <a href="../../dependencies/kanari-system/object.md#0x2_object">0x2::object</a>;
 <b>use</b> <a href="../../dependencies/kanari-system/transfer.md#0x2_transfer">0x2::transfer</a>;
 <b>use</b> <a href="../../dependencies/kanari-system/tx_context.md#0x2_tx_context">0x2::tx_context</a>;
 </code></pre>
@@ -395,6 +397,43 @@ Join a vector of <code>Coin</code> into a single object and transfer it to <code
     <b>let</b> self = <a href="../../dependencies/move-stdlib/vector.md#0x1_vector_pop_back">vector::pop_back</a>(&<b>mut</b> coins);
     <a href="../../dependencies/kanari-system/pay.md#0x2_pay_join_vec">join_vec</a>(&<b>mut</b> self, coins, ctx);
     <a href="../../dependencies/kanari-system/transfer.md#0x2_transfer_public_transfer">transfer::public_transfer</a>(self, receiver)
+}
+</code></pre>
+
+
+
+</details>
+
+<a name="0x2_pay_join_vec_and_pay"></a>
+
+## Function `join_vec_and_pay`
+
+Join every coin into one primary object, split exactly <code>amount</code> into a
+payment coin, then transfer only that payment to <code>receiver</code>. The primary
+is saved once after all joins so its remaining balance is authoritative.
+
+
+<pre><code><b>public</b> entry <b>fun</b> <a href="../../dependencies/kanari-system/pay.md#0x2_pay_join_vec_and_pay">join_vec_and_pay</a>&lt;T&gt;(coins: <a href="../../dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;<a href="../../dependencies/kanari-system/coin.md#0x2_coin_Coin">coin::Coin</a>&lt;T&gt;&gt;, amount: u64, receiver: <b>address</b>, ctx: &<b>mut</b> <a href="../../dependencies/kanari-system/tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b> entry <b>fun</b> <a href="../../dependencies/kanari-system/pay.md#0x2_pay_join_vec_and_pay">join_vec_and_pay</a>&lt;T&gt;(
+    coins: <a href="../../dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;Coin&lt;T&gt;&gt;,
+    amount: u64,
+    receiver: <b>address</b>,
+    ctx: &<b>mut</b> TxContext
+) {
+    <b>let</b> primary = <a href="../../dependencies/move-stdlib/vector.md#0x1_vector_pop_back">vector::pop_back</a>(&<b>mut</b> coins);
+    <a href="../../dependencies/kanari-system/pay.md#0x2_pay_join_vec">join_vec</a>(&<b>mut</b> primary, coins, ctx);
+    <b>let</b> payment = <a href="../../dependencies/kanari-system/coin.md#0x2_coin_split">coin::split</a>(&<b>mut</b> primary, amount, ctx);
+    <a href="../../dependencies/kanari-system/object.md#0x2_object_save_object">object::save_object</a>(&primary);
+    <a href="../../dependencies/kanari-system/pay.md#0x2_pay_keep">keep</a>(primary, ctx);
+    <a href="../../dependencies/kanari-system/transfer.md#0x2_transfer_public_transfer">transfer::public_transfer</a>(payment, receiver)
 }
 </code></pre>
 

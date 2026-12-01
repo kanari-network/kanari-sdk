@@ -83,7 +83,7 @@ fn transferred_object_version_uses_speculative_overlay_and_transfer_updates_owne
 
     let (_, created) = changeset.created_objects.first().invariant("created object");
     assert_eq!(created.version, 10);
-    assert_eq!(created.owner_kind, ObjectOwnerKind::AddressOwner(new_owner.to_hex_literal()));
+    assert_eq!(created.owner_kind, ObjectOwnerKind::address_owner(&new_owner));
     assert_eq!(created.owner, new_owner);
 }
 
@@ -107,7 +107,7 @@ fn preload_resolves_zero_stripped_object_ids() {
     let vm_guard = runtime.read_vm();
     let mut session = runtime.create_session_with_storage_ext(&vm_guard);
     runtime
-        .preload_object_ids_from_args(&mut session, &[stripped], Some(owner), None)
+        .preload_object_ids_from_args(&mut session, &[stripped], &[], Some(owner), None)
         .invariant("preload succeeds");
 
     let loaded = session.get_native_extensions().get_mut::<LoadedObjectsExt>();

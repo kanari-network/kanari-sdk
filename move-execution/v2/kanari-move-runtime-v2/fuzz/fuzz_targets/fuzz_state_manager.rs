@@ -5,53 +5,60 @@
 
 use arbitrary::{Arbitrary, Unstructured};
 use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject, StateAccessSet};
-use kanari_move_runtime_v2::state::{OwnerState, StateManager};
-use kanari_types::balance::BalanceRecord;
+use kanari_move_runtime_v2::state::StateManager;
 use kanari_types::transaction::ObjectOwnerKind;
 use libfuzzer_sys::fuzz_target;
 use move_core_types::account_address::AccountAddress;
 
-/// Arbitrary OwnerState generator.
+/// Arbitrary package publisher generator.
 #[derive(Debug, Arbitrary)]
-struct ArbitraryOwnerState {
+struct ArbitraryPublisher {
     address_bytes: [u8; 32],
-    nonce: u64,
     module_count: u8,
-    token_balance_count: u8,
 }
 
 fuzz_target!(|data: &[u8]| {
     let mut unstructured = Unstructured::new(data);
     let mut state = StateManager::new_in_memory();
 
-    // Build a handful of owner states from fuzzed data.
+    // Build a handful of publishers from fuzzed data. Published modules are
+    // fuzzed as immutable Package objects rather than owner metadata.
     let owner_count: u32 = unstructured.int_in_range(1..=10).unwrap_or(1);
     let mut owners = Vec::new();
 
     for _ in 0..owner_count {
-        let Ok(arb) = ArbitraryOwnerState::arbitrary(&mut unstructured) else {
+        let Ok(arb) = ArbitraryPublisher::arbitrary(&mut unstructured) else {
             break;
         };
         let address = AccountAddress::new(arb.address_bytes);
-        let mut owner_state = OwnerState::new(address);
-        owner_state.nonce = arb.nonce;
-
         for i in 0..arb.module_count {
-            owner_state.modules.insert(format!("0x1::module_{}", i));
-        }
-
-        for i in 0..arb.token_balance_count {
-            owner_state.set_token_balance(
-                format!("0x1::coin::Coin<0x1::token{}>", i),
-                BalanceRecord::new(i as u64 * 100),
+            let mut cs = ChangeSet::new();
+            let object_id = format!(
+                "0x{}",
+                hex::encode(kanari_types::hash::blake3(format!("fuzz-package:{i}").as_bytes()))
             );
+            let object_address = AccountAddress::from_hex_literal(&object_id).unwrap_or_default();
+            let data = bcs::to_bytes(&kanari_types::package::Package::new(
+                object_address,
+                address,
+                [format!("module_{i}")].into_iter().collect(),
+            ))
+            .unwrap_or_default();
+            cs.created_objects.push((
+                object_id,
+                CreatedObject {
+                    owner: address,
+                    owner_kind: ObjectOwnerKind::Immutable,
+                    uid: None,
+                    id: Some(kanari_types::object::IDRecord::new(object_address)),
+                    type_: kanari_types::package::PackageModule::type_tag(),
+                    data,
+                    version: 0,
+                },
+            ));
+            let _ = state.apply_changeset(&cs);
         }
-
-        owners.push((address, owner_state));
-    }
-
-    for (_, owner_state) in &owners {
-        let _ = state.save_owner_state(owner_state);
+        owners.push(address);
     }
 
     // Generate random changesets and apply them; none of this may panic.
@@ -63,14 +70,12 @@ fuzz_target!(|data: &[u8]| {
         let owner_slot: u32 = unstructured
             .int_in_range(0..=(owners.len().saturating_sub(1)) as u32)
             .unwrap_or(0);
-        if let Some(&(owner, _)) = owners.get(owner_slot as usize) {
+        if let Some(&owner) = owners.get(owner_slot as usize) {
             let token_type = format!(
                 "0x1::coin::TEST{}",
                 unstructured.int_in_range(0..=100).unwrap_or(0)
             );
             let balance = unstructured.int_in_range(0..=10000).unwrap_or(0) as u64;
-            cs.add_token_balance_set(owner, token_type, balance);
-
             let obj_count: u32 = unstructured.int_in_range(0..=5).unwrap_or(0);
             for _ in 0..obj_count {
                 let mut obj_bytes = [0u8; 32];
@@ -143,8 +148,8 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // Reading back every owner and recomputing the root must never panic.
-    for (address, _) in &owners {
-        let _ = state.get_owner_state(address);
+    for address in &owners {
+        let _ = state.owner_modules(*address);
     }
     let _ = state.compute_state_root();
 });

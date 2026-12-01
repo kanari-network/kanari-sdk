@@ -10,7 +10,19 @@
 [graph]
 # Check the default feature set (what we ship).
 all-features = false
-targets = []
+# Check every shipped native target. WASM is not a supported release target;
+# libp2p-noise enables snow's curve25519-dalek backend only for wasm32, where
+# the AVX-512 backend covered by RUSTSEC-2026-0620 is unavailable.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-linux-android",
+    "armv7-linux-androideabi",
+    "x86_64-linux-android",
+    "i686-linux-android",
+]
 
 [advisories]
 # Dedicated clone dir: `cargo audit` uses `~/.cargo/advisory-db` by default,
@@ -30,11 +42,6 @@ ignore = [
     # Revisit if a maintained fork appears. Used by kanari-frameworks,
     # kanari-node (2.0.1) and mysticeti (1.3.3).
     { id = "RUSTSEC-2025-0141", reason = "upstream ceased development; format stable, no maintained alternative yet" },
-    # rsa: Marvin timing sidechannel (RUSTSEC-2023-0071), unpatched upstream
-    # as of 2026-09. Used by kanari-crypto/kanari-core/kanari-system-natives
-    # for non-network-facing key operations. Do NOT use for remotely-timed
-    # decryption; migrate off `rsa` once RustCrypto ships constant-time fix.
-    { id = "RUSTSEC-2023-0071", reason = "unpatched upstream; only used where attackers cannot observe timing" },
     # crypto-bigint 0.5.5 timing sidechannel (RUSTSEC-2026-0387), unpatched in
     # elliptic-curve 0.13.x chain via jsonwebtoken. Upgrade blocked by EC deps.
     { id = "RUSTSEC-2026-0387", reason = "transitive via elliptic-curve/jsonwebtoken; no patched release available" },
@@ -111,8 +118,8 @@ exceptions = [
     { allow = [
         "MPL-2.0",
     ], crate = "sized-chunks@0.6.5" },
-    # Build-time FFI scaffolding pulled in via flutter_rust_bridge,
-    # file-level copyleft only.
+    # Build-time and generated FFI scaffolding pulled in via
+    # flutter_rust_bridge, file-level copyleft only.
     { allow = [
         "MPL-2.0",
     ], crate = "uniffi@0.32.2" },

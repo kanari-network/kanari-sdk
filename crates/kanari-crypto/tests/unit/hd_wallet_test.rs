@@ -1,6 +1,7 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::keys::extract_raw_key;
 use crate::{CurveType, hd_wallet};
 
 #[test]
@@ -10,8 +11,8 @@ fn test_derive_supports_post_quantum_curves() {
     let password = "";
     let path = "m/44'/60'/0'/0/0";
 
-    // PQC curves derive deterministically from mnemonic + path (BIP32 itself
-    // is secp256k1-specific, so path binding uses SHAKE256 instead).
+    // All curves derive deterministically from mnemonic + path. The path is a
+    // domain-separated SHAKE256 label; no BIP32 scalar derivation remains.
     for curve in [
         CurveType::Dilithium2,
         CurveType::Dilithium3,
@@ -36,5 +37,32 @@ fn test_derive_supports_post_quantum_curves() {
             hd_wallet::derive_keypair_from_path(mnemonic, password, "m/44'/60'/0'/0/1", curve)
                 .unwrap();
         assert_ne!(kp.address, other.address, "{curve} derivation is not path-sensitive");
+    }
+}
+
+#[test]
+fn test_classical_hd_paths_are_domain_separated_per_curve() {
+    let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let path = "m/44'/637'/0'/0/0";
+
+    let k256 = hd_wallet::derive_keypair_from_path(mnemonic, "", path, CurveType::K256).unwrap();
+    let p256 = hd_wallet::derive_keypair_from_path(mnemonic, "", path, CurveType::P256).unwrap();
+    let ed25519 =
+        hd_wallet::derive_keypair_from_path(mnemonic, "", path, CurveType::Ed25519).unwrap();
+
+    let k256_raw = extract_raw_key(k256.private_key.as_str());
+    let p256_raw = extract_raw_key(p256.private_key.as_str());
+    let ed25519_raw = extract_raw_key(ed25519.private_key.as_str());
+
+    assert_ne!(k256_raw, p256_raw, "K256/P256 path seeds must be distinct");
+    assert_ne!(k256_raw, ed25519_raw, "K256/Ed25519 path seeds must be distinct");
+    assert_ne!(p256_raw, ed25519_raw, "P256/Ed25519 path seeds must be distinct");
+
+    // Every curve stays path-sensitive under the unified domain.
+    for curve in [CurveType::P256, CurveType::Ed25519] {
+        let first = hd_wallet::derive_keypair_from_path(mnemonic, "", path, curve).unwrap();
+        let second =
+            hd_wallet::derive_keypair_from_path(mnemonic, "", "m/44'/637'/0'/0/1", curve).unwrap();
+        assert_ne!(first.address, second.address, "{curve} HD path binding is missing");
     }
 }

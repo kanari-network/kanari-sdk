@@ -12,7 +12,6 @@ pub(crate) fn base_transaction_details(
     tx_type: &str,
     sender: String,
     sender_address: String,
-    nonce: u64,
     gas_limit: u64,
     gas_price: u64,
 ) -> TransactionDetails {
@@ -29,7 +28,6 @@ pub(crate) fn base_transaction_details(
         tx_type: tx_type.to_string(),
         sender,
         sender_address: Some(sender_address),
-        nonce: Some(nonce),
         gas_limit,
         gas_price,
         gas_fee: None,
@@ -117,7 +115,6 @@ pub(crate) fn map_transaction_to_details(
             sender,
             module_bytes,
             module_name,
-            nonce,
             gas_payment,
             gas_limit,
             gas_price,
@@ -127,7 +124,6 @@ pub(crate) fn map_transaction_to_details(
             sender,
             module_bytes,
             module_name,
-            nonce,
             gas_payment,
             gas_limit,
             gas_price,
@@ -148,7 +144,6 @@ pub(crate) fn map_transaction_to_details(
                 tx_type,
                 sender.clone(),
                 sender_address.clone(),
-                *nonce,
                 *gas_limit,
                 *gas_price,
             );
@@ -158,22 +153,10 @@ pub(crate) fn map_transaction_to_details(
             details
         }
         Transaction::PublishPackage {
-            sender,
-            modules,
-            nonce,
-            gas_payment,
-            gas_limit,
-            gas_price,
-            ..
+            sender, modules, gas_payment, gas_limit, gas_price, ..
         }
         | Transaction::UpgradePackage {
-            sender,
-            modules,
-            nonce,
-            gas_payment,
-            gas_limit,
-            gas_price,
-            ..
+            sender, modules, gas_payment, gas_limit, gas_price, ..
         } => {
             let tx_type = tx.tx_type_label();
             let published_modules = modules
@@ -200,7 +183,6 @@ pub(crate) fn map_transaction_to_details(
                 tx_type,
                 sender.clone(),
                 sender_address.clone(),
-                *nonce,
                 *gas_limit,
                 *gas_price,
             );
@@ -209,15 +191,7 @@ pub(crate) fn map_transaction_to_details(
             details.gas_payment = gas_payment.clone();
             details
         }
-        Transaction::ExecuteFunction {
-            sender,
-            module,
-            function,
-            nonce,
-            gas_limit,
-            gas_price,
-            ..
-        } => {
+        Transaction::ExecuteFunction { sender, module, function, gas_limit, gas_price, .. } => {
             let mut details = base_transaction_details(
                 hash,
                 status_str,
@@ -225,7 +199,6 @@ pub(crate) fn map_transaction_to_details(
                 tx.tx_type_label(),
                 sender.clone(),
                 sender_address.clone(),
-                *nonce,
                 *gas_limit,
                 *gas_price,
             );

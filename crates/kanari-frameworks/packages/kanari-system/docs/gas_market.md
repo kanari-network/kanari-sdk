@@ -11,10 +11,10 @@ stable price: <code>usd_fee = gas_units * usd_per_gas_unit</code>.
 - Fees are *settled* in any whitelisted <code>Coin&lt;T&gt;</code> the sender owns, including
 the native <code><a href="kanari.md#0x2_kanari_KANARI">0x2::kanari::KANARI</a></code>. Conversion uses integer math only and
 always rounds up so validators never under-collect.
-- <code><a href="gas_market.md#0x2_gas_market_PriceTable">PriceTable</a></code> is an on-chain shared object. Every validator quotes with the
-same committed version, keeping checkpoints deterministic. Transactions
-pin <code>price_version</code> and a <code>max_price_per_unit</code> slippage cap; the backend
-(see <code><a href="kanari.md#0x2_kanari">kanari</a>-types::gas_market</code>) mirrors this math in Rust.
+- This Move <code><a href="gas_market.md#0x2_gas_market_PriceTable">PriceTable</a></code> is the intended dynamic oracle design, but the
+transaction executor currently enforces the protocol-fixed version-1
+table in Rust instead of reading this object. Do not treat updates here
+as active gas pricing until executor integration is implemented.
 
 Price encoding: <code>price_usd_micros</code> = USD value of ONE whole token, scaled by
 1e6. Example: KANARI at $2.00 -> 2_000_000.
@@ -384,6 +384,44 @@ Micro-USD scale (6 decimals, USDC-style).
         prices: <a href="dependencies/move-stdlib/vector.md#0x1_vector_empty">vector::empty</a>(),
         max_staleness_checkpoints: 600
     };
+
+    // Seed the same version-1 whitelist the Rust executor enforces, so the
+    // shared <a href="gas_market.md#0x2_gas_market_PriceTable">PriceTable</a> <a href="object.md#0x2_object">object</a> is discoverable <b>with</b> both settlement coins
+    // from genesis. The coins' `CoinMetadata&lt;T&gt;` objects remain canonical
+    // objects in `<a href="coin.md#0x2_coin">0x2::coin</a>`; this <a href="table.md#0x2_table">table</a> only stores the gas-market config.
+    <a href="dependencies/move-stdlib/vector.md#0x1_vector_push_back">vector::push_back</a>(
+        &<b>mut</b> <a href="table.md#0x2_table">table</a>.configs,
+        <a href="gas_market.md#0x2_gas_market_GasCoinConfig">GasCoinConfig</a> {
+            coin_type: <a href="dependencies/move-stdlib/string.md#0x1_string_utf8">string::utf8</a>(b"<a href="kanari.md#0x2_kanari_KANARI">0x2::kanari::KANARI</a>"),
+            decimals: 9,
+            active: <b>true</b>
+        }
+    );
+    <a href="dependencies/move-stdlib/vector.md#0x1_vector_push_back">vector::push_back</a>(
+        &<b>mut</b> <a href="table.md#0x2_table">table</a>.prices,
+        <a href="gas_market.md#0x2_gas_market_PriceTick">PriceTick</a> {
+            price_usd_micros: 2_000_000,
+            updated_at_ms: 0,
+            checkpoint_seq: 0
+        }
+    );
+    <a href="dependencies/move-stdlib/vector.md#0x1_vector_push_back">vector::push_back</a>(
+        &<b>mut</b> <a href="table.md#0x2_table">table</a>.configs,
+        <a href="gas_market.md#0x2_gas_market_GasCoinConfig">GasCoinConfig</a> {
+            coin_type: <a href="dependencies/move-stdlib/string.md#0x1_string_utf8">string::utf8</a>(b"<a href="usd.md#0x2_usd_USD">0x2::usd::USD</a>"),
+            decimals: 6,
+            active: <b>true</b>
+        }
+    );
+    <a href="dependencies/move-stdlib/vector.md#0x1_vector_push_back">vector::push_back</a>(
+        &<b>mut</b> <a href="table.md#0x2_table">table</a>.prices,
+        <a href="gas_market.md#0x2_gas_market_PriceTick">PriceTick</a> {
+            price_usd_micros: 1_000_000,
+            updated_at_ms: 0,
+            checkpoint_seq: 0
+        }
+    );
+
     <a href="transfer.md#0x2_transfer_public_transfer">transfer::public_transfer</a>(admin, <a href="tx_context.md#0x2_tx_context_sender">tx_context::sender</a>(ctx));
     <a href="transfer.md#0x2_transfer_public_transfer">transfer::public_transfer</a>(feeder, <a href="tx_context.md#0x2_tx_context_sender">tx_context::sender</a>(ctx));
     <a href="transfer.md#0x2_transfer_share_object">transfer::share_object</a>(<a href="table.md#0x2_table">table</a>);

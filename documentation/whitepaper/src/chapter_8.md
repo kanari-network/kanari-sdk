@@ -40,7 +40,7 @@ Liveness is conditional on network synchrony, sufficient honest validators, avai
 
 ## 8.5 Security review boundary
 
-The review boundary includes Move authorization, native functions, transaction decoding, signature and nonce checks, object version/digest checks, gas/input overlap, consensus message validation, peer admission, persistence/recovery, key storage, and dependency advisories. PQC implementations are treated as cryptographic dependencies, not as an independent audit of Kanari itself. Public deployments still require key rotation, secret backup, TLS or a trusted reverse proxy, restricted admin endpoints, rate limits, and incident procedures.
+The review boundary includes Move authorization, native functions, transaction decoding, signature checks, duplicate-transaction-hash rejection, object version/digest checks, gas/input overlap, consensus message validation, peer admission, persistence/recovery, key storage, and dependency advisories. PQC implementations are treated as cryptographic dependencies, not as an independent audit of Kanari itself. Public deployments still require key rotation, secret backup, TLS or a trusted reverse proxy, restricted admin endpoints, rate limits, and incident procedures.
 
 ## 8.6 Known limits and acceptance gates
 
@@ -54,7 +54,7 @@ The implementation described by this paper is distributed across these repositor
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------------- |
 | `crates/kanari-core`                       | transaction engine, DAG vertex production, checkpoint orchestration, and state application coordination |
 | `crates/kanari-node`                       | validator process, P2P, synchronization, RPC/service wiring, and operational status                     |
-| `move-execution/v1/kanari-move-runtime-v1` | Move VM integration, object policy, gas, changesets, persistent state, and recovery                     |
+| `move-execution/v2/kanari-move-runtime-v2` | Move VM integration, object policy, gas, changesets, persistent state, and recovery                     |
 | `crates/smt`                               | sparse Merkle nodes, overlays, incremental root updates, and root verification                          |
 | `crates/kanari-crypto`                     | key derivation, wallet/keystore primitives, classical/PQC/hybrid signatures, hashing, and encryption    |
 | `crates/kanari-rpc-server`                 | JSON/BCS request validation, transaction submission, query, and adversarial input boundaries            |

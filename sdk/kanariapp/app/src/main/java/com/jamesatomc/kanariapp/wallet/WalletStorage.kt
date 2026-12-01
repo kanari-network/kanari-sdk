@@ -59,20 +59,20 @@ class WalletStorage(private val context: Context) {
         Context.MODE_PRIVATE,
     )
 
-    private val aead: Aead by lazy {
+    private val authenticatedEncryption: Aead by lazy {
         AeadConfig.register()
         try {
-            buildAead()
+            buildAuthenticatedEncryption()
         } catch (e: Exception) {
-            Log.e("WalletStorage", "Tink Keystore link broken, performing emergency reset", e)
+            Log.e("WalletStorage", "Keystore encryption setup failed, performing emergency reset", e)
             emergencyReset()
-            buildAead()
+            buildAuthenticatedEncryption()
         }
     }
 
     private fun emergencyReset() {
         try {
-            // 1. Wipe Tink keyset shared prefs
+            // 1. Wipe the encryption keyset shared preferences
             context.getSharedPreferences("kanari_keyset", Context.MODE_PRIVATE).edit(commit = true) { clear() }
 
             // 2. Wipe DataStore file
@@ -88,7 +88,7 @@ class WalletStorage(private val context: Context) {
         }
     }
 
-    private fun buildAead(): Aead {
+    private fun buildAuthenticatedEncryption(): Aead {
         return AndroidKeysetManager.Builder()
             .withSharedPref(context, "kanari_keyset", "kanari_master_key")
             .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
@@ -110,11 +110,11 @@ class WalletStorage(private val context: Context) {
     }
 
     private suspend fun encryptSecure(data: String): String = withContext(Dispatchers.Default) {
-        Base64.encodeToString(aead.encrypt(data.toByteArray(), null), Base64.NO_WRAP)
+        Base64.encodeToString(authenticatedEncryption.encrypt(data.toByteArray(), null), Base64.NO_WRAP)
     }
 
     private suspend fun decryptSecure(encrypted: String): String = withContext(Dispatchers.Default) {
-        String(aead.decrypt(Base64.decode(encrypted, Base64.NO_WRAP), null))
+        String(authenticatedEncryption.decrypt(Base64.decode(encrypted, Base64.NO_WRAP), null))
     }
 
     suspend fun hasPin(): Boolean = withContext(Dispatchers.IO) {

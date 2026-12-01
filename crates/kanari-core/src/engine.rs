@@ -9,14 +9,20 @@ use anyhow::{Context, Result, ensure};
 use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject, StateAccessSet};
 use kanari_move_runtime_v2::move_runtime::{EntryFunctionObjectContext, MoveRuntime};
 use kanari_move_runtime_v2::state::StateManager;
+use kanari_move_runtime_v2::storage::object_storage::StoredObject;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use kanari_rpc_api::ObjectInfo;
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::coin::CoinModule;
+use kanari_types::collection::CollectionModule;
+use kanari_types::env::{
+    env_flag, env_flag_default_true, env_u64_interval, env_u64_positive, env_u64_positive_opt,
+    env_usize_positive,
+};
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::gas_coin::GAS_COIN;
+use kanari_types::hash::blake3_hex_0x;
 use kanari_types::object::object_id_for_address;
-use kanari_types::usd_coin::USD_COIN;
 
 use kanari_types::transaction::{
     ObjectChange, ObjectChangeKind, ObjectOwnerKind, ObjectRef, SignedTransaction, Transaction,
@@ -24,10 +30,11 @@ use kanari_types::transaction::{
 };
 use kanari_types::{GasMeter, GasOperation, effective_gas_price, gas_price_is_valid};
 use log::{error, info};
+use std::str::FromStr;
+
 use lru::LruCache;
 use move_core_types::{
     account_address::AccountAddress,
-    identifier::Identifier,
     language_storage::{ModuleId, StructTag, TypeTag},
 };
 use num_cpus;
@@ -41,16 +48,6 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 type ProofCache = LruCache<(u64, usize), (String, Vec<Vec<u8>>)>;
 type RawCheckpointUpdates = Vec<(Vec<u8>, Vec<u8>)>;
 type RawCheckpointDeletes = Vec<Vec<u8>>;
-
-#[derive(Debug, Clone, serde::Deserialize)]
-struct LegacyCheckpointMetadata {
-    sequence: u64,
-    vertices: Vec<[u8; 32]>,
-    transactions: Vec<SignedTransaction>,
-    state_root: Vec<u8>,
-    timestamp: u64,
-    prev_checkpoint_hash: Vec<u8>,
-}
 
 /// Portable identity shared by every node in a network.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -84,34 +81,34 @@ fn compatible_protocol_version(manifest: &str, local: &str) -> bool {
     }
 }
 
-pub const GENESIS_MANIFEST_FORMAT_VERSION: u32 = 1;
-pub const STATE_SCHEMA_VERSION: &str = "canonical-state-root-v1";
+// Protocol bounds and format versions are owned by `kanari-types` and
+// re-exported here to keep the existing `kanari_core` public API stable.
+pub use kanari_types::protocol::{
+    AUTO_NATIVE_TRANSFER_OUTPUT_PARTS, BLOCKCHAIN_JSON_KEY, BLOCKCHAIN_KEY,
+    CHECKPOINT_METADATA_JSON_KEY_PREFIX, CHECKPOINT_METADATA_KEY_PREFIX,
+    CHECKPOINT_TRANSACTIONS_KEY_PREFIX, DAG_CHAIN_ID, DAG_CLEANUP_INTERVAL_SECS,
+    DEFAULT_AUTHORITY_ID, DEFAULT_DAG_VERTICES_PER_CHECKPOINT_SYNC,
+    DEFAULT_DEPENDENCY_APPLY_BATCH_CAP, DEFAULT_MAX_DAG_VERTEX_TXS_PER_HOT_OBJECT,
+    DEFAULT_MAX_OWNED_FAST_CHECKPOINT_TRANSACTIONS, DEFAULT_MAX_RUNTIME_WORKERS,
+    DEFAULT_MAX_SNAPSHOT_ENTRIES, DEFAULT_NETWORK, DEFAULT_OWNED_FASTPATH_AUDIT_INTERVAL,
+    DEFAULT_PROOF_CACHE_CAPACITY, DEFAULT_SYNC_ADMISSION_LAG, GENESIS_MANIFEST_FORMAT_VERSION,
+    HISTORY_PERSISTED_THROUGH_KEY, HISTORY_PRUNED_THROUGH_KEY, MAX_DAG_VERTEX_TRANSACTION_BYTES,
+    MAX_DAG_VERTEX_TRANSACTIONS, MAX_DAG_VERTICES_PER_CHECKPOINT_SYNC, MAX_MEMPOOL_BYTES,
+    MAX_MEMPOOL_SIZE, MAX_PENDING_PER_PRIMARY_ACCESS_LANE, MAX_PENDING_PER_SENDER,
+    MAX_PERSISTED_RECENT_TX_HASHES, MAX_QUERY_RESULTS, MAX_REMOTE_SNAPSHOT_ENTRIES,
+    MAX_RETAINED_BLOCKS, MAX_RETAINED_TX_HASHES, MAX_RUNTIME_WORKERS, MAX_SYNC_VERTEX_JSON_BYTES,
+    MAX_TRANSACTION_BYTES, MAX_TRANSACTION_GAS_LIMIT, MAX_TRANSACTION_OBJECTS,
+    MIN_DAG_VERTICES_PER_CHECKPOINT_SYNC, NANOS_PER_MILLISECOND, NATIVE_TRANSFER_OUTPUT_ID_DOMAIN,
+    PENDING_CHECKPOINT_COMMIT_KEY, RECENT_TRANSACTION_HASHES_KEY, STATE_SCHEMA_VERSION,
+    STATE_SNAPSHOT_FORMAT_VERSION, TX_INDEX_KEY_PREFIX, TX_PAYLOAD_KEY_PREFIX,
+};
 
-/// Returns the canonical representation used for a consensus authority ID.
-///
-/// Configuration files and command-line inputs may omit the `0x` prefix, but
-/// the engine stores and compares authority IDs with it. Keeping this rule in
-/// core means every caller uses the same identity when configuring consensus.
-pub fn normalize_consensus_authority_id(authority_id: impl AsRef<str>) -> String {
-    let authority_id = authority_id.as_ref();
-    if authority_id.starts_with("0x") {
-        authority_id.to_owned()
-    } else {
-        format!("0x{authority_id}")
-    }
-}
-
-/// Decodes a hexadecimal value, accepting an optional `0x` prefix, and
-/// verifies its byte length before the value is used as key material.
-pub fn decode_hex_exact(label: &str, value: &str, expected_len: usize) -> Result<Vec<u8>> {
-    let value = value.strip_prefix("0x").unwrap_or(value);
-    let bytes =
-        hex::decode(value).map_err(|error| anyhow::anyhow!("Invalid {label} hex: {error}"))?;
-    if bytes.len() != expected_len {
-        anyhow::bail!("Invalid {label} length: expected {expected_len} bytes, got {}", bytes.len());
-    }
-    Ok(bytes)
-}
+/// Configuration identity and key-decoding rules live in `kanari-types` so
+/// node setup and RPC queries cannot drift apart. Re-exported here to preserve
+/// the existing `kanari_core` public API.
+pub use kanari_types::encoding::{
+    decode_hex_exact, normalize_0x_prefixed_id as normalize_consensus_authority_id,
+};
 
 /// A single key-value entry in a state snapshot export.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -129,32 +126,17 @@ pub struct StateSnapshot {
     pub genesis: GenesisManifest,
     pub checkpoint_height: u64,
     pub checkpoint_hash: String,
-    /// Root recorded in the historical checkpoint, before any explicit migration.
+    /// Root recorded in the committed checkpoint.
     pub checkpoint_state_root: String,
     pub state_root: String,
-    /// True only when export was explicitly authorized to migrate a legacy root.
-    pub state_root_migrated: bool,
     pub entries_hash: String,
     pub entries: Vec<SnapshotEntry>,
 }
 
-pub const STATE_SNAPSHOT_FORMAT_VERSION: u32 = 2;
-/// Keeps a DAG vertex comfortably below the node's bounded gossip frame limit.
-pub const MAX_DAG_VERTEX_TRANSACTIONS: usize = 512;
-// Vertex JSON/hex encoding can approach 2x the BCS transaction bytes.
-pub const MAX_DAG_VERTEX_TRANSACTION_BYTES: usize = 350 * 1024;
-const DEFAULT_MAX_DAG_VERTEX_TXS_PER_HOT_OBJECT: usize = 64;
-const DEFAULT_MAX_OWNED_FAST_CHECKPOINT_TRANSACTIONS: usize = 65_536;
-pub const MAX_TRANSACTION_BYTES: usize = 256 * 1024;
-pub const MAX_TRANSACTION_GAS_LIMIT: u64 = 10_000_000;
-/// Maximum number of objects (declared inputs plus gas payment objects) one
-/// transaction may reference. The byte limit above already bounds this
-/// indirectly; the explicit cap fails fast before any object is loaded.
-pub const MAX_TRANSACTION_OBJECTS: usize = 1_000;
-
 mod apply_checkpoint;
 mod bootstrap;
 mod mempool;
+mod mempool_metadata;
 mod produce_dag_vertex;
 mod queries;
 mod runtime_guards;
@@ -172,15 +154,6 @@ pub struct CheckpointSyncData {
     #[serde(default)]
     pub dag_vertices: Vec<DagVertex>,
 }
-
-const MAX_MEMPOOL_SIZE: usize = 100_000;
-const MAX_MEMPOOL_BYTES: usize = 256 * 1024 * 1024;
-pub(crate) const MAX_PENDING_PER_PRIMARY_ACCESS_LANE: u64 = 64;
-// Zero-fee gas models have no economic spam barrier, so admission must bound
-// how many pending transactions one sender can hold. The lane caps already
-// bound contention on shared objects; this bounds total per-sender footprint.
-pub(crate) const MAX_PENDING_PER_SENDER: u64 = 256;
-const MAX_PERSISTED_RECENT_TX_HASHES: usize = 100_000;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PersistedTransactionLocation {
@@ -205,10 +178,38 @@ pub struct PendingTransactionRecord {
     pub metadata: PendingTransactionMetadata,
     tx_hash: Vec<u8>,
     normalized_sender: String,
+    /// Exact sender string used by checkpoint transaction ordering.
+    sender_address: String,
     primary_access_key: String,
     congestion_access_key: String,
     access_keys: Vec<String>,
+    /// Deterministic conflict keys, computed once at admission and reused by
+    /// owned-fastpath selection instead of re-deriving them for every tx.
+    conflict_keys: Vec<String>,
     size_bytes: usize,
+}
+
+/// A referenced object changed between submit and execute. This is a protocol
+/// race, not a sender fault: the transaction is retried with fresh refs and
+/// pays no gas. It is a typed error so classification never depends on scanning
+/// error messages.
+#[derive(Debug)]
+pub(crate) struct ObjectRaceError {
+    pub(crate) object_id: String,
+    pub(crate) detail: String,
+}
+
+impl std::fmt::Display for ObjectRaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Object {} {}", self.object_id, self.detail)
+    }
+}
+
+impl std::error::Error for ObjectRaceError {}
+
+/// Returns true only for typed stale-object-reference errors.
+pub(crate) fn is_object_race(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.downcast_ref::<ObjectRaceError>().is_some())
 }
 
 #[derive(Debug, Default)]
@@ -248,124 +249,36 @@ pub struct BlockchainEngine {
     // deterministic demo keys for tests/local development only.
     consensus_signing_key: Option<ed25519_dalek::SigningKey>,
     consensus_public_keys: BTreeMap<String, Vec<u8>>,
+    // Highest peer height observed by sync. Used to gate tx admission on
+    // nodes that are far behind so they catch up instead of stalling on
+    // missing DAG/quorum evidence.
+    observed_network_height: Arc<AtomicU64>,
 }
 
-// Basic recursive parser for simple type-argument strings used by RPC/tests.
+/// Basic recursive parser for simple type-argument strings used by RPC/tests.
+/// Delegates to `move_core_types::parser::parse_type_tag` for correct handling
+/// of nested generics (e.g. `0x1::m::S<0x2::a::A>`).
 fn parse_type_tag(s: &str) -> Option<TypeTag> {
-    fn split_top_level_commas(s: &str) -> Vec<&str> {
-        let mut parts = Vec::new();
-        let mut depth: usize = 0;
-        let mut start = 0usize;
-        for (i, ch) in s.char_indices() {
-            match ch {
-                '<' => depth += 1,
-                '>' => depth = depth.saturating_sub(1),
-                ',' if depth == 0 => {
-                    parts.push(s[start..i].trim());
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        if start < s.len() {
-            parts.push(s[start..].trim());
-        }
-        parts
-    }
-
-    let s = s.trim();
-
-    // Primitive types
-    match s {
-        "bool" => return Some(TypeTag::Bool),
-        "u8" => return Some(TypeTag::U8),
-        "u16" => return Some(TypeTag::U16),
-        "u32" => return Some(TypeTag::U32),
-        "u64" => return Some(TypeTag::U64),
-        "u128" => return Some(TypeTag::U128),
-        "u256" => return Some(TypeTag::U256),
-        "address" => return Some(TypeTag::Address),
-        "signer" => return Some(TypeTag::Signer),
-        _ => {}
-    }
-
-    // Vector<T>
-    if let Some(inner) = s.strip_prefix("vector<").and_then(|s| s.strip_suffix('>')) {
-        return parse_type_tag(inner.trim()).map(|t| TypeTag::Vector(Box::new(t)));
-    }
-
-    // Struct: 0xaddr::module::Name<generics>
-    if let Some(addr_end) = s.find("::") {
-        let addr_str = s[..addr_end].trim();
-        let rest = &s[addr_end + 2..];
-
-        if let Some(module_end) = rest.find("::") {
-            let module_str = rest[..module_end].trim();
-            let name_and_generics = rest[module_end + 2..].trim();
-
-            // Separate the struct name from the generics
-            let (name_str, generics_str) = if let Some(idx) = name_and_generics.find('<') {
-                if !name_and_generics.ends_with('>') {
-                    return None;
-                }
-                let name = name_and_generics[..idx].trim();
-                let generics = &name_and_generics[idx + 1..name_and_generics.len() - 1];
-                (name, Some(generics))
-            } else {
-                (name_and_generics, None)
-            };
-
-            let addr = KanariAddress::parse_to_account_address(addr_str).ok()?;
-            let module_id = Identifier::new(module_str).ok()?;
-            let name_id = Identifier::new(name_str).ok()?;
-
-            // Parse generics
-            let mut type_params = Vec::new();
-            if let Some(r#gen) = generics_str {
-                for g in split_top_level_commas(r#gen) {
-                    if !g.is_empty() {
-                        type_params.push(parse_type_tag(g)?);
-                    }
-                }
-            }
-
-            return Some(TypeTag::Struct(Box::new(StructTag {
-                address: addr,
-                module: module_id,
-                name: name_id,
-                type_params,
-            })));
-        }
-    }
-
-    None
+    move_core_types::parser::parse_type_tag(s).ok()
 }
 
 impl BlockchainEngine {
     fn snapshot_entries_hash(entries: &[SnapshotEntry]) -> Result<String> {
-        Ok(hex::encode(kanari_crypto::hash_data_blake3(&bcs::to_bytes(entries)?)))
+        kanari_types::hash::bcs_blake3_hex(entries)
     }
 
     /// Exports the current blockchain state to a JSON snapshot file.
+    ///
+    /// Checkpoint metadata must agree with committed state: snapshots never
+    /// rewrite roots.
     pub fn export_state_snapshot(
         &self,
         path: &std::path::Path,
         network: impl Into<String>,
     ) -> Result<StateSnapshot> {
-        self.export_state_snapshot_with_options(path, network, false)
-    }
-
-    /// Exports the current blockchain state to a JSON snapshot file with migration options.
-    pub fn export_state_snapshot_with_options(
-        &self,
-        path: &std::path::Path,
-        network: impl Into<String>,
-        allow_state_root_migration: bool,
-    ) -> Result<StateSnapshot> {
         let network = network.into();
         let genesis = self.genesis_manifest(network.clone())?;
-        let checkpoint =
-            self.blockchain.read().unwrap_or_else(|e| e.into_inner()).latest_checkpoint().clone();
+        let checkpoint = self.blockchain_read().latest_checkpoint().clone();
         let state = self.state_read();
         ensure!(
             state.overlay.is_empty(),
@@ -373,23 +286,16 @@ impl BlockchainEngine {
         );
         state.store.flush().context("Failed to flush state before snapshot")?;
         let current_state_root = state.try_compute_state_root()?;
-        let state_root_migrated =
-            checkpoint.sequence > 0 && checkpoint.state_root != current_state_root;
+        // Checkpoint zero is no exception: it carries the canonical
+        // object-derived root. Both snapshot roots are recorded and validated
+        // independently, so a mismatch can never be papered over.
         ensure!(
-            !state_root_migrated || allow_state_root_migration,
-            "Cannot export snapshot: checkpoint state root does not match committed state (height={}, checkpoint={}, computed={}); rerun with --allow-state-root-migration only after auditing the legacy database",
+            checkpoint.state_root == current_state_root,
+            "Cannot export snapshot: checkpoint state root does not match committed state (height={}, checkpoint={}, computed={})",
             checkpoint.sequence,
             hex::encode(&checkpoint.state_root),
             hex::encode(&current_state_root)
         );
-        if state_root_migrated {
-            log::warn!(
-                "[SNAPSHOT] Explicitly migrating legacy state root at height {}: checkpoint={}, computed={}",
-                checkpoint.sequence,
-                hex::encode(&checkpoint.state_root),
-                hex::encode(&current_state_root)
-            );
-        }
         let entries = state
             .store
             .logical_entries()
@@ -405,7 +311,6 @@ impl BlockchainEngine {
             checkpoint_hash: hex::encode(checkpoint.hash()?),
             checkpoint_state_root: hex::encode(&checkpoint.state_root),
             state_root: hex::encode(current_state_root),
-            state_root_migrated,
             entries_hash: Self::snapshot_entries_hash(&entries)?,
             entries,
         };
@@ -479,12 +384,10 @@ impl BlockchainEngine {
             .with_context(|| "Invalid checkpoint state root in snapshot")?;
         let state_root =
             hex::decode(&snapshot.state_root).with_context(|| "Invalid state root in snapshot")?;
-        ensure!(
-            snapshot.checkpoint_height == 0
-                || snapshot.state_root_migrated
-                || checkpoint_state_root == state_root,
-            "Snapshot root metadata is inconsistent"
-        );
+        // Every committed checkpoint, including genesis, must pin the same
+        // canonical root in both fields. Each field is additionally checked
+        // below against the imported checkpoint and imported state.
+        ensure!(checkpoint_state_root == state_root, "Snapshot root metadata is inconsistent");
 
         let mut updates = Vec::with_capacity(snapshot.entries.len());
         for entry in &snapshot.entries {
@@ -504,7 +407,10 @@ impl BlockchainEngine {
 
         let imported =
             Self::new_dir(target_dir.to_str().context("Invalid target data directory")?)?;
-        let chain = imported.blockchain.read().unwrap_or_else(|e| e.into_inner());
+        let chain = imported.blockchain.read().unwrap_or_else(|poisoned| {
+            error!("Blockchain lock poisoned while importing chain state; recovering...");
+            poisoned.into_inner()
+        });
         let checkpoint = chain.latest_checkpoint();
         ensure!(
             checkpoint.sequence == snapshot.checkpoint_height,
@@ -608,7 +514,10 @@ impl BlockchainEngine {
     }
 
     fn is_supported_gas_coin_type(coin_type: &str) -> bool {
-        coin_type == GAS_COIN || coin_type == USD_COIN
+        // The protocol table is the single Rust mirror of the whitelist seeded
+        // into `0x2::gas_market::PriceTable` at genesis. Keep the guard here, but
+        // do not duplicate its coin literals in the engine.
+        kanari_types::gas_market::GasPriceTable::protocol().is_supported(coin_type)
     }
 
     /// Declared settlement coin for a transaction (native KANARI when the
@@ -633,10 +542,10 @@ impl BlockchainEngine {
                     .iter()
                     .filter_map(|payment_ref| {
                         state
-                            .get_object(&payment_ref.object_id)
+                            .read_stored_object(&payment_ref.object_id)
                             .ok()
                             .flatten()
-                            .filter(|object| Self::is_gas_coin_type(&object.type_, gas_coin))
+                            .filter(|object| Self::is_gas_coin_type(&object.type_name, gas_coin))
                             .and_then(|object| CoinModule::read_balance(&object.data))
                     })
                     .fold(0u64, |sum, amount| sum.saturating_add(amount))
@@ -662,7 +571,7 @@ impl BlockchainEngine {
         amount: u64,
         gas_cost: u64,
         changeset: &mut ChangeSet,
-    ) -> Result<()> {
+    ) -> Result<Vec<ObjectChange>> {
         ensure!(amount > 0, "Native burn amount must be non-zero");
         let gas_coin = Self::tx_gas_coin_type(tx);
         let gas_payment = tx.gas_payment().context("Native burn requires prepared gas payment")?;
@@ -673,27 +582,48 @@ impl BlockchainEngine {
         let gas_object = state.get_object(&gas_object_ref.object_id)?.with_context(|| {
             format!("Native burn gas object {} was not found in state", gas_object_ref.object_id)
         })?;
+        Self::execute_backend_native_burn_with_object(
+            tx,
+            sender_addr,
+            amount,
+            gas_cost,
+            &gas_coin,
+            &gas_object_ref.object_id,
+            &gas_object,
+            changeset,
+        )
+    }
 
+    fn execute_backend_native_burn_with_object(
+        _tx: &Transaction,
+        sender_addr: AccountAddress,
+        amount: u64,
+        gas_cost: u64,
+        gas_coin: &str,
+        object_id: &str,
+        gas_object: &CreatedObject,
+        changeset: &mut ChangeSet,
+    ) -> Result<Vec<ObjectChange>> {
         ensure!(
-            Self::is_gas_coin_type(&gas_object.type_, &gas_coin),
+            Self::is_gas_coin_type(&gas_object.type_, gas_coin),
             "Native burn gas object {} must be Coin<{}>, found {}",
-            gas_object_ref.object_id,
+            object_id,
             gas_coin,
             gas_object.type_
         );
         ensure!(
             gas_object.owner == sender_addr,
             "Native burn gas object {} is not owned by sender {}",
-            gas_object_ref.object_id,
+            object_id,
             sender_addr.to_hex_literal()
         );
 
         let object_balance = CoinModule::read_balance(&gas_object.data).with_context(|| {
-            format!("Native burn gas object {} has invalid coin bytes", gas_object_ref.object_id)
+            format!("Native burn gas object {} has invalid coin bytes", object_id)
         })?;
-        // Legacy KANARI path: one object covers burn amount + gas. Multi-coin
-        // path: the burn amount stays native-ledger denominated while gas
-        // settles in the selected coin, so the gas object only needs gas_cost.
+        // Native KANARI path: one object covers burn amount + gas. Multi-coin
+        // path: the burn amount stays KANARI-denominated while gas settles in
+        // the selected coin, so the gas object only needs gas_cost.
         let total_required = if gas_coin == GAS_COIN {
             amount.checked_add(gas_cost).context("Native burn amount + gas overflowed u64")?
         } else {
@@ -704,58 +634,267 @@ impl BlockchainEngine {
             "Native burn requires one Coin<{}> object with at least {} base units for burn + gas; selected object {} only has {}",
             gas_coin,
             total_required,
-            gas_object_ref.object_id,
+            object_id,
             object_balance
         );
 
-        changeset.burn(sender_addr, amount);
+        // The native burn amount is explicit, protocol-level evidence: it was
+        // checked against this canonical coin object's balance above. Record it
+        // so `StateManager` can lower the cap without deriving a burn from an
+        // incomplete coin inventory.
 
         // Multi-coin path with a non-zero remainder: leave the gas object
         // untouched here. `StateManager::apply_changeset` debits exactly
         // `gas_cost` from it via the gas-refs loop (emitting the remainder
         // here too would debit twice, because that loop reads overlay state).
+        let previous_ref = gas_object.object_ref(object_id);
+        let previous_owner = gas_object.owner_kind();
+        let mut object_changes = Vec::new();
         if object_balance == total_required {
-            changeset.deleted_objects.push(gas_object_ref.object_id.clone());
+            changeset.deleted_objects.push(object_id.to_string());
+            object_changes.push(ObjectChange {
+                change_type: ObjectChangeKind::Deleted,
+                object_ref: previous_ref.clone(),
+                previous_object_ref: Some(previous_ref),
+                type_: None,
+                owner: None,
+                previous_owner: Some(previous_owner),
+                previous_version: Some(gas_object.version),
+                amount: None,
+            });
         } else if gas_coin == GAS_COIN {
             let burned_coin_balance = object_balance
                 .checked_sub(amount)
                 .context("Native burn coin balance underflow after precheck")?;
-            changeset.created_objects.push((
-                gas_object_ref.object_id.clone(),
-                CreatedObject {
-                    owner: gas_object.owner,
-                    owner_kind: gas_object.owner_kind,
-                    uid: gas_object.uid,
-                    id: gas_object.id,
-                    type_: gas_object.type_,
-                    data: Self::native_coin_data_with_balance(
-                        &gas_object_ref.object_id,
-                        &gas_object.data,
-                        burned_coin_balance,
-                    )?,
-                    version: gas_object.version,
-                },
-            ));
+            let created = CreatedObject {
+                owner: gas_object.owner,
+                owner_kind: gas_object.owner_kind.clone(),
+                uid: gas_object.uid.clone(),
+                id: gas_object.id.clone(),
+                type_: gas_object.type_.clone(),
+                data: Self::native_coin_data_with_balance(
+                    object_id,
+                    &gas_object.data,
+                    burned_coin_balance,
+                    &gas_object.type_,
+                )?,
+                version: gas_object.version,
+            };
+            let next_ref = created.object_ref(object_id);
+            object_changes.push(ObjectChange {
+                change_type: ObjectChangeKind::Mutated,
+                object_ref: next_ref,
+                previous_object_ref: Some(previous_ref),
+                type_: Some(created.type_.clone()),
+                owner: Some(created.owner_kind()),
+                previous_owner: Some(previous_owner),
+                previous_version: Some(gas_object.version),
+                amount: None,
+            });
+            changeset.created_objects.push((object_id.to_string(), created));
         }
 
-        Ok(())
+        if gas_coin == GAS_COIN {
+            changeset.record_native_burn(amount);
+        }
+
+        Ok(object_changes)
     }
 
     fn native_coin_data_with_balance(
         object_id: &str,
         existing_data: &[u8],
         amount: u64,
+        object_type: &str,
     ) -> Result<Vec<u8>> {
+        let struct_tag = StructTag::from_str(object_type)
+            .with_context(|| format!("Invalid coin object type for {}", object_id))?;
         let mut data = existing_data.to_vec();
-        ensure!(data.len() >= 40, "Native coin object {} has invalid coin bytes", object_id);
-        data[32..40].copy_from_slice(&amount.to_le_bytes());
+        ensure!(
+            CoinModule::write_balance_to_object(&mut data, &struct_tag, amount),
+            "Failed to write balance to native coin object {}",
+            object_id
+        );
         Ok(data)
     }
 
-    fn deterministic_native_transfer_output_id(tx: &Transaction) -> String {
-        let mut seed = b"kanari:native_transfer_output:v1:".to_vec();
+    /// Identify a supported `Coin<T>` that is both a mutable Move input and
+    /// the declared gas payment object. Sui-style transactions use this object
+    /// as the special gas coin; the engine reserves the maximum gas charge
+    /// before Move runs and refunds it after the actual charge is known.
+    fn gas_coin_move_input_id(
+        tx: &Transaction,
+        gas_coin: &str,
+        state: &StateManager,
+    ) -> Result<Option<String>> {
+        if !kanari_types::gas_market::GasPriceTable::protocol().is_supported(gas_coin) {
+            return Ok(None);
+        }
+        let Some(payment) = tx.gas_payment() else {
+            return Ok(None);
+        };
+        let [payment_ref] = payment.payment_objects.as_slice() else {
+            return Ok(None);
+        };
+        let Some(canonical_id) = kanari_types::object::canonical_object_id(&payment_ref.object_id)
+        else {
+            return Ok(None);
+        };
+        let overlaps = tx.object_inputs().iter().any(|input| {
+            input.mutable
+                && kanari_types::object::canonical_object_id(&input.object_ref.object_id).as_deref()
+                    == Some(canonical_id.as_str())
+        });
+        if !overlaps {
+            return Ok(None);
+        }
+        let Some(stored) = state.get_object(&payment_ref.object_id)? else {
+            return Ok(None);
+        };
+        ensure!(
+            Self::is_gas_coin_type(&stored.type_, gas_coin),
+            "Gas coin input {} has unexpected type {}",
+            payment_ref.object_id,
+            stored.type_
+        );
+        Ok(Some(canonical_id))
+    }
+
+    /// Build an execution-only overlay where the gas coin starts with the
+    /// maximum gas charge already withheld. The overlay is never committed;
+    /// the engine refunds the reservation in the changeset after execution.
+    fn overlay_with_reserved_gas(
+        base: Option<kanari_move_runtime_v2::StateOverlay>,
+        state: &StateManager,
+        gas_coin: &str,
+        canonical_gas_id: &str,
+        reserve: u64,
+    ) -> Result<kanari_move_runtime_v2::StateOverlay> {
+        let stored = state
+            .get_object(canonical_gas_id)?
+            .ok_or_else(|| anyhow::anyhow!("Gas coin input {canonical_gas_id} does not exist"))?;
+        let struct_tag = StructTag::from_str(&stored.type_)
+            .with_context(|| format!("Invalid gas coin type {}", stored.type_))?;
+        let balance = CoinModule::read_balance(&stored.data)
+            .context("Gas coin input has invalid balance bytes")?;
+        ensure!(
+            balance >= reserve,
+            "Insufficient gas coin balance for reservation: balance={balance}, reserve={reserve}"
+        );
+        let reserved_balance = balance - reserve;
+        let mut reserved_data = stored.data.clone();
+        ensure!(
+            CoinModule::write_balance_to_object(&mut reserved_data, &struct_tag, reserved_balance),
+            "Failed to reserve gas on coin {canonical_gas_id}"
+        );
+
+        let mut overlay = base.as_deref().cloned().unwrap_or_default();
+        let object = StoredObject {
+            id: canonical_gas_id.to_string(),
+            owner: stored.owner,
+            owner_kind: stored.owner_kind,
+            type_name: stored.type_.clone(),
+            data: reserved_data.clone(),
+            version: stored.version,
+        };
+        overlay.insert(
+            format!("object:{canonical_gas_id}").into_bytes(),
+            Some(bcs::to_bytes(&object)?),
+        );
+        // The Move resolver prefers `resource:` over the object record. Keep
+        // both views on the same reserved balance for the duration of the VM.
+        let address = AccountAddress::from_hex_literal(canonical_gas_id)?;
+        let coin_type = StructTag::from_str(&CoinModule::coin_type(gas_coin))?;
+        let resource_key = format!("resource:{}:{}", address.to_hex_literal(), coin_type);
+        overlay.insert(resource_key.into_bytes(), Some(bcs::to_bytes(&reserved_data)?));
+        Ok(Arc::new(overlay))
+    }
+
+    /// Return the previously reserved budget to the post-Move gas coin object.
+    /// The normal state apply then debits the actual charge once.
+    fn refund_reserved_gas(
+        changeset: &mut ChangeSet,
+        gas_coin: &str,
+        canonical_gas_id: &str,
+        reserve: u64,
+    ) -> Result<bool> {
+        let Some((_, created)) = changeset.created_objects.iter_mut().find(|(object_id, _)| {
+            kanari_types::object::canonical_object_id(object_id).as_deref()
+                == Some(canonical_gas_id)
+        }) else {
+            return Ok(false);
+        };
+        ensure!(
+            Self::is_gas_coin_type(&created.type_, gas_coin),
+            "Reserved gas coin {} was rewritten as {}",
+            canonical_gas_id,
+            created.type_
+        );
+        let struct_tag = StructTag::from_str(&created.type_)
+            .with_context(|| format!("Invalid rewritten gas coin type {}", created.type_))?;
+        let balance = CoinModule::read_balance(&created.data)
+            .context("Rewritten gas coin has invalid balance bytes")?;
+        let refunded = balance.checked_add(reserve).context("Gas coin refund overflow")?;
+        ensure!(
+            CoinModule::write_balance_to_object(&mut created.data, &struct_tag, refunded),
+            "Failed to refund reserved gas on {canonical_gas_id}"
+        );
+        Ok(true)
+    }
+
+    fn deterministic_native_transfer_output_id(tx: &Transaction, output_index: u32) -> String {
+        let mut seed = NATIVE_TRANSFER_OUTPUT_ID_DOMAIN.to_vec();
         seed.extend_from_slice(&tx.hash());
-        object_id_for_address(&AccountAddress::new(kanari_crypto::hash_data_blake3_array(&seed)))
+        seed.extend_from_slice(&output_index.to_le_bytes());
+        object_id_for_address(&AccountAddress::new(kanari_types::hash::blake3(&seed)))
+    }
+
+    fn native_transfer_output_parts(amount: u64) -> Vec<u64> {
+        let part_count = AUTO_NATIVE_TRANSFER_OUTPUT_PARTS.min(MAX_TRANSACTION_OBJECTS);
+        let base = amount / part_count as u64;
+        let mut parts = Vec::with_capacity(part_count);
+        for index in 0..part_count {
+            let part = if index + 1 == part_count {
+                // Last part absorbs the division remainder so no Mist is lost.
+                amount - base * (part_count as u64 - 1)
+            } else {
+                base
+            };
+            if part > 0 {
+                parts.push(part);
+            }
+        }
+        parts
+    }
+
+    fn push_new_native_transfer_output(
+        changeset: &mut ChangeSet,
+        tx: &Transaction,
+        output_index: u32,
+        template_data: &[u8],
+        coin_type: &str,
+        recipient_addr: AccountAddress,
+        balance: u64,
+    ) -> Result<()> {
+        let output_id = Self::deterministic_native_transfer_output_id(tx, output_index);
+        let mut data =
+            Self::native_coin_data_with_balance(&output_id, template_data, balance, coin_type)?;
+        if let Ok(output_addr) = AccountAddress::from_hex_literal(&output_id) {
+            data[..32].copy_from_slice(output_addr.as_ref());
+        }
+        changeset.created_objects.push((
+            output_id,
+            CreatedObject {
+                owner: recipient_addr,
+                owner_kind: ObjectOwnerKind::AddressOwner(object_id_for_address(&recipient_addr)),
+                uid: None,
+                id: None,
+                type_: coin_type.to_string(),
+                data,
+                version: 1,
+            },
+        ));
+        Ok(())
     }
 
     fn execute_backend_native_transfer(
@@ -838,9 +977,16 @@ impl BlockchainEngine {
             gas_coin,
             gas_balance
         );
-        if gas_object_ref.object_id == coin_object_id {
+        let gas_object_id = kanari_types::object::canonical_object_id(&gas_object_ref.object_id)
+            .context("Native transfer gas object id is invalid")?;
+        let transfer_object_id = kanari_types::object::canonical_object_id(coin_object_id)
+            .context("Native transfer object id is invalid")?;
+        if gas_object_id == transfer_object_id {
+            let total_cost = amount
+                .checked_add(gas_cost)
+                .context("Native transfer amount + gas cost overflowed u64")?;
             ensure!(
-                transfer_balance >= amount.saturating_add(gas_cost),
+                transfer_balance >= total_cost,
                 "Native transfer coin {} must cover transfer amount {} plus gas {}",
                 coin_object_id,
                 amount,
@@ -850,8 +996,28 @@ impl BlockchainEngine {
 
         let recipient_addr = KanariAddress::parse_to_account_address(recipient)?;
 
+        // Create one recipient coin, like `0x2::pay::split_and_transfer`.
+        // DeFi calls can reuse that coin as both a mutable input and the gas
+        // coin, so recipient-side fan-out is unnecessary.
+        let parts = Self::native_transfer_output_parts(amount);
+        ensure!(
+            !parts.is_empty() && parts.len() <= MAX_TRANSACTION_OBJECTS,
+            "Native transfer outputs must stay within {MAX_TRANSACTION_OBJECTS} objects"
+        );
+        let coin_type = transfer_object.type_.clone();
+        let template_data = transfer_object.data.clone();
+        changeset.transfer(sender_addr, recipient_addr, amount);
+
         if transfer_balance == amount {
-            changeset.transfer(sender_addr, recipient_addr, amount);
+            // Reuse the original object id for the output so no coin is
+            // destroyed; the change branch below uses a deterministic fresh id.
+            let first_part = parts[0];
+            let data = Self::native_coin_data_with_balance(
+                coin_object_id,
+                &template_data,
+                first_part,
+                &coin_type,
+            )?;
             changeset.created_objects.push((
                 coin_object_id.to_string(),
                 CreatedObject {
@@ -861,13 +1027,25 @@ impl BlockchainEngine {
                     )),
                     uid: transfer_object.uid,
                     id: transfer_object.id,
-                    type_: transfer_object.type_,
-                    data: transfer_object.data,
+                    type_: coin_type.clone(),
+                    data,
                     version: transfer_object.version,
                 },
             ));
+            for (index, part) in parts.iter().enumerate().skip(1) {
+                Self::push_new_native_transfer_output(
+                    changeset,
+                    tx,
+                    (index - 1) as u32,
+                    &template_data,
+                    &coin_type,
+                    recipient_addr,
+                    *part,
+                )?;
+            }
         } else {
-            changeset.transfer(sender_addr, recipient_addr, amount);
+            // Sender keeps the original coin with the untransferred change;
+            // the transferred amount becomes one fresh recipient coin object.
             let remaining = transfer_balance
                 .checked_sub(amount)
                 .context("Native transfer coin balance underflow after precheck")?;
@@ -876,38 +1054,29 @@ impl BlockchainEngine {
                 CreatedObject {
                     owner: transfer_object.owner,
                     owner_kind: transfer_object.owner_kind,
-                    uid: transfer_object.uid.clone(),
-                    id: transfer_object.id.clone(),
-                    type_: transfer_object.type_.clone(),
+                    uid: transfer_object.uid,
+                    id: transfer_object.id,
+                    type_: coin_type.clone(),
                     data: Self::native_coin_data_with_balance(
                         coin_object_id,
-                        &transfer_object.data,
+                        &template_data,
                         remaining,
+                        &coin_type,
                     )?,
                     version: transfer_object.version,
                 },
             ));
-
-            let output_id = Self::deterministic_native_transfer_output_id(tx);
-            let mut output_data =
-                Self::native_coin_data_with_balance(&output_id, &transfer_object.data, amount)?;
-            if let Ok(output_addr) = AccountAddress::from_hex_literal(&output_id) {
-                output_data[..32].copy_from_slice(output_addr.as_ref());
+            for (index, part) in parts.iter().enumerate() {
+                Self::push_new_native_transfer_output(
+                    changeset,
+                    tx,
+                    index as u32,
+                    &template_data,
+                    &coin_type,
+                    recipient_addr,
+                    *part,
+                )?;
             }
-            changeset.created_objects.push((
-                output_id,
-                CreatedObject {
-                    owner: recipient_addr,
-                    owner_kind: ObjectOwnerKind::AddressOwner(object_id_for_address(
-                        &recipient_addr,
-                    )),
-                    uid: None,
-                    id: None,
-                    type_: transfer_object.type_,
-                    data: output_data,
-                    version: 1,
-                },
-            ));
         }
 
         Ok(())
@@ -918,25 +1087,25 @@ impl BlockchainEngine {
     }
 
     fn checkpoint_transactions_key(sequence: u64) -> Vec<u8> {
-        Self::prefixed_sequence_key("checkpoint_txs", sequence)
+        Self::prefixed_sequence_key(CHECKPOINT_TRANSACTIONS_KEY_PREFIX, sequence)
     }
 
     fn checkpoint_metadata_key(sequence: u64) -> Vec<u8> {
-        Self::prefixed_sequence_key("checkpoint_meta", sequence)
+        Self::prefixed_sequence_key(CHECKPOINT_METADATA_KEY_PREFIX, sequence)
     }
 
     fn checkpoint_metadata_json_key(sequence: u64) -> Vec<u8> {
-        Self::prefixed_sequence_key("checkpoint_meta_json_v1", sequence)
+        Self::prefixed_sequence_key(CHECKPOINT_METADATA_JSON_KEY_PREFIX, sequence)
     }
 
     /// Storage key for the serialized blockchain metadata snapshot.
     pub(crate) fn blockchain_json_key() -> &'static [u8] {
-        b"blockchain_json_v1"
+        BLOCKCHAIN_JSON_KEY
     }
 
     /// Storage key for the pending checkpoint commit marker.
     pub(crate) fn pending_checkpoint_commit_key() -> &'static [u8] {
-        b"runtime:pending_checkpoint_commit_v1"
+        PENDING_CHECKPOINT_COMMIT_KEY
     }
 
     fn prefixed_tx_key(prefix: &[u8], tx_hash: &[u8]) -> Vec<u8> {
@@ -946,61 +1115,38 @@ impl BlockchainEngine {
     }
 
     fn transaction_payload_key(tx_hash: &[u8]) -> Vec<u8> {
-        Self::prefixed_tx_key(b"tx_payload/", tx_hash)
+        Self::prefixed_tx_key(TX_PAYLOAD_KEY_PREFIX, tx_hash)
     }
 
     fn transaction_index_key(tx_hash: &[u8]) -> Vec<u8> {
-        Self::prefixed_tx_key(b"tx_index/", tx_hash)
+        Self::prefixed_tx_key(TX_INDEX_KEY_PREFIX, tx_hash)
     }
 
     fn recent_transaction_hashes_key() -> &'static [u8] {
-        b"tx_recent"
-    }
-
-    /// Per-sender highest committed transaction nonce. Admission rejects any tx
-    /// whose nonce is not strictly greater than this watermark, closing
-    /// same-nonce/-lower-nonce replay even when the transaction bytes differ.
-    fn sender_nonce_watermark_key() -> &'static [u8] {
-        b"sender_nonce_watermark_v1"
-    }
-
-    /// Loads the per-sender nonce watermark from persistent storage.
-    pub(crate) fn load_sender_nonce_watermark(
-        store: &PersistentStore,
-    ) -> Result<std::collections::BTreeMap<String, u64>> {
-        Ok(store
-            .load::<std::collections::BTreeMap<String, u64>>(Self::sender_nonce_watermark_key())
-            .context("Failed to load sender nonce watermark")?
-            .unwrap_or_default())
+        RECENT_TRANSACTION_HASHES_KEY
     }
 
     fn history_pruned_through_key() -> &'static [u8] {
-        b"runtime:history_pruned_through"
+        HISTORY_PRUNED_THROUGH_KEY
     }
 
     fn history_persisted_through_key() -> &'static [u8] {
-        b"runtime:history_persisted_through"
+        HISTORY_PERSISTED_THROUGH_KEY
     }
 
     fn history_retention_checkpoints() -> Option<u64> {
-        std::env::var("KANARI_HISTORY_RETENTION_CHECKPOINTS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|value| *value > 0)
+        env_u64_positive_opt("KANARI_HISTORY_RETENTION_CHECKPOINTS")
     }
 
     /// Reads a boolean feature flag from the environment. Only the explicit
     /// truthy spellings count; anything else (including unset) is false.
     pub(crate) fn env_flag_enabled(var: &str) -> bool {
-        matches!(
-            std::env::var(var).as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES")
-        )
+        env_flag(var)
     }
 
     fn persist_transaction_hash_index_enabled(store: &PersistentStore) -> bool {
-        if let Ok(value) = std::env::var("KANARI_PERSIST_TX_HASH_INDEX") {
-            return matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES");
+        if std::env::var("KANARI_PERSIST_TX_HASH_INDEX").is_ok() {
+            return env_flag("KANARI_PERSIST_TX_HASH_INDEX");
         }
 
         // Retention/pruning deletes checkpoint transaction payloads, so keep the
@@ -1012,14 +1158,14 @@ impl BlockchainEngine {
     }
 
     fn persist_blockchain_json_snapshot_enabled(store: &PersistentStore) -> bool {
-        if let Ok(value) = std::env::var("KANARI_PERSIST_BLOCKCHAIN_JSON") {
-            return matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES");
+        if std::env::var("KANARI_PERSIST_BLOCKCHAIN_JSON").is_ok() {
+            return env_flag("KANARI_PERSIST_BLOCKCHAIN_JSON");
         }
 
         // RocksDB production already persists per-checkpoint metadata and tx
         // batches. Rewriting the whole retained chain snapshot every checkpoint
         // duplicates large effect/object metadata on the hot path. In-memory
-        // stores keep the legacy behavior for unit tests and simple embedding.
+        // stores keep the full snapshot behavior for unit tests and embedding.
         store.get_db().is_none()
     }
 
@@ -1107,29 +1253,6 @@ impl BlockchainEngine {
             bcs::to_bytes(&recent_hashes).context("Failed to encode recent transaction index")?,
         ));
 
-        // Monotonic per-sender nonce watermark: max committed nonce per sender.
-        // Stored alongside the checkpoint so replay admission survives restarts.
-        //
-        // Cap legacy huge watermarks at 0 when re-persisting so they don't
-        // permanently lock senders out.
-        const MAX_WATERMARK: u64 = 1u64 << 53;
-        use crate::engine::mempool::NormalizeAddr as _;
-        let mut sender_watermark: std::collections::BTreeMap<String, u64> =
-            Self::load_sender_nonce_watermark(store)?
-                .into_iter()
-                .map(|(k, v)| (k, if v >= MAX_WATERMARK { 0 } else { v }))
-                .collect();
-        for tx in checkpoint.transactions.iter() {
-            let sender = Self::normalize_addr(tx.transaction.sender_address());
-            let nonce = tx.transaction.nonce();
-            if nonce > sender_watermark.get(&sender).copied().unwrap_or(0) {
-                sender_watermark.insert(sender, nonce);
-            }
-        }
-        updates.push((
-            Self::sender_nonce_watermark_key().to_vec(),
-            bcs::to_bytes(&sender_watermark).context("Failed to encode sender nonce watermark")?,
-        ));
         updates.push((
             Self::checkpoint_transactions_key(checkpoint.sequence),
             bcs::to_bytes(&checkpoint.transactions)
@@ -1182,33 +1305,14 @@ impl BlockchainEngine {
 
         let key = Self::checkpoint_metadata_key(sequence);
         match store.load::<Checkpoint>(&key) {
-            Ok(Some(checkpoint)) => Some(checkpoint),
-            Ok(None) => None,
-            Err(current_error) => {
+            Ok(checkpoint) => checkpoint,
+            Err(error) => {
                 tracing::warn!(
                     checkpoint = sequence,
-                    "Current checkpoint metadata schema failed; trying legacy schema: {}",
-                    current_error
+                    "Failed to decode checkpoint metadata: {}",
+                    error
                 );
-                match store.load::<LegacyCheckpointMetadata>(&key) {
-                    Ok(Some(legacy)) => Some(Checkpoint::new(
-                        legacy.sequence,
-                        legacy.vertices,
-                        legacy.transactions,
-                        legacy.state_root,
-                        legacy.timestamp,
-                        legacy.prev_checkpoint_hash,
-                    )),
-                    Ok(None) => None,
-                    Err(legacy_error) => {
-                        tracing::warn!(
-                            checkpoint = sequence,
-                            "Failed to load legacy checkpoint metadata: {}",
-                            legacy_error
-                        );
-                        None
-                    }
-                }
+                None
             }
         }
     }
@@ -1389,7 +1493,7 @@ impl BlockchainEngine {
             }
         }
 
-        let chain = self.blockchain.read().unwrap_or_else(|e| e.into_inner());
+        let chain = self.blockchain_read();
         for checkpoint in chain.dag_checkpoints.iter().rev() {
             if checkpoint.sequence == 0 {
                 break;
@@ -1421,31 +1525,71 @@ impl BlockchainEngine {
             return Some(effect.clone());
         }
 
-        let chain = self.blockchain.read().unwrap_or_else(|e| e.into_inner());
+        let chain = self.blockchain_read();
         chain
             .get_transaction_location_with_effect(tx_hash)
             .and_then(|(_, _, _, effect)| effect.cloned())
     }
 
     /// Checks whether a transaction has been committed, returning an error on index failure.
+    /// Delegates to the batch form so both paths share identical fail-closed logic.
+    /// Production call sites use the batch form; this single-hash entry point is
+    /// retained for the integration test suite.
+    #[allow(dead_code)]
     pub(crate) fn try_is_transaction_committed(&self, tx_hash: &[u8]) -> Result<bool> {
-        if self
-            .blockchain
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_transaction_hash_executed(tx_hash)
-        {
-            return Ok(true);
-        }
-        let Some(store) = self.persistent_store.as_ref() else {
-            return Ok(false);
+        Ok(self.try_are_transactions_committed(&[tx_hash.to_vec()])?[0])
+    }
+
+    /// Batch form of [`Self::try_is_transaction_committed`]. The blockchain read
+    /// lock is acquired once for the whole batch instead of once per hash; the
+    /// persistent index lookups use one `multi_get` with the same fail-closed
+    /// error handling. Result order matches the input slice.
+    pub(crate) fn try_are_transactions_committed(
+        &self,
+        tx_hashes: &[Vec<u8>],
+    ) -> Result<Vec<bool>> {
+        let in_memory = {
+            let chain = self.blockchain_read();
+            tx_hashes
+                .par_iter()
+                .map(|hash| chain.is_transaction_hash_executed(hash))
+                .collect::<Vec<_>>()
         };
-        Ok(store
-            .load::<PersistedTransactionLocation>(&Self::transaction_index_key(tx_hash))
-            .with_context(|| {
-                format!("Failed to load committed transaction index for {}", hex::encode(tx_hash))
-            })?
-            .is_some())
+        let Some(store) = self.persistent_store.as_ref() else {
+            return Ok(in_memory);
+        };
+        // Hashes already in the in-memory index need no disk lookup. Build one
+        // ordered key list for the rest and issue a single RocksDB multi_get;
+        // duplicate keys are kept so every input hash still has one result.
+        let pending = in_memory
+            .iter()
+            .enumerate()
+            .filter(|(_, found)| !**found)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let keys = pending
+            .iter()
+            .map(|index| Self::transaction_index_key(&tx_hashes[*index]))
+            .collect::<Vec<_>>();
+        let loaded = store.load_many::<PersistedTransactionLocation>(&keys);
+        ensure!(
+            loaded.len() == keys.len(),
+            "Committed transaction index batch returned {} results for {} keys",
+            loaded.len(),
+            keys.len()
+        );
+        let mut committed = in_memory;
+        for (index, result) in pending.into_iter().zip(loaded) {
+            committed[index] = result
+                .with_context(|| {
+                    format!(
+                        "Failed to load committed transaction index for {}",
+                        hex::encode(&tx_hashes[index])
+                    )
+                })?
+                .is_some();
+        }
+        Ok(committed)
     }
 
     /// Lists committed transactions from history, applying a predicate filter.
@@ -1469,7 +1613,7 @@ impl BlockchainEngine {
         };
         // Callers pass large limits (e.g. usize::MAX when counting), so the
         // preallocation must stay bounded by real row counts.
-        let mut results = Vec::with_capacity(limit.min(4096));
+        let mut results = Vec::with_capacity(limit.min(DEFAULT_MAX_SNAPSHOT_ENTRIES));
         let mut seen_hashes = HashSet::new();
         let mut cursor_passed = cursor_hash.is_none();
 
@@ -1543,7 +1687,7 @@ impl BlockchainEngine {
         }
 
         if results.len() < limit {
-            let chain = self.blockchain.read().unwrap_or_else(|e| e.into_inner());
+            let chain = self.blockchain_read();
             for checkpoint in chain.dag_checkpoints.iter().rev() {
                 if checkpoint.sequence == 0 || results.len() >= limit {
                     break;
@@ -1584,6 +1728,30 @@ impl BlockchainEngine {
     pub fn state_read(&self) -> RwLockReadGuard<'_, StateManager> {
         self.state.read().unwrap_or_else(|poisoned| {
             error!("State lock poisoned while reading runtime state; recovering...");
+            poisoned.into_inner()
+        })
+    }
+
+    /// Acquires a read lock on the blockchain metadata/checkpoints.
+    pub fn blockchain_read(&self) -> RwLockReadGuard<'_, crate::blockchain::Blockchain> {
+        self.blockchain_read_with_context("reading chain state")
+    }
+
+    /// Acquires a read lock on the blockchain metadata/checkpoints with context for poison recovery logs.
+    pub fn blockchain_read_with_context(
+        &self,
+        context: &str,
+    ) -> RwLockReadGuard<'_, crate::blockchain::Blockchain> {
+        self.blockchain.read().unwrap_or_else(|poisoned| {
+            error!("Blockchain lock poisoned in {context}; recovering...");
+            poisoned.into_inner()
+        })
+    }
+
+    /// Acquires a write lock on the blockchain metadata/checkpoints.
+    pub fn blockchain_write(&self) -> RwLockWriteGuard<'_, crate::blockchain::Blockchain> {
+        self.blockchain.write().unwrap_or_else(|poisoned| {
+            error!("Blockchain lock poisoned while writing chain state; recovering...");
             poisoned.into_inner()
         })
     }
@@ -1644,7 +1812,7 @@ impl BlockchainEngine {
         F: FnMut(&PendingTransactionRecord) -> bool,
     {
         let mut cursor_passed = cursor_hash.is_none();
-        let mut results = Vec::with_capacity(limit.min(1024));
+        let mut results = Vec::with_capacity(limit.min(MAX_QUERY_RESULTS));
         let mempool = self.mempool_read();
         for record in mempool.pending_txs.iter().rev() {
             if results.len() >= limit {
@@ -1727,61 +1895,42 @@ impl BlockchainEngine {
 
     /// Derives the congestion access key used to throttle transactions per hot object.
     pub(crate) fn congestion_access_key(tx: &Transaction) -> String {
-        if let Some(input) = tx.object_inputs().into_iter().find(|input| input.mutable) {
-            return format!("object:{}", input.object_ref.object_id);
-        }
-
-        if let Some(input) = tx.object_inputs().into_iter().next() {
-            return format!("object:{}", input.object_ref.object_id);
-        }
-
-        if let Some(payment) =
-            tx.gas_payment().and_then(|gas_payment| gas_payment.payment_objects.into_iter().next())
-        {
-            return format!("object:{}", payment.object_id);
-        }
-
-        format!("owner:{}", tx.sender())
+        tx.congestion_access_key()
     }
 
     fn dag_hot_object_tx_cap() -> usize {
-        std::env::var("KANARI_DAG_HOT_OBJECT_TX_CAP")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(DEFAULT_MAX_DAG_VERTEX_TXS_PER_HOT_OBJECT)
+        env_usize_positive(
+            "KANARI_DAG_HOT_OBJECT_TX_CAP",
+            DEFAULT_MAX_DAG_VERTEX_TXS_PER_HOT_OBJECT,
+        )
     }
 
-    fn pending_sort_key(tx: &SignedTransaction) -> (u8, String, String, u64, Vec<u8>) {
+    fn pending_sort_key(tx: &SignedTransaction) -> (u8, String, String, Vec<u8>) {
         (
             Self::transaction_lane_rank(tx),
             tx.transaction.primary_access_key(),
             tx.transaction.sender_address().to_string(),
-            tx.transaction.nonce(),
             tx.transaction_hash().to_vec(),
         )
     }
 
     fn dag_lane_aware_selection_enabled() -> bool {
-        !matches!(
-            std::env::var("KANARI_DAG_LANE_AWARE").as_deref(),
-            Ok("0") | Ok("false") | Ok("FALSE") | Ok("no") | Ok("NO")
-        )
+        env_flag_default_true("KANARI_DAG_LANE_AWARE")
     }
 
     fn owned_fast_checkpoint_tx_cap() -> usize {
-        std::env::var("KANARI_OWNED_FAST_CHECKPOINT_MAX_TXS")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(DEFAULT_MAX_OWNED_FAST_CHECKPOINT_TRANSACTIONS)
+        env_usize_positive(
+            "KANARI_OWNED_FAST_CHECKPOINT_MAX_TXS",
+            DEFAULT_MAX_OWNED_FAST_CHECKPOINT_TRANSACTIONS,
+        )
     }
 
     fn owned_fastpath_audit_interval() -> Option<u64> {
-        std::env::var("KANARI_OWNED_FASTPATH_AUDIT_INTERVAL")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|value| *value > 0)
+        // Default periodic strict audit for owned-fastpath checkpoints.
+        env_u64_interval(
+            "KANARI_OWNED_FASTPATH_AUDIT_INTERVAL",
+            DEFAULT_OWNED_FASTPATH_AUDIT_INTERVAL,
+        )
     }
 
     fn owned_fastpath_smt_audit_enabled() -> bool {
@@ -1789,34 +1938,62 @@ impl BlockchainEngine {
     }
 
     fn is_owned_fast_path_eligible(tx: &SignedTransaction) -> bool {
-        tx.transaction
-            .object_inputs()
-            .iter()
-            .all(|input| !matches!(input.owner, Some(ObjectOwnerKind::Shared)))
+        !tx.transaction.has_shared_object_input()
     }
 
     /// Returns conflict-free owned-fast-path transactions suitable for single-authority checkpoints.
+    ///
+    /// Sorting and conflict keys were derived once when the transaction was
+    /// admitted, so selection only clones the transactions that are actually
+    /// selected instead of re-deriving metadata for every pending tx.
     pub fn pending_owned_fast_path_transactions_snapshot(&self) -> Vec<SignedTransaction> {
-        let mut transactions = self
-            .pending_signed_transactions()
-            .into_iter()
-            .filter(Self::is_owned_fast_path_eligible)
+        struct DecoratedPendingTx<'a> {
+            primary_access_key: &'a str,
+            sender_address: &'a str,
+            tx_hash: &'a [u8],
+            conflict_keys: &'a [String],
+            record_index: usize,
+        }
+
+        let mempool = self.mempool_read();
+        let mut decorated = mempool
+            .pending_txs
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| Self::is_owned_fast_path_eligible(&record.signed_tx))
+            .map(|(record_index, record)| DecoratedPendingTx {
+                primary_access_key: &record.primary_access_key,
+                sender_address: &record.sender_address,
+                tx_hash: &record.tx_hash,
+                conflict_keys: &record.conflict_keys,
+                record_index,
+            })
             .collect::<Vec<_>>();
-        if transactions.is_empty() {
+        if decorated.is_empty() {
             return Vec::new();
         }
-        transactions.sort_by(|a, b| {
-            a.transaction
-                .primary_access_key()
-                .cmp(&b.transaction.primary_access_key())
-                .then_with(|| a.transaction.sender_address().cmp(b.transaction.sender_address()))
-                .then_with(|| a.transaction.nonce().cmp(&b.transaction.nonce()))
-                .then_with(|| a.transaction_hash().cmp(b.transaction_hash()))
+
+        decorated.sort_by(|a, b| {
+            a.primary_access_key
+                .cmp(b.primary_access_key)
+                .then_with(|| a.sender_address.cmp(b.sender_address))
+                .then_with(|| a.tx_hash.cmp(b.tx_hash))
         });
-        Self::select_conflict_free_transactions(transactions)
-            .into_iter()
-            .take(Self::owned_fast_checkpoint_tx_cap())
-            .collect()
+
+        let cap = Self::owned_fast_checkpoint_tx_cap();
+        let mut reserved_keys: HashSet<&str> = HashSet::new();
+        let mut selected = Vec::with_capacity(decorated.len().min(cap));
+        for candidate in decorated {
+            if candidate.conflict_keys.iter().any(|key| reserved_keys.contains(key.as_str())) {
+                continue;
+            }
+            reserved_keys.extend(candidate.conflict_keys.iter().map(String::as_str));
+            selected.push(mempool.pending_txs[candidate.record_index].signed_tx.clone());
+            if selected.len() >= cap {
+                break;
+            }
+        }
+        selected
     }
 
     /// Returns conflict-free transactions with byte and hot-object caps for DAG production.
@@ -1826,7 +2003,10 @@ impl BlockchainEngine {
             return Vec::new();
         }
         if Self::dag_lane_aware_selection_enabled() {
-            transactions.sort_by_cached_key(Self::pending_sort_key);
+            let mut keyed: Vec<(_, SignedTransaction)> =
+                transactions.into_iter().map(|tx| (Self::pending_sort_key(&tx), tx)).collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            transactions = keyed.into_iter().map(|(_, tx)| tx).collect();
         } else {
             transactions.sort_by(|a, b| {
                 a.transaction
@@ -1835,7 +2015,6 @@ impl BlockchainEngine {
                     .then_with(|| {
                         a.transaction.sender_address().cmp(b.transaction.sender_address())
                     })
-                    .then_with(|| a.transaction.nonce().cmp(&b.transaction.nonce()))
                     .then_with(|| a.transaction_hash().cmp(b.transaction_hash()))
             });
         }
@@ -1874,25 +2053,48 @@ impl BlockchainEngine {
         self.mempool_read().pending_txs.len()
     }
 
-    /// Computes the expected next nonce for a sender address.
-    pub(crate) fn get_expected_nonce(&self, address_hex: &str) -> u64 {
-        // Nonce is monotonic per sender: never below the highest committed nonce,
-        // and at least one above anything already pending.
-        //
-        // Legacy watermarks may contain huge values from the old random-nonce
-        // code; discard them so they don't overflow JSON safe integer range.
-        const MAX_WATERMARK: u64 = 1u64 << 53;
-        let committed = self
-            .persistent_store
-            .as_ref()
-            .and_then(|store| Self::load_sender_nonce_watermark(store).ok())
-            .and_then(|watermark| {
-                use crate::engine::mempool::NormalizeAddr as _;
-                let v = watermark.get(&Self::normalize_addr(address_hex)).copied().unwrap_or(0);
-                (v < MAX_WATERMARK).then_some(v)
-            })
-            .unwrap_or(0);
-        self.pending_tx_count_for_sender(address_hex).saturating_add(committed).saturating_add(1)
+    /// Record the highest peer height observed by sync.
+    pub fn set_observed_network_height(&self, height: u64) {
+        let mut current = self.observed_network_height.load(Ordering::Relaxed);
+        while height > current {
+            match self.observed_network_height.compare_exchange_weak(
+                current,
+                height,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => current = next,
+            }
+        }
+    }
+
+    /// Highest peer height observed by sync.
+    pub fn observed_network_height(&self) -> u64 {
+        self.observed_network_height.load(Ordering::Relaxed)
+    }
+
+    fn sync_admission_lag_threshold() -> u64 {
+        env_u64_positive("KANARI_SYNC_ADMISSION_LAG", DEFAULT_SYNC_ADMISSION_LAG)
+    }
+
+    /// True when this node is far enough behind observed peers that accepting
+    /// new local txs would likely stall on missing DAG/quorum evidence.
+    /// This is an admission gate only; checkpoint/DAG sync paths are unaffected.
+    pub fn is_far_behind_observed_network(&self) -> bool {
+        let observed = self.observed_network_height();
+        if observed == 0 {
+            return false;
+        }
+        let local = match self.blockchain.read() {
+            Ok(chain) => chain.height(),
+            Err(poisoned) => {
+                log::error!("Blockchain lock poisoned in sync admission check, recovering...");
+                poisoned.into_inner().height()
+            }
+        };
+        let lag = Self::sync_admission_lag_threshold();
+        observed > local.saturating_add(lag)
     }
 
     fn resolve_account_objects(
@@ -1916,11 +2118,8 @@ impl BlockchainEngine {
                 .ok_or_else(|| {
                     anyhow::anyhow!("Owned-object index references missing object {id}")
                 })?;
-            let coin_amount = if CoinModule::is_coin_object_type(&obj.type_) && obj.data.len() >= 40
-            {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(&obj.data[32..40]);
-                Some(u64::from_le_bytes(arr))
+            let coin_amount = if CoinModule::is_coin_object_type(&obj.type_) {
+                CoinModule::read_balance(&obj.data)
             } else {
                 None
             };
@@ -1978,38 +2177,44 @@ impl BlockchainEngine {
         )
     }
 
-    fn can_trust_owned_native_conflict_keys(
+    /// Transaction-level owned-conflict validation. Owned-fastpath snapshots
+    /// were already filtered and key-disjoint when selected, so re-deriving the
+    /// same keys here would only repeat work. Other callers get the full check.
+    fn owned_conflict_keys_are_disjoint(
         transactions: &[SignedTransaction],
-        changesets: &[ChangeSet],
+        selection_already_validated: bool,
     ) -> bool {
-        if transactions.len() != changesets.len() {
+        if selection_already_validated {
+            return true;
+        }
+        if transactions.iter().any(|tx| !Self::is_owned_fast_path_eligible(tx)) {
             return false;
         }
 
         let mut reserved_keys = HashSet::new();
-        for signed_tx in transactions {
-            if !Self::is_owned_fast_path_eligible(signed_tx) {
-                return false;
-            }
-
+        transactions.iter().all(|signed_tx| {
             let mut conflict_keys = signed_tx.transaction.get_conflict_keys();
             conflict_keys.sort();
             conflict_keys.dedup();
-            if conflict_keys.is_empty()
-                || conflict_keys
-                    .iter()
-                    .any(|conflict_key| !reserved_keys.insert(conflict_key.clone()))
-            {
-                return false;
-            }
-        }
+            !conflict_keys.is_empty()
+                && conflict_keys.iter().all(|key| reserved_keys.insert(key.clone()))
+        })
+    }
 
+    /// Narrow shape handled by the native burn/transfer fast apply. Anything
+    /// outside this shape still uses the generic owned-object apply below; it
+    /// does not by itself require serial execution.
+    fn is_native_owned_fast_apply_shape(changesets: &[ChangeSet]) -> bool {
         changesets.iter().all(|changeset| {
             changeset.success
                 && changeset.events.is_empty()
-                && changeset.treasuries.is_empty()
-                && changeset.nft_caps.is_empty()
-                && changeset.token_balance_sets.is_empty()
+                // Cap objects carry authority. Their creation must go through
+                // the generic object apply so index, version and access-fence
+                // updates cannot be skipped by the native fast path.
+                && !changeset.created_objects.iter().any(|(_, object)| {
+                    CoinModule::treasury_cap_token_type(&object.type_).is_some()
+                        || CollectionModule::is_nft_cap_type(&object.type_)
+                })
                 && changeset.shared_inputs.is_empty()
                 && changeset.immutable_inputs.is_empty()
                 && changeset.deleted_objects.is_empty()
@@ -2020,24 +2225,63 @@ impl BlockchainEngine {
         })
     }
 
+    /// Narrow shape handled by the owned `0x2::pay::split_and_transfer` fast
+    /// apply. The runtime path still revalidates every object before writing,
+    /// so anything outside this shape falls back to the generic apply.
+    fn is_owned_pay_split_fast_apply_shape(changesets: &[ChangeSet]) -> bool {
+        changesets.iter().all(|changeset| {
+            changeset.success
+                && changeset.events.is_empty()
+                && changeset.shared_inputs.is_empty()
+                && changeset.immutable_inputs.is_empty()
+                && changeset.deleted_objects.is_empty()
+                && changeset.explicit_object_changes.len() == changeset.created_objects.len()
+                && changeset.added_dynamic_fields.is_empty()
+                && changeset.removed_dynamic_fields.is_empty()
+                && changeset.move_writes.is_empty()
+                && changeset.created_objects.len() == 3
+                && changeset.gas_fee_coins.len() == 1
+                && changeset.gas_object_refs.len() == 1
+                && changeset.input_objects.len() == 1
+                && changeset.input_objects[0].mutable
+                && changeset.gas_payment.is_some()
+                && CoinModule::normalize_token_type(changeset.gas_coin_type()) == GAS_COIN
+        })
+    }
+
+    /// Exact conservative conflict check over precomputed change manifests.
+    fn access_sets_conflict(access_sets: &[StateAccessSet]) -> bool {
+        let mut reserved_reads = BTreeSet::new();
+        let mut reserved_writes = BTreeSet::new();
+        for access in access_sets {
+            let conflict = access
+                .writes
+                .iter()
+                .any(|key| reserved_reads.contains(key) || reserved_writes.contains(key))
+                || access.reads.iter().any(|key| reserved_writes.contains(key));
+            if conflict {
+                return true;
+            }
+            reserved_reads.extend(access.reads.iter().cloned());
+            reserved_writes.extend(access.writes.iter().cloned());
+        }
+        false
+    }
+
     fn dependency_apply_batch_cap() -> usize {
-        std::env::var("KANARI_DEPENDENCY_APPLY_BATCH_CAP")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| *value > 0)
-            // Keep the default above the current owned-fastpath checkpoint cap.
-            // Splitting a purely disjoint owned-object workload too eagerly can
-            // force repeated state-index and balance reconciliation passes. The
-            // scheduler still cuts a new batch on real dependencies, and ops can
-            // lower this cap explicitly for memory-bound workloads.
-            .unwrap_or(65_536)
+        // Keep the default above the current owned-fastpath checkpoint cap.
+        // Splitting a purely disjoint owned-object workload too eagerly can
+        // force repeated state-index and balance derivation passes. The
+        // scheduler still cuts a new batch on real dependencies, and ops can
+        // lower this cap explicitly for memory-bound workloads. The cap only
+        // controls local batch boundaries: batches are applied sequentially in
+        // canonical index order, so it cannot change roots or tx ordering.
+        env_usize_positive("KANARI_DEPENDENCY_APPLY_BATCH_CAP", DEFAULT_DEPENDENCY_APPLY_BATCH_CAP)
+            .max(DEFAULT_MAX_OWNED_FAST_CHECKPOINT_TRANSACTIONS)
     }
 
     fn dependency_apply_scheduler_enabled() -> bool {
-        !matches!(
-            std::env::var("KANARI_DEPENDENCY_APPLY_SCHEDULER").as_deref(),
-            Ok("0") | Ok("false") | Ok("FALSE") | Ok("no") | Ok("NO")
-        )
+        env_flag_default_true("KANARI_DEPENDENCY_APPLY_SCHEDULER")
     }
 
     fn extend_access_set(target: &mut StateAccessSet, source: &StateAccessSet) {
@@ -2045,7 +2289,10 @@ impl BlockchainEngine {
         target.writes.extend(source.writes.iter().cloned());
     }
 
-    fn schedule_dependency_aware_apply_batches(changesets: &[ChangeSet]) -> Vec<Vec<usize>> {
+    fn schedule_dependency_aware_apply_batches(
+        changesets: &[ChangeSet],
+        precomputed_access_sets: Option<&[StateAccessSet]>,
+    ) -> Vec<Vec<usize>> {
         if changesets.is_empty() {
             return Vec::new();
         }
@@ -2058,8 +2305,21 @@ impl BlockchainEngine {
         let mut current = Vec::with_capacity(batch_cap.min(changesets.len()));
         let mut current_access = StateAccessSet::default();
 
-        for (index, changeset) in changesets.iter().enumerate() {
-            let access = changeset.deterministic_access_set();
+        // Reuse manifests already derived for conflict validation on the owned
+        // fast path; other callers derive the whole batch once, with the shared
+        // dynamic-field fence already propagated.
+        let computed_sets;
+        let access_sets = match precomputed_access_sets {
+            Some(sets) => sets,
+            None => {
+                computed_sets =
+                    kanari_move_runtime_v2::changeset::deterministic_access_sets(changesets.iter());
+                &computed_sets
+            }
+        };
+
+        for (index, _) in changesets.iter().enumerate() {
+            let access = &access_sets[index];
             let batch_full = current.len() >= batch_cap;
             let has_dependency = !current.is_empty() && access.conflicts_with(&current_access);
             if !current.is_empty() && (batch_full || has_dependency) {
@@ -2067,7 +2327,7 @@ impl BlockchainEngine {
                 current_access = StateAccessSet::default();
             }
 
-            Self::extend_access_set(&mut current_access, &access);
+            Self::extend_access_set(&mut current_access, access);
             current.push(index);
         }
 
@@ -2086,24 +2346,34 @@ impl BlockchainEngine {
         let started_at = std::time::Instant::now();
         match indices {
             [] => Ok(()),
-            [index] => state.apply_changeset_with_audit(&mut changesets[*index]),
+            [index] => {
+                state.apply_changeset_without_supply_validation_with_audit(&mut changesets[*index])
+            }
             _ => {
-                for index in indices {
-                    state.apply_changeset_with_audit(&mut changesets[*index])?;
-                }
-                let merged_at = std::time::Instant::now();
-                let result = Ok(());
+                // Keep access-version deltas per changeset. Coalescing them into
+                // one huge BTreeMap/overlay blob looked cheaper on paper but
+                // measured ~0.7s slower per 10k owned-object changesets.
+                state.begin_index_batch();
+                let result: Result<()> = (|| {
+                    for index in indices {
+                        state.apply_changeset_without_supply_validation_with_audit(
+                            &mut changesets[*index],
+                        )?;
+                    }
+                    Ok(())
+                })();
+                state.finish_index_batch()?;
+                result?;
                 let applied_at = std::time::Instant::now();
                 if profile {
                     eprintln!(
-                        "dependency apply batch profile: txs={} merge={:.6}s state_apply={:.6}s total={:.6}s",
+                        "dependency apply batch profile: txs={} apply={:.6}s total={:.6}s",
                         indices.len(),
-                        merged_at.duration_since(started_at).as_secs_f64(),
-                        applied_at.duration_since(merged_at).as_secs_f64(),
+                        applied_at.duration_since(started_at).as_secs_f64(),
                         applied_at.duration_since(started_at).as_secs_f64(),
                     );
                 }
-                result
+                Ok(())
             }
         }
     }
@@ -2111,10 +2381,12 @@ impl BlockchainEngine {
     fn apply_dependency_aware_changesets_without_supply_validation(
         state: &mut StateManager,
         changesets: &mut [ChangeSet],
+        precomputed_access_sets: Option<&[StateAccessSet]>,
     ) -> Result<(usize, usize)> {
         let profile = Self::env_flag_enabled("KANARI_DEPENDENCY_APPLY_PROFILE");
         let started_at = std::time::Instant::now();
-        let batches = Self::schedule_dependency_aware_apply_batches(changesets);
+        let batches =
+            Self::schedule_dependency_aware_apply_batches(changesets, precomputed_access_sets);
         let scheduled_at = std::time::Instant::now();
         let batch_count = batches.len();
         for batch in &batches {
@@ -2146,10 +2418,11 @@ impl BlockchainEngine {
     /// Executes conflict-free transactions in parallel with supply validation.
     pub(crate) fn execute_conflict_free_transactions_parallel_with_effects(
         &self,
-        transactions: Vec<SignedTransaction>,
+        transactions: &[SignedTransaction],
         state_arc: &Arc<RwLock<StateManager>>,
         timestamp: Option<u64>,
         persist_objects: bool,
+        selection_already_validated: bool,
     ) -> Result<(usize, usize, Vec<TransactionEffects>)> {
         let profile = Self::env_flag_enabled("KANARI_CONFLICT_FREE_EXECUTOR_PROFILE");
         let started_at = std::time::Instant::now();
@@ -2157,11 +2430,11 @@ impl BlockchainEngine {
             return Ok((0, 0, Vec::new()));
         }
         let (access_epoch, state_overlay) = {
-            let state = state_arc.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-            (
-                state.access_epoch(),
-                (!state.overlay.is_empty()).then(|| Arc::new(state.overlay.clone())),
-            )
+            let state = state_arc.read().unwrap_or_else(|poisoned| {
+                error!("State lock poisoned while snapshotting execution overlay; recovering...");
+                poisoned.into_inner()
+            });
+            (state.access_epoch(), (!state.overlay.is_empty()).then(|| state.overlay.clone()))
         };
         let results = transactions
             .par_iter()
@@ -2170,6 +2443,7 @@ impl BlockchainEngine {
                 let runtime = &self.runtime_pool[i % self.runtime_pool.len()];
                 self.execute_transaction_with_runtime_overlay(
                     &signed_tx.transaction,
+                    signed_tx.transaction_hash(),
                     runtime,
                     state_arc,
                     false,
@@ -2183,7 +2457,7 @@ impl BlockchainEngine {
 
         if results.iter().any(Result::is_err) {
             return self.execute_tx_waves_deterministic_parallel_with_effects(
-                transactions,
+                transactions.to_vec(),
                 state_arc,
                 timestamp,
                 persist_objects,
@@ -2194,36 +2468,50 @@ impl BlockchainEngine {
             .into_iter()
             .collect::<Result<Vec<_>>>()
             .context("Failed to collect conflict-free execution results")?;
-        let trusted_owned_native_conflict_keys =
-            Self::can_trust_owned_native_conflict_keys(&transactions, &changesets);
-        if !trusted_owned_native_conflict_keys {
-            let mut reserved_reads = BTreeSet::new();
-            let mut reserved_writes = BTreeSet::new();
-            for changeset in &changesets {
-                let access_set = changeset.deterministic_access_set();
-                let has_conflict = access_set
-                    .writes
-                    .iter()
-                    .any(|key| reserved_reads.contains(key) || reserved_writes.contains(key))
-                    || access_set.reads.iter().any(|key| reserved_writes.contains(key));
-                if has_conflict {
-                    return self.execute_tx_waves_deterministic_parallel_with_effects(
-                        transactions,
-                        state_arc,
-                        timestamp,
-                        persist_objects,
-                    );
-                }
-                reserved_reads.extend(access_set.reads);
-                reserved_writes.extend(access_set.writes);
+        let conflict_keys_ok = transactions.len() == changesets.len()
+            && Self::owned_conflict_keys_are_disjoint(transactions, selection_already_validated);
+        let native_fast_apply =
+            conflict_keys_ok && Self::is_native_owned_fast_apply_shape(&changesets);
+        let pay_split_fast_apply =
+            conflict_keys_ok && Self::is_owned_pay_split_fast_apply_shape(&changesets);
+        let structured_fast_apply = native_fast_apply || pay_split_fast_apply;
+
+        // Structured owned batches have dedicated apply paths and do not need
+        // change manifests. Every other owned-object shape still stays on the
+        // parallel path: derive its manifest once, require it to be
+        // conflict-free, and hand the same manifest to the apply scheduler.
+        let access_sets = if structured_fast_apply {
+            None
+        } else {
+            if !conflict_keys_ok || changesets.iter().any(|cs| !cs.shared_inputs.is_empty()) {
+                return self.execute_tx_waves_deterministic_parallel_with_effects(
+                    transactions.to_vec(),
+                    state_arc,
+                    timestamp,
+                    persist_objects,
+                );
             }
-        }
+            let sets =
+                kanari_move_runtime_v2::changeset::deterministic_access_sets(changesets.iter());
+            if Self::access_sets_conflict(&sets) {
+                return self.execute_tx_waves_deterministic_parallel_with_effects(
+                    transactions.to_vec(),
+                    state_arc,
+                    timestamp,
+                    persist_objects,
+                );
+            }
+            Some(sets)
+        };
         let access_checked_at = std::time::Instant::now();
 
-        let mut state_write = state_arc.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state_write = state_arc.write().unwrap_or_else(|poisoned| {
+            error!("State lock poisoned while applying conflict-free batch; recovering...");
+            poisoned.into_inner()
+        });
         if state_write.access_epoch() != access_epoch {
             return self.execute_tx_waves_deterministic_parallel_with_effects(
-                transactions,
+                transactions.to_vec(),
                 state_arc,
                 timestamp,
                 persist_objects,
@@ -2233,9 +2521,18 @@ impl BlockchainEngine {
         let apply_started_at = std::time::Instant::now();
         let mut candidate = state_write.clone();
         let candidate_cloned_at = std::time::Instant::now();
-        let apply_result = if trusted_owned_native_conflict_keys {
+        let apply_result = if native_fast_apply {
             match candidate.try_apply_owned_native_burn_batch_without_supply_validation(&changesets)
             {
+                Ok(true) => Ok((usize::from(!changesets.is_empty()), changesets.len())),
+                Ok(false) => Self::apply_single_changeset_batch_without_supply_validation(
+                    &mut candidate,
+                    &mut changesets,
+                ),
+                Err(error) => Err(error),
+            }
+        } else if pay_split_fast_apply {
+            match candidate.try_apply_owned_pay_split_batch_without_supply_validation(&changesets) {
                 Ok(true) => Ok((usize::from(!changesets.is_empty()), changesets.len())),
                 Ok(false) => Self::apply_single_changeset_batch_without_supply_validation(
                     &mut candidate,
@@ -2247,33 +2544,32 @@ impl BlockchainEngine {
             Self::apply_dependency_aware_changesets_without_supply_validation(
                 &mut candidate,
                 &mut changesets,
+                access_sets.as_deref(),
             )
         };
         let merged_applied_at = std::time::Instant::now();
         let apply_batches = apply_result.as_ref().map(|(batches, _)| *batches).unwrap_or(0);
-        let validate_result = if trusted_owned_native_conflict_keys {
+        // `prepare_checkpoint_state_inner` owns the strict supply boundary: it
+        // validates the exact candidate after this executor returns and before
+        // the state is committed. Applying the same full object inventory scan
+        // here would make every checkpoint validate twice, so neither scan is
+        // removed from the boundary — the duplicate one is.
+        let validate_result = if structured_fast_apply {
             let validate_owned_fastpath =
                 Self::env_flag_enabled("KANARI_VALIDATE_OWNED_FASTPATH_SUPPLY");
             if validate_owned_fastpath {
-                apply_result
-                    .map(|_| ())
-                    .and_then(|_| candidate.repair_cached_native_wallet_overcount())
-                    .map(|_| ())
-                    .and_then(|_| candidate.validate_cached_supply_invariants())
+                apply_result.map(|_| ()).and_then(|_| candidate.validate_no_lost_tokens_cached())
             } else {
                 apply_result.map(|_| ())
             }
         } else {
-            apply_result
-                .map(|_| ())
-                .and_then(|_| candidate.repair_legacy_native_wallet_overcount())
-                .and_then(|_| candidate.validate_supply_invariants())
+            apply_result.map(|_| ())
         };
         let validated_at = std::time::Instant::now();
         if validate_result.is_err() {
             drop(state_write);
             return self.execute_tx_waves_deterministic_parallel_with_effects(
-                transactions,
+                transactions.to_vec(),
                 state_arc,
                 timestamp,
                 persist_objects,
@@ -2283,17 +2579,27 @@ impl BlockchainEngine {
         drop(state_write);
         let applied_at = std::time::Instant::now();
 
+        let changeset_count = changesets.len();
+        // Effects are independent per transaction. Build them in parallel but
+        // collect by input index so checkpoint ordering stays deterministic.
+        let executed_and_effects = changesets
+            .into_par_iter()
+            .enumerate()
+            .map(|(index, changeset)| {
+                let signed_tx = &transactions[index];
+                let executed = changeset.success;
+                (executed, changeset.effects(signed_tx.transaction.gas_payment()))
+            })
+            .collect::<Vec<_>>();
         let mut executed = 0usize;
-        let mut failed = 0usize;
-        let mut effects = Vec::with_capacity(changesets.len());
-        for (signed_tx, changeset) in transactions.iter().zip(changesets) {
-            if changeset.success {
+        let mut effects = Vec::with_capacity(executed_and_effects.len());
+        for (success, effect) in executed_and_effects {
+            if success {
                 executed += 1;
-            } else {
-                failed += 1;
             }
-            effects.push(changeset.effects(signed_tx.transaction.gas_payment()));
+            effects.push(effect);
         }
+        let failed = changeset_count.saturating_sub(executed);
         let effects_at = std::time::Instant::now();
         if profile {
             eprintln!(
@@ -2349,6 +2655,7 @@ impl BlockchainEngine {
                 let persist_runtime_state = persist_objects;
                 let changeset = self.execute_transaction_with_runtime_internal(
                     &signed_tx.transaction,
+                    signed_tx.transaction_hash(),
                     &self.runtime_pool[0],
                     state_arc,
                     false,
@@ -2361,10 +2668,9 @@ impl BlockchainEngine {
                     Err(error) if fail_hard => {
                         return Err(error).with_context(|| {
                             format!(
-                                "Execution failed for tx {} (sender={}, nonce={})",
+                                "Execution failed for tx {} (sender={})",
                                 hex::encode(signed_tx.transaction_hash()),
-                                signed_tx.transaction.sender_address(),
-                                signed_tx.transaction.nonce()
+                                signed_tx.transaction.sender_address()
                             )
                         });
                     }
@@ -2373,10 +2679,12 @@ impl BlockchainEngine {
                         let failed = self.failed_changeset_for_error(
                             &signed_tx.transaction,
                             state_arc,
-                            error.to_string(),
+                            &error,
                         )?;
-                        let mut state_write =
-                            state_arc.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let mut state_write = state_arc.write().unwrap_or_else(|poisoned| {
+                            error!("State lock poisoned while applying deterministic failure changeset; recovering...");
+                            poisoned.into_inner()
+                        });
                         if let Err(apply_error) = state_write.apply_changeset(&failed) {
                             return Err(apply_error)
                                 .context("Failed to apply deterministic failure gas changeset");
@@ -2406,10 +2714,9 @@ impl BlockchainEngine {
                     Err(error) if fail_hard => {
                         return Err(error).with_context(|| {
                             format!(
-                                "Execution failed for tx {} (sender={}, nonce={}): Failed to apply changeset",
+                                "Execution failed for tx {} (sender={}): Failed to apply changeset",
                                 hex::encode(signed_tx.transaction_hash()),
-                                signed_tx.transaction.sender_address(),
-                                signed_tx.transaction.nonce()
+                                signed_tx.transaction.sender_address()
                             )
                         });
                     }
@@ -2450,13 +2757,13 @@ impl BlockchainEngine {
             let (access_epoch, wave_overlay) = match state_arc.read() {
                 Ok(state) => (
                     state.access_epoch(),
-                    (!state.overlay.is_empty()).then(|| Arc::new(state.overlay.clone())),
+                    (!state.overlay.is_empty()).then(|| state.overlay.clone()),
                 ),
                 Err(poisoned) => {
                     let state = poisoned.into_inner();
                     (
                         state.access_epoch(),
-                        (!state.overlay.is_empty()).then(|| Arc::new(state.overlay.clone())),
+                        (!state.overlay.is_empty()).then(|| state.overlay.clone()),
                     )
                 }
             };
@@ -2465,6 +2772,7 @@ impl BlockchainEngine {
                     .map(|signed_tx| {
                         self.execute_transaction_with_runtime_overlay(
                             &signed_tx.transaction,
+                            signed_tx.transaction_hash(),
                             &self.runtime_pool[0],
                             state_arc,
                             false,
@@ -2481,6 +2789,7 @@ impl BlockchainEngine {
                         let runtime = &self.runtime_pool[i % self.runtime_pool.len()];
                         self.execute_transaction_with_runtime_overlay(
                             &signed_tx.transaction,
+                            signed_tx.transaction_hash(),
                             runtime,
                             state_arc,
                             false,
@@ -2494,18 +2803,15 @@ impl BlockchainEngine {
             let results_at = std::time::Instant::now();
             result_secs += results_at.duration_since(wave_started_at).as_secs_f64();
 
-            let access_sets = results
-                .iter()
-                .map(|result| result.as_ref().ok().map(ChangeSet::deterministic_access_set))
-                .collect::<Vec<_>>();
+            let ok_changesets =
+                results.iter().filter_map(|result| result.as_ref().ok()).collect::<Vec<_>>();
+            let access_sets =
+                kanari_move_runtime_v2::changeset::deterministic_access_sets(ok_changesets);
             let mut retry_reason = results.iter().any(Result::is_err).then_some("execution_error");
             let mut retry_serial = retry_reason.is_some();
             for i in 0..access_sets.len() {
-                let Some(left) = &access_sets[i] else {
-                    continue;
-                };
-                let conflicts =
-                    access_sets[..i].iter().flatten().any(|right| left.conflicts_with(right));
+                let left = &access_sets[i];
+                let conflicts = access_sets[..i].iter().any(|right| left.conflicts_with(right));
                 if conflicts {
                     retry_reason.get_or_insert("intra_wave_conflict");
                     retry_serial = true;
@@ -2549,6 +2855,7 @@ impl BlockchainEngine {
                             Self::apply_dependency_aware_changesets_without_supply_validation(
                                 &mut candidate,
                                 &mut wave_changesets,
+                                None,
                             )
                             .map(|_| ())
                     {
@@ -2557,10 +2864,7 @@ impl BlockchainEngine {
                         retry_serial = true;
                     }
                     if !retry_serial {
-                        if let Err(error) = candidate
-                            .repair_legacy_native_wallet_overcount()
-                            .and_then(|_| candidate.validate_supply_invariants())
-                        {
+                        if let Err(error) = candidate.validate_supply_invariants() {
                             log::warn!(
                                 "Speculative wave supply validation rejected; retrying serially: {error}"
                             );
@@ -2582,9 +2886,11 @@ impl BlockchainEngine {
             if !retry_serial {
                 speculative_committed_waves += 1;
                 speculative_committed_txs += wave.len();
-                let committed = committed_wave_changesets
-                    .as_ref()
-                    .expect("committed speculative wave must retain changesets");
+                let committed = committed_wave_changesets.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Speculative wave committed without retained changesets; internal invariant violated"
+                    )
+                })?;
                 for (index, (signed_tx, result)) in wave.iter().zip(&results).enumerate() {
                     result.as_ref().map_err(|error| {
                         anyhow::anyhow!(
@@ -2613,6 +2919,7 @@ impl BlockchainEngine {
             for signed_tx in &wave {
                 let result = self.execute_transaction_with_runtime_internal(
                     &signed_tx.transaction,
+                    signed_tx.transaction_hash(),
                     &self.runtime_pool[0],
                     state_arc,
                     false,
@@ -2633,10 +2940,12 @@ impl BlockchainEngine {
                         let failed = self.failed_changeset_for_error(
                             &signed_tx.transaction,
                             state_arc,
-                            error.to_string(),
+                            &error,
                         )?;
-                        let mut state_write =
-                            state_arc.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let mut state_write = state_arc.write().unwrap_or_else(|poisoned| {
+                            error!("State lock poisoned while applying deterministic failure changeset; recovering...");
+                            poisoned.into_inner()
+                        });
                         if let Err(apply_error) = state_write.apply_changeset(&failed) {
                             return Err(apply_error)
                                 .context("Failed to apply deterministic failure gas changeset");
@@ -2716,7 +3025,7 @@ impl BlockchainEngine {
         &self,
         tx: &Transaction,
         state_arc: &Arc<RwLock<StateManager>>,
-        error_message: String,
+        error: &anyhow::Error,
     ) -> Result<ChangeSet> {
         let sender_addr = KanariAddress::parse_to_account_address(tx.sender_address())?;
         let gas_op = match tx {
@@ -2743,7 +3052,10 @@ impl BlockchainEngine {
             .context("Failed to calculate failure gas cost")?;
 
         let (balance, object_cap) = {
-            let state = state_arc.read().unwrap_or_else(|error| error.into_inner());
+            let state = state_arc.read().unwrap_or_else(|poisoned| {
+                error!("State lock poisoned while computing failed-tx gas; recovering...");
+                poisoned.into_inner()
+            });
             let wallet = state.resolve_owner_token_balance(sender_addr, &gas_coin).unwrap_or(0);
             // Non-native fees settle at the gas-object level, so a failed
             // transaction must never credit the DAO more than the designated
@@ -2751,47 +3063,16 @@ impl BlockchainEngine {
             let cap = if gas_coin == GAS_COIN {
                 u64::MAX
             } else {
-                tx.gas_payment()
-                    .map(|payment| {
-                        payment
-                            .payment_objects
-                            .iter()
-                            .filter_map(|payment_ref| {
-                                state
-                                    .get_object(&payment_ref.object_id)
-                                    .ok()
-                                    .flatten()
-                                    .filter(|object| {
-                                        Self::is_gas_coin_type(&object.type_, &gas_coin)
-                                    })
-                                    .and_then(|object| CoinModule::read_balance(&object.data))
-                            })
-                            .fold(0u64, |sum, amount| sum.saturating_add(amount))
-                    })
-                    .unwrap_or(0)
+                Self::gas_payment_object_balance(&state, tx, &gas_coin)
             };
             (wallet, cap)
         };
-        // Version/digest races are concurrency artifacts, not sender faults:
-        // another transaction mutated a referenced object between submit and
-        // execution. Failing these free (no gas charge) lets bulk/concurrent
-        // senders retry with fresh refs instead of burning gas on every loser.
-        const RACE_MARKERS: [&str; 4] = [
-            "Object version mismatch for",
-            "Object digest mismatch for",
-            "Gas payment version mismatch for",
-            "Gas payment digest mismatch for",
-        ];
-        let is_race = RACE_MARKERS.iter().any(|marker| error_message.contains(marker));
-        let (gas_cost, error_message) = if is_race {
-            (
-                0,
-                format!(
-                    "{error_message} (object changed concurrently; retry with fresh object refs)"
-                ),
-            )
+        // Only typed stale-object-reference errors are concurrency artifacts
+        // (zero gas, retryable); all other errors charge the sender.
+        let (gas_cost, error_message) = if is_object_race(error) {
+            (0, format!("{error} (object changed concurrently; retry with fresh object refs)"))
         } else {
-            (requested_cost.min(balance).min(object_cap), error_message)
+            (requested_cost.min(balance).min(object_cap), error.to_string())
         };
         let mut changeset = ChangeSet::new();
         changeset.set_transaction_context(tx.object_inputs(), tx.gas_payment());
@@ -2802,9 +3083,12 @@ impl BlockchainEngine {
             gas_cost,
             base_units,
             &gas_coin,
-            tx,
+            tx.hash().as_slice(),
         )?;
-        let state = state_arc.read().unwrap_or_else(|error| error.into_inner());
+        let state = state_arc.read().unwrap_or_else(|poisoned| {
+            error!("State lock poisoned while annotating failed-tx effects; recovering...");
+            poisoned.into_inner()
+        });
         Self::annotate_changeset_object_effects(&state, &mut changeset)?;
         Ok(changeset)
     }
@@ -2832,85 +3116,66 @@ impl BlockchainEngine {
 
     fn apply_gas_and_sequence(
         changeset: &mut ChangeSet,
-        sender: AccountAddress,
+        _sender: AccountAddress,
         gas_cost: u64,
         gas_used: u64,
         gas_coin: &str,
-        tx: &Transaction,
+        tx_hash: &[u8],
     ) -> Result<()> {
-        // Non-native fees debit the sender's gas object and create an equal
-        // DAO-owned Coin<T> output in the same transaction effects.
-        if gas_coin != GAS_COIN {
+        // Every fee is a real DAO-owned `Coin<T>` object. The state layer only
+        // reads that object to debit the declared gas coin; there is no fee
+        // amount, recipient or settlement-coin metadata on the changeset.
+        if gas_cost > 0 {
             let dao_addr = AccountAddress::from_hex_literal(KanariAddress::DAO_ADDRESS)?;
-            changeset.collect_gas_for_coin(dao_addr, gas_coin, gas_cost);
-            if gas_cost > 0 {
-                let normalized_coin = CoinModule::normalize_token_type(gas_coin);
-                let coin_type = CoinModule::coin_type(&normalized_coin);
-                let mut seed = b"KANARI::DAO::GAS_FEE_COIN::".to_vec();
-                seed.extend_from_slice(tx.hash().as_slice());
-                seed.extend_from_slice(normalized_coin.as_bytes());
-                let hash = kanari_crypto::hash_data_blake3(&seed);
-                let mut coin_id_bytes = [0u8; AccountAddress::LENGTH];
-                coin_id_bytes.copy_from_slice(&hash);
-                let coin_id = AccountAddress::new(coin_id_bytes);
-                let uid = kanari_types::object::UIDRecord::new(coin_id);
-                let mut data = coin_id.to_vec();
-                data.extend_from_slice(&gas_cost.to_le_bytes());
-                changeset.add_created_object(
-                    dao_addr,
-                    coin_type,
-                    data,
-                    1,
-                    Some(uid),
-                    None,
-                    Some(coin_id.to_hex_literal()),
-                );
-            }
-            changeset.set_gas_used(gas_used);
-            return Ok(());
+            changeset.add_gas_fee_coin_object(dao_addr, gas_coin, gas_cost, tx_hash);
         }
-        let sender_owner_delta = changeset.get_or_create_owner_delta(sender);
-        sender_owner_delta.debit(gas_cost);
-
-        let dao_addr = AccountAddress::from_hex_literal(KanariAddress::DAO_ADDRESS)?;
-        let dao_delta_before =
-            changeset.owner_deltas.get(&dao_addr).map(|delta| delta.balance_delta).unwrap_or(0);
-        let dao_gas_credit_before =
-            changeset.native_gas_credits.get(&dao_addr).copied().unwrap_or(0);
-        changeset.collect_gas(dao_addr, gas_cost);
-        let dao_delta_after =
-            changeset.owner_deltas.get(&dao_addr).map(|delta| delta.balance_delta).unwrap_or(0);
-        ensure!(
-            dao_delta_after
-                .checked_sub(dao_delta_before)
-                .is_some_and(|delta| delta == i128::from(gas_cost)),
-            "DAO gas credit mismatch: expected {} Mist",
-            gas_cost
-        );
-        ensure!(
-            changeset
-                .native_gas_credits
-                .get(&dao_addr)
-                .copied()
-                .and_then(|credit| credit.checked_sub(dao_gas_credit_before))
-                == Some(gas_cost),
-            "DAO gas-credit metadata mismatch: expected {} Mist",
-            gas_cost
-        );
         changeset.set_gas_used(gas_used);
         Ok(())
     }
 
     /// Reject malformed payloads at admission so they cannot occupy a mempool
     /// lane or later become zero-gas failed checkpoint effects.
-    pub(crate) fn validate_transaction_admission_shape(tx: &Transaction) -> Result<()> {
+    pub(crate) fn validate_transaction_admission_shape(&self, tx: &Transaction) -> Result<()> {
+        self.validate_transaction_admission_shape_with_size(tx, bcs::serialized_size(tx)?)
+    }
+
+    pub(crate) fn validate_transaction_admission_shape_with_size(
+        &self,
+        tx: &Transaction,
+        serialized_tx_bytes: usize,
+    ) -> Result<()> {
+        self.validate_transaction_admission_shape_inner(tx, serialized_tx_bytes, None)
+    }
+
+    /// Admission-batch variant: the caller parsed this sender once for the whole
+    /// batch. Only the sender-address parse is skipped; every other check and
+    /// error message is identical to the shared implementation.
+    pub(crate) fn validate_transaction_admission_shape_with_parsed_sender(
+        &self,
+        tx: &Transaction,
+        serialized_tx_bytes: usize,
+        sender_address_valid: bool,
+    ) -> Result<()> {
+        self.validate_transaction_admission_shape_inner(
+            tx,
+            serialized_tx_bytes,
+            Some(sender_address_valid),
+        )
+    }
+
+    fn validate_transaction_admission_shape_inner(
+        &self,
+        tx: &Transaction,
+        serialized_tx_bytes: usize,
+        sender_address_valid: Option<bool>,
+    ) -> Result<()> {
         ensure!(
-            bcs::serialized_size(tx)? <= MAX_TRANSACTION_BYTES,
+            serialized_tx_bytes <= MAX_TRANSACTION_BYTES,
             "Transaction exceeds {} byte admission limit",
             MAX_TRANSACTION_BYTES
         );
-        let object_count = tx.object_inputs().len()
-            + tx.gas_payment().map(|payment| payment.payment_objects.len()).unwrap_or(0);
+        let object_count = tx.object_inputs_ref().len()
+            + tx.gas_payment_ref().map(|payment| payment.payment_objects.len()).unwrap_or(0);
         ensure!(
             object_count <= MAX_TRANSACTION_OBJECTS,
             "Transaction references {} objects, exceeding maximum {}",
@@ -2920,21 +3185,29 @@ impl BlockchainEngine {
         // Object ids must canonicalize: storage and access tracking key by
         // the canonical full form, so a non-hex id can never resolve.
         // Rejecting at admission keeps every downstream canonicalization
-        // infallible (no fallbacks on execution paths).
-        for input in tx.object_inputs() {
+        // infallible on execution paths.
+        for input in tx.object_inputs_ref() {
             ensure!(
                 kanari_types::object::canonical_object_id(&input.object_ref.object_id).is_some(),
                 "Object input id {} is not a valid hex object address",
                 input.object_ref.object_id
             );
         }
-        if let Some(payment) = tx.gas_payment() {
+        if let Some(payment) = tx.gas_payment_ref() {
             for payment_object in &payment.payment_objects {
                 ensure!(
                     kanari_types::object::canonical_object_id(&payment_object.object_id).is_some(),
                     "Gas payment object id {} is not a valid hex object address",
                     payment_object.object_id
                 );
+            }
+            // The executor settles against the protocol-fixed table, so a
+            // wallet-pinned price version newer or stale relative to it must
+            // never reach the mempool. `None` is treated as the current fixed
+            // version for transactions without an explicit version.
+            let table = kanari_types::gas_market::GasPriceTable::protocol();
+            if let Err(error) = table.check_version(payment.price_version) {
+                anyhow::bail!("Invalid gas price version: {error}");
             }
         }
         ensure!(
@@ -2948,14 +3221,6 @@ impl BlockchainEngine {
             Self::is_supported_gas_coin_type(&gas_coin),
             "Unsupported gas coin type: {gas_coin}"
         );
-        // Reject nonces that would overflow JSON safe integer range (2^53).
-        const MAX_NONCE: u64 = (1u64 << 53) - 1;
-        ensure!(
-            tx.nonce() <= MAX_NONCE,
-            "Transaction nonce {} exceeds maximum {}",
-            tx.nonce(),
-            MAX_NONCE,
-        );
         // Backend fast-path transfers/burns must move a non-zero amount,
         // mirroring the Move coin module's EZERO_AMOUNT rule. Zero-amount
         // requests are client bugs, never valid state transitions.
@@ -2966,8 +3231,14 @@ impl BlockchainEngine {
             };
             ensure!(amount > 0, "Native transfer/burn amount must be non-zero");
         }
-        KanariAddress::parse_to_account_address(tx.sender_address())
-            .context("Invalid transaction sender address")?;
+        match sender_address_valid {
+            None => {
+                KanariAddress::parse_to_account_address(tx.sender_address())
+                    .context("Invalid transaction sender address")?;
+            }
+            Some(true) => {}
+            Some(false) => anyhow::bail!("Invalid transaction sender address"),
+        }
 
         if let Transaction::ExecuteFunction { module, type_args, .. } = tx {
             let mut parts = module.split("::");
@@ -3006,8 +3277,15 @@ impl BlockchainEngine {
         state_arc: &Arc<RwLock<StateManager>>,
         timestamp: Option<u64>,
     ) -> Result<ChangeSet> {
+        let tx_hash = tx.hash();
         self.execute_transaction_with_runtime_internal(
-            tx, runtime, state_arc, true, timestamp, false,
+            tx,
+            tx_hash.as_slice(),
+            runtime,
+            state_arc,
+            true,
+            timestamp,
+            false,
         )
     }
 
@@ -3015,6 +3293,7 @@ impl BlockchainEngine {
     pub(crate) fn execute_transaction_with_runtime_internal(
         &self,
         tx: &Transaction,
+        tx_hash: &[u8],
         runtime: &kanari_move_runtime_v2::move_runtime::MoveRuntime,
         state_arc: &Arc<RwLock<StateManager>>,
         _validate_sequence: bool,
@@ -3026,10 +3305,11 @@ impl BlockchainEngine {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            (!state.overlay.is_empty()).then(|| Arc::new(state.overlay.clone()))
+            (!state.overlay.is_empty()).then(|| state.overlay.clone())
         };
         self.execute_transaction_with_runtime_overlay(
             tx,
+            tx_hash,
             runtime,
             state_arc,
             _validate_sequence,
@@ -3043,6 +3323,7 @@ impl BlockchainEngine {
     fn execute_transaction_with_runtime_overlay(
         &self,
         tx: &Transaction,
+        tx_hash: &[u8],
         runtime: &kanari_move_runtime_v2::move_runtime::MoveRuntime,
         state_arc: &Arc<RwLock<StateManager>>,
         _validate_sequence: bool,
@@ -3056,6 +3337,8 @@ impl BlockchainEngine {
         let mut gas_meter = GasMeter::new(tx.gas_limit(), unit_price);
         let mut changeset = ChangeSet::new();
         changeset.set_transaction_context(tx.object_inputs(), tx.gas_payment());
+        let mut execution_overlay = state_overlay.clone();
+        let mut reserved_gas: Option<(String, u64)> = None;
 
         let native_call = tx.native_call();
 
@@ -3092,8 +3375,37 @@ impl BlockchainEngine {
             }
         };
         Self::validate_transaction_object_access(&state, tx, sender_addr)?;
+
+        // Generic Move calls may use one supported `Coin<T>` as both gas and a
+        // mutable input (Sui's gas coin). Reserve the maximum charge in an
+        // execution-only overlay so Move cannot spend the gas budget.
+        if native_call.is_none()
+            && max_gas_cost > 0
+            && let Some(canonical_gas_id) = Self::gas_coin_move_input_id(tx, &gas_coin, &state)?
+        {
+            execution_overlay = Some(Self::overlay_with_reserved_gas(
+                execution_overlay,
+                &state,
+                &gas_coin,
+                &canonical_gas_id,
+                max_gas_cost,
+            )?);
+            reserved_gas = Some((canonical_gas_id, max_gas_cost));
+        }
+
         if max_gas_cost > 0 {
-            let balance = state.resolve_owner_token_balance(sender_addr, &gas_coin).unwrap_or(0);
+            // Explicit gas payment objects are the canonical source for this
+            // transaction. When they already cover the maximum charge, skip the
+            // owner-wide balance walk (which re-reads every Coin owned by the
+            // sender for every transaction). If they cannot cover it, fall back
+            // to the previous owner-wide check so acceptance semantics stay the
+            // same for wallets that spread funds across owned objects.
+            let payment_object_balance = Self::gas_payment_object_balance(&state, tx, &gas_coin);
+            let balance = if payment_object_balance >= max_gas_cost {
+                payment_object_balance
+            } else {
+                state.resolve_owner_token_balance(sender_addr, &gas_coin).unwrap_or(0)
+            };
             if balance < max_gas_cost {
                 let msg = format!(
                     "Insufficient balance for maximum gas: need {}, have {}",
@@ -3106,7 +3418,7 @@ impl BlockchainEngine {
                     base_gas_cost.min(balance),
                     gas_meter.gas_used,
                     &gas_coin,
-                    tx,
+                    tx_hash,
                 )?;
                 Self::annotate_changeset_object_effects(&state, &mut changeset)?;
                 return Ok(changeset);
@@ -3114,25 +3426,22 @@ impl BlockchainEngine {
             // Non-native fees settle at the gas-object level: the designated
             // payment objects must cover the maximum, otherwise apply would
             // fail the whole checkpoint instead of failing just this tx.
-            if gas_coin != GAS_COIN {
-                let object_balance = Self::gas_payment_object_balance(&state, tx, &gas_coin);
-                if object_balance < max_gas_cost {
-                    let msg = format!(
-                        "Insufficient gas object balance for maximum gas: need {}, have {}",
-                        max_gas_cost, object_balance
-                    );
-                    changeset.mark_failed(msg);
-                    Self::apply_gas_and_sequence(
-                        &mut changeset,
-                        sender_addr,
-                        base_gas_cost.min(object_balance),
-                        gas_meter.gas_used,
-                        &gas_coin,
-                        tx,
-                    )?;
-                    Self::annotate_changeset_object_effects(&state, &mut changeset)?;
-                    return Ok(changeset);
-                }
+            if gas_coin != GAS_COIN && payment_object_balance < max_gas_cost {
+                let msg = format!(
+                    "Insufficient gas object balance for maximum gas: need {}, have {}",
+                    max_gas_cost, payment_object_balance
+                );
+                changeset.mark_failed(msg);
+                Self::apply_gas_and_sequence(
+                    &mut changeset,
+                    sender_addr,
+                    base_gas_cost.min(payment_object_balance),
+                    gas_meter.gas_used,
+                    &gas_coin,
+                    tx_hash,
+                )?;
+                Self::annotate_changeset_object_effects(&state, &mut changeset)?;
+                return Ok(changeset);
             }
         }
 
@@ -3213,7 +3522,6 @@ impl BlockchainEngine {
                     amount,
                 }) = native_call.clone()
                 {
-                    let state = state_arc.read().unwrap_or_else(|e| e.into_inner());
                     match Self::execute_backend_native_transfer(
                         &state,
                         tx,
@@ -3235,7 +3543,7 @@ impl BlockchainEngine {
                         base_gas_cost,
                         gas_meter.gas_used,
                         &gas_coin,
-                        tx,
+                        tx_hash,
                     )?;
                     Self::annotate_changeset_object_effects(&state, &mut changeset)?;
                     return Ok(changeset);
@@ -3244,8 +3552,7 @@ impl BlockchainEngine {
                 if let Some(kanari_types::transaction::NativeCall::Burn { amount }) =
                     native_call.clone()
                 {
-                    let state = state_arc.read().unwrap_or_else(|e| e.into_inner());
-                    match Self::execute_backend_native_burn(
+                    let burn_succeeded = match Self::execute_backend_native_burn(
                         &state,
                         tx,
                         sender_addr,
@@ -3253,20 +3560,27 @@ impl BlockchainEngine {
                         base_gas_cost,
                         &mut changeset,
                     ) {
-                        Ok(()) => {}
+                        Ok(object_changes) => Some(object_changes),
                         Err(e) => {
                             changeset.mark_failed(format!("Execution failed: {}", e));
+                            None
                         }
-                    }
+                    };
                     Self::apply_gas_and_sequence(
                         &mut changeset,
                         sender_addr,
                         base_gas_cost,
                         gas_meter.gas_used,
                         &gas_coin,
-                        tx,
+                        tx_hash,
                     )?;
-                    Self::annotate_changeset_object_effects(&state, &mut changeset)?;
+                    if let (true, Some(object_changes)) = (gas_coin == GAS_COIN, burn_succeeded) {
+                        // The native fast path already knows the previous and
+                        // next object refs; avoid another state lookup per tx.
+                        changeset.set_explicit_object_changes(object_changes);
+                    } else {
+                        Self::annotate_changeset_object_effects(&state, &mut changeset)?;
+                    }
                     return Ok(changeset);
                 }
 
@@ -3300,9 +3614,9 @@ impl BlockchainEngine {
                             sender: Some(sender_addr),
                             gas_info: Some((tx.gas_limit(), unit_price)),
                             timestamp,
-                            tx_hash: Some(tx.hash()),
+                            tx_hash: Some(tx_hash.to_vec()),
                             persist_runtime_state,
-                            state_overlay: state_overlay.clone(),
+                            state_overlay: execution_overlay.clone(),
                         },
                     ) {
                         Ok(move_cs) => changeset.merge(move_cs),
@@ -3313,6 +3627,16 @@ impl BlockchainEngine {
                     }
                 }
             }
+        }
+
+        if changeset.success
+            && let Some((canonical_gas_id, reserve)) = reserved_gas.as_ref()
+        {
+            ensure!(
+                Self::refund_reserved_gas(&mut changeset, &gas_coin, canonical_gas_id, *reserve)?,
+                "Reserved gas coin {} was not written back by Move",
+                canonical_gas_id
+            );
         }
 
         let charged_gas_units = changeset.gas_used.max(gas_meter.gas_used);
@@ -3330,9 +3654,8 @@ impl BlockchainEngine {
             charged_gas_cost,
             charged_gas_units,
             &gas_coin,
-            tx,
+            tx_hash,
         )?;
-        let state = state_arc.read().unwrap_or_else(|e| e.into_inner());
         Self::annotate_changeset_object_effects(&state, &mut changeset)?;
         Ok(changeset)
     }
@@ -3345,10 +3668,14 @@ impl BlockchainEngine {
 
         for (object_id, created) in &changeset.created_objects {
             let next_ref = created.object_ref(object_id);
-            if let Some(existing) = state.get_object(object_id)? {
-                let previous_owner = existing.owner_kind();
+            if let Some(existing) = state.read_stored_object(object_id)? {
+                let previous_owner = existing.owner_kind;
                 let next_owner = created.owner_kind();
-                let previous_ref = existing.object_ref(object_id);
+                let previous_ref = ObjectRef::new(
+                    object_id.clone(),
+                    Some(existing.version),
+                    Some(blake3_hex_0x(&existing.data)),
+                );
                 let moved = existing.owner != created.owner;
                 let change_type =
                     if moved { ObjectChangeKind::Transferred } else { ObjectChangeKind::Mutated };
@@ -3387,11 +3714,15 @@ impl BlockchainEngine {
 
         for object_id in &changeset.deleted_objects {
             let (previous_owner, previous_version, previous_object_ref) =
-                if let Some(existing) = state.get_object(object_id)? {
+                if let Some(existing) = state.read_stored_object(object_id)? {
                     (
-                        Some(existing.owner_kind()),
+                        Some(existing.owner_kind),
                         Some(existing.version),
-                        Some(existing.object_ref(object_id)),
+                        Some(ObjectRef::new(
+                            object_id.clone(),
+                            Some(existing.version),
+                            Some(blake3_hex_0x(&existing.data)),
+                        )),
                     )
                 } else {
                     (None, None, None)
@@ -3424,7 +3755,9 @@ impl BlockchainEngine {
             .object_inputs()
             .into_iter()
             .filter(|input| input.mutable)
-            .map(|input| input.object_ref.object_id)
+            .filter_map(|input| {
+                kanari_types::object::canonical_object_id(&input.object_ref.object_id)
+            })
             .collect::<HashSet<_>>();
 
         for input in tx.object_inputs() {
@@ -3454,32 +3787,36 @@ impl BlockchainEngine {
             if let Some(version) = input.object_ref.version
                 && stored.version != version
             {
-                anyhow::bail!(
-                    "Object version mismatch for {}: expected {}, found {}",
-                    input.object_ref.object_id,
-                    version,
-                    stored.version
-                );
+                return Err(ObjectRaceError {
+                    object_id: input.object_ref.object_id.clone(),
+                    detail: format!(
+                        "version mismatch: expected {version}, found {}",
+                        stored.version
+                    ),
+                }
+                .into());
             }
 
             if let Some(digest) = &input.object_ref.digest
                 && stored.digest() != *digest
             {
-                anyhow::bail!("Object digest mismatch for {}", input.object_ref.object_id);
+                return Err(ObjectRaceError {
+                    object_id: input.object_ref.object_id.clone(),
+                    detail: "digest mismatch".to_string(),
+                }
+                .into());
             }
 
             if let Some(owner) = input.owner {
                 match owner {
                     ObjectOwnerKind::AddressOwner(expected_owner) => {
-                        let actual_owner = match &stored.owner_kind {
-                            ObjectOwnerKind::AddressOwner(address) => {
-                                KanariAddress::parse_to_account_address(address)?
-                            }
-                            _ => anyhow::bail!(
-                                "Object {} is not canonically address-owned",
-                                input.object_ref.object_id
-                            ),
-                        };
+                        let actual_owner =
+                            stored.owner_kind.address_account_parsed()?.ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Object {} is not canonically address-owned",
+                                    input.object_ref.object_id
+                                )
+                            })?;
                         // Address-owned mutable objects are sender-only. A
                         // protocol that needs cross-party mutation must use a
                         // shared object (or an explicit capability flow), as
@@ -3519,12 +3856,12 @@ impl BlockchainEngine {
         }
 
         if let Some(gas_payment) = tx.gas_payment() {
-            let expected_owner = KanariAddress::parse_to_account_address(&gas_payment.owner)?;
+            let expected_owner = gas_payment.owner_account_parsed()?;
             if expected_owner != sender_addr {
                 anyhow::bail!("Gas payment owner must match sender");
             }
-            // Declared settlement coin (`None` = native KANARI for legacy
-            // wallets). Every payment object must be a `Coin<T>` of exactly
+            // Declared settlement coin (`None` = native KANARI). Every payment
+            // object must be a `Coin<T>` of exactly
             // that type; `gas_coin_type()` already returns the canonical form.
             let gas_coin = gas_payment.gas_coin_type();
             ensure!(
@@ -3533,8 +3870,16 @@ impl BlockchainEngine {
             );
             if strict_metadata {
                 ensure!(
-                    !gas_payment.payment_objects.is_empty(),
-                    "ExecuteFunction gas payment must declare at least one payment object"
+                    gas_payment.payment_objects.len() == 1,
+                    "ExecuteFunction gas payment must declare exactly one payment object"
+                );
+                ensure!(
+                    gas_payment.budget == tx.gas_limit(),
+                    "Gas payment budget must match transaction gas limit"
+                );
+                ensure!(
+                    gas_payment.price == tx.gas_price(),
+                    "Gas payment price must match transaction gas price"
                 );
             }
 
@@ -3565,40 +3910,46 @@ impl BlockchainEngine {
                 if let Some(version) = payment.version
                     && stored.version != version
                 {
-                    anyhow::bail!(
-                        "Gas payment version mismatch for {}: expected {}, found {}",
-                        payment.object_id,
-                        version,
-                        stored.version
-                    );
+                    return Err(ObjectRaceError {
+                        object_id: payment.object_id.clone(),
+                        detail: format!(
+                            "gas payment version mismatch: expected {version}, found {}",
+                            stored.version
+                        ),
+                    }
+                    .into());
                 }
                 if let Some(digest) = &payment.digest
                     && stored.digest() != *digest
                 {
-                    anyhow::bail!("Gas payment digest mismatch for {}", payment.object_id);
+                    return Err(ObjectRaceError {
+                        object_id: payment.object_id.clone(),
+                        detail: "gas payment digest mismatch".to_string(),
+                    }
+                    .into());
                 }
-                let is_same_native_transfer_coin = gas_coin == GAS_COIN
-                    && tx.native_call().is_some_and(|native_call| {
-                        let kanari_types::transaction::NativeCall::Transfer {
-                            coin_object_id, ..
-                        } = native_call
-                        else {
-                            return false;
-                        };
-                        matches!(
-                            (
-                                AccountAddress::from_hex_literal(&coin_object_id),
-                                AccountAddress::from_hex_literal(&payment.object_id),
-                            ),
-                            (Ok(transfer_id), Ok(gas_id)) if transfer_id == gas_id
-                        )
-                    });
+                let payment_canonical_id =
+                    kanari_types::object::canonical_object_id(&payment.object_id)
+                        .ok_or_else(|| anyhow::anyhow!("Invalid gas payment object id"))?;
+                // A supported `Coin<T>` may double as gas and a mutable Move
+                // input: the engine reserves the max charge before execution
+                // and refunds the unused portion afterward, like Sui's gas coin.
+                let is_gas_coin_input = Self::gas_coin_move_input_id(tx, &gas_coin, state)?
+                    .as_deref()
+                    == Some(payment_canonical_id.as_str());
                 ensure!(
-                    !mutable_input_ids.contains(&payment.object_id) || is_same_native_transfer_coin,
+                    !mutable_input_ids.contains(&payment_canonical_id) || is_gas_coin_input,
                     "Gas payment object {} cannot overlap with a mutable object input",
                     payment.object_id
                 );
             }
+        }
+
+        if strict_metadata {
+            ensure!(
+                tx.gas_payment().is_some(),
+                "ExecuteFunction transaction must declare an explicit gas payment object"
+            );
         }
 
         Ok(())
@@ -3616,10 +3967,10 @@ impl BlockchainEngine {
             return Ok(Vec::new());
         }
 
-        let mut state_snapshot = self.state_read().clone();
+        let state_snapshot = self.state_read().clone();
         state_snapshot
-            .repair_legacy_native_wallet_overcount()
-            .context("Failed to repair legacy native wallet overcount before effect collection")?;
+            .validate_no_lost_tokens()
+            .context("Supply invariant check failed before effect collection")?;
         let state_arc = Arc::new(RwLock::new(state_snapshot));
 
         if let Some(ts) = timestamp {
@@ -3630,6 +3981,7 @@ impl BlockchainEngine {
         for signed_tx in transactions {
             let changeset = match self.execute_transaction_with_runtime_internal(
                 &signed_tx.transaction,
+                signed_tx.transaction_hash(),
                 &self.runtime_pool[0],
                 &state_arc,
                 false,
@@ -3665,6 +4017,7 @@ impl BlockchainEngine {
                         transferred: Vec::new(),
                         causal_edges: Vec::new(),
                         error_message: Some(error.to_string()),
+                        events: Vec::new(),
                     });
                     continue;
                 }
@@ -3672,7 +4025,10 @@ impl BlockchainEngine {
             };
             effects.push(changeset.effects(signed_tx.transaction.gas_payment()));
 
-            let mut state_write = state_arc.write().unwrap_or_else(|e| e.into_inner());
+            let mut state_write = state_arc.write().unwrap_or_else(|poisoned| {
+                error!("State lock poisoned while applying owned fast-path batch; recovering...");
+                poisoned.into_inner()
+            });
             state_write.apply_changeset(&changeset)?;
         }
 
@@ -3753,7 +4109,7 @@ impl BlockchainEngine {
         }
 
         let (sequence, prev_hash, timestamp) = {
-            let chain = self.blockchain.read().unwrap_or_else(|e| e.into_inner());
+            let chain = self.blockchain_read();
             (
                 chain.latest_checkpoint().sequence.saturating_add(1),
                 chain.latest_checkpoint().hash()?,
@@ -3764,12 +4120,23 @@ impl BlockchainEngine {
                     .max(chain.height().saturating_add(1)),
             )
         };
+        // Start with an empty transaction list and hand the selected owned txs
+        // directly to prepare. This avoids cloning every SignedTransaction just
+        // to read them back out of the checkpoint after execution.
         let mut checkpoint =
-            Checkpoint::new(sequence, Vec::new(), transactions, Vec::new(), timestamp, prev_hash);
-        let prepared = self.prepare_conflict_free_checkpoint_state(&checkpoint)?;
+            Checkpoint::new(sequence, Vec::new(), Vec::new(), Vec::new(), timestamp, prev_hash);
+        let prepared = self
+            .prepare_conflict_free_checkpoint_state_with_transactions(&checkpoint, transactions)?;
         let prepared_at = std::time::Instant::now();
         checkpoint.state_root = prepared.state_root;
         checkpoint.transaction_effects = prepared.effects.into();
+        // Align checkpoint.transactions with executed subset so index-based
+        // lookups in queries.rs always return the matching effect. Already-
+        // committed transactions are skipped during execution and have no
+        // effect entry, so keeping the full list would shift indices.
+        let requires_runtime_side_effect_persistence =
+            Self::requires_runtime_side_effect_persistence(&prepared.transactions);
+        checkpoint.transactions = prepared.transactions.into();
         let aggregated_at = std::time::Instant::now();
 
         let executed = checkpoint
@@ -3785,12 +4152,17 @@ impl BlockchainEngine {
             tx_count,
         };
 
+        // Owned-fastpath prepare already executed conflict-free txs with
+        // cached supply validation inside the executor. Skip the redundant full
+        // canonical supply scan at finalize by default; periodic strict audits
+        // still run via maybe_audit_owned_fastpath_checkpoint.
+        let strict_finalize = Self::env_flag_enabled("KANARI_OWNED_FASTPATH_STRICT_FINALIZE");
         self.apply_prepared_checkpoint(
             checkpoint,
             prepared.state,
             prepared.smt_changes,
-            prepared.transactions,
-            false,
+            requires_runtime_side_effect_persistence,
+            strict_finalize,
         )?;
         self.maybe_audit_owned_fastpath_checkpoint(checkpoint_info.sequence)?;
         let applied_at = std::time::Instant::now();
@@ -3826,12 +4198,28 @@ impl BlockchainEngine {
             return Ok(());
         }
 
+        // Read chain metadata first so the two locks are never nested.
+        let expected_root = {
+            let chain = self.blockchain_read();
+            chain.latest_checkpoint().state_root.clone()
+        };
         let state = self.state_read();
         state
-            .validate_cached_supply_invariants()
-            .context("Owned-fastpath periodic cached supply audit failed")?;
+            .validate_no_lost_tokens()
+            .context("Owned-fastpath periodic strict supply audit failed")?;
         if Self::owned_fastpath_smt_audit_enabled() {
-            state.validate_smt_consistency().context("Owned-fastpath periodic SMT audit failed")?;
+            // DB-backed SMT nodes are no longer part of the hot path. Audit the
+            // same safety property directly: the committed state must still
+            // reproduce the canonical root recorded by the latest checkpoint.
+            let computed_root = state
+                .try_compute_state_root()
+                .context("Owned-fastpath periodic canonical state-root audit failed")?;
+            ensure!(
+                computed_root == expected_root,
+                "Owned-fastpath periodic state-root mismatch: computed={} checkpoint={}",
+                hex::encode(&computed_root),
+                hex::encode(&expected_root)
+            );
         }
         Ok(())
     }
@@ -3889,6 +4277,7 @@ impl BlockchainEngine {
             authorities: self.authorities.clone(),
             consensus_signing_key: self.consensus_signing_key.clone(),
             consensus_public_keys: self.consensus_public_keys.clone(),
+            observed_network_height: self.observed_network_height.clone(),
         }
     }
 
@@ -3915,6 +4304,12 @@ impl BlockchainEngine {
     /// Returns the list of all authority IDs in the network.
     pub fn authorities(&self) -> &[String] {
         &self.authorities
+    }
+
+    /// Returns true when the given consensus authority ID is part of the known validator set.
+    pub fn is_validator_authority(&self, authority_id: &str) -> bool {
+        let normalized = normalize_consensus_authority_id(authority_id);
+        self.authorities.iter().any(|a| a == &normalized) || self.authority_id == normalized
     }
 
     /// Configures the consensus signing key and authority public keys.
@@ -4005,3 +4400,7 @@ mod tests;
 #[cfg(test)]
 #[path = "../tests/unit/engine_mutable_input_tests.rs"]
 mod mutable_input_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/attack_tests.rs"]
+mod attack_tests;

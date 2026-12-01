@@ -16,46 +16,89 @@ fn test_changeset_transfer() {
 
     cs.transfer(from, to, 100);
 
-    assert_eq!(cs.owner_deltas.len(), 2);
-    assert_eq!(cs.owner_deltas.get(&from).invariant("sender change missing").balance_delta, -100);
-    assert_eq!(cs.owner_deltas.get(&to).invariant("recipient change missing").balance_delta, 100);
+    assert!(cs.created_objects.is_empty(), "a bare transfer marker creates no object by itself");
+    assert!(cs.gas_fee_total() == 0, "no fee coin means no fee");
 }
 
 #[test]
-fn test_changeset_mint() {
+fn test_changeset_supply_comes_from_coin_objects() {
     let mut cs = ChangeSet::new();
     let to = AccountAddress::from_hex_literal(KanariAddress::STD_ADDRESS)
         .invariant("valid standard address");
+    let mut data = vec![0u8; kanari_types::layout::MOVE_UID_BYTES];
+    data.extend_from_slice(&1_000u64.to_le_bytes());
 
-    cs.mint(to, 1000);
+    cs.add_created_object(
+        to,
+        "0x2::coin::Coin<0x2::kanari::KANARI>".to_string(),
+        data,
+        1,
+        None,
+        None,
+        Some("0x1000".to_string()),
+    );
 
-    assert_eq!(cs.owner_deltas.len(), 1);
-    assert_eq!(cs.owner_deltas.get(&to).invariant("recipient change missing").balance_delta, 1000);
+    assert_eq!(cs.created_objects.len(), 1, "supply is represented by a real object");
+    assert_eq!(
+        kanari_types::coin::CoinModule::read_balance(&cs.created_objects[0].1.data),
+        Some(1_000)
+    );
 }
 
 #[test]
-fn test_changeset_burn() {
-    let mut cs = ChangeSet::new();
-    let from = AccountAddress::from_hex_literal(KanariAddress::STD_ADDRESS)
+fn nft_cap_is_a_canonical_owned_object_not_a_scalar_record() {
+    let owner = AccountAddress::from_hex_literal(KanariAddress::STD_ADDRESS)
         .invariant("valid standard address");
+    let cap_uid = AccountAddress::from_hex_literal("0x77").invariant("valid cap uid");
+    let collection_id = AccountAddress::from_hex_literal("0x88").invariant("valid collection id");
+    let cap = kanari_types::collection::NftCapRecord::new(
+        kanari_types::object::UIDRecord::new(cap_uid),
+        25,
+        3,
+        collection_id,
+    );
+    let expected_id = cap.object_id();
 
-    cs.burn(from, 500);
+    let mut cs = ChangeSet::new();
+    cs.add_nft_cap(owner, cap);
 
-    assert_eq!(cs.owner_deltas.len(), 1);
-    assert_eq!(cs.owner_deltas.get(&from).invariant("sender change missing").balance_delta, -500);
+    assert_eq!(cs.created_objects.len(), 1, "the cap is a real Move object");
+    let (object_id, object) = &cs.created_objects[0];
+    assert_eq!(object_id, &expected_id);
+    assert_eq!(object.type_, kanari_types::collection::CollectionModule::nft_cap_type());
+    assert_eq!(object.owner, owner);
+    assert_eq!(
+        object.uid.as_ref().invariant("cap has a UID").address(),
+        cap_uid,
+        "the UID address is the object identity"
+    );
+
+    let access = cs.deterministic_access_set();
+    assert!(
+        access.writes.contains(&format!("object:{expected_id}").into_bytes()),
+        "the cap is fenced and stored through the object key"
+    );
 }
 
 #[test]
-fn test_changeset_module_publish() {
+fn test_changeset_burn_deletes_coin_object() {
     let mut cs = ChangeSet::new();
-    let publisher = AccountAddress::from_hex_literal(KanariAddress::KANARI_SYSTEM_ADDRESS)
-        .invariant("valid system address");
 
-    cs.publish_module(publisher, "kanari".to_string());
+    cs.add_deleted_object("0x2000".to_string());
 
-    let change = cs.owner_deltas.get(&publisher).invariant("publisher change missing");
-    assert_eq!(change.modules_added.len(), 1);
-    assert!(change.modules_added.contains("kanari"));
+    assert!(!cs.deleted_objects.is_empty(), "burn is represented by an object deletion");
+}
+
+#[test]
+fn test_changeset_module_publish_uses_canonical_writes() {
+    let mut cs = ChangeSet::new();
+    cs.record_move_write(b"module:0x2:kanari".to_vec(), Some(vec![1, 2, 3]));
+
+    let access = cs.deterministic_access_set();
+    assert!(access.writes.contains(&b"module:0x2:kanari".to_vec()));
+    // Two publishes by the same publisher still conflict, but the fence is
+    // derived from the canonical module write, not an account metadata row.
+    assert!(access.writes.contains(&b"owner:0x2".to_vec()));
 }
 
 #[test]
@@ -67,7 +110,7 @@ fn effects_bucket_object_changes_and_preserve_input_refs() {
         vec![
             ObjectInput {
                 object_ref: ObjectRef::new("0x1", Some(7), Some("0xaaa".to_string())),
-                owner: Some(ObjectOwnerKind::AddressOwner(owner.to_hex_literal())),
+                owner: Some(ObjectOwnerKind::address_owner(&owner)),
                 mutable: true,
             },
             ObjectInput {
@@ -100,7 +143,7 @@ fn effects_bucket_object_changes_and_preserve_input_refs() {
             object_ref: ObjectRef::new("0xc", Some(1), Some("0x1".to_string())),
             previous_object_ref: None,
             type_: Some("0x2::test::Created".to_string()),
-            owner: Some(ObjectOwnerKind::AddressOwner(owner.to_hex_literal())),
+            owner: Some(ObjectOwnerKind::address_owner(&owner)),
             previous_owner: None,
             previous_version: None,
             amount: None,
@@ -118,7 +161,7 @@ fn effects_bucket_object_changes_and_preserve_input_refs() {
                 Some("0xold".to_string()),
             )),
             type_: Some("0x2::test::Transferred".to_string()),
-            owner: Some(ObjectOwnerKind::AddressOwner(owner.to_hex_literal())),
+            owner: Some(ObjectOwnerKind::address_owner(&owner)),
             previous_owner: Some(ObjectOwnerKind::Shared),
             previous_version: Some(1),
             amount: None,
@@ -201,8 +244,7 @@ fn merge_and_merge_from_produce_identical_changesets() {
 
     let mut right = ChangeSet::new();
     right.transfer(owner, owner, 3);
-    right.publish_module(owner, "kanari".to_string());
-    right.add_token_balance_set(owner, "0x2::kanari::KANARI".to_string(), 42);
+    right.record_move_write(b"module:0x1:kanari".to_vec(), Some(vec![1]));
     right.add_event(Event {
         key: b"k".to_vec(),
         sequence_number: 1,
@@ -238,10 +280,64 @@ fn dynamic_field_write_conflicts_with_conservative_read_fence() {
 }
 
 #[test]
+fn traced_dynamic_field_reads_conflict_only_with_the_same_field() {
+    let mut reader = ChangeSet::new();
+    reader.dynamic_field_reads_traced = true;
+    let read_key = crate::common::keys::dynamic_field_key("0x1", b"alpha");
+    reader.record_resolver_reads([read_key]);
+
+    let mut unrelated_writer = ChangeSet::new();
+    unrelated_writer.dynamic_field_reads_traced = true;
+    unrelated_writer.added_dynamic_fields.push(("0x1".to_string(), b"beta".to_vec(), vec![9]));
+
+    let mut same_field_writer = ChangeSet::new();
+    same_field_writer.dynamic_field_reads_traced = true;
+    same_field_writer.added_dynamic_fields.push(("0x1".to_string(), b"alpha".to_vec(), vec![9]));
+
+    let disjoint = deterministic_access_sets([&reader, &unrelated_writer]);
+    assert!(!disjoint[0].conflicts_with(&disjoint[1]));
+
+    let overlapping = deterministic_access_sets([&reader, &same_field_writer]);
+    assert!(overlapping[0].conflicts_with(&overlapping[1]));
+}
+
+#[test]
+fn untraced_reader_still_conflicts_with_traced_writer_in_a_batch() {
+    let reader = ChangeSet::new(); // untraced: blanket `df:*` reader
+    let mut writer = ChangeSet::new();
+    writer.dynamic_field_reads_traced = true;
+    writer.added_dynamic_fields.push(("0x1".to_string(), b"alpha".to_vec(), vec![9]));
+
+    let sets = deterministic_access_sets([&reader, &writer]);
+    assert!(sets[0].conflicts_with(&sets[1]));
+}
+
+#[test]
+fn df_trace_flag_is_execution_metadata_only() {
+    let mut traced = ChangeSet::new();
+    traced.dynamic_field_reads_traced = true;
+    traced.record_resolver_reads([b"df:probe".to_vec()]);
+    let mut plain = ChangeSet::new();
+    plain.record_resolver_reads([b"df:probe".to_vec()]);
+
+    let traced_bytes = bcs::to_bytes(&traced).invariant("serialize traced changeset");
+    assert_eq!(
+        traced_bytes,
+        bcs::to_bytes(&plain).invariant("serialize plain changeset"),
+        "the trace flag must not enter the BCS layout"
+    );
+    assert!(
+        !bcs::from_bytes::<ChangeSet>(&traced_bytes)
+            .invariant("deserialize traced changeset")
+            .dynamic_field_reads_traced,
+        "deserialized changesets must keep the conservative untraced fence"
+    );
+}
+
+#[test]
 fn object_backed_native_gas_debits_do_not_lock_entire_owner() {
     let owner = AccountAddress::from_hex_literal("0x42").unwrap();
     let mut left = ChangeSet::new();
-    left.burn(owner, 10);
     left.gas_payment = Some(GasPayment {
         payment_objects: vec![ObjectRef::new("0x100".to_string(), Some(1), None)],
         owner: owner.to_hex_literal(),
@@ -253,7 +349,6 @@ fn object_backed_native_gas_debits_do_not_lock_entire_owner() {
     left.gas_object_refs.push(ObjectRef::new("0x100".to_string(), Some(1), None));
 
     let mut right = ChangeSet::new();
-    right.burn(owner, 10);
     right.gas_payment = Some(GasPayment {
         payment_objects: vec![ObjectRef::new("0x101".to_string(), Some(1), None)],
         owner: owner.to_hex_literal(),
@@ -273,12 +368,11 @@ fn object_backed_native_gas_debits_do_not_lock_entire_owner() {
 }
 
 #[test]
-fn non_gas_owner_debits_still_lock_owner() {
-    let owner = AccountAddress::from_hex_literal("0x42").unwrap();
+fn same_publisher_module_writes_conflict() {
     let mut left = ChangeSet::new();
-    left.burn(owner, 10);
+    left.record_move_write(b"module:0x42:m1".to_vec(), Some(vec![1]));
     let mut right = ChangeSet::new();
-    right.burn(owner, 10);
+    right.record_move_write(b"module:0x42:m2".to_vec(), Some(vec![2]));
 
     assert!(left.deterministic_access_set().conflicts_with(&right.deterministic_access_set()));
 }

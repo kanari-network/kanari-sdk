@@ -6,12 +6,13 @@
 use anyhow::Result;
 use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
 use kanari_move_runtime_v2::state::StateManager;
+use kanari_types::coin::CoinModule;
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::transaction::ObjectOwnerKind;
 use move_core_types::account_address::AccountAddress;
 
 fn address_owner(owner: AccountAddress) -> ObjectOwnerKind {
-    ObjectOwnerKind::AddressOwner(owner.to_hex_literal())
+    ObjectOwnerKind::address_owner(&owner)
 }
 
 fn coin_data(marker: u8, amount: u64) -> Vec<u8> {
@@ -30,10 +31,11 @@ fn test_multiple_mints_consolidate_into_single_balance() -> Result<()> {
     let alice = AccountAddress::from_hex_literal("0x1111")?;
     let token_type = "0x2::james::JAMES";
 
-    // First mint: 100 tokens
+    // First mint: 100 tokens. The canonical TreasuryCap must advance with
+    // every mint; strict no-lost validation rejects an unbacked `Coin<T>`.
     println!("=== First Mint (100 tokens) ===");
     let mut cs1 = ChangeSet::new();
-    cs1.add_token_balance_set(alice, token_type.to_string(), 100);
+    cs1.add_treasury(alice, token_type.to_string(), 100);
     cs1.created_objects.push((
         "0xaaa1".to_string(),
         CreatedObject {
@@ -47,13 +49,12 @@ fn test_multiple_mints_consolidate_into_single_balance() -> Result<()> {
         },
     ));
 
-    println!("ChangeSet 1 token_balance_sets: {:?}", cs1.token_balance_sets.len());
     state.apply_changeset(&cs1)?;
 
     // Second mint: 50 tokens (should consolidate to 150)
     println!("=== Second Mint (50 tokens) ===");
     let mut cs2 = ChangeSet::new();
-    cs2.add_token_balance_set(alice, token_type.to_string(), 50);
+    cs2.add_treasury(alice, token_type.to_string(), 150);
     cs2.created_objects.push((
         "0xaaa2".to_string(),
         CreatedObject {
@@ -67,13 +68,12 @@ fn test_multiple_mints_consolidate_into_single_balance() -> Result<()> {
         },
     ));
 
-    println!("ChangeSet 2 token_balance_sets: {:?}", cs2.token_balance_sets.len());
     state.apply_changeset(&cs2)?;
 
     // Third mint: 75 tokens (should consolidate to 225)
     println!("=== Third Mint (75 tokens) ===");
     let mut cs3 = ChangeSet::new();
-    cs3.add_token_balance_set(alice, token_type.to_string(), 75);
+    cs3.add_treasury(alice, token_type.to_string(), 225);
     cs3.created_objects.push((
         "0xaaa3".to_string(),
         CreatedObject {
@@ -87,7 +87,6 @@ fn test_multiple_mints_consolidate_into_single_balance() -> Result<()> {
         },
     ));
 
-    println!("ChangeSet 3 token_balance_sets: {:?}", cs3.token_balance_sets.len());
     state.apply_changeset(&cs3)?;
 
     // Verify final balance
@@ -100,37 +99,52 @@ fn test_multiple_mints_consolidate_into_single_balance() -> Result<()> {
 }
 
 #[test]
-fn test_changeset_merge_consolidates_token_balances() -> Result<()> {
-    // Test that when two ChangeSets are merged, token balance sets are consolidated
-    // rather than duplicated.
-
+fn test_changeset_merge_keeps_coin_objects_only() -> Result<()> {
+    // Object-centric merge: two mint changesets merge as two Coin objects.
+    // There is no owner-side balance entry left to consolidate.
     let alice = AccountAddress::from_hex_literal("0x1111")?;
     let token_type = "0x2::james::JAMES";
 
-    // Create first ChangeSet with 100 tokens
     let mut cs1 = ChangeSet::new();
-    cs1.add_token_balance_set(alice, token_type.to_string(), 100);
+    cs1.add_treasury(alice, token_type.to_string(), 150);
+    cs1.created_objects.push((
+        "0xaaa1".to_string(),
+        CreatedObject {
+            owner: alice,
+            owner_kind: address_owner(alice),
+            uid: None,
+            id: None,
+            type_: format!("0x2::coin::Coin<{}>", token_type),
+            data: coin_data(0xA1, 100),
+            version: 1,
+        },
+    ));
 
-    // Create second ChangeSet with 50 tokens for the same (owner, token_type)
     let mut cs2 = ChangeSet::new();
-    cs2.add_token_balance_set(alice, token_type.to_string(), 50);
+    cs2.created_objects.push((
+        "0xaaa2".to_string(),
+        CreatedObject {
+            owner: alice,
+            owner_kind: address_owner(alice),
+            uid: None,
+            id: None,
+            type_: format!("0x2::coin::Coin<{}>", token_type),
+            data: coin_data(0xA2, 50),
+            version: 1,
+        },
+    ));
 
-    println!("Before merge:");
-    println!("  cs1 token_balance_sets: {}", cs1.token_balance_sets.len());
-    println!("  cs2 token_balance_sets: {}", cs2.token_balance_sets.len());
-
-    // Merge cs2 into cs1
     cs1.merge(cs2);
+    let coin_objects = cs1
+        .created_objects
+        .iter()
+        .filter(|(_, created)| CoinModule::is_coin_object_type(&created.type_))
+        .count();
+    assert_eq!(coin_objects, 2, "Both coin objects survive the merge");
 
-    println!("After merge:");
-    println!("  cs1 token_balance_sets: {}", cs1.token_balance_sets.len());
-    assert_eq!(cs1.token_balance_sets.len(), 1, "Should have only 1 consolidated entry, not 2");
-
-    let (_, _, balance) = &cs1.token_balance_sets[0];
-    let combined_amount = balance.value();
-    println!("  Combined amount: {}", combined_amount);
-    assert_eq!(combined_amount, 150, "Merged balance should be 150 (100 + 50)");
-
+    let mut state = StateManager::new_in_memory();
+    state.apply_changeset(&cs1)?;
+    assert_eq!(state.resolve_owner_token_balance(alice, token_type)?, 150);
     Ok(())
 }
 
@@ -145,16 +159,29 @@ fn test_changeset_consolidation_with_treasury() -> Result<()> {
 
     let mut state = StateManager::new_in_memory();
 
-    // Step 1: Create treasury (Alice is publisher)
+    // Step 1: Create the treasury and its backing coin object. Supply is only
+    // valid when every unit is discoverable as a `Coin<T>`.
     println!("=== Step 1: Create Treasury ===");
     let mut cs_treasury = ChangeSet::new();
     cs_treasury.add_treasury(alice, token_type.to_string(), 1000);
+    cs_treasury.created_objects.push((
+        "0xaaa0".to_string(),
+        CreatedObject {
+            owner: alice,
+            owner_kind: address_owner(alice),
+            uid: None,
+            id: None,
+            type_: format!("0x2::coin::Coin<{}>", token_type),
+            data: coin_data(0xA0, 1000),
+            version: 1,
+        },
+    ));
     state.apply_changeset(&cs_treasury)?;
 
-    // Step 2: First mint to Bob
+    // Step 2: Mint 100 to Bob, backed by a treasury increase in the same changeset.
     println!("=== Step 2: First Mint to Bob (100 tokens) ===");
     let mut cs_mint1 = ChangeSet::new();
-    cs_mint1.add_token_balance_set(bob, token_type.to_string(), 100);
+    cs_mint1.add_treasury(alice, token_type.to_string(), 1100);
     cs_mint1.created_objects.push((
         "0xbbb1".to_string(),
         CreatedObject {
@@ -169,10 +196,10 @@ fn test_changeset_consolidation_with_treasury() -> Result<()> {
     ));
     state.apply_changeset(&cs_mint1)?;
 
-    // Step 3: Second mint to Bob
+    // Step 3: Mint 75 more to Bob.
     println!("=== Step 3: Second Mint to Bob (75 tokens) ===");
     let mut cs_mint2 = ChangeSet::new();
-    cs_mint2.add_token_balance_set(bob, token_type.to_string(), 75);
+    cs_mint2.add_treasury(alice, token_type.to_string(), 1175);
     cs_mint2.created_objects.push((
         "0xbbb2".to_string(),
         CreatedObject {
@@ -210,7 +237,7 @@ fn test_multiple_owners_and_token_types() -> Result<()> {
     // Mint KANARI to Alice twice: 100 + 50 = 150
     println!("=== Alice Mint KANARI (100) ===");
     let mut cs1 = ChangeSet::new();
-    cs1.add_token_balance_set(alice, token_kanari.to_string(), 100);
+    cs1.add_treasury(alice, token_kanari.to_string(), 100);
     cs1.created_objects.push((
         "0xaca1".to_string(),
         CreatedObject {
@@ -227,7 +254,7 @@ fn test_multiple_owners_and_token_types() -> Result<()> {
 
     println!("=== Alice Mint KANARI (50) ===");
     let mut cs2 = ChangeSet::new();
-    cs2.add_token_balance_set(alice, token_kanari.to_string(), 50);
+    cs2.add_treasury(alice, token_kanari.to_string(), 150);
     cs2.created_objects.push((
         "0xaca2".to_string(),
         CreatedObject {
@@ -245,7 +272,7 @@ fn test_multiple_owners_and_token_types() -> Result<()> {
     // Mint THB to Bob twice: 200 + 100 = 300
     println!("=== Bob Mint THB (200) ===");
     let mut cs3 = ChangeSet::new();
-    cs3.add_token_balance_set(bob, token_thb.to_string(), 200);
+    cs3.add_treasury(bob, token_thb.to_string(), 200);
     cs3.created_objects.push((
         "0xbcb1".to_string(),
         CreatedObject {
@@ -262,7 +289,7 @@ fn test_multiple_owners_and_token_types() -> Result<()> {
 
     println!("=== Bob Mint THB (100) ===");
     let mut cs4 = ChangeSet::new();
-    cs4.add_token_balance_set(bob, token_thb.to_string(), 100);
+    cs4.add_treasury(bob, token_thb.to_string(), 300);
     cs4.created_objects.push((
         "0xbcb2".to_string(),
         CreatedObject {
@@ -302,6 +329,7 @@ fn test_balance_updates_immediately_after_second_mint_object() -> Result<()> {
     first_coin_data.extend_from_slice(&100u64.to_le_bytes());
 
     let mut cs1 = ChangeSet::new();
+    cs1.add_treasury(alice, token_type.to_string(), 100);
     cs1.add_created_object(
         alice,
         coin_type.to_string(),
@@ -311,13 +339,9 @@ fn test_balance_updates_immediately_after_second_mint_object() -> Result<()> {
         None,
         Some("0xaaa1".to_string()),
     );
-    cs1.add_token_balance_set(alice, token_type.to_string(), 100);
     state.apply_changeset(&cs1)?;
 
-    let first = state
-        .get_owner_state(&alice)
-        .invariant("Alice owner state should exist after first mint")
-        .get_token_balance(token_type);
+    let first = state.resolve_owner_token_balance(alice, token_type)?;
     assert_eq!(first, 100, "first mint should be visible immediately");
 
     let mut second_coin_data = vec![0u8; 32];
@@ -325,6 +349,7 @@ fn test_balance_updates_immediately_after_second_mint_object() -> Result<()> {
     second_coin_data.extend_from_slice(&50u64.to_le_bytes());
 
     let mut cs2 = ChangeSet::new();
+    cs2.add_treasury(alice, token_type.to_string(), 150);
     cs2.created_objects.push((
         "0xbbb2".to_string(),
         CreatedObject {
@@ -337,13 +362,9 @@ fn test_balance_updates_immediately_after_second_mint_object() -> Result<()> {
             version: 1,
         },
     ));
-    cs2.add_token_balance_set(alice, token_type.to_string(), 50);
     state.apply_changeset(&cs2)?;
 
-    let second = state
-        .get_owner_state(&alice)
-        .invariant("Alice owner state should exist after second mint")
-        .get_token_balance(token_type);
+    let second = state.resolve_owner_token_balance(alice, token_type)?;
     assert_eq!(second, 150, "second mint should update balance immediately without self-transfer");
 
     Ok(())
@@ -358,16 +379,15 @@ fn test_self_transfer_should_not_duplicate_coins() -> Result<()> {
     let alice = AccountAddress::from_hex_literal("0x01").invariant("valid test address");
     let mut state = StateManager::new_in_memory();
 
-    // Initialize Alice's account with balance for storing Coins
-    let owner_state = kanari_move_runtime_v2::state::OwnerState::new(alice);
-    state.save_owner_state(&owner_state)?;
+    // Ownership is derived from the Coin objects created below; no account
+    // metadata row is needed.
 
     let token_type = "0x2::james::JAMES";
 
     // First mint: 100 tokens
     println!("=== First Mint: 100 ===");
     let mut cs1 = ChangeSet::new();
-    cs1.add_token_balance_set(alice, token_type.to_string(), 100);
+    cs1.add_treasury(alice, token_type.to_string(), 100);
 
     // Create a Coin object for the first mint
     let coin_1_id = "0x0000000000000000000000000000000000000000000000000000000000c01001";
@@ -388,17 +408,14 @@ fn test_self_transfer_should_not_duplicate_coins() -> Result<()> {
     cs1.created_objects.push((coin_1_id.to_string(), coin_1));
     state.apply_changeset(&cs1)?;
 
-    let balance_after_mint1 = state
-        .get_owner_state(&alice)
-        .invariant("Alice owner state should exist")
-        .get_token_balance(token_type);
+    let balance_after_mint1 = state.resolve_owner_token_balance(alice, token_type)?;
     println!("After mint 1: {}", balance_after_mint1);
     assert_eq!(balance_after_mint1, 100, "First mint should result in 100");
 
     // Second mint: 100 tokens more
     println!("=== Second Mint: 100 ===");
     let mut cs2 = ChangeSet::new();
-    cs2.add_token_balance_set(alice, token_type.to_string(), 100);
+    cs2.add_treasury(alice, token_type.to_string(), 200);
 
     // Create another Coin object for the second mint
     let coin_2_id = "0x0000000000000000000000000000000000000000000000000000000000c01002";
@@ -418,10 +435,7 @@ fn test_self_transfer_should_not_duplicate_coins() -> Result<()> {
     cs2.created_objects.push((coin_2_id.to_string(), coin_2));
     state.apply_changeset(&cs2)?;
 
-    let balance_after_mint2 = state
-        .get_owner_state(&alice)
-        .invariant("Alice owner state should exist")
-        .get_token_balance(token_type);
+    let balance_after_mint2 = state.resolve_owner_token_balance(alice, token_type)?;
     println!("After mint 2: {}", balance_after_mint2);
     assert_eq!(balance_after_mint2, 200, "Second mint should result in total 200");
 
@@ -474,10 +488,7 @@ fn test_self_transfer_should_not_duplicate_coins() -> Result<()> {
 
     state.apply_changeset(&cs_transfer)?;
 
-    let balance_after_transfer = state
-        .get_owner_state(&alice)
-        .invariant("Alice owner state should exist")
-        .get_token_balance(token_type);
+    let balance_after_transfer = state.resolve_owner_token_balance(alice, token_type)?;
     println!("After self-transfer: {}", balance_after_transfer);
 
     // The balance should STILL be 200, NOT 300
@@ -498,15 +509,14 @@ fn test_mint_then_self_transfer_real_scenario() -> Result<()> {
 
     let alice = AccountAddress::from_hex_literal("0x01").invariant("valid test address");
     let mut state = StateManager::new_in_memory();
-    let owner_state = kanari_move_runtime_v2::state::OwnerState::new(alice);
-    state.save_owner_state(&owner_state)?;
+    // Ownership is derived from the Coin objects created below.
 
     let token_type = "0x2::james::JAMES";
 
     // Mint 1: Create changeset with token_balance_set + coin object (simulating Move mint function)
     println!("=== Mint 1: 100 tokens ===");
     let mut cs_mint1 = ChangeSet::new();
-    cs_mint1.add_token_balance_set(alice, token_type.to_string(), 100);
+    cs_mint1.add_treasury(alice, token_type.to_string(), 100);
 
     let mut coin1_data = vec![0u8; 40];
     coin1_data[32..40].copy_from_slice(&(100u64).to_le_bytes());
@@ -524,17 +534,14 @@ fn test_mint_then_self_transfer_real_scenario() -> Result<()> {
     ));
 
     state.apply_changeset(&cs_mint1)?;
-    let bal1 = state
-        .get_owner_state(&alice)
-        .invariant("Alice owner state exists")
-        .get_token_balance(token_type);
+    let bal1 = state.resolve_owner_token_balance(alice, token_type)?;
     println!("After mint 1: {}", bal1);
     assert_eq!(bal1, 100);
 
     // Mint 2: Another 100 tokens
     println!("=== Mint 2: 100 tokens ===");
     let mut cs_mint2 = ChangeSet::new();
-    cs_mint2.add_token_balance_set(alice, token_type.to_string(), 100);
+    cs_mint2.add_treasury(alice, token_type.to_string(), 200);
 
     let mut coin2_data = vec![0u8; 40];
     coin2_data[32..40].copy_from_slice(&(100u64).to_le_bytes());
@@ -552,10 +559,7 @@ fn test_mint_then_self_transfer_real_scenario() -> Result<()> {
     ));
 
     state.apply_changeset(&cs_mint2)?;
-    let bal2 = state
-        .get_owner_state(&alice)
-        .invariant("Alice owner state exists")
-        .get_token_balance(token_type);
+    let bal2 = state.resolve_owner_token_balance(alice, token_type)?;
     println!("After mint 2: {}", bal2);
     assert_eq!(bal2, 200);
 
@@ -582,10 +586,7 @@ fn test_mint_then_self_transfer_real_scenario() -> Result<()> {
     // Also don't add created_objects - split doesn't create new coins, just modifies existing ones
 
     state.apply_changeset(&cs_split)?;
-    let bal3 = state
-        .get_owner_state(&alice)
-        .invariant("Alice owner state exists")
-        .get_token_balance(token_type);
+    let bal3 = state.resolve_owner_token_balance(alice, token_type)?;
     println!("After self-transfer: {}", bal3);
 
     // EXPECTED: Still 200 (100 from original + 100 from split = 200 total)

@@ -92,25 +92,29 @@ fn main() {
         }
     };
 
+    let treasury_cap_objects = publish_cs
+        .created_objects
+        .iter()
+        .filter(|(_, object)| {
+            kanari_types::coin::CoinModule::treasury_cap_token_type(&object.type_).is_some()
+        })
+        .count();
     println!(
-        "Publish ChangeSet produced: accounts={}, treasuries={}, token_sets={}",
-        publish_cs.owner_deltas.len(),
-        publish_cs.treasuries.len(),
-        publish_cs.token_balance_sets.len()
+        "Publish ChangeSet produced: module_writes={}, treasury_objects={}, objects={}",
+        publish_cs.move_writes.len(),
+        treasury_cap_objects,
+        publish_cs.created_objects.len()
     );
 
     // The runtime runs the module's `init` automatically during publish,
     // so there is no separate setup call anymore.
     println!("Module init ran automatically during publish (runtime-managed).");
 
-    // Verbose: print created objects, treasuries, token sets from publish and call
+    // Verbose: print created objects and token sets from publish and call
     println!("Publish created objects:");
     for (id, obj) in publish_cs.created_objects.iter() {
         println!(" id={} owner={:#x} type={}", id, obj.owner, obj.type_);
     }
-    println!("Publish treasuries: {:?}", publish_cs.treasuries);
-    println!("Publish token_balance_sets: {:?}", publish_cs.token_balance_sets);
-
     // Apply ChangeSets to StateManager to observe state changes (supply, balances)
     let mut state = StateManager::new_in_memory();
     if !publish_cs.is_empty() {
@@ -119,7 +123,10 @@ fn main() {
 
     // StateManager in DB mode doesn't expose public maps anymore.
     // Use getters or inspect DB for verification.
-    println!("State total supply: {:?}", state.total_supply);
+    println!(
+        "State total supply: {:?}",
+        state.issued_supply_for_token(kanari_types::gas_coin::GAS_COIN)
+    );
 
     // println!("State token supplies: {:?}", state.token_supplies);
     // println!("State token treasuries: {:?}", state.token_treasuries);
@@ -134,7 +141,7 @@ fn main() {
     //     }
     // }
 
-    // If the call produced created objects or treasuries, try to find a TreasuryCap
+    // If the call produced created objects, try to find a TreasuryCap object
     let mut found_treasury_id: Option<String> = None;
     // Also print events for debugging
     println!("Publish events:");

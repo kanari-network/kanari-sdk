@@ -1,6 +1,8 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::gas_coin::GasModule;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeCall {
     Transfer { coin_object_id: String, recipient: String, amount: u64 },
@@ -9,9 +11,10 @@ pub enum NativeCall {
 
 impl NativeCall {
     pub fn tx_type_label(&self) -> &'static str {
+        let names = GasModule::function_names();
         match self {
-            Self::Transfer { .. } => "transfer",
-            Self::Burn { .. } => "burn",
+            Self::Transfer { .. } => names.transfer,
+            Self::Burn { .. } => names.burn,
         }
     }
 

@@ -8,7 +8,6 @@ use super::*;
 mod supply_balances;
 mod supply_holders;
 mod supply_meta;
-mod supply_repairs;
 mod supply_store;
 mod supply_summary;
 mod supply_tracking;

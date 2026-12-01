@@ -1,7 +1,7 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-/// Threshold multisig over raw signature verification.
+/// Threshold multisig over Kanari wallet-compatible signature verification.
 ///
 /// Unlike `multisig` (which custodies `Coin<T>` and executes proposals),
 /// this module verifies that at least `threshold` of `n` DISTINCT public
@@ -89,7 +89,8 @@ module kanari_system::signature_multisig {
         count
     }
 
-    /// Count valid secp256k1 ECDSA signatures (`hash`: 0 = Keccak256, 1 = Sha256).
+    /// Count valid DER-encoded secp256k1 ECDSA signatures. `hash` is retained
+    /// for ABI compatibility; verification follows the wallet SHA3-256 scheme.
     public fun count_valid_ecdsa_k1(
         public_keys: &vector<vector<u8>>,
         signatures: &vector<vector<u8>>,
@@ -114,7 +115,7 @@ module kanari_system::signature_multisig {
         count
     }
 
-    /// Count valid P-256 ECDSA signatures (SHA-256, 64-byte raw `(r, s)`).
+    /// Count valid DER-encoded P-256 ECDSA signatures (wallet SHA3-256 scheme).
     public fun count_valid_ecdsa_r1(
         public_keys: &vector<vector<u8>>,
         signatures: &vector<vector<u8>>,

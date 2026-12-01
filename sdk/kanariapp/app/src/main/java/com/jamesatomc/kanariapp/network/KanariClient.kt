@@ -2,8 +2,13 @@ package com.jamesatomc.kanariapp.network
 
 import android.util.Log
 import com.jamesatomc.kanariapp.network.models.*
+import com.jamesatomc.kanariapp.network.u64ToLittleEndianBytes
 import com.jamesatomc.kanariapp.wallet.KanariWallet
+import com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginAuth
+import com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginTxSigner
+import com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginTxSigner.SessionExpiredException
 import com.kanari.kanari_crypto.KanariCrypto
+import kotlinx.coroutines.delay
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import kotlinx.serialization.json.*
 import okhttp3.MediaType.Companion.toMediaType
@@ -11,14 +16,7 @@ import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
 import java.io.ByteArrayOutputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-
-// Requested gas price in Mist per gas unit. The active v3.1 gas model
-// discounts any requested price fivefold (floor 1), so the protocol
-// minimum request settles at an effective 1 Mist/unit.
-internal const val DEFAULT_GAS_PRICE: ULong = 1uL
-internal const val DEFAULT_GAS_LIMIT: ULong = 100_000uL
+import kotlin.time.Duration.Companion.milliseconds
 
 class KanariClient(private val environment: KanariEnvironment) {
     private val json = Json {
@@ -27,25 +25,47 @@ class KanariClient(private val environment: KanariEnvironment) {
         encodeDefaults = true
     }
 
-    private val okHttpClient = OkHttpClient.Builder()
-        .addInterceptor(HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BODY
-        })
-        .build()
+    private val okHttpClient: OkHttpClient? by lazy {
+        try {
+            OkHttpClient.Builder()
+                .addInterceptor(HttpLoggingInterceptor().apply {
+                    level = HttpLoggingInterceptor.Level.BODY
+                })
+                .build()
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
-    val authService: AuthService = Retrofit.Builder()
-        .baseUrl(environment.authUrl)
-        .client(okHttpClient)
-        .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
-        .build()
-        .create(AuthService::class.java)
+    val authService: AuthService by lazy {
+        try {
+            val builder = Retrofit.Builder()
+                .baseUrl(environment.authUrl)
+                .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
+            okHttpClient?.let { builder.client(it) }
+            builder.build().create(AuthService::class.java)
+        } catch (_: Throwable) {
+            java.lang.reflect.Proxy.newProxyInstance(
+                AuthService::class.java.classLoader,
+                arrayOf(AuthService::class.java)
+            ) { _, _, _ -> null } as AuthService
+        }
+    }
 
-    val rpcService: KanariRpcService = Retrofit.Builder()
-        .baseUrl(environment.baseUrl)
-        .client(okHttpClient)
-        .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
-        .build()
-        .create(KanariRpcService::class.java)
+    val rpcService: KanariRpcService by lazy {
+        try {
+            val builder = Retrofit.Builder()
+                .baseUrl(environment.baseUrl)
+                .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
+            okHttpClient?.let { builder.client(it) }
+            builder.build().create(KanariRpcService::class.java)
+        } catch (_: Throwable) {
+            java.lang.reflect.Proxy.newProxyInstance(
+                KanariRpcService::class.java.classLoader,
+                arrayOf(KanariRpcService::class.java)
+            ) { _, _, _ -> null } as KanariRpcService
+        }
+    }
 
     // Auth Helper Methods
     suspend fun login(email: String, password: String): ApiResponse<LoginResponse>? {
@@ -58,15 +78,10 @@ class KanariClient(private val environment: KanariEnvironment) {
         }
     }
 
-    private inline fun <reified T> RpcResponse<T>.orThrow(): T? {
-        if (error != null) throw Exception(error!!.message)
-        return result
-    }
-
     private fun <T> RpcResponse<T>.orEmptyOnNotFound(emptyValue: T): T {
         if (error != null) {
-            if (error!!.message.contains("Owner not found", ignoreCase = true)) return emptyValue
-            throw Exception(error!!.message)
+            if (error.message.contains("Owner not found", ignoreCase = true)) return emptyValue
+            throw Exception(error.message)
         }
         return result ?: emptyValue
     }
@@ -152,7 +167,7 @@ class KanariClient(private val environment: KanariEnvironment) {
         val request = RpcRequest(
             method = "kanari_getObject",
             params = buildJsonObject {
-                put("object_id", kotlinx.serialization.json.JsonPrimitive(normalizeAddress(objectId)))
+                put("object_id", JsonPrimitive(normalizeAddress(objectId)))
             }
         )
         val response = rpcService.getSingleObject(request)
@@ -165,6 +180,7 @@ class KanariClient(private val environment: KanariEnvironment) {
      * Use the fully-qualified type including generic parameters, e.g.
      * `0x3ba6...::deepbook::OrderBook<0x2::kanari::KANARI, 0x2::usd::USD>`.
      */
+    @Suppress("unused")
     suspend fun getObjectsByType(objectType: String): List<ObjectInfo> {
         val request = RpcRequest(
             method = "kanari_getObjectsByType",
@@ -179,15 +195,14 @@ class KanariClient(private val environment: KanariEnvironment) {
 
     /**
      * Build the NFT transfer: the server resolves the NFT object
-     * input, gas payment, nonce, and canonical call. Object arguments are
+     * input, gas payment, and canonical call. Object arguments are
      * resolved through `object_inputs` and must remain empty BCS slots.
      */
     suspend fun buildNftTransfer(
         sender: String,
         recipient: String,
         objectId: String,
-        gasLimit: ULong = 100000uL,
-        gasPrice: ULong = DEFAULT_GAS_PRICE
+        gas: GasSettings = DEFAULT_GAS_SETTINGS
     ): CallFunctionData? {
         val request = RpcRequest(
             method = "kanari_buildNftTransfer",
@@ -195,8 +210,7 @@ class KanariClient(private val environment: KanariEnvironment) {
                 put("sender", sender)
                 put("recipient", normalizeAddress(recipient))
                 put("object_id", normalizeAddress(objectId))
-                put("gas_limit", gasLimit.toLong())
-                put("gas_price", gasPrice.toLong())
+                putGasSettings(gas)
                 put("execute_immediate", true)
             }
         )
@@ -210,8 +224,7 @@ class KanariClient(private val environment: KanariEnvironment) {
         recipient: String,
         tokenType: String,
         amount: Long,
-        gasLimit: ULong = 100000uL,
-        gasPrice: ULong = DEFAULT_GAS_PRICE
+        gas: GasSettings = DEFAULT_GAS_SETTINGS
     ): CallFunctionData? {
         val request = RpcRequest(
             method = "kanari_buildKrc1155Transfer",
@@ -220,8 +233,7 @@ class KanariClient(private val environment: KanariEnvironment) {
                 put("recipient", normalizeAddress(recipient))
                 put("token_type", normalizeAddress(tokenType))
                 put("amount", amount)
-                put("gas_limit", gasLimit.toLong())
-                put("gas_price", gasPrice.toLong())
+                putGasSettings(gas)
                 put("execute_immediate", true)
             }
         )
@@ -234,8 +246,7 @@ class KanariClient(private val environment: KanariEnvironment) {
         sender: String,
         recipient: String,
         amount: ULong,
-        gasLimit: ULong = 100000uL,
-        gasPrice: ULong = DEFAULT_GAS_PRICE
+        gas: GasSettings = DEFAULT_GAS_SETTINGS
     ): ObjectTransferData? {
         val request = RpcRequest(
             method = "kanari_buildNativeTransfer",
@@ -243,8 +254,7 @@ class KanariClient(private val environment: KanariEnvironment) {
                 put("sender", sender)
                 put("recipient", normalizeAddress(recipient))
                 put("amount", amount.toLong())
-                put("gas_limit", gasLimit.toLong())
-                put("gas_price", gasPrice.toLong())
+                putGasSettings(gas)
                 put("execute_immediate", true)
             }
         )
@@ -253,13 +263,63 @@ class KanariClient(private val environment: KanariEnvironment) {
         return response.result
     }
 
+    private suspend fun buildNativeCoinConsolidation(
+        sender: String,
+        requiredAmount: ULong,
+    ): CallFunctionData {
+        val request = RpcRequest(
+            method = "kanari_buildNativeCoinConsolidation",
+            params = buildJsonObject {
+                put("sender", sender)
+                put("required_amount", requiredAmount.toLong())
+                putGasSettings()
+                put("execute_immediate", true)
+            }
+        )
+        val response = rpcService.call(request)
+        if (response.error != null) throw Exception(response.error.message)
+        return json.decodeFromJsonElement(
+            response.result ?: throw Exception("Coin consolidation builder returned no transaction")
+        )
+    }
+
+    private suspend fun buildCoinConsolidation(
+        sender: String,
+        tokenType: String,
+        requiredAmount: ULong,
+    ): CallFunctionData {
+        val request = RpcRequest(
+            method = "kanari_buildNativeCoinConsolidation",
+            params = buildJsonObject {
+                put("sender", sender)
+                put("token_type", normalizeTokenType(tokenType))
+                put("required_amount", requiredAmount.toLong())
+                putGasSettings()
+                put("execute_immediate", true)
+            }
+        )
+        val response = rpcService.call(request)
+        if (response.error != null) throw Exception(response.error.message)
+        val prepared = json.decodeFromJsonElement<CallFunctionData>(
+            response.result ?: throw Exception("Coin consolidation builder returned no transaction")
+        )
+        val normalizedTokenType = normalizeTokenType(tokenType)
+        if (prepared.module != "pay" || prepared.function != "join_vec" ||
+            prepared.typeArgs.singleOrNull() != normalizedTokenType
+        ) {
+            throw Exception(
+                "RPC node does not support token coin consolidation. Update the node before retrying."
+            )
+        }
+        return prepared
+    }
+
     suspend fun buildTokenTransfer(
         sender: String,
         recipient: String,
         tokenType: String,
         amount: ULong,
-        gasLimit: ULong = 100000uL,
-        gasPrice: ULong = DEFAULT_GAS_PRICE
+        gas: GasSettings = DEFAULT_GAS_SETTINGS
     ): CallFunctionData? {
         val normalizedTokenType = normalizeTokenType(tokenType)
         val request = RpcRequest(
@@ -269,8 +329,7 @@ class KanariClient(private val environment: KanariEnvironment) {
                 put("recipient", normalizeAddress(recipient))
                 put("token_type", normalizedTokenType)
                 put("amount", amount.toLong())
-                put("gas_limit", gasLimit.toLong())
-                put("gas_price", gasPrice.toLong())
+                putGasSettings(gas)
                 put("execute_immediate", true)
             }
         )
@@ -299,19 +358,19 @@ class KanariClient(private val environment: KanariEnvironment) {
         return response.result
     }
 
-    private data class NativePrepared(
+    private class NativePrepared(
         val normalized: ObjectTransferData,
         val hash: ByteArray,
     )
 
-    internal data class TokenPrepared(
+    internal class TokenPrepared(
         val normalized: CallFunctionData,
         val hash: ByteArray,
     )
 
     /**
      * Build + normalize + BCS-encode + hash a native transfer (no signing).
-     * Shared by key-pair wallets (Ed25519/etc.) and zkLogin (JWT bundle).
+     * Shared by key-pair wallets (Ed25519/etc.) and zero-knowledge login (JWT bundle).
      */
     private suspend fun prepareNativeTransfer(
         sender: String,
@@ -324,12 +383,6 @@ class KanariClient(private val environment: KanariEnvironment) {
         val coinRef = prepared.coinObjectRef
             ?: throw Exception("Transaction building failed: No Coin<KANARI> object can cover the transfer amount and gas. Reduce the amount or fund this wallet.")
 
-        // Validate nonce - must be non-zero and present. Large u64 values may have been truncated if parsed as signed Long.
-        val nonce = prepared.nonce
-        if (nonce == null || nonce == 0uL) {
-            throw Exception("Prepared transaction is missing a valid nonce (got: $nonce). Please try again.")
-        }
-
         val normalizedRecipient = normalizeAddress(prepared.recipient)
         val normalizedCoinObjectId = normalizeAddress(coinRef.objectId)
 
@@ -341,7 +394,7 @@ class KanariClient(private val environment: KanariEnvironment) {
             paymentObjects = gasPayment.paymentObjects.map { it.copy(objectId = normalizeAddress(it.objectId)) }
         )
 
-        // Build BCS bytes manually to guarantee exact match with Rust `Transaction::hash()` (bcs::to_bytes + blake3)
+        // Build BCS bytes manually to match Rust `Transaction::hash()` (BCS serialization + BLAKE3).
         // Rust Transaction enum index: 0 PublishModule, 1 PublishPackage, 2 UpgradeModule, 3 UpgradePackage, 4 ExecuteFunction
         val txBytes = bcsEncodeNativeTransfer(
             sender = prepared.sender,
@@ -351,8 +404,7 @@ class KanariClient(private val environment: KanariEnvironment) {
             amount = prepared.amount,
             gasPayment = normalizedGasPayment,
             gasLimit = prepared.gasLimit,
-            gasPrice = prepared.gasPrice,
-            nonce = nonce
+            gasPrice = prepared.gasPrice
         )
 
         // Prefer the server's canonical hash: it is computed from the exact
@@ -366,15 +418,166 @@ class KanariClient(private val environment: KanariEnvironment) {
             // Ensure we send the normalized IDs that were signed
             coinObjectId = normalizedCoinObjectId,
             recipient = normalizedRecipient,
-            gasPayment = normalizedGasPayment,
-            nonce = nonce
+            gasPayment = normalizedGasPayment
         )
         return NativePrepared(normalized, hash)
     }
 
+    private suspend fun <T> prepareTransferWithConsolidation(
+        prepareTransfer: suspend () -> T,
+        buildConsolidation: suspend () -> CallFunctionData,
+        sign: suspend (ByteArray) -> ByteArray,
+        exhaustedMessage: String,
+    ): T {
+        repeat(32) {
+            try {
+                return prepareTransfer()
+            } catch (e: Exception) {
+                val message = e.message.orEmpty()
+                if (!message.contains("No single Coin<", ignoreCase = true) ||
+                    !message.contains("can cover requested amount", ignoreCase = true)
+                ) throw e
+            }
+
+            val prepared = prepareCallTx(buildConsolidation())
+            val signature = sign(prepared.hash)
+            try {
+                val result = submitCallFunction(
+                    prepared.normalized.copy(signature = signatureBytes(signature))
+                ) ?: throw Exception("Coin consolidation returned no transaction result")
+                if (!result.success && !result.committed) {
+                    throw Exception(result.errorMessage ?: "Coin consolidation transaction failed")
+                }
+            } catch (e: Exception) {
+                val message = e.message.orEmpty()
+                if (message.contains("object version mismatch", ignoreCase = true) ||
+                    message.contains("object_version_mismatch", ignoreCase = true)
+                ) {
+                    delay(500.milliseconds)
+                    return@repeat
+                }
+                throw e
+            }
+        }
+        throw Exception(exhaustedMessage)
+    }
+
+    private suspend fun prepareNativeTransferWithConsolidation(
+        sender: String,
+        recipient: String,
+        amount: ULong,
+        sign: suspend (ByteArray) -> ByteArray,
+    ): NativePrepared = prepareTransferWithConsolidation(
+        prepareTransfer = { prepareNativeTransfer(sender, recipient, amount) },
+        buildConsolidation = { buildNativeCoinConsolidation(sender, amount) },
+        sign = sign,
+        exhaustedMessage = "Could not consolidate native coins enough to cover the requested transfer"
+    )
+
+    private suspend fun prepareTokenTransferWithConsolidation(
+        sender: String,
+        recipient: String,
+        tokenType: String,
+        amount: ULong,
+        sign: suspend (ByteArray) -> ByteArray,
+    ): TokenPrepared = prepareTransferWithConsolidation(
+        prepareTransfer = { prepareTokenTransfer(sender, recipient, tokenType, amount) },
+        buildConsolidation = { buildCoinConsolidation(sender, tokenType, amount) },
+        sign = sign,
+        exhaustedMessage = "Could not consolidate token coins enough to cover the requested transfer"
+    )
+
+    private fun signatureBytes(signature: ByteArray): List<Int> =
+        signature.map { it.toInt() and 0xFF }
+
+    private suspend fun verifyWalletSignature(
+        wallet: KanariWallet,
+        hash: ByteArray,
+        signature: ByteArray,
+        label: String,
+    ) {
+        try {
+            val valid = KanariCrypto.verifySignature(wallet.taggedAddress, hash, signature, wallet.curveType)
+            Log.d("KanariClient", "$label local verify: $valid")
+            if (!valid) {
+                Log.w("KanariClient", "$label local verify returned false; submitting for server validation")
+            }
+        } catch (e: Exception) {
+            Log.w("KanariClient", "$label local verify ignored: ${e.message}")
+        }
+    }
+
+    private suspend fun signAndSubmitWithWallet(
+        wallet: KanariWallet,
+        hash: ByteArray,
+        label: String,
+        submit: suspend (List<Int>) -> TransactionResult?,
+    ): TransactionResult? {
+        val signature = wallet.sign(hash)
+        verifyWalletSignature(wallet, hash, signature, label)
+        return submit(signatureBytes(signature))
+    }
+
+    private suspend fun signAndSubmitWithZkLogin(
+        session: ZkLoginAuth.Session,
+        hash: ByteArray,
+        logSignatureBytes: Boolean = false,
+        submit: suspend (List<Int>) -> TransactionResult?,
+    ): TransactionResult? {
+        val signature = ZkLoginTxSigner.sign(session, hash, System.currentTimeMillis() / 1000)
+        if (logSignatureBytes) {
+            Log.d("KanariClient", "Zero-knowledge login bundle bytes: ${signature.size}")
+        }
+        return submit(signatureBytes(signature))
+    }
+
+    private suspend fun submitSignedCallFunction(
+        wallet: KanariWallet,
+        prepared: CallFunctionData,
+        label: String,
+    ): TransactionResult? = submitSignedCallFunction(wallet, prepareCallTx(prepared), label)
+
+    private suspend fun submitSignedCallFunction(
+        wallet: KanariWallet,
+        transaction: TokenPrepared,
+        label: String,
+    ): TransactionResult? =
+        signAndSubmitWithWallet(wallet, transaction.hash, label) { signature ->
+            submitCallFunction(transaction.normalized.copy(signature = signature))
+        }
+
+    private suspend fun submitSignedObjectTransfer(
+        wallet: KanariWallet,
+        prepared: NativePrepared,
+    ): TransactionResult? =
+        signAndSubmitWithWallet(wallet, prepared.hash, "Native transfer") { signature ->
+            submitObjectTransfer(prepared.normalized.copy(signature = signature))
+        }
+
+    private suspend fun submitZkLoginCallFunction(
+        session: ZkLoginAuth.Session,
+        prepared: CallFunctionData,
+    ): TransactionResult? = submitZkLoginCallFunction(session, prepareCallTx(prepared))
+
+    private suspend fun submitZkLoginCallFunction(
+        session: ZkLoginAuth.Session,
+        transaction: TokenPrepared,
+    ): TransactionResult? =
+        signAndSubmitWithZkLogin(session, transaction.hash) { signature ->
+            submitCallFunction(transaction.normalized.copy(signature = signature))
+        }
+
+    private suspend fun submitZkLoginObjectTransfer(
+        session: ZkLoginAuth.Session,
+        prepared: NativePrepared,
+    ): TransactionResult? =
+        signAndSubmitWithZkLogin(session, prepared.hash, logSignatureBytes = true) { signature ->
+            submitObjectTransfer(prepared.normalized.copy(signature = signature))
+    }
+
     /**
      * Build + normalize + BCS-encode + hash a token transfer (no signing).
-     * Shared by key-pair wallets and zkLogin.
+     * Shared by key-pair wallets and zero-knowledge login.
      */
     private suspend fun prepareTokenTransfer(
         sender: String,
@@ -395,9 +598,6 @@ class KanariClient(private val environment: KanariEnvironment) {
     internal fun prepareCallTx(
         prepared: CallFunctionData,
     ): TokenPrepared {
-        val nonce = prepared.nonce ?: throw Exception("Prepared token transfer missing nonce")
-        if (nonce == 0uL) throw Exception("Prepared token transfer nonce must be non-zero")
-
         // Normalize gas payment objectIds for signing consistency
         val normalizedGasPayment = prepared.gasPayment?.let { gp ->
             gp.copy(paymentObjects = gp.paymentObjects.map { it.copy(objectId = normalizeAddress(it.objectId)) })
@@ -410,7 +610,7 @@ class KanariClient(private val environment: KanariEnvironment) {
         // Convert args from List<List<Int>> to List<ByteArray>
         val argsBytes = prepared.args.map { list -> list.map { (it and 0xFF).toByte() }.toByteArray() }
 
-        // Module is "package::module" e.g. "0xabc::usdt"
+        // Module is "package::module", e.g. "0x...::module".
         val fullModule = "${prepared.packageAddr}::${prepared.module}"
 
         val txBytes = bcsEncodeExecuteFunction(
@@ -422,17 +622,15 @@ class KanariClient(private val environment: KanariEnvironment) {
             objectInputs = normalizedObjectInputs,
             gasPayment = normalizedGasPayment,
             gasLimit = prepared.gasLimit,
-            gasPrice = prepared.gasPrice,
-            nonce = nonce
+            gasPrice = prepared.gasPrice
         )
 
         val hash = KanariCrypto.blake3Hash(txBytes)
 
         val normalized = prepared.copy(
             // Normalize object inputs/gas payment that were signed
-            objectInputs = if (normalizedObjectInputs.isEmpty()) null else normalizedObjectInputs,
-            gasPayment = normalizedGasPayment,
-            nonce = nonce
+            objectInputs = normalizedObjectInputs.takeIf { it.isNotEmpty() },
+            gasPayment = normalizedGasPayment
         )
         return TokenPrepared(normalized, hash)
     }
@@ -442,31 +640,10 @@ class KanariClient(private val environment: KanariEnvironment) {
         recipient: String,
         amount: ULong
     ): TransactionResult? {
-        val p = prepareNativeTransfer(wallet.taggedAddress, recipient, amount)
-
-        // Sign the hash with the wallet's curve
-        val signature = wallet.sign(p.hash)
-
-        // Local verify is best-effort only - swallow CALL_ERROR to avoid masking real RPC error.
-        // Previous implementation passed taggedAddress as raw hex which caused `Unexpected CALL_ERROR`.
-        try {
-            val isLocalValid = KanariCrypto.verifySignature(wallet.taggedAddress, p.hash, signature, wallet.curveType)
-            Log.d("KanariClient", "Local signature verification: $isLocalValid")
-            // Don't throw on false - let server be the source of truth; just log.
-            if (!isLocalValid) {
-                Log.w(
-                    "KanariClient",
-                    "Local signature verification returned false - proceeding anyway, server will validate"
-                )
-            }
-        } catch (e: Exception) {
-            Log.w("KanariClient", "Local signature verification threw (ignored): ${e.message}")
-            // Do not throw - this was the source of `Unexpected CALL_ERROR` in UI.
+        val p = prepareNativeTransferWithConsolidation(wallet.taggedAddress, recipient, amount) {
+            wallet.sign(it)
         }
-
-        return submitObjectTransfer(
-            p.normalized.copy(signature = signature.map { it.toInt() and 0xFF })
-        )
+        return submitSignedObjectTransfer(wallet, p)
     }
 
     suspend fun transferToken(
@@ -475,54 +652,56 @@ class KanariClient(private val environment: KanariEnvironment) {
         tokenType: String,
         amount: ULong
     ): TransactionResult? {
-        val p = prepareTokenTransfer(wallet.taggedAddress, recipient, tokenType, amount)
+        val p = prepareTokenTransferWithConsolidation(
+            wallet.taggedAddress,
+            recipient,
+            tokenType,
+            amount,
+        ) { wallet.sign(it) }
 
-        val signature = wallet.sign(p.hash)
-
-        try {
-            val ok = KanariCrypto.verifySignature(wallet.taggedAddress, p.hash, signature, wallet.curveType)
-            Log.d("KanariClient", "Token transfer local verify: $ok")
-        } catch (e: Exception) {
-            Log.w("KanariClient", "Token local verify ignored: ${e.message}")
-        }
-
-        return submitCallFunction(p.normalized.copy(signature = signature.map { it.toInt() and 0xFF }))
+        return submitSignedCallFunction(wallet, p, "Token transfer")
     }
 
     /**
-     * zkLogin native transfer. The sender is the raw derived address as
+     * Zero-knowledge login native transfer. The sender is the raw derived address as
      * `ZkLogin:<address>` and the transaction hash is signed with the
      * session's ephemeral Ed25519 key; the resulting JWT bundle becomes the
      * opaque `signature` the chain re-verifies. Throws
-     * [ZkLoginTxSigner.SessionExpiredException] when the Google id_token is
+     * [SessionExpiredException] when the Google id_token is
      * too old — the caller should route the user back through sign-in.
      */
     suspend fun transferZkLogin(
-        session: com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginAuth.Session,
+        session: ZkLoginAuth.Session,
         recipient: String,
         amount: ULong,
     ): TransactionResult? {
-        val p = prepareNativeTransfer("ZkLogin:${session.address}", recipient, amount)
-        val signature = com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginTxSigner
-            .sign(session, p.hash, System.currentTimeMillis() / 1000)
-        Log.d("KanariClient", "zkLogin bundle bytes: ${signature.size}")
-        return submitObjectTransfer(
-            p.normalized.copy(signature = signature.map { it.toInt() and 0xFF })
-        )
+        val p = prepareNativeTransferWithConsolidation(
+            "ZkLogin:${session.address}",
+            recipient,
+            amount,
+        ) { hash ->
+            ZkLoginTxSigner
+                .sign(session, hash, System.currentTimeMillis() / 1000)
+        }
+        return submitZkLoginObjectTransfer(session, p)
     }
 
     suspend fun transferTokenZkLogin(
-        session: com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginAuth.Session,
+        session: ZkLoginAuth.Session,
         recipient: String,
         tokenType: String,
         amount: ULong,
     ): TransactionResult? {
-        val p = prepareTokenTransfer("ZkLogin:${session.address}", recipient, tokenType, amount)
-        val signature = com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginTxSigner
-            .sign(session, p.hash, System.currentTimeMillis() / 1000)
-        return submitCallFunction(
-            p.normalized.copy(signature = signature.map { it.toInt() and 0xFF })
-        )
+        val p = prepareTokenTransferWithConsolidation(
+            "ZkLogin:${session.address}",
+            recipient,
+            tokenType,
+            amount,
+        ) { hash ->
+            ZkLoginTxSigner
+                .sign(session, hash, System.currentTimeMillis() / 1000)
+        }
+        return submitZkLoginCallFunction(session, p)
     }
 
     /**
@@ -540,34 +719,18 @@ class KanariClient(private val environment: KanariEnvironment) {
         // the correct key type.
         val prepared = buildNftTransfer(wallet.address, recipient, objectId)
             ?: throw Exception("Failed to build NFT transfer: RPC returned no data")
-        val p = prepareCallTx(prepared.copy(sender = wallet.taggedAddress))
-
-        val signature = wallet.sign(p.hash)
-
-        try {
-            KanariCrypto.verifySignature(wallet.taggedAddress, p.hash, signature, wallet.curveType)
-        } catch (e: Exception) {
-            Log.w("KanariClient", "NFT local verify ignored: ${e.message}")
-        }
-
-        return submitCallFunction(p.normalized.copy(signature = signature.map { it.toInt() and 0xFF }))
+        return submitSignedCallFunction(wallet, prepared.copy(sender = wallet.taggedAddress), "NFT transfer")
     }
 
-    /** zkLogin flavor of [transferNft]: signs with the on-device session. */
+    /** Zero-knowledge login flavor of [transferNft]: signs with the on-device session. */
     suspend fun transferNftZkLogin(
-        session: com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginAuth.Session,
+        session: ZkLoginAuth.Session,
         recipient: String,
         objectId: String,
     ): TransactionResult? {
-        val p = prepareCallTx(
-            buildNftTransfer("ZkLogin:${session.address}", recipient, objectId)
-                ?: throw Exception("Failed to build NFT transfer: RPC returned no data")
-        )
-        val signature = com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginTxSigner
-            .sign(session, p.hash, System.currentTimeMillis() / 1000)
-        return submitCallFunction(
-            p.normalized.copy(signature = signature.map { it.toInt() and 0xFF })
-        )
+        val prepared = buildNftTransfer("ZkLogin:${session.address}", recipient, objectId)
+            ?: throw Exception("Failed to build NFT transfer: RPC returned no data")
+        return submitZkLoginCallFunction(session, prepared)
     }
 
     suspend fun transferKrc1155(
@@ -578,35 +741,19 @@ class KanariClient(private val environment: KanariEnvironment) {
     ): TransactionResult? {
         val prepared = buildKrc1155Transfer(wallet.address, recipient, tokenType, amount)
             ?: throw Exception("Failed to build KRC-1155 transfer: RPC returned no data")
-        val p = prepareCallTx(prepared.copy(sender = wallet.taggedAddress))
-
-        val signature = wallet.sign(p.hash)
-
-        try {
-            KanariCrypto.verifySignature(wallet.taggedAddress, p.hash, signature, wallet.curveType)
-        } catch (e: Exception) {
-            Log.w("KanariClient", "KRC-1155 local verify ignored: ${e.message}")
-        }
-
-        return submitCallFunction(p.normalized.copy(signature = signature.map { it.toInt() and 0xFF }))
+        return submitSignedCallFunction(wallet, prepared.copy(sender = wallet.taggedAddress), "KRC-1155 transfer")
     }
 
-    /** zkLogin flavor of [transferKrc1155]. */
+    /** Zero-knowledge login flavor of [transferKrc1155]. */
     suspend fun transferKrc1155ZkLogin(
-        session: com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginAuth.Session,
+        session: ZkLoginAuth.Session,
         recipient: String,
         tokenType: String,
         amount: Long,
     ): TransactionResult? {
-        val p = prepareCallTx(
-            buildKrc1155Transfer("ZkLogin:${session.address}", recipient, tokenType, amount)
-                ?: throw Exception("Failed to build KRC-1155 transfer: RPC returned no data")
-        )
-        val signature = com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginTxSigner
-            .sign(session, p.hash, System.currentTimeMillis() / 1000)
-        return submitCallFunction(
-            p.normalized.copy(signature = signature.map { it.toInt() and 0xFF })
-        )
+        val prepared = buildKrc1155Transfer("ZkLogin:${session.address}", recipient, tokenType, amount)
+            ?: throw Exception("Failed to build KRC-1155 transfer: RPC returned no data")
+        return submitZkLoginCallFunction(session, prepared)
     }
 
 
@@ -620,8 +767,7 @@ class KanariClient(private val environment: KanariEnvironment) {
         amount: ULong,
         gasPayment: GasPayment,
         gasLimit: ULong,
-        gasPrice: ULong,
-        nonce: ULong
+        gasPrice: ULong
     ): ByteArray =
         bcsEncodeExecuteFunction(
             sender,
@@ -632,8 +778,7 @@ class KanariClient(private val environment: KanariEnvironment) {
             listOf(ObjectInput(coinRef, ObjectOwnerKind.AddressOwner(sender), true)),
             gasPayment,
             gasLimit,
-            gasPrice,
-            nonce
+            gasPrice
         )
 
     private fun bcsEncodeExecuteFunction(
@@ -645,8 +790,7 @@ class KanariClient(private val environment: KanariEnvironment) {
         objectInputs: List<ObjectInput>,
         gasPayment: GasPayment?,
         gasLimit: ULong,
-        gasPrice: ULong,
-        nonce: ULong
+        gasPrice: ULong
     ): ByteArray {
         val out = ByteArrayOutputStream()
         writeUleb128(out, 4) // ExecuteFunction variant
@@ -661,14 +805,14 @@ class KanariClient(private val environment: KanariEnvironment) {
         for (a in args) writeVectorU8(out, a)
         // object_inputs
         writeUleb128(out, objectInputs.size)
-        for (inp in objectInputs) {
-            writeObjectRef(out, inp.objectRef)
-            if (inp.owner != null) {
+        for ((objectRef, owner, mutable) in objectInputs) {
+            writeObjectRef(out, objectRef)
+            if (owner != null) {
                 out.write(1)
-                when (val o = inp.owner) {
+                when (owner) {
                     is ObjectOwnerKind.AddressOwner -> {
                         writeUleb128(out, 0)
-                        writeString(out, o.address)
+                        writeString(out, owner.address)
                     }
 
                     ObjectOwnerKind.Shared -> writeUleb128(out, 1)
@@ -677,7 +821,7 @@ class KanariClient(private val environment: KanariEnvironment) {
             } else {
                 out.write(0)
             }
-            out.write(if (inp.mutable) 1 else 0)
+            out.write(if (mutable) 1 else 0)
         }
         // gas_payment option
         if (gasPayment != null) {
@@ -688,7 +832,6 @@ class KanariClient(private val environment: KanariEnvironment) {
         }
         writeU64(out, gasLimit)
         writeU64(out, gasPrice)
-        writeU64(out, nonce)
         return out.toByteArray()
     }
 
@@ -707,16 +850,6 @@ class KanariClient(private val environment: KanariEnvironment) {
             "0x${hex.lowercase()}"
         }
         return "$normalizedPkg::${parts[1]}::${parts[2]}"
-    }
-
-    private fun writeObjectInput(out: ByteArrayOutputStream, coinRef: ObjectRef, sender: String) {
-        writeObjectRef(out, coinRef)
-        // owner: option<ObjectOwnerKind> Some(AddressOwner(sender)) -> 1 + (enum tag 0 + string)
-        out.write(1)
-        writeUleb128(out, 0) // AddressOwner
-        writeString(out, sender)
-        // mutable: bool true -> 1
-        out.write(1)
     }
 
     private fun writeObjectRef(out: ByteArrayOutputStream, ref: ObjectRef) {
@@ -767,8 +900,7 @@ class KanariClient(private val environment: KanariEnvironment) {
     }
 
     private fun writeU64(out: ByteArrayOutputStream, v: ULong) {
-        val buf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(v.toLong())
-        out.write(buf.array())
+        out.write(u64ToLittleEndianBytes(v))
     }
 
     private fun writeVectorU8(out: ByteArrayOutputStream, bytes: ByteArray) {
@@ -791,41 +923,22 @@ class KanariClient(private val environment: KanariEnvironment) {
         }
     }
 
-    private fun writeUleb128(out: ByteArrayOutputStream, value: ULong) {
-        var v = value
-        while (true) {
-            var byte = (v and 0x7FuL).toInt()
-            v = v shr 7
-            if (v != 0uL) {
-                byte = byte or 0x80
-                out.write(byte)
-            } else {
-                out.write(byte)
-                break
-            }
-        }
-    }
-
     internal fun hexToBytes(hex: String): ByteArray {
         val s = hex.removePrefix("0x")
         val clean = if (s.length % 2 != 0) "0$s" else s
         val data = ByteArray(clean.length / 2)
-        for (i in 0 until clean.length step 2) {
+        for (i in clean.indices step 2) {
             data[i / 2] = ((Character.digit(clean[i], 16) shl 4) + Character.digit(clean[i + 1], 16)).toByte()
         }
         return data
     }
 
     private fun u64ToBytes(value: ULong): ByteArray {
-        val buffer = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
-        buffer.putLong(value.toLong())
-        return buffer.array()
+        return u64ToLittleEndianBytes(value)
     }
 
     internal fun u64ToHex(value: ULong): String {
-        val buffer = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
-        buffer.putLong(value.toLong())
-        return "0x${buffer.array().joinToString("") { "%02x".format(it) }}"
+        return "0x${u64ToLittleEndianBytes(value).joinToString("") { "%02x".format(it) }}"
     }
 
     internal fun normalizeAddress(address: String): String {

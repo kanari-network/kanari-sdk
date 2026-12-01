@@ -3,21 +3,25 @@
 
 use super::*;
 use axum::{
+    Router,
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode},
     response::Response,
 };
 use kanari_core::kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
-use kanari_core::kanari_move_runtime_v2::state::{OwnerState, StateManager};
+use kanari_core::kanari_move_runtime_v2::state::StateManager;
 use kanari_crypto::keys::{CurveType, generate_keypair};
 use kanari_rpc_api::methods;
-use kanari_types::balance::BalanceRecord;
+use kanari_types::coin::CoinModule;
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::gas_coin::GAS_COIN;
 use kanari_types::transaction::{SignedTransaction, Transaction};
 use move_core_types::account_address::AccountAddress;
 use std::net::IpAddr;
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
 use tower::util::ServiceExt;
@@ -33,6 +37,20 @@ fn coin_data(amount: u64) -> Vec<u8> {
     data
 }
 
+/// Increase native issuance by updating the existing canonical
+/// `TreasuryCap<KANARI>` object. `add_treasury` would create a second cap and
+/// fail closed as a duplicate TreasuryCap object.
+fn add_native_supply(state: &StateManager, changeset: &mut ChangeSet, amount: u64) {
+    let cap_type = CoinModule::treasury_cap_type(GAS_COIN);
+    let caps = state.get_objects_by_type(&cap_type).invariant("native treasury cap lookup");
+    let (cap_id, mut cap) = caps.into_iter().next().invariant("single native treasury cap");
+    let current = CoinModule::read_treasury_cap_supply(&cap.data).invariant("cap supply bytes");
+    let next = current.checked_add(amount).invariant("native supply increase overflow");
+    cap.data[32..40].copy_from_slice(&next.to_le_bytes());
+    cap.version += 1;
+    changeset.created_objects.push((cap_id, cap));
+}
+
 fn hex_ends_with(value: &serde_json::Value, suffix: &str) -> bool {
     value
         .as_str()
@@ -45,7 +63,7 @@ fn seed_runtime_state(state: &mut StateManager) {
     let coin_type = format!("0x2::coin::Coin<{}>", GAS_COIN);
 
     let mut cs = ChangeSet::new();
-    cs.add_treasury(owner, GAS_COIN.to_string(), state.total_supply + 500);
+    add_native_supply(&state, &mut cs, 500);
     cs.created_objects.push((
         "0xaaa1".to_string(),
         CreatedObject {
@@ -75,11 +93,10 @@ fn seed_runtime_state(state: &mut StateManager) {
         },
     ));
     state.apply_changeset(&cs).invariant("seed runtime state changeset");
-    let mut owner_state = state.get_owner_state(&owner).unwrap_or_else(|| OwnerState::new(owner));
-    owner_state.set_token_balance(GAS_COIN.to_string(), BalanceRecord::new(500));
-    state.save_owner_state(&owner_state).invariant("seed runtime state owner state");
+    // Balance is the sum of the two `Coin<KANARI>` objects above; no owner
+    // ledger entry is written or consulted.
     assert_eq!(
-        state.get_owner_state(&owner).invariant("seeded owner state").get_token_balance(GAS_COIN),
+        state.resolve_owner_token_balance(owner, GAS_COIN).invariant("seeded object balance"),
         500
     );
 }
@@ -135,7 +152,7 @@ async fn build_krc1155_transfer_selects_balances_by_token_type() {
         let mut cs = ChangeSet::new();
         // Gas selection quotes `gas_limit * price` from the gas-price table, so
         // the seeded 500-MIST coins cannot cover gas_limit 100 (50,000 MIST).
-        cs.add_treasury(owner, GAS_COIN.to_string(), state.total_supply + 100_000);
+        add_native_supply(&state, &mut cs, 100_000);
         cs.created_objects.push((
             "0xaaaf".to_string(),
             CreatedObject {
@@ -529,7 +546,6 @@ async fn submitted_transaction_hash_is_queryable() {
         kanari_types::transaction::ObjectRef::new("0xaaaa", Some(1), Some("0xtest".to_string())),
         recipient_address.clone(),
         1,
-        1,
         1_000_000,
         1,
     );
@@ -551,7 +567,6 @@ async fn submitted_transaction_hash_is_queryable() {
             "amount": 1,
             "gas_limit": 1_000_000,
             "gas_price": 1,
-            "nonce": 1,
             "signature": signed_tx.signature,
         }),
         10,
@@ -589,18 +604,17 @@ async fn transaction_cursor_walks_pages_without_repeats_or_gaps() {
 
     let mut submitted_hashes = Vec::new();
     let mut signed_batch = Vec::new();
-    for nonce in 1..=3u64 {
+    for object_index in 1..=3u64 {
         let transaction = Transaction::new_transfer_with_object_ref_and_gas(
             sender_tagged.clone(),
             // Distinct coin objects so the mempool never sees a conflict.
             kanari_types::transaction::ObjectRef::new(
-                format!("0xaaa{nonce}"),
+                format!("0xaaa{object_index}"),
                 Some(1),
                 Some("0xtest".to_string()),
             ),
             recipient_address.clone(),
             1,
-            nonce,
             1_000_000,
             1,
         );
@@ -685,17 +699,16 @@ async fn transaction_count_matches_full_cursor_walk() {
             .to_hex_literal();
 
     let mut signed_batch = Vec::new();
-    for nonce in 1..=3u64 {
+    for object_index in 1..=3u64 {
         let transaction = Transaction::new_transfer_with_object_ref_and_gas(
             sender_tagged.clone(),
             kanari_types::transaction::ObjectRef::new(
-                format!("0xaaa{nonce}"),
+                format!("0xaaa{object_index}"),
                 Some(1),
                 Some("0xtest".to_string()),
             ),
             recipient_address.clone(),
             1,
-            nonce,
             1_000_000,
             1,
         );
@@ -790,7 +803,6 @@ async fn submit_transaction_can_execute_immediately() {
         kanari_types::transaction::ObjectRef::new("0xaaaa", Some(1), Some("0xtest".to_string())),
         recipient_address.clone(),
         1,
-        0,
     );
     let mut signed_tx = SignedTransaction::new(transaction);
     signed_tx.sign(&sender.private_key, sender.curve_type).invariant("sign transaction");
@@ -817,6 +829,7 @@ async fn submit_transaction_can_execute_immediately() {
                     transferred: Vec::new(),
                     causal_edges: Vec::new(),
                     error_message: None,
+                    events: Vec::new(),
                 }),
             },
         )
@@ -868,7 +881,6 @@ async fn submit_transaction_rejects_missing_signature() {
             "amount": 1,
             "gas_limit": 1_000_000,
             "gas_price": 1,
-            "nonce": 1,
             "execute_immediate": true,
         }),
         30,
@@ -962,4 +974,53 @@ async fn anti_spam_router_rejects_over_budget_requests_with_429() {
     );
 
     drop(guard);
+}
+
+#[tokio::test]
+async fn lightweight_rpc_remains_responsive_during_blocking_dispatch_load() {
+    let _guard = test_guard().await;
+    let started = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+
+    // Occupy most bounded dispatch slots with synchronous work, leaving room
+    // for unrelated unit tests that exercise the blocking helpers.
+    for _ in 0..24 {
+        let started = Arc::clone(&started);
+        tasks.push(tokio::spawn(run_rpc_dispatch(async move {
+            started.fetch_add(1, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(300));
+        })));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while started.load(Ordering::Acquire) != 24 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("blocking dispatch tasks should occupy their slots");
+
+    let app = build_test_router();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/rpc")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": methods::GET_GAS_INFO,
+                "params": [],
+                "id": 9
+            })
+            .to_string(),
+        ))
+        .invariant("build health-style rpc request");
+    let response = tokio::time::timeout(Duration::from_secs(2), app.oneshot(request))
+        .await
+        .expect("RPC should not wait behind blocking work")
+        .invariant("RPC response");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    for task in tasks {
+        task.await.invariant("blocking dispatch task join").expect("dispatch work");
+    }
 }

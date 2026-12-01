@@ -15,7 +15,7 @@ The Kanari Crypto module demonstrates **excellent security practices** with comp
 
 **Issue:** Timing Attack Vulnerability in Signature Verification  
 **Severity:** CRITICAL  
-**Status:** RESOLVED  
+**Status:** RESOLVED
 
 - **Problem:** `verify_signature()` had fallback mechanism trying all curve types when untagged address provided
 - **Impact:** Timing side-channel attack allowing curve type detection
@@ -26,7 +26,7 @@ The Kanari Crypto module demonstrates **excellent security practices** with comp
 
 **Method:** Property-Based Testing using `proptest`  
 **Coverage:** 5 comprehensive fuzz tests  
-**Result:** ALL TESTS PASSED (5/5)  
+**Result:** ALL TESTS PASSED (5/5)
 
 Tests cover:
 
@@ -114,7 +114,7 @@ pub const MIN_RECOMMENDED_PASSWORD_LENGTH: usize = 16;
 
 pub fn is_password_strong(password: &str) -> bool {
     password.len() >= MIN_RECOMMENDED_PASSWORD_LENGTH
-        && has_uppercase && has_lowercase 
+        && has_uppercase && has_lowercase
         && has_digit && has_special
 }
 ```
@@ -447,41 +447,41 @@ finished in 4.38s
 
 ### Classical Elliptic Curve Cryptography (ECC)
 
-| Algorithm | Curve | Security Level | Use Case |
-| ----------- | ------- | ---------------- | ---------- |
-| K256 | secp256k1 | 128-bit | Bitcoin/Ethereum compatibility |
-| P256 | secp256r1 | 128-bit | NIST standard |
-| Ed25519 | Curve25519 | 128-bit | Modern signatures |
+| Algorithm | Curve      | Security Level | Use Case                       |
+| --------- | ---------- | -------------- | ------------------------------ |
+| K256      | secp256k1  | 128-bit        | Bitcoin/Ethereum compatibility |
+| P256      | secp256r1  | 128-bit        | NIST standard                  |
+| Ed25519   | Curve25519 | 128-bit        | Modern signatures              |
 
 ### Supported Post-Quantum Cryptography (PQC) Schemes
 
-| Algorithm | Type | NIST Level | Signature Size |
-| ----------- | ------ | ------------ | ---------------- |
-| Dilithium2 | Lattice | 2 | ~2.5 KB |
-| Dilithium3 | Lattice | 3 | ~4 KB (Recommended) |
-| Dilithium5 | Lattice | 5 | ~5 KB |
-| SPHINCS+ | Hash-based | 5 | ~50 KB |
+| Algorithm  | Type       | NIST Level | Signature Size      |
+| ---------- | ---------- | ---------- | ------------------- |
+| Dilithium2 | Lattice    | 2          | ~2.5 KB             |
+| Dilithium3 | Lattice    | 3          | ~4 KB (Recommended) |
+| Dilithium5 | Lattice    | 5          | ~5 KB               |
+| SPHINCS+   | Hash-based | 5          | ~50 KB              |
 
 ### Hybrid Schemes
 
-| Scheme | Components | Security |
-| -------- | ----------- | ---------- |
-| Ed25519Dilithium3 | Ed25519 + Dilithium3 | Quantum-safe |
-| K256Dilithium3 | secp256k1 + Dilithium3 | Quantum-safe + EVM-compatible |
+| Scheme            | Components             | Security                      |
+| ----------------- | ---------------------- | ----------------------------- |
+| Ed25519Dilithium3 | Ed25519 + Dilithium3   | Quantum-safe                  |
+| K256Dilithium3    | secp256k1 + Dilithium3 | Quantum-safe + EVM-compatible |
 
 ## 📊 Security Metrics
 
-| Category | Rating | Notes |
-| ---------- | -------- | ------- |
-| **Cryptographic Strength** | ⭐⭐⭐⭐⭐ | NIST-approved algorithms |
-| **Memory Safety** | ⭐⭐⭐⭐⭐ | Rust + zeroize |
-| **Side-Channel Resistance** | ⭐⭐⭐⭐⭐ | Constant-time operations |
-| **Key Management** | ⭐⭐⭐⭐⭐ | Secure storage + rotation |
-| **Password Security** | ⭐⭐⭐⭐⭐ | Strong requirements + Argon2id |
-| **File Operations** | ⭐⭐⭐⭐⭐ | Atomic writes |
-| **Test Coverage** | ⭐⭐⭐⭐⭐ | Comprehensive tests + Fuzz testing |
-| **Code Quality** | ⭐⭐⭐⭐⭐ | Well-documented + idiomatic |
-| **Bug Resolution** | ⭐⭐⭐⭐⭐ | Critical timing attack bug fixed ✅ |
+| Category                    | Rating     | Notes                               |
+| --------------------------- | ---------- | ----------------------------------- |
+| **Cryptographic Strength**  | ⭐⭐⭐⭐⭐ | NIST-approved algorithms            |
+| **Memory Safety**           | ⭐⭐⭐⭐⭐ | Rust + zeroize                      |
+| **Side-Channel Resistance** | ⭐⭐⭐⭐⭐ | Constant-time operations            |
+| **Key Management**          | ⭐⭐⭐⭐⭐ | Secure storage + rotation           |
+| **Password Security**       | ⭐⭐⭐⭐⭐ | Strong requirements + Argon2id      |
+| **File Operations**         | ⭐⭐⭐⭐⭐ | Atomic writes                       |
+| **Test Coverage**           | ⭐⭐⭐⭐⭐ | Comprehensive tests + Fuzz testing  |
+| **Code Quality**            | ⭐⭐⭐⭐⭐ | Well-documented + idiomatic         |
+| **Bug Resolution**          | ⭐⭐⭐⭐⭐ | Critical timing attack bug fixed ✅ |
 
 **Overall Security Score: 5/5** ⭐⭐⭐⭐⭐
 
@@ -489,20 +489,20 @@ finished in 4.38s
 
 #### Bug Fix Impact
 
-| Metric | Before Fix | After Fix | Improvement |
-| -------- | ----------- | ----------- | ------------- |
-| **Timing Attack Vulnerability** | 🔴 CRITICAL | ✅ RESOLVED | Eliminated |
-| **Security Policy Compliance** | 🟡 Partial | ✅ Full | 100% compliant |
-| **Production Risk Level** | 🟡 Medium | ✅ Low | Reduced |
-| **Test Coverage** | 🟢 Good | ✅ Excellent | +5 fuzz tests |
+| Metric                          | Before Fix  | After Fix    | Improvement    |
+| ------------------------------- | ----------- | ------------ | -------------- |
+| **Timing Attack Vulnerability** | 🔴 CRITICAL | ✅ RESOLVED  | Eliminated     |
+| **Security Policy Compliance**  | 🟡 Partial  | ✅ Full      | 100% compliant |
+| **Production Risk Level**       | 🟡 Medium   | ✅ Low       | Reduced        |
+| **Test Coverage**               | 🟢 Good     | ✅ Excellent | +5 fuzz tests  |
 
 #### Fuzz Testing Results
 
-| Test Suite | Tests Run | Passed | Failed | Time |
-| ------------ | ----------- | -------- | -------- | ------ |
-| **Unit Tests** | 145 | 145 | 0 | ~2s |
-| **Property-Based Fuzz Tests** | 5 | 5 | 0 | ~4.38s |
-| **Total** | 150 | 150 | 0 | ~6.5s |
+| Test Suite                    | Tests Run | Passed | Failed | Time   |
+| ----------------------------- | --------- | ------ | ------ | ------ |
+| **Unit Tests**                | 145       | 145    | 0      | ~2s    |
+| **Property-Based Fuzz Tests** | 5         | 5      | 0      | ~4.38s |
+| **Total**                     | 150       | 150    | 0      | ~6.5s  |
 
 **Bugs Found:** 0 (1 previously identified and fixed)
 
@@ -524,10 +524,10 @@ finished in 4.38s
    ```rust
    let tagged = keypair.tagged_address();
    // Format: "K256:0xabc..." for reliable verification
-   
+
    // ✅ CORRECT - Required for timing-safe verification
    verify_signature(&tagged, message, &signature)?;
-   
+
    // ❌ WRONG - Will return error (untagged addresses rejected)
    verify_signature(&keypair.address, message, &signature)?;
    ```
@@ -563,7 +563,7 @@ finished in 4.38s
    # Run property-based fuzz tests
    cd crates/kanari-crypto
    cargo test --test fuzz_tests
-   
+
    # Individual tests
    cargo test prop_fuzz_signature_verification
    cargo test prop_fuzz_encryption_roundtrip
@@ -586,7 +586,7 @@ finished in 4.38s
 - ✅ Uppercase letters (A-Z)
 - ✅ Lowercase letters (a-z)
 - ✅ Numbers (0-9)
-- ✅ Special characters (!@#$%^&*)
+- ✅ Special characters (!@#$%^&\*)
 
 **Recommended:**
 
@@ -659,7 +659,7 @@ The Kanari Crypto module represents a **state-of-the-art implementation** of cry
 
 **Issue:** Timing Attack Vulnerability in Signature Verification  
 **Severity:** CRITICAL  
-**Resolution:** Enforced tagged addresses, removed fallback mechanism  
+**Resolution:** Enforced tagged addresses, removed fallback mechanism
 
 **Impact:**
 
@@ -671,7 +671,7 @@ The Kanari Crypto module represents a **state-of-the-art implementation** of cry
 
 **Method:** Property-Based Testing with proptest  
 **Coverage:** 5 comprehensive test suites  
-**Result:** All tests passed (5/5)  
+**Result:** All tests passed (5/5)
 
 **Tests Include:**
 
@@ -710,6 +710,10 @@ The Kanari Crypto module represents a **state-of-the-art implementation** of cry
 ---
 
 ## Addendum — Deterministic PQC/Hybrid Mnemonic Derivation (2026-09-10)
+
+**Superseded by the 2026-11-28 unified v2 addendum below.** The v1 domains and
+BIP32 HD path derivation described here are no longer in production code; this
+section is retained only as historical review context.
 
 **Scope:** `keypair_from_mnemonic` / new `keypair_from_seed` for all 8 PQC/hybrid
 `CurveType`s, `keys/mnemonic.rs` KDF, seeded providers in
@@ -750,3 +754,38 @@ import/validation/sign/verify paths are unchanged.
 5. `--no-default-features` build was already broken before this change
    (unconditional `use ml_dsa` in `ml_dsa_provider`); not regressed, noted
    for follow-up.
+
+---
+
+## Addendum — Unified v2 Derivation, No Legacy BIP32 (2026-11-28)
+
+**Scope:** `keys/mnemonic.rs`, `keys.rs`, `keys/hybrid.rs`, `hd_wallet.rs`,
+`keys/metadata.rs`, KAT fixture, wallet SDK docs, and removal of the unused
+`bip32` dependency from the workspace.
+
+**Construction:**
+
+```text
+direct = SHAKE256("Kanari-Mnemonic-v2" || 0x00 || curve_label || 0x00 || bip39_seed)
+HD     = SHAKE256("Kanari-HD-v2" || 0x00 || curve_label || 0x00 || path || 0x00 || bip39_seed)
+```
+
+All classical, PQC, and hybrid curves use these two constructions. No v1
+domain, raw BIP39 seed prefix, or BIP32 secp256k1 scalar is reused as key
+material. BIP44-shaped strings remain path _labels_ only. Ed25519 generation
+and import reject weak/small-order verifying keys; strict DER, low-S, x-only
+rejection, and correct `sign_prehash`/`verify_prehash` remain in place.
+
+**Evidence (self-reviewed, not an independent audit):**
+
+- `cargo test -p kanari-crypto --lib -q`: 96 passed, 1 ignored.
+- Six targeted integration test targets: 163 passed, 0 failed.
+- `cargo test -p kanari-system-natives --lib crypto -q`: 24 passed, 1 ignored.
+- `cargo test -p kanari-e2e-tests --test crypto_wallet -q`: 5 passed.
+- `cargo fmt --all -- --check` and
+  `cargo clippy --workspace --lib --bins --examples -- -D warnings`: clean.
+- `bip32` absent from workspace `Cargo.lock`.
+
+**Residual risk:** no system is literally “unbreakable”. The KAT vectors freeze
+our own derivation; they do not prove equivalence with an external standard,
+and the v2 migration must be coordinated across wallets/validators.

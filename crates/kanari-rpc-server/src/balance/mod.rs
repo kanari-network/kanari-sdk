@@ -12,10 +12,8 @@ use kanari_rpc_api::{
     GetOwnerBalancesRequest, GetTokenBalanceRequest,
 };
 use kanari_types::coin::CoinModule;
-use kanari_types::gas_coin::GAS_COIN;
 use move_core_types::account_address::AccountAddress;
 use serde_json;
-use std::collections::BTreeSet;
 use tracing::warn;
 
 /// Protocol constants first (`KANARI = 9`, `USD = 6`), then on-chain
@@ -83,15 +81,9 @@ fn collect_fungible_asset_holders(
     let token_type = CoinModule::normalize_token_type(token_type);
     let mut balances: Vec<(AccountAddress, u64)> = Vec::new();
 
-    // Prefer the maintained per-token holders index: O(holders) balance
-    // lookups instead of a full owner-table scan. Falls back to the scan
-    // when the index hasn't been built yet (same results, slower).
-    let candidates: Vec<AccountAddress> = if state_guard.token_holder_index_ready().unwrap_or(false)
-    {
-        state_guard.token_holder_set(&token_type)?.into_iter().collect()
-    } else {
-        state_guard.owner_addresses()?
-    };
+    // Holder membership is derived directly from canonical coin objects.
+    let candidates: Vec<AccountAddress> =
+        state_guard.token_holder_set(&token_type)?.into_iter().collect();
 
     for owner in candidates {
         if !is_public_asset_holder(&owner) {
@@ -230,25 +222,12 @@ pub async fn handle_get_owner_balances(
     }
 }
 
-/// Handle list tokens request ( O(1) Optimized from Global Cache)
+/// Handle list tokens request. Token types are derived from canonical `Coin<T>`
+/// objects plus treasury indexes; no supply cache is consulted.
 pub async fn handle_list_tokens(state: &RpcServerState, request: &RpcRequest) -> RpcResponse {
     let state_guard = state.engine.state_read();
 
-    let mut token_types: BTreeSet<String> =
-        state_guard.global_token_supplies.keys().cloned().collect();
-    token_types.insert(GAS_COIN.to_string());
-
-    if let Ok(Some(keys)) = state_guard.load_internal::<Vec<String>>(b"treasury_index") {
-        for key in keys {
-            let token_type = key.strip_prefix("treasury:").unwrap_or(&key);
-            // Normalize so 0x02/0x2 spellings dedupe to one row.
-            token_types.insert(CoinModule::normalize_token_type(token_type));
-        }
-    }
-    // Global cache keys are normalized on write, but normalize defensively
-    // so legacy raw-spelling entries can't produce duplicate rows.
-    let token_types: BTreeSet<String> =
-        token_types.into_iter().map(|t| CoinModule::normalize_token_type(&t)).collect();
+    let token_types = state_guard.known_token_types().unwrap_or_default();
 
     // Batch: one object pass for all tokens instead of one full scan each.
     let ordered_types: Vec<String> = token_types.into_iter().collect();
@@ -282,7 +261,6 @@ pub async fn handle_list_tokens(state: &RpcServerState, request: &RpcRequest) ->
                 "circulating_supply": summary.wallet_visible_supply,
                 "object_locked_supply": summary.object_locked_supply,
                 "accounted_supply": summary.accounted_supply,
-                "untracked_supply": summary.untracked_supply,
                 "decimals": get_token_decimals(&state_guard, &token_type),
                 "symbol": symbol,
                 "name": name,
@@ -339,7 +317,6 @@ pub async fn handle_get_fungible_asset(
             circulating_supply: summary.wallet_visible_supply,
             object_locked_supply: summary.object_locked_supply,
             accounted_supply: summary.accounted_supply,
-            untracked_supply: summary.untracked_supply,
             holders_count,
             verified: CoinModule::is_native_token_type(&token_type),
         },

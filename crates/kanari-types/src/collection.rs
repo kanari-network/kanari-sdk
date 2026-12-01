@@ -2,14 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::address::Address;
-use crate::object::UIDRecord;
+use crate::object::{UIDRecord, object_id_for_address};
 use anyhow::{Context, Result};
 use move_core_types::{
     account_address::AccountAddress, identifier::Identifier, language_storage::ModuleId,
 };
 use serde::{Deserialize, Serialize};
 
-/// Collection record (mirrors `Collection` in Move)
+/// Host-side view of a `Collection` object.
+///
+/// This is a partial mirror: full Move BCS also carries `banner_url` and
+/// `website_url`, so decoders of raw object bytes must use the complete layout.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CollectionRecord {
     pub id: UIDRecord,
@@ -47,8 +50,11 @@ impl CollectionRecord {
     }
 }
 
-/// NFT capability record (mirrors `NftCap` in Move)
-#[derive(Serialize, Deserialize, Clone, Debug)]
+/// Host-side mirror of the canonical `NftCap` Move object.
+///
+/// Its `UID.address` is the object id; the cap is never stored under a scalar
+/// `nft:` record.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct NftCapRecord {
     pub id: UIDRecord,
     pub remaining: u64,
@@ -90,6 +96,12 @@ impl NftCapRecord {
     pub fn cap_collection_id(&self) -> AccountAddress {
         self.collection_id
     }
+
+    /// Canonical object id of this cap. The `UID` address is the object
+    /// identity, exactly as for every other Move object.
+    pub fn object_id(&self) -> String {
+        object_id_for_address(&self.id.address())
+    }
 }
 
 /// Collection module constants and utilities
@@ -130,6 +142,22 @@ impl CollectionModule {
             Identifier::new(Self::COLLECTION_MODULE).context("Invalid collection module name")?;
 
         Ok(ModuleId::new(address, module_name))
+    }
+
+    /// Fully qualified `NftCap` object type. The cap is a normal Move object,
+    /// not a scalar `nft:` record.
+    pub fn nft_cap_type() -> String {
+        format!(
+            "{}::{}::{}",
+            Address::KANARI_SYSTEM_ADDRESS,
+            Self::COLLECTION_MODULE,
+            Self::NFTCAP_STRUCT
+        )
+    }
+
+    /// Whether a type name is an `NftCap` object type.
+    pub fn is_nft_cap_type(type_name: &str) -> bool {
+        type_name.contains(&format!("::{}::{}", Self::COLLECTION_MODULE, Self::NFTCAP_STRUCT))
     }
 
     /// Whether a type name is a `Collection` object type.

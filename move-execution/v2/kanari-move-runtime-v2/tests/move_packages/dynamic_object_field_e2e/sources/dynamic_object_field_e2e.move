@@ -1,4 +1,5 @@
 module tester::dynamic_object_field_e2e {
+
     use std::vector;
     use kanari_system::dynamic_object_field;
     use kanari_system::object::{Self, UID};
@@ -6,27 +7,33 @@ module tester::dynamic_object_field_e2e {
     use kanari_system::tx_context::{Self, TxContext};
 
     struct Host has key, store {
-        id: UID,
+        id: UID
     }
 
     struct Child has key, store {
         id: UID,
-        value: u64,
+        value: u64
     }
 
+    #[allow(unused_field)]
     /// Same abilities as `Child` but a different layout, used only to probe
     /// `exists_with_type` with a mismatched value type (must be `key` to
     /// satisfy the object-field bound).
     struct OtherChild has key, store {
-        id: UID,
+        id: UID
     }
 
     fun new_child(ctx: &mut TxContext, value: u64): Child {
-        Child { id: object::new(ctx), value }
+        Child {
+            id: object::new(ctx),
+            value
+        }
     }
 
     public entry fun create_host(ctx: &mut TxContext) {
-        let host = Host { id: object::new(ctx) };
+        let host = Host {
+            id: object::new(ctx)
+        };
         transfer::public_transfer(host, tx_context::sender(ctx));
     }
 
@@ -34,7 +41,7 @@ module tester::dynamic_object_field_e2e {
         host: &mut Host,
         key: u64,
         value: u64,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ) {
         let child = new_child(ctx, value);
         dynamic_object_field::add<u64, Child>(&mut host.id, key, child);
@@ -73,4 +80,5 @@ module tester::dynamic_object_field_e2e {
     public fun has_child_with_wrong_type(host: &Host, key: u64): bool {
         dynamic_object_field::exists_with_type<u64, OtherChild>(&host.id, key)
     }
+
 }

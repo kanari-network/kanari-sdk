@@ -3,10 +3,10 @@
 
 //! Object manipulation operations for the Move runtime.
 
-use crate::common::balance::{is_balance_struct, token_type_from_struct_tag};
 use crate::common::ids::canonical_object_id;
 use crate::{changeset::ChangeSet, storage::object_storage::StoredObject};
 use kanari_system_natives::transfer_natives::TransferredObject;
+use kanari_types::object::INITIAL_OBJECT_VERSION;
 use log::debug;
 use move_core_types::language_storage::StructTag;
 use std::str::FromStr;
@@ -56,8 +56,10 @@ impl super::MoveRuntime {
                 &canonical_id,
                 state_overlay.map(std::sync::Arc::as_ref),
             )?;
-            let next_version =
-                existing.as_ref().map(|existing| existing.version.saturating_add(1)).unwrap_or(1);
+            let next_version = existing
+                .as_ref()
+                .map(|existing| existing.version.saturating_add(1))
+                .unwrap_or(INITIAL_OBJECT_VERSION);
             // The native transfer event carries the new ownership mode. Keep
             // the current mode only for reads/updates that do not transfer an
             // existing object; retaining it on a transfer makes the Move call
@@ -67,7 +69,7 @@ impl super::MoveRuntime {
             } else if obj.is_shared {
                 kanari_types::transaction::ObjectOwnerKind::Shared
             } else {
-                kanari_types::transaction::ObjectOwnerKind::AddressOwner(owner.to_hex_literal())
+                kanari_types::transaction::ObjectOwnerKind::address_owner(&owner)
             };
 
             if persist_runtime_state {
@@ -92,25 +94,11 @@ impl super::MoveRuntime {
 
             cs.created_objects.retain(|(existing_id, _)| existing_id != &canonical_id);
 
-            if let Ok(struct_tag) = StructTag::from_str(&obj_type) {
-                if self.is_treasury_resource(&struct_tag)
-                    && let Some(total) = self.extract_treasury_total_from_bytes(&data)
-                    && let Some(token_type) = token_type_from_struct_tag(&struct_tag)
-                {
-                    cs.add_treasury(owner, token_type, total);
-                    debug!("Detected TreasuryCap object: supply={}", total);
-                }
-
-                if is_balance_struct(&struct_tag)
-                    && let Some(amount) = crate::common::balance::extract_balance_from_object_bytes(
-                        &data,
-                        &struct_tag,
-                    )
-                    && let Some(token_type) = token_type_from_struct_tag(&struct_tag)
-                {
-                    cs.add_token_balance_set(owner, token_type, amount);
-                    debug!("Detected Coin object: amount={}", amount);
-                }
+            if let Ok(struct_tag) = StructTag::from_str(&obj_type)
+                && self.is_treasury_resource(&struct_tag)
+                && let Some(total) = self.extract_treasury_total_from_bytes(&data)
+            {
+                debug!("Detected canonical TreasuryCap object: supply={}", total);
             }
 
             let created = Self::build_created_object(

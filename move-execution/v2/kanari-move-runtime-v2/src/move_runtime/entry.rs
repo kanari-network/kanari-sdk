@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use kanari_types::coin::CoinModule;
+use kanari_types::layout::MOVE_UID_BYTES;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl MoveRuntime {
     /// Execute a Move entry function with the given arguments and context.
@@ -21,13 +24,15 @@ impl MoveRuntime {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut input = Vec::new();
-        input.extend_from_slice(b"kanari-txctx-v1");
+        input.extend_from_slice(TxContextModule::TX_HASH_DOMAIN);
         if let Some(s) = sender {
             input.extend_from_slice(s.as_ref());
         }
-        input.extend_from_slice(&timestamp.unwrap_or(0).to_le_bytes());
+        input.extend_from_slice(
+            &timestamp.unwrap_or(TxContextModule::DEFAULT_EPOCH_TIMESTAMP_MS).to_le_bytes(),
+        );
         input.extend_from_slice(&counter.to_le_bytes());
-        let tx_hash = Some(hash_data_blake3(&input).to_vec());
+        let tx_hash = Some(blake3(&input).to_vec());
         self.execute_entry_function_internal(
             module_id,
             function_name,
@@ -132,30 +137,6 @@ impl MoveRuntime {
         )
     }
 
-    pub(super) fn execute_system_function_with_tx_hash_and_persistence(
-        &self,
-        module_id: &ModuleId,
-        function_name: &str,
-        type_args: Vec<TypeTag>,
-        args: Vec<Vec<u8>>,
-        sender: Option<AccountAddress>,
-        gas_info: Option<(u64, u64)>,
-        timestamp: Option<u64>,
-        tx_hash: Option<Vec<u8>>,
-        persist_runtime_state: bool,
-    ) -> Result<ChangeSet> {
-        self.execute_entry_function_internal(
-            module_id,
-            function_name,
-            type_args,
-            args,
-            ExecutionOptions::new(sender, gas_info, timestamp, tx_hash)
-                .with_persistence(persist_runtime_state)
-                .bypass_entry_check(),
-        )
-        .map(|(changeset, _)| changeset)
-    }
-
     pub(super) fn execute_entry_function_internal(
         &self,
         module_id: &ModuleId,
@@ -186,8 +167,12 @@ impl MoveRuntime {
         let vm_guard = self.read_vm();
         let (resolver, resolver_trace) =
             self.resolver.tracing_clone_with_overlay(state_overlay.clone());
-        let mut session =
-            self.create_session_with_resolver(&vm_guard, resolver, state_overlay.clone());
+        let mut session = self.create_session_with_resolver(
+            &vm_guard,
+            resolver,
+            state_overlay.clone(),
+            Some(resolver_trace.clone()),
+        );
         let mut deterministic_reads =
             std::collections::BTreeSet::from([crate::common::keys::module_key(
                 module_id.address(),
@@ -196,7 +181,7 @@ impl MoveRuntime {
             .into_bytes()]);
 
         // Preload object arguments so native object borrows can resolve them from extensions.
-        self.preload_objects_for_execution(
+        let input_policy_snapshots = self.preload_objects_for_execution(
             &mut session,
             &object_inputs,
             sender,
@@ -219,25 +204,55 @@ impl MoveRuntime {
         let ident = IdentStr::new(function_name).require("Invalid function name")?;
 
         let mut final_args = Self::preprocess_entry_args(args);
-        deterministic_reads.extend(
-            final_args.iter().filter(|arg| arg.len() == AccountAddress::LENGTH).filter_map(|arg| {
-                kanari_types::object::object_id_from_address_bytes(arg)
-                    .map(|id| format!("object:{id}").into_bytes())
-            }),
-        );
-        self.preload_object_ids_from_args(
-            &mut session,
-            &final_args,
-            sender,
-            state_overlay.as_deref(),
-        )?;
+        // Derive canonical object ids for resolver traces once. Preloading
+        // still works from the raw args so it can zero-pad display forms that
+        // dropped leading zero bytes.
+        let arg_object_ids = final_args
+            .iter()
+            .filter(|arg| arg.len() == AccountAddress::LENGTH)
+            .filter_map(|arg| kanari_types::object::object_id_from_address_bytes(arg))
+            .collect::<Vec<_>>();
+        deterministic_reads
+            .extend(arg_object_ids.iter().map(|id| format!("object:{id}").into_bytes()));
         // Well-known singletons (deny list) resolve without being declared.
-        self.preload_well_known_singletons(&mut session, state_overlay.as_deref())?;
+        let singleton_policy_snapshot =
+            self.preload_well_known_singletons(&mut session, state_overlay.as_deref())?;
         let tx_context_bytes = self.build_tx_context_bytes(sender, timestamp, Some(&tx_hash))?;
 
         let mut loaded_mutable_objects: Vec<LoadedMutableObject> = Vec::new();
 
         if let Ok(func) = session.load_function(module_id, ident, &ty_args_loaded) {
+            // Skip storage lookups for scalar parameters whose BCS bytes can
+            // never be object ids. The remaining arguments keep the prior
+            // zero-padding behavior for stripped display forms.
+            let scalar_primitive_args = {
+                let probe = ParamProbe::new(&session, &ty_args_loaded);
+                func.parameters
+                    .iter()
+                    .map(|param_type| {
+                        matches!(
+                            probe.type_tag_for_param(param_type),
+                            Some(
+                                TypeTag::Bool
+                                    | TypeTag::U8
+                                    | TypeTag::U16
+                                    | TypeTag::U32
+                                    | TypeTag::U64
+                                    | TypeTag::U128
+                                    | TypeTag::U256
+                            )
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let arg_policy_snapshots = self.preload_object_ids_from_args(
+                &mut session,
+                &final_args,
+                &scalar_primitive_args,
+                sender,
+                state_overlay.as_deref(),
+            )?;
+
             // Protocol-level regulated-coin input policy: denied senders and
             // paused coin types cannot use Coin objects as transaction inputs,
             // no matter which entry function is called. Evaluated here (from
@@ -246,9 +261,9 @@ impl MoveRuntime {
             self.enforce_coin_input_policy(
                 &mut session,
                 sender,
-                &object_inputs,
-                &final_args,
-                state_overlay.as_deref(),
+                &input_policy_snapshots,
+                &arg_policy_snapshots,
+                singleton_policy_snapshot.as_ref(),
                 bypass_entry_check,
             )?;
             // KRC-721 has `store` for composability, so a package can call
@@ -258,9 +273,9 @@ impl MoveRuntime {
             self.enforce_krc721_input_policy(
                 &mut session,
                 sender,
-                &object_inputs,
-                &final_args,
-                state_overlay.as_deref(),
+                &input_policy_snapshots,
+                &arg_policy_snapshots,
+                singleton_policy_snapshot.as_ref(),
                 bypass_entry_check,
             )?;
 
@@ -301,6 +316,24 @@ impl MoveRuntime {
                     && let Some(otw_bytes) = Self::synthesize_otw_bytes_from_layout(&layout)
                 {
                     final_args[i] = otw_bytes;
+                }
+
+                // `vector<Coin<T>>` arguments carry BCS-encoded by-value
+                // objects. Bind every UID against a declared object input and
+                // replace caller-supplied bytes with authoritative stored data
+                // before Move can see them.
+                if let Some(coin_element_type) = Self::coin_vector_element_type(param_type, &probe)
+                {
+                    let bound = self.bind_coin_vector_arg(
+                        &coin_element_type,
+                        &final_args[i],
+                        &object_inputs,
+                        &mut used_explicit_object_bindings,
+                        sender,
+                        state_overlay.as_deref(),
+                        &mut deterministic_reads,
+                    )?;
+                    final_args[i] = bound;
                 }
 
                 let explicit_binding_index =
@@ -560,12 +593,14 @@ impl MoveRuntime {
                         &cs,
                         &transferred,
                         state_overlay.clone(),
+                        &resolver_trace,
                     )?;
                     self.enforce_krc721_output_policy(
                         &vm_guard,
                         &cs,
                         &transferred,
                         state_overlay.clone(),
+                        &resolver_trace,
                     )?;
                 }
 
@@ -612,6 +647,10 @@ impl MoveRuntime {
                 };
                 cs.record_resolver_reads(reads);
                 cs.record_resolver_reads(deterministic_reads);
+                // Every dynamic-field read in this transaction (including the
+                // consensus policy gates) used the shared trace above, so the
+                // access manifest can drop the blanket `df:*` fence.
+                cs.dynamic_field_reads_traced = true;
                 Ok((cs, pure_return_values))
             }
             Err(e) => {
@@ -639,6 +678,143 @@ impl MoveRuntime {
         &'r self,
         vm_guard: &'r std::sync::RwLockReadGuard<'r, MoveVM>,
     ) -> Session<'r, 'r, KanariMoveResolver> {
-        self.create_session_with_resolver(vm_guard, self.resolver.clone(), None)
+        self.create_session_with_resolver(vm_guard, self.resolver.clone(), None, None)
+    }
+
+    /// Recognize `vector<0x2::coin::Coin<T>>` and return the concrete coin type
+    /// (`0x2::coin::Coin<T>`) used for authoritative type verification.
+    fn coin_vector_element_type(
+        param_type: &RuntimeType,
+        probe: &ParamProbe<'_, '_, '_>,
+    ) -> Option<TypeTag> {
+        let RuntimeType::Vector(element_type) = param_type else {
+            return None;
+        };
+        let tag = probe.type_tag_for_param(element_type)?;
+        match &tag {
+            TypeTag::Struct(struct_tag)
+                if struct_tag.address == KanariAddress::kanari_system_account_address()
+                    && struct_tag.module.as_str() == CoinModule::COIN_MODULE
+                    && struct_tag.name.as_str() == CoinModule::COIN_STRUCT =>
+            {
+                Some(tag)
+            }
+            _ => None,
+        }
+    }
+
+    /// Decode a BCS vector length (ULEB128) and return the prefix length plus
+    /// the decoded element count. The prefix is preserved verbatim when the
+    /// argument is rewritten.
+    fn decode_bcs_vector_length(raw_arg: &[u8]) -> Result<(usize, usize)> {
+        let mut offset = 0usize;
+        let mut length = 0usize;
+        let mut shift = 0u32;
+        loop {
+            let byte = *raw_arg.get(offset).context("Truncated BCS vector length")?;
+            offset += 1;
+            let shifted = usize::from(byte & 0x7f)
+                .checked_shl(shift)
+                .context("Malformed BCS vector length")?;
+            length = length.checked_add(shifted).context("Malformed BCS vector length")?;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift = shift.checked_add(7).context("Malformed BCS vector length")?;
+        }
+        Ok((offset, length))
+    }
+
+    /// Bind a BCS `vector<Coin<T>>` argument to declared object inputs.
+    ///
+    /// Each element is `[32-byte UID][u64 LE balance]`. The UID must resolve to
+    /// a declared input that no other parameter has already consumed; the
+    /// stored object must be owned by the sender and have exactly the coin type
+    /// expected by the entry signature. Authoritative stored bytes replace the
+    /// raw element (the ULEB128 length prefix is left untouched), and an
+    /// `object:<id>` read is recorded for every bound element.
+    pub(super) fn bind_coin_vector_arg(
+        &self,
+        expected_coin_type: &TypeTag,
+        raw_arg: &[u8],
+        object_inputs: &[ObjectInput],
+        used_inputs: &mut HashSet<usize>,
+        sender: Option<AccountAddress>,
+        state_overlay: Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+        deterministic_reads: &mut BTreeSet<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        const COIN_BCS_LEN: usize = MOVE_UID_BYTES + std::mem::size_of::<u64>();
+
+        let (prefix_len, element_count) = Self::decode_bcs_vector_length(raw_arg)?;
+        let body = raw_arg.get(prefix_len..).context("Truncated BCS vector body")?;
+        let expected_body_len = element_count
+            .checked_mul(COIN_BCS_LEN)
+            .context("Malformed BCS vector<Coin<T>> length")?;
+        ensure!(
+            body.len() == expected_body_len,
+            "Malformed BCS vector<Coin<T>> entry argument: expected {expected_body_len} element bytes, got {}",
+            body.len()
+        );
+
+        let mut bound = Vec::with_capacity(raw_arg.len());
+        bound.extend_from_slice(&raw_arg[..prefix_len]);
+
+        for element in body.chunks(COIN_BCS_LEN) {
+            let address = AccountAddress::from_bytes(&element[..MOVE_UID_BYTES])
+                .map_err(|error| anyhow::anyhow!("Invalid coin UID in vector argument: {error}"))?;
+            let object_id = crate::common::ids::object_id_for_address(&address);
+            let canonical_id = crate::common::ids::canonical_object_id(&object_id)
+                .context("Invalid coin object id in vector argument")?;
+
+            let binding_index = object_inputs
+                .iter()
+                .enumerate()
+                .find_map(|(index, input)| {
+                    if used_inputs.contains(&index) {
+                        return None;
+                    }
+                    crate::common::ids::canonical_object_id(&input.object_ref.object_id)
+                        .filter(|declared| *declared == canonical_id)
+                        .map(|_| index)
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Coin input {object_id} in vector argument is not a declared object input"
+                    )
+                })?;
+
+            let stored = self
+                .get_object_for_execution(&canonical_id, state_overlay)?
+                .with_context(|| format!("Declared coin input {object_id} was not found"))?;
+            ensure!(
+                Some(stored.owner) == sender,
+                "Object input {object_id} owner does not match transaction sender"
+            );
+            let actual_type = stored.type_name.parse::<TypeTag>().map_err(|_| {
+                anyhow::anyhow!(
+                    "Stored object {object_id} has invalid type tag {}",
+                    stored.type_name
+                )
+            })?;
+            ensure!(
+                actual_type == *expected_coin_type,
+                "Object input {object_id} has type {actual_type}, expected {expected_coin_type}"
+            );
+            ensure!(
+                stored.data.len() == COIN_BCS_LEN,
+                "Declared coin input {object_id} has invalid BCS data length {}",
+                stored.data.len()
+            );
+            ensure!(
+                stored.data[..MOVE_UID_BYTES] == element[..MOVE_UID_BYTES],
+                "Declared coin input {object_id} UID does not match its stored data"
+            );
+
+            used_inputs.insert(binding_index);
+            deterministic_reads.insert(format!("object:{canonical_id}").into_bytes());
+            bound.extend_from_slice(&stored.data);
+        }
+
+        Ok(bound)
     }
 }

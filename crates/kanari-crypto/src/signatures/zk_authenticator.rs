@@ -14,7 +14,8 @@
 //! Bundle: ephemeral pubkey (32B) + ephemeral sig (64B, over the tx hash)
 //! + max_epoch (u64) + one of:
 //! - JWT mode: jwt, jwks, iss, aud, randomness[32], salt[32] (linkable).
-//! - Proof mode: vk, inputs (64x32B BE), proof, expected address (private).
+//! - Proof mode: vk, inputs (64x32B BE), public randomness[32], proof,
+//!   expected address.
 //!
 //! Verification is fail-closed and total: malformed input => `Err`,
 //! well-formed-but-wrong => `Err(VerificationFailed)`. Success returns the
@@ -45,6 +46,29 @@ mod hex_fixed {
         let v = hex::decode(s.trim_start_matches("0x")).map_err(serde::de::Error::custom)?;
         v.try_into().map_err(|_| serde::de::Error::custom(format!("expected {N} bytes")))
     }
+
+    pub fn serialize_optional<S: Serializer>(
+        bytes: &Option<[u8; 32]>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        match bytes {
+            Some(bytes) => s.serialize_some(&hex::encode(bytes)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize_optional<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<[u8; 32]>, D::Error> {
+        let value = Option::<String>::deserialize(d)?;
+        value
+            .map(|s| {
+                let bytes =
+                    hex::decode(s.trim_start_matches("0x")).map_err(serde::de::Error::custom)?;
+                bytes.try_into().map_err(|_| serde::de::Error::custom("expected 32 bytes"))
+            })
+            .transpose()
+    }
 }
 
 /// Linkable authenticator: full JWT travels with the transaction.
@@ -66,13 +90,21 @@ pub struct JwtAuth {
     pub salt: [u8; 32],
 }
 
-/// Private authenticator: Groth16 proof only (plus ephemeral signature).
+/// Proof authenticator: Groth16 proof plus the public nonce randomness needed
+/// to bind its session witness to the ephemeral signature.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProofAuth {
     /// Serialized verifying key (caller pins its hash out-of-band).
     pub vk: Vec<u8>,
     /// 64 x 32-byte big-endian field elements (address ++ nonce).
     pub inputs: Vec<u8>,
+    /// Public nonce randomness required to bind the proof to the session key and epoch.
+    #[serde(
+        default,
+        serialize_with = "hex_fixed::serialize_optional",
+        deserialize_with = "hex_fixed::deserialize_optional"
+    )]
+    pub randomness: Option<[u8; 32]>,
     /// Serialized Groth16 proof.
     pub proof: Vec<u8>,
     /// Address the inputs must encode (checked byte-for-byte).
@@ -139,7 +171,7 @@ pub struct VerifiedZkLogin {
 /// - `replay_ttl_secs`: TTL of the process-global admission replay guard
 ///   ([`record_zklogin_admission`], consulted at mempool admission);
 ///   `0` disables it. Durable replay safety still comes from the mempool
-///   pending-duplicate check, the sender-nonce watermark, and the
+///   pending-duplicate check, object/gas reference versions, and the
 ///   committed-transaction index.
 #[derive(Debug, Clone)]
 pub struct ZkLoginAdmissionPolicy {
@@ -452,6 +484,11 @@ fn verify_proof_kind(
     vk_pin: Option<&[u8; 32]>,
 ) -> Result<VerifiedZkLogin, SignatureError> {
     EphemeralKeypair::verify(ephemeral_pubkey, tx_hash, ephemeral_sig)?;
+    let randomness = proof.randomness.as_ref().ok_or(SignatureError::VerificationFailed)?;
+    let nonce = public_input_byte_array(&proof.inputs, 32, "nonce")?;
+    if hex::encode(nonce) != compute_nonce(ephemeral_pubkey, max_epoch, randomness) {
+        return Err(SignatureError::VerificationFailed);
+    }
     let valid = match vk_pin {
         Some(pin) => crate::signatures::groth16::verify_pinned_proof(
             pin,
@@ -478,21 +515,31 @@ fn verify_proof_kind(
 /// Decode the address (first 32 inputs) from 64x32B public-input bytes.
 /// Each input must be a bare byte (top 31 bytes zero) — otherwise the
 /// encoding is not ours and we refuse to interpret it.
-fn address_from_inputs(inputs: &[u8]) -> Result<String, SignatureError> {
-    if inputs.len() != 64 * 32 {
+fn public_input_byte_array(
+    inputs: &[u8],
+    start: usize,
+    name: &'static str,
+) -> Result<[u8; 32], SignatureError> {
+    if inputs.len() != 64 * 32 || start > 32 {
         return Err(SignatureError::InvalidFormat(format!(
-            "proof inputs must be 64x32 bytes, got {}",
+            "proof inputs must be 64x32 bytes and {name} offset must be valid, got {}",
             inputs.len()
         )));
     }
-    let mut addr = [0u8; 32];
-    for (i, chunk) in inputs[..32 * 32].as_chunks::<32>().0.iter().enumerate() {
+    let mut bytes = [0u8; 32];
+    let chunks = inputs.as_chunks::<32>().0;
+    for (i, chunk) in chunks[start..start + 32].iter().enumerate() {
         if chunk[..31].iter().any(|&b| b != 0) {
-            return Err(SignatureError::InvalidFormat("address input is not a byte".to_string()));
+            return Err(SignatureError::InvalidFormat(format!("proof {name} input is not a byte")));
         }
-        addr[i] = chunk[31];
+        bytes[i] = chunk[31];
     }
-    Ok(format!("0x{}", hex::encode(addr)))
+    Ok(bytes)
+}
+
+fn address_from_inputs(inputs: &[u8]) -> Result<String, SignatureError> {
+    let address = public_input_byte_array(inputs, 0, "address")?;
+    Ok(format!("0x{}", hex::encode(address)))
 }
 
 fn addresses_equal(a: &str, b: &str) -> bool {
@@ -634,9 +681,9 @@ pub fn check_max_epoch(max_epoch: u64, current_epoch: u64) -> Result<(), Signatu
 /// Keyed by `SHA256(tx_hash)` with per-entry expiry; [`ReplayCache::check_and_insert`]
 /// reports whether a transaction is fresh. Best-effort in-memory layer for
 /// the admission path: it bounds rapid resubmission, but a restart wipes
-/// it — the execution layer MUST additionally reject re-execution (object
-/// versions / sender nonce), and JWT/proof lifetimes bound the residual
-/// window.
+/// it — the execution layer MUST additionally reject re-execution (object/gas
+/// reference versions or duplicate transaction hash), and JWT/proof
+/// lifetimes bound the residual window.
 pub struct ReplayCache {
     /// Digest -> expiry (unix secs). Swept lazily on insert.
     seen: std::collections::HashMap<[u8; 32], u64>,
@@ -732,11 +779,11 @@ pub fn admit_zklogin_tx(
         )));
     }
     check_max_epoch(bundle.auth.max_epoch, current_epoch)?;
-    if !cache.check_and_insert(tx_hash, now_secs) {
-        return Err(SignatureError::VerificationFailed);
-    }
     let verified = verify_zklogin_authenticator_admitted(tx_hash, &bundle.auth, now_secs, opts)?;
     if !addresses_equal(&verified.address, expected_sender) {
+        return Err(SignatureError::VerificationFailed);
+    }
+    if !cache.check_and_insert(tx_hash, now_secs) {
         return Err(SignatureError::VerificationFailed);
     }
     Ok(verified)
@@ -962,6 +1009,7 @@ mod tests {
             kind: ZkAuthKind::Proof(ProofAuth {
                 vk: vk_to_bytes(&vk).unwrap(),
                 inputs: public_inputs_to_be_bytes(&address, &nonce),
+                randomness: Some([7u8; 32]),
                 proof: proof_to_bytes(&proof).unwrap(),
                 expected_address: addr_hex.clone(),
             }),
@@ -976,6 +1024,28 @@ mod tests {
                 "0x0000000000000000000000000000000000000000000000000000000000000000".to_string();
         }
         assert!(verify_zklogin_authenticator(tx_hash, &bad, 1_700_000_000).is_err());
+
+        let mut bad_epoch = auth.clone();
+        bad_epoch.max_epoch += 1;
+        assert!(verify_zklogin_authenticator(tx_hash, &bad_epoch, 1_700_000_000).is_err());
+
+        let mut bad_randomness = auth.clone();
+        if let ZkAuthKind::Proof(p) = &mut bad_randomness.kind {
+            p.randomness = Some([8u8; 32]);
+        }
+        assert!(verify_zklogin_authenticator(tx_hash, &bad_randomness, 1_700_000_000).is_err());
+
+        let mut missing_randomness = auth.clone();
+        if let ZkAuthKind::Proof(p) = &mut missing_randomness.kind {
+            p.randomness = None;
+        }
+        assert!(verify_zklogin_authenticator(tx_hash, &missing_randomness, 1_700_000_000).is_err());
+
+        let other_key = EphemeralKeypair::from_secret([43u8; 32]).unwrap();
+        let mut bad_key = auth;
+        bad_key.ephemeral_pubkey = other_key.public_bytes();
+        bad_key.ephemeral_sig = other_key.sign(tx_hash).try_into().unwrap();
+        assert!(verify_zklogin_authenticator(tx_hash, &bad_key, 1_700_000_000).is_err());
     }
 
     #[test]
@@ -984,6 +1054,9 @@ mod tests {
         bad[0] = 1; // top byte of first input nonzero => not a byte
         assert!(address_from_inputs(&bad).is_err());
         assert!(address_from_inputs(&[0u8; 10]).is_err());
+        bad.fill(0);
+        bad[32 * 32] = 1;
+        assert!(public_input_byte_array(&bad, 32, "nonce").is_err());
     }
 
     /// End-to-end through the mempool admission function
@@ -1318,6 +1391,7 @@ mod tests {
             kind: ZkAuthKind::Proof(ProofAuth {
                 vk: attacker_vk_bytes,
                 inputs,
+                randomness: Some([7u8; 32]),
                 proof: proof_bytes,
                 expected_address: victim_address.clone(),
             }),
@@ -1527,16 +1601,23 @@ mod tests {
     /// Proof bundle with a VALID ephemeral sig but garbage VK: reaches the
     /// pin gate without an expensive real setup.
     fn admit_proof_nosetup_bundle(tx_hash: &[u8]) -> Vec<u8> {
+        use crate::signatures::zklogin::compute_nonce;
+        use crate::signatures::zklogin_circuit::public_inputs_to_be_bytes;
+
         let (eph_pub, _) = fixture_ephemeral();
         let kp = EphemeralKeypair::from_secret([42u8; 32]).unwrap();
         let sig: [u8; 64] = kp.sign(tx_hash).try_into().unwrap();
+        let randomness = [7u8; 32];
+        let nonce: [u8; 32] =
+            hex::decode(compute_nonce(&eph_pub, 1000, &randomness)).unwrap().try_into().unwrap();
         let auth = ZkLoginAuthenticator {
             ephemeral_pubkey: eph_pub,
             ephemeral_sig: sig,
             max_epoch: 1000,
             kind: ZkAuthKind::Proof(ProofAuth {
                 vk: vec![7u8; 64],
-                inputs: vec![0u8; 64 * 32],
+                inputs: public_inputs_to_be_bytes(&[0u8; 32], &nonce),
+                randomness: Some(randomness),
                 proof: vec![9u8; 128],
                 expected_address: "0xabc".to_string(),
             }),
@@ -1584,6 +1665,38 @@ mod tests {
         assert!(
             admit_zklogin_tx(&sender2, tx2, &bundle2, &opts, &mut cache, 1_700_000_001, 1000)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn rejected_admission_does_not_consume_replay_hash() {
+        let tx = b"kanari-admit-tx-000000000000000007";
+        let (bundle, sender) = admit_jwt_case(tx);
+        let mut invalid_auth: ZkLoginTxSignature = serde_json::from_slice(&bundle).unwrap();
+        invalid_auth.auth.ephemeral_sig[0] ^= 1;
+        let invalid_bundle = encode_zklogin_tx_signature(&invalid_auth.auth).unwrap();
+        let mut cache = ReplayCache::new(3600);
+        let opts = admit_jwt_opts();
+
+        assert!(
+            admit_zklogin_tx(&sender, tx, &invalid_bundle, &opts, &mut cache, 1_700_000_000, 1000,)
+                .is_err()
+        );
+        assert!(
+            admit_zklogin_tx(
+                "0x0000000000000000000000000000000000000000000000000000000000000000",
+                tx,
+                &bundle,
+                &opts,
+                &mut cache,
+                1_700_000_000,
+                1000,
+            )
+            .is_err()
+        );
+        assert!(cache.is_empty());
+        assert!(
+            admit_zklogin_tx(&sender, tx, &bundle, &opts, &mut cache, 1_700_000_000, 1000,).is_ok()
         );
     }
 

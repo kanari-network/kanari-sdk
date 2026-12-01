@@ -44,7 +44,6 @@ fn sign_object_transfer_request(
         coin_object_ref,
         request.recipient.clone(),
         request.amount,
-        request.canonical_nonce().map_err(anyhow::Error::msg)?,
         request.gas_limit,
         request.gas_price,
     );
@@ -84,7 +83,6 @@ fn sign_call_function_request(
         gas_payment: request.gas_payment.clone(),
         gas_limit: request.gas_limit,
         gas_price: request.gas_price,
-        nonce: request.canonical_nonce().map_err(anyhow::Error::msg)?,
     };
 
     let mut signed_tx = SignedTransaction::new(transaction);
@@ -266,7 +264,6 @@ pub async fn request_from_dev_mist(
                         gas_limit,
                         gas_price,
                         excluded_object_ids: Vec::new(),
-                        nonce: None,
                         execute_immediate: Some(false),
                     })
                     .await
@@ -294,9 +291,12 @@ pub async fn request_from_dev_mist(
                 let consolidate_request = BuildNativeCoinConsolidationRequest {
                     sender: sender_for_tx.clone(),
                     required_amount: *part,
+                    token_type: None,
+                    recipient: None,
+                    amount: None,
+                    excluded_object_ids: Vec::new(),
                     gas_limit,
                     gas_price,
-                    nonce: None,
                     execute_immediate: Some(false),
                 };
                 let join_request = match client

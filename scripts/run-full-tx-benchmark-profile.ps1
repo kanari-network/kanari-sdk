@@ -1,3 +1,4 @@
+﻿[System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword', 'Password', Justification = 'Password is required by the kanari CLI --password argument; kept as a string only at the process boundary.')]
 param(
     [int[]]$TxTargets = @(1000, 10000),
 
@@ -15,11 +16,11 @@ param(
 
     [string]$KeystorePath = "$env:USERPROFILE\.kanari\kanari_config\kanari.keystore",
 
-    [string]$Recipient = '0x3141a487d7a5382bb435c0ad39a6060067765e60e45b50953a0050bcf24b03a3',
+    [string]$Recipient = '0x7e669cf309e9761beb2083d12564895ccea1389f2851a479edcc0d1ad19e4350',
 
     [string[]]$BaseSenders = @(
         '0x3ba63b92aac5f2bff87e580e820b61faf1c5fe9ae12f0bc8addd931a340b3146',
-        '0x3141a487d7a5382bb435c0ad39a6060067765e60e45b50953a0050bcf24b03a3'
+        '0x7e669cf309e9761beb2083d12564895ccea1389f2851a479edcc0d1ad19e4350'
     ),
 
     [ValidateRange(0.000000001, 1000000000)]
@@ -81,10 +82,10 @@ if ($Wallets -lt $BaseSenders.Count) {
     throw "Wallets=$Wallets is smaller than BaseSenders=$($BaseSenders.Count)"
 }
 
-$summaryPath = Join-Path $repoRoot ".codex-runlogs\full-tx-benchmark-profile-$(Get-Date -Format 'yyyyMMdd-HHmmss').csv"
+$summaryPath = Join-Path $repoRoot ".kanari-runlogs\full-tx-benchmark-profile-$(Get-Date -Format 'yyyyMMdd-HHmmss').csv"
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $summaryPath) | Out-Null
 'timestamp,target_txs,wallets,count_per_sender,requested_txs,base_p2p_port,base_rpc_port,status' |
-    Set-Content -LiteralPath $summaryPath
+Set-Content -LiteralPath $summaryPath
 
 Write-Host "Kanari full tx benchmark profile"
 Write-Host "  targets=$($TxTargets -join ', ') wallets=$Wallets"
@@ -136,10 +137,11 @@ foreach ($target in $TxTargets) {
             -BuildProfile $BuildProfile `
             -SkipBuild:($SkipBuild -or $iteration -gt 1)
         "$(Get-Date -Format o),$target,$Wallets,$countPerSender,$requestedTxs,$baseP2pPort,$baseRpcPort,ok" |
-            Add-Content -LiteralPath $summaryPath
-    } catch {
+        Add-Content -LiteralPath $summaryPath
+    }
+    catch {
         "$(Get-Date -Format o),$target,$Wallets,$countPerSender,$requestedTxs,$baseP2pPort,$baseRpcPort,failed" |
-            Add-Content -LiteralPath $summaryPath
+        Add-Content -LiteralPath $summaryPath
         throw
     }
 }

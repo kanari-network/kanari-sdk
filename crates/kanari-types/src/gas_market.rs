@@ -1,11 +1,12 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! USD-numeraire gas market (Phase 1).
+//! USD-numeraire gas quoting policy.
 //!
-//! Mirrors `kanari_system::gas_market` (Move) in pure integer math so the
-//! wallet/RPC can quote off-chain exactly what the on-chain `quote_in_token`
-//! would charge. No floats anywhere: USD is micro-USD (1e6), prices are
+//! The current consensus executor uses the protocol-fixed version-1 table
+//! below. It does not yet load dynamic `PriceTable` state from Move storage;
+//! wallet/RPC quoting and validator enforcement must therefore use this same
+//! fixed table. No floats anywhere: USD is micro-USD (1e6), prices are
 //! micro-USD per whole token, token amounts are base units.
 //!
 //! Settlement rule: `token_amount = ceil(usd_fee * 10^decimals / price)` with
@@ -34,7 +35,8 @@ pub struct GasCoinEntry {
     pub price_version: u64,
 }
 
-/// On-chain `PriceTable` snapshot used for deterministic quoting.
+/// Consensus quote table. The active executor currently uses the fixed default
+/// rather than a dynamically updated on-chain `PriceTable`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GasPriceTable {
     pub version: u64,
@@ -78,6 +80,13 @@ impl GasPriceTable {
         Self::default()
     }
 
+    /// Shared protocol table used by admission and execution. The v1 table is
+    /// fixed, so build it once instead of allocating per transaction.
+    pub fn protocol() -> &'static Self {
+        static TABLE: std::sync::OnceLock<GasPriceTable> = std::sync::OnceLock::new();
+        TABLE.get_or_init(Self::default)
+    }
+
     /// Canonical lookup (accepts `0x02..` style spellings).
     pub fn entry_for(&self, coin_type: &str) -> Option<&GasCoinEntry> {
         let wanted = CoinModule::normalize_token_type(coin_type);
@@ -94,7 +103,7 @@ impl GasPriceTable {
         self.entry_for(coin_type).is_some_and(|entry| entry.price_usd_micros > 0)
     }
 
-    /// Pin check: the transaction's price version must not be stale.
+    /// Pin check against this table version.
     pub fn check_version(&self, tx_version: Option<u64>) -> Result<(), String> {
         let Some(pinned) = tx_version else {
             return Ok(());
@@ -306,32 +315,8 @@ impl GasMarketModule {
     }
 }
 
-/// Compatibility alias functions maintained for top-level usage.
-pub fn gas_market_module_path() -> String {
-    GasMarketModule::module_path()
-}
-
-pub fn quote_usd_fee_micros(gas_units: u64, usd_per_gas_unit_micros: u64) -> u64 {
-    GasMarketModule::quote_usd_fee_micros(gas_units, usd_per_gas_unit_micros)
-}
-
-pub fn usd_to_token_amount(usd_fee_micros: u64, price_usd_micros: u64, decimals: u8) -> u64 {
-    GasMarketModule::usd_to_token_amount(usd_fee_micros, price_usd_micros, decimals)
-}
-
-pub fn quote_in_token(
-    gas_units: u64,
-    usd_per_gas_unit_micros: u64,
-    price_usd_micros: u64,
-    decimals: u8,
-) -> u64 {
-    GasMarketModule::quote_in_token(gas_units, usd_per_gas_unit_micros, price_usd_micros, decimals)
-}
-
-pub fn format_usd_micros(micros: u64) -> String {
-    GasMarketModule::format_usd_micros(micros)
-}
-
+/// Top-level alias retained for the CLI; all gas-market logic lives in
+/// [`GasMarketModule`].
 pub fn select_gas_coin(
     balances: &BTreeMap<String, u64>,
     gas_limit: u64,

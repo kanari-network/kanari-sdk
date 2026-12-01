@@ -126,7 +126,6 @@ fuzz_target!(|data: &[u8]| {
             gas_payment: None,
             gas_limit: 1000,
             gas_price: 1,
-            nonce: index,
         }));
     }
 

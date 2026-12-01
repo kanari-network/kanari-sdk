@@ -17,14 +17,12 @@ fn transfer_helper_builds_native_execute_function() {
         ObjectRef::new(coin_object_id.clone(), Some(1), Some("0xtestdigest".to_string())),
         "0x2".to_string(),
         42,
-        7,
     );
 
     match &tx {
-        Transaction::ExecuteFunction { module, function, nonce, .. } => {
+        Transaction::ExecuteFunction { module, function, .. } => {
             assert_eq!(module, &GasModule::module_path());
             assert_eq!(function, GasModule::function_names().transfer);
-            assert_eq!(*nonce, 7);
         }
         Transaction::PublishModule { .. }
         | Transaction::PublishPackage { .. }
@@ -56,14 +54,12 @@ fn transfer_helper_builds_execute_function_with_coin_input() {
         ObjectRef::new(coin_object_id.clone(), Some(1), Some("0xtestdigest".to_string())),
         "0x2".to_string(),
         42,
-        7,
     );
 
     match &tx {
-        Transaction::ExecuteFunction { module, function, nonce, args, .. } => {
+        Transaction::ExecuteFunction { module, function, args, .. } => {
             assert_eq!(module, &GasModule::module_path());
             assert_eq!(function, GasModule::function_names().transfer);
-            assert_eq!(*nonce, 7);
             assert_eq!(args.len(), 3);
         }
         Transaction::PublishModule { .. }
@@ -95,7 +91,6 @@ fn native_transfer_uses_abi_coin_id_not_object_input_order() {
         ObjectRef::new(coin_object_id.clone(), Some(1), Some("0xtestdigest".to_string())),
         "0x2".to_string(),
         42,
-        7,
     );
     let Transaction::ExecuteFunction { object_inputs, .. } = &mut tx else {
         panic!("transfer helper must build a call");
@@ -131,7 +126,6 @@ fn transfer_helper_preserves_full_object_ref_metadata() {
         object_ref.clone(),
         "0x2".to_string(),
         42,
-        7,
     );
 
     let object_inputs = tx.object_inputs();
@@ -154,7 +148,6 @@ fn non_native_execute_function_does_not_infer_conflicts_from_args_only() {
         gas_payment: None,
         gas_limit: 100_000,
         gas_price: 1,
-        nonce: 0,
     };
 
     let keys = tx.get_conflict_keys();
@@ -163,7 +156,7 @@ fn non_native_execute_function_does_not_infer_conflicts_from_args_only() {
 
 #[test]
 fn burn_helper_builds_native_execute_function() {
-    let tx = Transaction::new_burn("0x1".to_string(), 9, 3);
+    let tx = Transaction::new_burn("0x1".to_string(), 9);
 
     assert_eq!(tx.native_call(), Some(NativeCall::Burn { amount: 9 }));
     assert_eq!(tx.tx_type_label(), "burn");
@@ -186,7 +179,6 @@ fn upgrade_transactions_have_upgrade_type_labels() {
         gas_payment: Some(gas_payment.clone()),
         gas_limit: 100_000,
         gas_price: 1,
-        nonce: 0,
     };
     let package_tx = Transaction::UpgradePackage {
         sender: "0x1".to_string(),
@@ -197,7 +189,6 @@ fn upgrade_transactions_have_upgrade_type_labels() {
         gas_payment: Some(gas_payment.clone()),
         gas_limit: 100_000,
         gas_price: 1,
-        nonce: 1,
     };
 
     assert_eq!(module_tx.tx_type_label(), "upgrade_module");
@@ -230,7 +221,6 @@ fn upgrade_package_conflict_keys_are_deterministic_and_deduplicated() {
         gas_payment: None,
         gas_limit: 100_000,
         gas_price: 1,
-        nonce: 1,
     };
 
     assert_eq!(
@@ -248,7 +238,6 @@ fn upgrade_transactions_without_gas_fall_back_to_owner_conflict_key() {
         gas_payment: None,
         gas_limit: 100_000,
         gas_price: 1,
-        nonce: 0,
     };
 
     assert_eq!(tx.get_conflict_keys(), vec!["module:demo".to_string(), "owner:0x1".to_string()]);
@@ -260,7 +249,6 @@ fn tampering_transaction_after_signing_invalidates_signature_cache() {
     let mut signed_tx = SignedTransaction::new(Transaction::new_burn_with_gas(
         keypair.tagged_address(),
         0,
-        0,
         100_000,
         0,
     ));
@@ -269,7 +257,7 @@ fn tampering_transaction_after_signing_invalidates_signature_cache() {
     assert!(signed_tx.verify_signature().unwrap());
 
     match &mut signed_tx.transaction {
-        Transaction::ExecuteFunction { nonce, .. } => *nonce += 1,
+        Transaction::ExecuteFunction { gas_limit, .. } => *gas_limit += 1,
         Transaction::PublishModule { .. }
         | Transaction::PublishPackage { .. }
         | Transaction::UpgradeModule { .. }
@@ -286,7 +274,6 @@ fn deserialized_transaction_verifies_without_in_memory_signature_cache() {
     let keypair = kanari_crypto::keys::generate_keypair(CurveType::Ed25519).unwrap();
     let mut signed_tx = SignedTransaction::new(Transaction::new_burn_with_gas(
         keypair.tagged_address(),
-        0,
         0,
         100_000,
         0,
@@ -305,7 +292,6 @@ fn verified_transaction_rejects_tampered_signed_payload() {
     let mut signed_tx = SignedTransaction::new(Transaction::new_burn_with_gas(
         keypair.tagged_address(),
         0,
-        0,
         100_000,
         0,
     ));
@@ -315,7 +301,7 @@ fn verified_transaction_rejects_tampered_signed_payload() {
     assert_eq!(verified.hash(), signed_tx.transaction_hash());
 
     match &mut signed_tx.transaction {
-        Transaction::ExecuteFunction { nonce, .. } => *nonce += 1,
+        Transaction::ExecuteFunction { gas_limit, .. } => *gas_limit += 1,
         Transaction::PublishModule { .. }
         | Transaction::PublishPackage { .. }
         | Transaction::UpgradeModule { .. }
@@ -351,10 +337,43 @@ fn object_access_identity_unifies_read_write_and_gas_roles() {
         }),
         gas_limit: 100,
         gas_price: 1,
-        nonce: 0,
     };
 
     assert_eq!(tx.object_access_keys(), vec!["object:0x42".to_string()]);
+    assert_eq!(tx.primary_access_key(), "ro:object:0x42");
+    assert_eq!(tx.congestion_access_key(), "object:0x42");
+}
+
+#[test]
+fn access_key_helpers_prefer_mutable_object_then_gas() {
+    let object_ref = ObjectRef::new("0x42", Some(1), Some("digest".to_string()));
+    let gas_ref = ObjectRef::new("0x99", Some(1), Some("gasdigest".to_string()));
+    let tx = Transaction::ExecuteFunction {
+        sender: "0x1".to_string(),
+        module: "example".to_string(),
+        function: "call".to_string(),
+        type_args: Vec::new(),
+        args: Vec::new(),
+        object_inputs: vec![ObjectInput {
+            object_ref: object_ref.clone(),
+            owner: Some(ObjectOwnerKind::AddressOwner("0x1".to_string())),
+            mutable: true,
+        }],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![gas_ref],
+            owner: "0x1".to_string(),
+            budget: 100,
+            price: 1,
+            coin_type: None,
+            price_version: None,
+        }),
+        gas_limit: 100,
+        gas_price: 1,
+    };
+
+    assert_eq!(tx.primary_access_key(), "mut:object:0x42");
+    assert_eq!(tx.congestion_access_key(), "object:0x42");
+    assert_eq!(tx.object_access_keys(), vec!["object:0x42".to_string(), "object:0x99".to_string()]);
 }
 
 #[test]
@@ -381,6 +400,7 @@ fn bcs_round_trips_sparse_transaction_effects() {
         transferred: Vec::new(),
         causal_edges: Vec::new(),
         error_message: None,
+        events: Vec::new(),
     };
     let bytes = bcs::to_bytes(&effects).unwrap();
     assert_eq!(bcs::from_bytes::<TransactionEffects>(&bytes).unwrap(), effects);

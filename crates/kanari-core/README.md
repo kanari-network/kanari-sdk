@@ -141,7 +141,7 @@ On startup, the engine:
 - loads checkpoint and Move state;
 - hydrates retained transaction payloads;
 - rebuilds in-memory replay and location indexes;
-- repairs recoverable metadata from persisted DAG state when required.
+- restores the deterministic genesis checkpoint when it is absent from persisted retention.
 
 ## Public Types
 

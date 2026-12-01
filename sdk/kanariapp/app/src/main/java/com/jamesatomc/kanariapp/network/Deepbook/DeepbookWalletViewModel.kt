@@ -1,50 +1,58 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-package com.jamesatomc.kanariapp.wallet
+@file:Suppress("SpellCheckingInspection")
 
-import android.app.Application
-import com.jamesatomc.kanariapp.network.KanariClient
-import com.jamesatomc.kanariapp.network.buildDeepbookAsk
-import com.jamesatomc.kanariapp.network.buildDeepbookBid
-import com.jamesatomc.kanariapp.network.buildDeepbookCancel
-import com.jamesatomc.kanariapp.network.callViewFunction
+package com.jamesatomc.kanariapp.network.deepbook
+
 import com.jamesatomc.kanariapp.network.extractSymbol
 import com.jamesatomc.kanariapp.network.isCoinOfType
-import com.jamesatomc.kanariapp.network.models.DEEPBOOK_MODULE
-import com.jamesatomc.kanariapp.network.models.DEEPBOOK_REGISTRY_MODULE
-import com.jamesatomc.kanariapp.network.models.DeepbookBookInfo
-import com.jamesatomc.kanariapp.network.models.DeepbookOrderLevel
-import com.jamesatomc.kanariapp.network.submitDeepbookTx
-import com.jamesatomc.kanariapp.network.submitDeepbookTxZkLogin
+import com.jamesatomc.kanariapp.network.callViewFunction
 import com.jamesatomc.kanariapp.network.toViewAddress
 import com.jamesatomc.kanariapp.network.toViewULong
-import com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginAuth
-import com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginTxSigner
+import com.jamesatomc.kanariapp.network.activeWalletOrError
+import com.jamesatomc.kanariapp.network.settleWalletTransaction
+import com.jamesatomc.kanariapp.network.submitWalletTransaction
+import com.jamesatomc.kanariapp.wallet.WalletViewModel
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
-import java.util.Locale
 
-/**
- * Decrypt the active wallet's private key with the unlocked PIN and build a
- * signing wallet. Returns `null` (with `_error` set) when the wallet is
- * locked or the key cannot be decrypted.
- */
-private suspend fun WalletViewModel.unlockedWallet(record: WalletRecord): KanariWallet? {
-    val pin = unlockedPin ?: run {
-        _error.value = "Wallet is locked. Please unlock again."
-        return null
-    }
-    val privateKeyEncrypted = record.privateKeyEncrypted ?: run {
-        _error.value = "Wallet missing private key"
-        return null
-    }
-    return try {
-        KanariWallet.fromPrivateKey(walletStorage.decrypt(privateKeyEncrypted, pin), record.curveType)
-    } catch (e: Exception) {
-        _error.value = "Failed to unlock wallet: ${e.message}"
-        null
-    }
+@Serializable
+data class DeepbookOrderType(
+    val value: Int,
+    val label: String
+)
+
+val DEEPBOOK_ORDER_TYPES = listOf(
+    DeepbookOrderType(0, "Limit"),
+    DeepbookOrderType(1, "IOC"),
+    DeepbookOrderType(2, "FOK"),
+    DeepbookOrderType(3, "Post-Only")
+)
+
+@Serializable
+data class DeepbookBookInfo(
+    val bookId: String = "",
+    @SerialName("base_type") val baseType: String,
+    @SerialName("quote_type") val quoteType: String,
+    @SerialName("fee_bps") val feeBps: Int? = null,
+    @SerialName("max_depth") val maxDepth: Int? = null,
+    @SerialName("base_decimals") val baseDecimals: Int,
+    @SerialName("quote_decimals") val quoteDecimals: Int,
+    val baseSymbol: String = "",
+    val quoteSymbol: String = ""
+) {
+    val displayLabel: String
+        get() = "$baseSymbol/$quoteSymbol (${bookId.take(6)}...${bookId.takeLast(4)})"
 }
+
+data class DeepbookOrderLevel(
+    val orderId: ULong,
+    val price: ULong,
+    val remaining: ULong,
+    val maker: String
+)
 
 /**
  * Resolve the payment/base coin for an order from the wallet's owned
@@ -70,28 +78,9 @@ private fun WalletViewModel.resolveTradeCoin(
         ?.id
 }
 
-/** Shared success/failure handling for the three order operations. */
-private fun WalletViewModel.settleOrderResult(result: com.jamesatomc.kanariapp.network.models.TransactionResult?): Boolean {
-    val status = result?.status?.lowercase(Locale.US)
-    val isSuccess = result?.success == true ||
-            status == "success" || status == "executed" ||
-            status == "committed" || status == "pending" ||
-            status == "simulated_pending"
-
-    return if (isSuccess) {
-        _error.value = null
-        refreshBalanceAfterSend()
-        true
-    } else {
-        val msg = result?.errorMessage ?: "Transaction failed (Status: ${result?.status})"
-        _error.value = mapTransferError(msg)
-        false
-    }
-}
-
 /**
- * Place a bid on the deepbook order book. Follows the same signing flow as
- * token transfers: key wallets sign with the decrypted private key, zkLogin
+ * Place a bid on the order book. Follows the same signing flow as token
+ * transfers: key wallets sign with the decrypted private key, zkLogin
  * wallets with the on-device Google session.
  */
 suspend fun WalletViewModel.placeBid(
@@ -103,55 +92,29 @@ suspend fun WalletViewModel.placeBid(
     baseType: String,
     quoteType: String
 ): Boolean {
-    val record = activeWallet.value ?: run {
-        _error.value = "No active wallet"
-        return false
-    }
+    val record = activeWalletOrError() ?: return false
 
     val effectiveCoinId = resolveTradeCoin(paymentCoinId, quoteType) ?: run {
-        _error.value = "No payment coin found in wallet"
+        errorState.value = "No payment coin found in wallet"
         return false
     }
 
-    return try {
-        val result = if (record.curveType == "ZkLogin") {
-            val session = try {
-                ZkLoginAuth.loadSession(getApplication<Application>(), record.address)
-            } catch (_: Exception) {
-                _error.value =
-                    "No Google session for this wallet — sign in with Google from the Login screen first."
-                return false
-            }
-            val prepared = client.buildDeepbookBid(
-                "ZkLogin:${session.address}", environment.value.deepbook.packageId,
-                bookId, price, quantity, effectiveCoinId,
-                orderType, baseType, quoteType, environment.value.deepbook.tradeArgumentOrder
+    val result = submitWalletTransaction(
+        record,
+        "Deepbook bid",
+        build = { sender ->
+            client.buildDeepbookBid(
+                sender, environment.value.deepbook, bookId, price, quantity, effectiveCoinId,
+                orderType, baseType, quoteType
             )
-            client.submitDeepbookTxZkLogin(session, prepared)
-        } else {
-            val wallet = unlockedWallet(record) ?: return false
-            val prepared = client.buildDeepbookBid(
-                wallet.taggedAddress, environment.value.deepbook.packageId,
-                bookId, price, quantity, effectiveCoinId,
-                orderType, baseType, quoteType, environment.value.deepbook.tradeArgumentOrder
-            )
-            client.submitDeepbookTx(wallet, prepared)
-        }
-        settleOrderResult(result)
-    } catch (_: ZkLoginTxSigner.SessionExpiredException) {
-        _error.value = "Google session expired — open Login and sign in with Google again, then retry."
-        false
-    } catch (_: ZkLoginTxSigner.SessionIncompleteException) {
-        _error.value = "Google session file is from an old app version — sign in with Google again."
-        false
-    } catch (e: Exception) {
-        _error.value = "Deepbook bid failed: ${e.message}"
-        false
-    }
+        },
+        formatFailure = { it }
+    )
+    return settleWalletTransaction(result)
 }
 
 /**
- * Place an ask (sell order) on the deepbook order book.
+ * Place an ask (sell order) on the order book.
  */
 suspend fun WalletViewModel.placeAsk(
     bookId: String,
@@ -162,55 +125,29 @@ suspend fun WalletViewModel.placeAsk(
     baseType: String,
     quoteType: String
 ): Boolean {
-    val record = activeWallet.value ?: run {
-        _error.value = "No active wallet"
-        return false
-    }
+    val record = activeWalletOrError() ?: return false
 
     val effectiveCoinId = resolveTradeCoin(baseCoinId, baseType) ?: run {
-        _error.value = "No base coin found in wallet"
+        errorState.value = "No base coin found in wallet"
         return false
     }
 
-    return try {
-        val result = if (record.curveType == "ZkLogin") {
-            val session = try {
-                ZkLoginAuth.loadSession(getApplication<Application>(), record.address)
-            } catch (_: Exception) {
-                _error.value =
-                    "No Google session for this wallet — sign in with Google from the Login screen first."
-                return false
-            }
-            val prepared = client.buildDeepbookAsk(
-                "ZkLogin:${session.address}", environment.value.deepbook.packageId,
-                bookId, price, quantity, effectiveCoinId,
-                orderType, baseType, quoteType, environment.value.deepbook.tradeArgumentOrder
+    val result = submitWalletTransaction(
+        record,
+        "Deepbook ask",
+        build = { sender ->
+            client.buildDeepbookAsk(
+                sender, environment.value.deepbook, bookId, price, quantity, effectiveCoinId,
+                orderType, baseType, quoteType
             )
-            client.submitDeepbookTxZkLogin(session, prepared)
-        } else {
-            val wallet = unlockedWallet(record) ?: return false
-            val prepared = client.buildDeepbookAsk(
-                wallet.taggedAddress, environment.value.deepbook.packageId,
-                bookId, price, quantity, effectiveCoinId,
-                orderType, baseType, quoteType, environment.value.deepbook.tradeArgumentOrder
-            )
-            client.submitDeepbookTx(wallet, prepared)
-        }
-        settleOrderResult(result)
-    } catch (_: ZkLoginTxSigner.SessionExpiredException) {
-        _error.value = "Google session expired — open Login and sign in with Google again, then retry."
-        false
-    } catch (_: ZkLoginTxSigner.SessionIncompleteException) {
-        _error.value = "Google session file is from an old app version — sign in with Google again."
-        false
-    } catch (e: Exception) {
-        _error.value = "Deepbook ask failed: ${e.message}"
-        false
-    }
+        },
+        formatFailure = { it }
+    )
+    return settleWalletTransaction(result)
 }
 
 /**
- * Cancel an order on the deepbook order book.
+ * Cancel an order on the order book.
  */
 suspend fun WalletViewModel.cancelDeepbookOrder(
     bookId: String,
@@ -218,42 +155,18 @@ suspend fun WalletViewModel.cancelDeepbookOrder(
     baseType: String,
     quoteType: String
 ): Boolean {
-    val record = activeWallet.value ?: run {
-        _error.value = "No active wallet"
-        return false
-    }
-
-    return try {
-        val result = if (record.curveType == "ZkLogin") {
-            val session = try {
-                ZkLoginAuth.loadSession(getApplication<Application>(), record.address)
-            } catch (_: Exception) {
-                _error.value =
-                    "No Google session for this wallet — sign in with Google from the Login screen first."
-                return false
-            }
-            val prepared = client.buildDeepbookCancel(
-                "ZkLogin:${session.address}", environment.value.deepbook.packageId, bookId, orderId, baseType, quoteType
+    val record = activeWalletOrError() ?: return false
+    val result = submitWalletTransaction(
+        record,
+        "Deepbook cancel",
+        build = { sender ->
+            client.buildDeepbookCancel(
+                sender, environment.value.deepbook, bookId, orderId, baseType, quoteType
             )
-            client.submitDeepbookTxZkLogin(session, prepared)
-        } else {
-            val wallet = unlockedWallet(record) ?: return false
-            val prepared = client.buildDeepbookCancel(
-                wallet.taggedAddress, environment.value.deepbook.packageId, bookId, orderId, baseType, quoteType
-            )
-            client.submitDeepbookTx(wallet, prepared)
-        }
-        settleOrderResult(result)
-    } catch (_: ZkLoginTxSigner.SessionExpiredException) {
-        _error.value = "Google session expired — open Login and sign in with Google again, then retry."
-        false
-    } catch (_: ZkLoginTxSigner.SessionIncompleteException) {
-        _error.value = "Google session file is from an old app version — sign in with Google again."
-        false
-    } catch (e: Exception) {
-        _error.value = "Deepbook cancel failed: ${e.message}"
-        false
-    }
+        },
+        formatFailure = { it }
+    )
+    return settleWalletTransaction(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -336,7 +249,7 @@ suspend fun WalletViewModel.discoverDeepbookBooks(): List<DeepbookBookInfo> =
  * and a row that disappears mid-refresh (book mutated between calls) is
  * skipped rather than failing the whole refresh.
  */
-suspend fun WalletViewModel.getOrderBookLevels(
+suspend fun WalletViewModel.getDeepbookOrderLevels(
     bookId: String,
     isBid: Boolean,
     maxLevels: Int,
@@ -351,26 +264,18 @@ suspend fun WalletViewModel.getOrderBookLevels(
     return (0 until minOf(count, maxLevels)).mapNotNull { index ->
         val indexHex = client.u64ToHex(index.toULong())
         try {
-            val id = client.callViewFunction(
-                environment.value.deepbook.packageId, DEEPBOOK_MODULE, "get_${side}_id_at",
+            suspend fun view(function: String) = client.callViewFunction(
+                environment.value.deepbook.packageId,
+                DEEPBOOK_MODULE,
+                function,
                 listOf(baseType, quoteType),
                 listOf(JsonPrimitive(bookId), JsonPrimitive(indexHex))
-            )?.toViewULong() ?: return@mapNotNull null
-            val price = client.callViewFunction(
-                environment.value.deepbook.packageId, DEEPBOOK_MODULE, "get_${side}_price_at",
-                listOf(baseType, quoteType),
-                listOf(JsonPrimitive(bookId), JsonPrimitive(indexHex))
-            )?.toViewULong() ?: return@mapNotNull null
-            val remaining = client.callViewFunction(
-                environment.value.deepbook.packageId, DEEPBOOK_MODULE, "get_${side}_remaining_at",
-                listOf(baseType, quoteType),
-                listOf(JsonPrimitive(bookId), JsonPrimitive(indexHex))
-            )?.toViewULong() ?: return@mapNotNull null
-            val maker = client.callViewFunction(
-                environment.value.deepbook.packageId, DEEPBOOK_MODULE, "get_${side}_maker_at",
-                listOf(baseType, quoteType),
-                listOf(JsonPrimitive(bookId), JsonPrimitive(indexHex))
-            )?.toViewAddress() ?: return@mapNotNull null
+            )
+
+            val id = view("get_${side}_id_at")?.toViewULong() ?: return@mapNotNull null
+            val price = view("get_${side}_price_at")?.toViewULong() ?: return@mapNotNull null
+            val remaining = view("get_${side}_remaining_at")?.toViewULong() ?: return@mapNotNull null
+            val maker = view("get_${side}_maker_at")?.toViewAddress() ?: return@mapNotNull null
             DeepbookOrderLevel(orderId = id, price = price, remaining = remaining, maker = maker)
         } catch (_: Exception) {
             // Index fell off the book between the count fetch and this row.

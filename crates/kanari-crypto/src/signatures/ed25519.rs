@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use ed25519_dalek::{
-    Signature as Ed25519Signature, Signer, SigningKey as Ed25519SigningKey, Verifier,
+    Signature as Ed25519Signature, Signer, SigningKey as Ed25519SigningKey,
     VerifyingKey as Ed25519VerifyingKey,
 };
 use std::cell::RefCell;
@@ -45,6 +45,14 @@ thread_local! {
 /// - ✅ Kanari Ed25519 signatures verify in standard Ed25519 implementations
 /// - ✅ No format conversion or special handling needed
 ///
+/// **Hardening:** this uses `verify_strict`, which also rejects weak
+/// (small-order) public keys and non-canonical `S`; ordinary RFC-8032
+/// signatures from standard wallets are unaffected.
+///
+/// **Wallet parity (do not break):**
+/// `sign_message_ed25519` uses the matching `Signer` on the raw message, and
+/// the Move natives call this verifier directly. Do not add pre-hashing here;
+/// that would diverge from `kanari_crypto::keys` wallet signatures.
 pub fn verify_signature_ed25519(
     address_hex: &str,
     message: &[u8],
@@ -65,14 +73,16 @@ pub fn verify_signature_ed25519(
     let raw_key = crate::keys::extract_raw_key(address_hex).to_string();
     let verifying_key = ed25519_verifying_key_from_cache(&raw_key)?;
 
-    match verifying_key.verify(message, &signature) {
+    // Strict RFC-8032 verification: rejects non-canonical `S` and small-order
+    // public keys/`R`. Standard wallet signatures stay valid.
+    match verifying_key.verify_strict(message, &signature) {
         Ok(_) => Ok(true),
         Err(_) => Ok(false),
     }
 }
 
 /// True batch verification for Ed25519 using ed25519-dalek's batch verifier.
-pub fn verify_batch_ed25519_native(
+pub fn verify_batch_ed25519(
     items: &[crate::signatures::BatchVerificationItem<'_>],
 ) -> Result<bool, SignatureError> {
     if items.is_empty() {
@@ -93,8 +103,26 @@ pub fn verify_batch_ed25519_native(
         let raw_key = crate::keys::extract_raw_key(item.public_key_or_address).to_string();
         let verifying_key = ed25519_verifying_key_from_cache(&raw_key)?;
 
+        if verifying_key.is_weak() {
+            return Err(SignatureError::InvalidPublicKey("Weak Ed25519 public key".to_string()));
+        }
+
         let mut sig_array = [0u8; 64];
         sig_array.copy_from_slice(item.signature);
+        // `verify_strict` rejects a small-order `R`; native batch verification
+        // does not, so enforce the same policy before the curve work. A bad
+        // signature stays a verification failure (`Ok(false)`), matching the
+        // single-signature API and the fail-closed batch contract.
+        let mut r_bytes = [0u8; 32];
+        r_bytes.copy_from_slice(&sig_array[..32]);
+        let r_is_valid = Ed25519VerifyingKey::from_bytes(&r_bytes)
+            .map(|r_point| !r_point.is_weak())
+            .unwrap_or(false);
+        r_bytes.zeroize();
+        if !r_is_valid {
+            return Ok(false);
+        }
+
         let signature = Ed25519Signature::from_bytes(&sig_array);
         sig_array.zeroize();
 

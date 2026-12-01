@@ -22,7 +22,7 @@ pub fn create_wallet_from_hd(
 }
 
 /// Create (but do not persist) a child wallet derived from the stored mnemonic
-/// at the given BIP32 derivation path. Returns the constructed Wallet.
+/// at the given BIP44-shaped, domain-separated path label. Returns the wallet.
 pub fn create_hd_wallet(
     password: &str,
     derivation_path: &str,

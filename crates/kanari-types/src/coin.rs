@@ -8,12 +8,15 @@ use anyhow::{Context, Result};
 use move_core_types::{
     account_address::AccountAddress,
     identifier::Identifier,
-    language_storage::{ModuleId, TypeTag},
+    language_storage::{ModuleId, StructTag, TypeTag},
 };
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
-/// Coin wrapper (mirrors `Coin<T>` in Move)
+/// Host-side view of a canonical `Coin<T>` object.
+///
+/// The object payload is the authority; this mirror exists only for host
+/// construction and conversion, never as a separate balance record.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CoinRecord {
     pub id: UIDRecord,
@@ -43,7 +46,7 @@ impl CoinRecord {
 
     /// Construct a coin from a BalanceRecord and UID
     pub fn from_balance(id: UIDRecord, balance: BalanceRecord) -> Self {
-        Self { id, balance }
+        Self::new(id, balance)
     }
 
     /// Split off `amount` from this coin, returning a new coin with that amount.
@@ -59,7 +62,11 @@ impl CoinRecord {
     }
 }
 
-/// Currency metadata structure
+/// Convenience metadata view for host APIs.
+///
+/// This is **not** the BCS layout of the on-chain `CoinMetadata<T>` object.
+/// Object readers must decode the Move field order (`id`, `decimals`, `name`,
+/// `symbol`, `description`, `icon_url`) from the object payload.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CurrencyMetadata {
     pub symbol: Vec<u8>,
@@ -146,6 +153,15 @@ impl CoinModule {
     /// Per-call `divide_into_n` fan-out cap, mirroring `coin::MAX_SPLIT_PARTS`.
     pub const MAX_SPLIT_PARTS: u64 = 1024;
 
+    /// Domain separator for host-derived `Coin<T>` object ids.
+    pub const COIN_OBJECT_ID_DOMAIN: &'static [u8] = b"Kanari-Coin-Object-v1\0";
+
+    /// Domain separator for host-derived `TreasuryCap<T>` object ids.
+    pub const TREASURY_CAP_OBJECT_ID_DOMAIN: &'static [u8] = b"Kanari-TreasuryCap-Object-v1\0";
+
+    /// Domain separator for host-derived gas-fee `Coin<T>` object ids.
+    pub const FEE_COIN_OBJECT_ID_DOMAIN: &'static [u8] = b"Kanari-Fee-Coin-v1\0";
+
     /// Abort codes from `coin.move` (`EInvalidArg`, `ENotEnough`, ...).
     pub const E_INVALID_ARG: u64 = 1;
     pub const E_NOT_ENOUGH: u64 = 2;
@@ -199,9 +215,39 @@ impl CoinModule {
         format!("{}::{}<{}>", Self::module_path(), Self::COIN_STRUCT, token_type)
     }
 
+    /// Fully qualified `CoinMetadata<T>` object type.
+    ///
+    /// Metadata is an object, never a scalar cache record. Readers derive this
+    /// canonical type from the normalized token type so display data comes
+    /// from the same object that Move mutates.
+    pub fn coin_metadata_type(token_type: &str) -> String {
+        format!(
+            "{}::{}<{}>",
+            Self::module_path(),
+            Self::COIN_METADATA_STRUCT,
+            Self::normalize_token_type(token_type)
+        )
+    }
+
     /// Fully qualified `TreasuryCap<T>` object type.
     pub fn treasury_cap_type(token_type: &str) -> String {
         format!("{}::{}<{}>", Self::module_path(), Self::TREASURY_CAP_STRUCT, token_type)
+    }
+
+    /// Canonical address of the unique `TreasuryCap<T>` object for a token.
+    ///
+    /// Supply authority is this object's bytes; there is deliberately no
+    /// scalar `supply:`/`treasury:` record. Deriving the id here keeps object
+    /// creation and conflict fences on the same canonical identity.
+    pub fn treasury_cap_address(token_type: &str) -> AccountAddress {
+        let mut seed = Self::TREASURY_CAP_OBJECT_ID_DOMAIN.to_vec();
+        seed.extend_from_slice(Self::normalize_token_type(token_type).as_bytes());
+        AccountAddress::new(crate::hash::blake3(&seed))
+    }
+
+    /// Canonical object id of the unique `TreasuryCap<T>` object for a token.
+    pub fn treasury_cap_object_id(token_type: &str) -> String {
+        Self::treasury_cap_address(token_type).to_hex_literal()
     }
 
     /// Whether a type name is a `CoinMetadata<T>` object type, matching the
@@ -247,6 +293,50 @@ impl CoinModule {
         Self::normalize_token_type(token_type) == crate::gas_coin::GAS_COIN
     }
 
+    /// Whether a struct tag is the canonical `0x2::coin::Coin<T>`.
+    #[must_use]
+    pub fn is_coin_struct_tag(struct_tag: &StructTag) -> bool {
+        struct_tag.module.as_str() == Self::COIN_MODULE
+            && struct_tag.name.as_str() == Self::COIN_STRUCT
+    }
+
+    /// Whether a struct tag is the canonical `0x2::coin::TreasuryCap<T>`.
+    #[must_use]
+    pub fn is_treasury_cap_struct_tag(struct_tag: &StructTag) -> bool {
+        struct_tag.module.as_str() == Self::COIN_MODULE
+            && struct_tag.name.as_str() == Self::TREASURY_CAP_STRUCT
+    }
+
+    /// Canonical token type from the first struct type parameter.
+    #[must_use]
+    pub fn token_type_from_struct_tag(struct_tag: &StructTag) -> Option<String> {
+        if let Some(TypeTag::Struct(inner)) = struct_tag.type_params.first() {
+            Some(format!("{inner}"))
+        } else {
+            None
+        }
+    }
+
+    /// Extract `T` from a `TreasuryCap<T>` object type string.
+    #[must_use]
+    pub fn treasury_cap_token_type(object_type: &str) -> Option<String> {
+        let Ok(TypeTag::Struct(tag)) = TypeTag::from_str(object_type) else {
+            return None;
+        };
+        if !Self::is_treasury_cap_struct_tag(&tag) {
+            return None;
+        }
+        Self::token_type_from_struct_tag(&tag)
+    }
+
+    /// Read the `u64` supply from a `TreasuryCap<T>` blob.
+    ///
+    /// Callers must verify the struct tag first; this only owns the offset.
+    #[must_use]
+    pub fn read_treasury_cap_supply(data: &[u8]) -> Option<u64> {
+        Self::read_balance(data)
+    }
+
     /// Protocol-constant decimals for whitelisted settlement coins.
     ///
     /// KANARI is 9 decimals and USD is 6 decimals. Any other token must use
@@ -264,8 +354,16 @@ impl CoinModule {
 
     /// Read the `u64` balance from the canonical `Coin<T>` BCS layout.
     pub fn read_balance(data: &[u8]) -> Option<u64> {
-        let amount = data.get(32..40)?;
-        Some(u64::from_le_bytes(amount.try_into().ok()?))
+        crate::layout::read_u64_at(data, crate::layout::MOVE_UID_BYTES)
+    }
+
+    /// Write the `u64` balance into the canonical `Coin<T>` BCS layout.
+    /// Returns `false` if the data is too short or the struct tag is not `Coin<T>`.
+    pub fn write_balance_to_object(data: &mut [u8], struct_tag: &StructTag, amount: u64) -> bool {
+        if !Self::is_coin_struct_tag(struct_tag) {
+            return false;
+        }
+        crate::layout::write_u64_at(data, crate::layout::MOVE_UID_BYTES, amount)
     }
 
     /// Extract the coin balance from an object, gated on the object actually
@@ -273,17 +371,7 @@ impl CoinModule {
     /// type (never misreads a DeFi object that happens to share the layout)
     /// or for short/corrupt data.
     pub fn coin_balance_from_object(object_type: &str, data: &[u8]) -> Option<u64> {
-        let tag = TypeTag::from_str(object_type).ok()?;
-        let TypeTag::Struct(st) = tag else {
-            return None;
-        };
-        if st.module.as_str() != Self::COIN_MODULE || st.name.as_str() != Self::COIN_STRUCT {
-            return None;
-        }
-        let expected = AccountAddress::from_hex_literal(Address::KANARI_SYSTEM_ADDRESS).ok()?;
-        if st.address != expected {
-            return None;
-        }
+        Self::token_type_of_coin_object(object_type)?;
         Self::read_balance(data)
     }
 

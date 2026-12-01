@@ -44,8 +44,10 @@ pub fn generate_keypair_api(curve_name: String) -> Result<KeyPairData, String> {
 
 /// Derive a keypair from a mnemonic (BIP39).
 ///
-/// All curves are supported, including post-quantum and hybrid curves, which
-/// derive domain-separated sub-seeds deterministically from the BIP39 seed.
+/// All curves are supported. Every curve derives a sub-seed under the unified
+/// `Kanari-Mnemonic-v2` domain with a per-curve label, so one mnemonic never
+/// reuses raw seed or legacy BIP32 material across curves. Changing a domain
+/// invalidates old addresses.
 #[uniffi::export]
 pub fn derive_keypair_from_mnemonic(
     mnemonic: String,
@@ -62,10 +64,10 @@ pub fn derive_keypair_from_mnemonic(
 
 /// Derive a keypair deterministically from raw seed material.
 ///
-/// `seed` must hold at least 64 bytes (e.g. a BIP39 seed). Classical curves
-/// use the first 32 bytes; post-quantum and hybrid curves derive
-/// domain-separated sub-seeds, so the same seed always reproduces the same
-/// keypair for a given curve.
+/// `seed` must hold at least 64 bytes (e.g. a BIP39 seed). Every curve derives
+/// a domain-separated sub-seed from the full seed, so the same seed always
+/// reproduces the same keypair for a given curve while different curves get
+/// independent key material.
 #[uniffi::export]
 pub fn derive_keypair_from_seed_api(
     seed: Vec<u8>,
@@ -140,7 +142,9 @@ pub fn generate_mnemonic_api(word_count: u32) -> Result<String, String> {
         .map_err(|e| format!("Mnemonic generation failed: {}", e))
 }
 
-/// Derive a keypair from a mnemonic at a specific derivation path
+/// Derive a keypair from a mnemonic at a specific derivation path.
+/// Paths are BIP44-shaped labels bound with `Kanari-HD-v2`; no BIP32 scalar
+/// derivation is used for any curve.
 #[uniffi::export]
 pub fn derive_keypair_from_path_api(
     mnemonic: String,

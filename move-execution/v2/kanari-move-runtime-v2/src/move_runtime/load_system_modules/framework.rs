@@ -1,6 +1,7 @@
 use anyhow::{Result, anyhow};
-use kanari_crypto::hash_data_blake3;
 use kanari_types::address::Address as KanariAddress;
+use kanari_types::env::{env_exact, env_flag};
+use kanari_types::hash::blake3_hex;
 use log::warn;
 use move_binary_format::compatibility::Compatibility;
 use move_binary_format::file_format::CompiledModule;
@@ -33,7 +34,7 @@ pub(crate) fn compute_framework_manifest_and_hash(
         .iter()
         .map(|m| {
             let id = format!("{}::{}", m.module_id.address().to_hex_literal(), m.module_id.name());
-            let h = hex::encode(hash_data_blake3(&m.bytes));
+            let h = blake3_hex(&m.bytes);
             (id, h)
         })
         .collect();
@@ -46,7 +47,7 @@ pub(crate) fn compute_framework_manifest_and_hash(
         blob.extend_from_slice(h.as_bytes());
         blob.push(0);
     }
-    let root_hash = hex::encode(hash_data_blake3(&blob));
+    let root_hash = blake3_hex(&blob);
     (manifest, root_hash)
 }
 
@@ -118,8 +119,7 @@ pub(crate) fn save_framework_modules(
             let old_norm = normalized::Module::new(&old_compiled);
             let new_norm = normalized::Module::new(&m.compiled);
             if let Err(e) = Compatibility::full_check().check(&old_norm, &new_norm) {
-                if std::env::var("KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE").ok().as_deref() != Some("1")
-                {
+                if !env_exact("KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE", "1") {
                     return Err(anyhow!(
                         "Incompatible {} upgrade for {} (set KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE=1 to override): {:?}",
                         incompatible_error_prefix,
@@ -266,9 +266,7 @@ pub(crate) fn framework_specs() -> Vec<FrameworkSpec> {
 }
 
 pub(crate) fn verbose_startup_enabled() -> bool {
-    std::env::var("KANARI_VERBOSE_STARTUP")
-        .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
-        .unwrap_or(false)
+    env_flag("KANARI_VERBOSE_STARTUP")
 }
 
 pub(crate) fn capitalize_first(s: &str) -> String {
@@ -399,6 +397,16 @@ impl super::super::MoveRuntime {
     }
 }
 
+pub(crate) fn load_embedded_move_stdlib_modules() -> Result<Vec<DiscoveredModule>> {
+    let spec = framework_specs()
+        .into_iter()
+        .find(|s| s.label == "stdlib")
+        .expect("stdlib framework spec is always defined");
+    let set = spec.set;
+    let std_addr = AccountAddress::from_hex_literal(set.address)?;
+    topo_sort_modules(discover_embedded_modules(set.embedded, std_addr))
+}
+
 pub(crate) fn load_embedded_kanari_governance_modules() -> Result<Vec<DiscoveredModule>> {
     let spec = framework_specs()
         .into_iter()
@@ -417,6 +425,122 @@ pub(crate) fn load_embedded_kanari_system_modules() -> Result<Vec<DiscoveredModu
     let set = spec.set;
     let system_addr = AccountAddress::from_hex_literal(set.address)?;
     topo_sort_modules(discover_embedded_modules(set.embedded, system_addr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::move_runtime::MoveRuntime;
+    use kanari_types::error::KanariUnwrapExt;
+    use move_binary_format::file_format::{IdentifierIndex, StructFieldInformation};
+    use move_core_types::identifier::Identifier;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    const OVERRIDE_ENV: &str = "KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE";
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Restores the previous value even if the assertion fails, so this test
+    /// cannot leak the override into other framework-loading tests.
+    struct EnvGuard {
+        previous: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn remove() -> Self {
+            let previous = std::env::var_os(OVERRIDE_ENV);
+            // SAFETY: access is serialized by ENV_LOCK and reverted on drop.
+            unsafe { std::env::remove_var(OVERRIDE_ENV) };
+            Self { previous }
+        }
+
+        fn set(value: &str) -> Self {
+            let previous = std::env::var_os(OVERRIDE_ENV);
+            // SAFETY: access is serialized by ENV_LOCK and reverted on drop.
+            unsafe { std::env::set_var(OVERRIDE_ENV, value) };
+            Self { previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: same serialized access as the constructors above.
+            unsafe {
+                match self.previous.take() {
+                    Some(value) => std::env::set_var(OVERRIDE_ENV, value),
+                    None => std::env::remove_var(OVERRIDE_ENV),
+                }
+            }
+        }
+    }
+
+    fn incompatible_framework_module() -> DiscoveredModule {
+        let runtime = MoveRuntime::new_with_kanari_natives_in_memory().invariant("runtime");
+        let (module_id, mut compiled) = runtime
+            .list_modules()
+            .into_iter()
+            .filter_map(|id| {
+                let bytes = runtime.get_module_bytes(&id)?;
+                let compiled = CompiledModule::deserialize_with_defaults(&bytes).ok()?;
+                Some((id, compiled))
+            })
+            .find(|(_, compiled)| {
+                compiled.struct_defs.iter().any(|s| {
+                    matches!(
+                        &s.field_information,
+                        StructFieldInformation::Declared(fields) if !fields.is_empty()
+                    )
+                })
+            })
+            .invariant("expected a module with declared struct fields");
+
+        let replacement_name =
+            Identifier::new("incompatible_override_field").invariant("identifier");
+        let replacement_idx = IdentifierIndex(compiled.identifiers.len() as u16);
+        compiled.identifiers.push(replacement_name);
+        for struct_def in &mut compiled.struct_defs {
+            if let StructFieldInformation::Declared(fields) = &mut struct_def.field_information
+                && let Some(field) = fields.first_mut()
+            {
+                field.name = replacement_idx;
+                break;
+            }
+        }
+
+        let mut bytes = Vec::new();
+        compiled.serialize(&mut bytes).invariant("serialize module");
+        DiscoveredModule {
+            module_id,
+            module_name: "incompatible_override".to_string(),
+            file_name: "incompatible_override.mv".to_string(),
+            bytes,
+            compiled,
+            deps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn incompatible_framework_upgrade_requires_explicit_override() {
+        let _lock = ENV_LOCK.lock().expect("framework env lock poisoned");
+
+        {
+            let _no_override = EnvGuard::remove();
+            let runtime = MoveRuntime::new_with_kanari_natives_in_memory().invariant("runtime");
+            let err =
+                save_framework_modules(&runtime, vec![incompatible_framework_module()], "stdlib")
+                    .expect_err("incompatible framework upgrade must fail without override");
+            assert!(
+                err.to_string().contains("KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE=1"),
+                "unexpected error: {err}"
+            );
+        }
+
+        let _override = EnvGuard::set("1");
+        let runtime = MoveRuntime::new_with_kanari_natives_in_memory().invariant("runtime");
+        save_framework_modules(&runtime, vec![incompatible_framework_module()], "stdlib")
+            .invariant("explicit override must allow the incompatible framework upgrade");
+    }
 }
 
 #[cfg(test)]

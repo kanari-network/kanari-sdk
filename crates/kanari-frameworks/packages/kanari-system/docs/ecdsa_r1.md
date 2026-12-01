@@ -49,12 +49,12 @@ Compressed public key length for P-256
 
 
 
-<a name="0x2_ecdsa_r1_ECDSA_R1_RAW_SIGNATURE_LENGTH"></a>
+<a name="0x2_ecdsa_r1_ECDSA_R1_DER_SIGNATURE_MAX_LENGTH"></a>
 
-Signature length (r, s)
+Typical maximum DER length for a P-256 signature (r and s are 32 bytes each).
 
 
-<pre><code><b>const</b> <a href="ecdsa_r1.md#0x2_ecdsa_r1_ECDSA_R1_RAW_SIGNATURE_LENGTH">ECDSA_R1_RAW_SIGNATURE_LENGTH</a>: u64 = 64;
+<pre><code><b>const</b> <a href="ecdsa_r1.md#0x2_ecdsa_r1_ECDSA_R1_DER_SIGNATURE_MAX_LENGTH">ECDSA_R1_DER_SIGNATURE_MAX_LENGTH</a>: u64 = 72;
 </code></pre>
 
 
@@ -72,8 +72,11 @@ Signature length (r, s)
 
 ## Function `verify`
 
-Verifies an ECDSA signature over the secp256r1 (P-256) curve.
-The message will be hashed with SHA256 before verification.
+Verifies a DER-encoded ECDSA signature over secp256r1 (P-256).
+The message follows Kanari's wallet scheme in <code>kanari_crypto</code>:
+<code>SHA3-256(msg)</code> is signed/verified directly via ECDSA <code>PrehashVerifier</code>
+(no extra SHA-256), with low-S normalization. The Keccak selector is
+rejected.
 
 
 <pre><code><b>public</b> <b>fun</b> <a href="ecdsa_r1.md#0x2_ecdsa_r1_verify">verify</a>(signature: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, public_key: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, msg: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;): bool
@@ -90,10 +93,7 @@ The message will be hashed with SHA256 before verification.
     public_key: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
     msg: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;
 ): bool {
-    <b>assert</b>!(
-        <a href="dependencies/move-stdlib/vector.md#0x1_vector_length">vector::length</a>(signature) == <a href="ecdsa_r1.md#0x2_ecdsa_r1_ECDSA_R1_RAW_SIGNATURE_LENGTH">ECDSA_R1_RAW_SIGNATURE_LENGTH</a>,
-        <a href="ecdsa_r1.md#0x2_ecdsa_r1_ErrorInvalidSignature">ErrorInvalidSignature</a>
-    );
+    <b>assert</b>!(<a href="dependencies/move-stdlib/vector.md#0x1_vector_length">vector::length</a>(signature) &gt; 0, <a href="ecdsa_r1.md#0x2_ecdsa_r1_ErrorInvalidSignature">ErrorInvalidSignature</a>);
     <b>assert</b>!(
         <a href="dependencies/move-stdlib/vector.md#0x1_vector_length">vector::length</a>(public_key) == <a href="ecdsa_r1.md#0x2_ecdsa_r1_ECDSA_R1_COMPRESSED_PUBKEY_LENGTH">ECDSA_R1_COMPRESSED_PUBKEY_LENGTH</a>,
         <a href="ecdsa_r1.md#0x2_ecdsa_r1_ErrorInvalidPubKey">ErrorInvalidPubKey</a>
@@ -162,7 +162,7 @@ Returns the public key length for P-256 ECDSA.
 
 ## Function `raw_signature_length`
 
-Returns the raw signature length for P-256 ECDSA.
+Legacy accessor: reports the typical maximum DER signature length.
 
 
 <pre><code><b>public</b> <b>fun</b> <a href="ecdsa_r1.md#0x2_ecdsa_r1_raw_signature_length">raw_signature_length</a>(): u64
@@ -175,7 +175,7 @@ Returns the raw signature length for P-256 ECDSA.
 
 
 <pre><code><b>public</b> <b>fun</b> <a href="ecdsa_r1.md#0x2_ecdsa_r1_raw_signature_length">raw_signature_length</a>(): u64 {
-    <a href="ecdsa_r1.md#0x2_ecdsa_r1_ECDSA_R1_RAW_SIGNATURE_LENGTH">ECDSA_R1_RAW_SIGNATURE_LENGTH</a>
+    <a href="ecdsa_r1.md#0x2_ecdsa_r1_ECDSA_R1_DER_SIGNATURE_MAX_LENGTH">ECDSA_R1_DER_SIGNATURE_MAX_LENGTH</a>
 }
 </code></pre>
 

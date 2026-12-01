@@ -5,17 +5,16 @@ use super::*;
 use crate::{CheckpointSyncData, consensus::Checkpoint};
 use kanari_crypto::keys::{CurveType, generate_keypair};
 use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
-use kanari_move_runtime_v2::state::OwnerState;
 use kanari_types::address::Address as KanariAddress;
-use kanari_types::balance::BalanceRecord;
-use kanari_types::coin::{CoinModule, TreasuryCap};
+use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::GAS_COIN;
 use kanari_types::transaction::{
     ObjectChange, ObjectChangeKind, ObjectGraphEdge, ObjectGraphEdgeKind, ObjectRef,
     SignedTransaction, Transaction,
 };
+use std::path::PathBuf;
 
-fn signed_transfer(nonce: u64) -> SignedTransaction {
+fn signed_transfer() -> SignedTransaction {
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
     let recipient = generate_keypair(CurveType::Ed25519).unwrap();
     let mut coin_data = vec![0u8; 40];
@@ -29,7 +28,6 @@ fn signed_transfer(nonce: u64) -> SignedTransaction {
         ),
         recipient.address,
         1,
-        nonce,
     );
     let mut signed_tx = SignedTransaction::new(tx);
     signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
@@ -45,9 +43,13 @@ fn fund_sender_with_coin(
     let mut coin_data = vec![0u8; 40];
     coin_data[32..40].copy_from_slice(&balance.to_le_bytes());
     let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
-    let previous_total = state.total_supply;
-    let previous_visible =
-        state.global_token_supplies.get(GAS_COIN).copied().unwrap_or(previous_total);
+    let cap_type = CoinModule::treasury_cap_type(GAS_COIN);
+    let (cap_id, cap) = state
+        .get_objects_by_type(&cap_type)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("fresh engine must have a native TreasuryCap object");
 
     let mut create_coin = ChangeSet::new();
     create_coin.created_objects.push((
@@ -66,23 +68,23 @@ fn fund_sender_with_coin(
     ));
     state.apply_changeset_without_supply_validation(&create_coin).unwrap();
 
-    let mut owner_state = state.get_owner_state(&owner).unwrap_or_else(|| OwnerState::new(owner));
-    owner_state.set_token_balance(GAS_COIN.to_string(), BalanceRecord::new(balance));
-    state.save_owner_state(&owner_state).unwrap();
-
-    let updated_total = previous_total.saturating_add(balance);
-    let updated_visible = previous_visible.saturating_add(balance);
-    state.total_supply = updated_total;
-    state.store.save(b"total_supply", &updated_total).unwrap();
-    state
-        .store
-        .save(
-            format!("supply:{}", GAS_COIN).as_bytes(),
-            &TreasuryCap { total_supply: updated_total },
-        )
-        .unwrap();
-    state.global_token_supplies.insert(GAS_COIN.to_string(), updated_visible);
-    state.store.save(b"global_token_supplies", &state.global_token_supplies).unwrap();
+    let issued = state.issued_supply_for_token(GAS_COIN).unwrap();
+    let mut cap_data = cap.data.clone();
+    cap_data[32..40].copy_from_slice(&issued.saturating_add(balance).to_le_bytes());
+    let mut update_cap = ChangeSet::new();
+    update_cap.created_objects.push((
+        cap_id,
+        CreatedObject {
+            owner: cap.owner,
+            owner_kind: cap.owner_kind,
+            uid: cap.uid,
+            id: cap.id,
+            type_: cap.type_,
+            data: cap_data,
+            version: cap.version,
+        },
+    ));
+    state.apply_changeset_without_supply_validation(&update_cap).unwrap();
 }
 
 #[test]
@@ -96,6 +98,39 @@ fn fresh_persistent_engine_owner_query_exposes_separate_genesis_native_gas_coin(
     let temp_dir = tempfile::tempdir().unwrap();
     let engine = BlockchainEngine::new_dir(temp_dir.path().to_str().unwrap()).unwrap();
     assert_fresh_engine_exposes_separate_genesis_native_gas_coin(&engine);
+}
+
+#[test]
+fn owner_query_derives_from_coin_objects_without_owner_metadata() {
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let owner = move_core_types::account_address::AccountAddress::from_hex_literal(
+        "0x3ba63b92aac5f2bff87e580e820b61faf1c5fe9ae12f0bc8addd931a340b3146",
+    )
+    .unwrap();
+
+    let (objects_before, balance_before) = engine
+        .get_owner_info(&owner.to_hex_literal())
+        .map(|info| {
+            (
+                info.owned_object_count.unwrap_or(0),
+                info.balances.get(GAS_COIN).copied().unwrap_or(0),
+            )
+        })
+        .unwrap_or((0, 0));
+
+    {
+        let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
+        assert!(state.owner_modules(owner).unwrap().is_empty());
+        state.create_coin_object(owner, GAS_COIN, 1_234).unwrap();
+    }
+
+    let info = engine
+        .get_owner_info(&owner.to_hex_literal())
+        .expect("an address that owns a Coin object must be queryable");
+    assert_eq!(info.owner, format!("{owner:#x}"));
+    assert!(info.owned_object_count.unwrap_or(0) > objects_before);
+    assert_eq!(info.balances.get(GAS_COIN).copied(), Some(balance_before + 1_234));
+    assert!(info.modules.is_empty());
 }
 
 #[test]
@@ -131,6 +166,25 @@ fn genesis_manifest_file_is_portable_json() {
     engine.write_genesis_manifest(&path, "devnet").unwrap();
     let loaded = BlockchainEngine::read_genesis_manifest(&path).unwrap();
     engine.validate_genesis_manifest(&loaded, "devnet").unwrap();
+}
+
+#[test]
+fn pinned_genesis_manifests_use_canonical_object_root() {
+    let canonical_root = hex::encode(crate::canonical_genesis_root());
+    let canonical_hash = hex::encode(Checkpoint::genesis().hash().unwrap());
+    let genesis_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join("genesis");
+    for network in ["devnet", "testnet", "mainnet"] {
+        let path = genesis_dir.join(format!("{network}-genesis.json"));
+        let manifest = BlockchainEngine::read_genesis_manifest(&path).unwrap();
+        assert_eq!(
+            manifest.genesis_state_root, canonical_root,
+            "{network}: genesis state root must be the canonical object root"
+        );
+        assert_eq!(
+            manifest.genesis_checkpoint_hash, canonical_hash,
+            "{network}: genesis checkpoint hash must pin the canonical root"
+        );
+    }
 }
 
 #[test]
@@ -211,19 +265,22 @@ fn assert_fresh_engine_exposes_separate_genesis_native_gas_coin(engine: &Blockch
 }
 
 #[test]
-fn try_get_owner_info_rejects_malformed_owner_state() {
+fn try_get_owner_info_ignores_noncanonical_owner_row() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let owner = KanariAddress::DEV_ADDRESS;
     let owner_addr = KanariAddress::parse_to_account_address(owner).unwrap();
     let owner_key = {
-        let mut key = b"account:".to_vec();
+        let mut key = b"stale_owner_row:".to_vec();
         key.extend_from_slice(owner_addr.as_ref());
         key
     };
     engine.state_read().store.apply_raw_changes(&[(owner_key, vec![0x80])], &[]).unwrap();
 
-    let error = engine.try_get_owner_info(owner).unwrap_err();
-    assert!(error.to_string().contains("Failed to load owner state"), "{error:#}");
+    // Owner info is derived only from canonical objects. An arbitrary stale
+    // row cannot poison it, so there is no owner-state key to special-case.
+    let info = engine.try_get_owner_info(owner).unwrap().expect("owner info from objects");
+    assert_eq!(info.owner, owner);
+    assert!(info.modules.is_empty());
 }
 
 #[test]
@@ -249,7 +306,7 @@ fn sync_checkpoint_from_data_rejects_root_mismatch() {
         let chain = engine.blockchain.read().unwrap_or_else(|e| e.into_inner());
         chain.latest_checkpoint().hash().unwrap()
     };
-    let signed_tx = signed_transfer(0);
+    let signed_tx = signed_transfer();
     let sender =
         KanariAddress::parse_to_account_address(signed_tx.transaction.sender_address()).unwrap();
     fund_sender_with_coin(&engine, sender, "0xaaaa", 1_000_000);
@@ -274,7 +331,7 @@ fn sync_checkpoint_root_mismatch_does_not_mutate_local_state() {
     // This models a peer built with a different genesis/state schema. The
     // payload is otherwise structurally valid, but its advertised root is
     // intentionally not the root produced by this node.
-    let signed_tx = signed_transfer(0);
+    let signed_tx = signed_transfer();
     let sender =
         KanariAddress::parse_to_account_address(signed_tx.transaction.sender_address()).unwrap();
     fund_sender_with_coin(&engine, sender, "0xaaaa", 1_000_000);

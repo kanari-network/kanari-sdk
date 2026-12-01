@@ -1,127 +1,119 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Token metadata fields (decimals, name, symbol, description, icon).
+//! Token metadata is read from the canonical `CoinMetadata<T>` object.
+//!
+//! Display readers decode the object bytes directly. Metadata is never copied
+//! into a separate value store.
 
 use super::*;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoinMetadataView {
+    pub decimals: u8,
+    pub name: String,
+    pub symbol: String,
+    pub description: String,
+    pub icon_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MoveString {
+    bytes: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct MoveUrl {
+    inner: MoveString,
+}
+
+#[derive(Deserialize)]
+struct MoveOption<T> {
+    vec: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct ParsedCoinMetadata {
+    id: AccountAddress,
+    decimals: u8,
+    // On-chain order is `name` then `symbol`
+    // (see kanari_system::coin::CoinMetadata).
+    name: MoveString,
+    symbol: MoveString,
+    description: MoveString,
+    icon_url: MoveOption<MoveUrl>,
+}
+
+fn decode_coin_metadata(data: &[u8]) -> Option<CoinMetadataView> {
+    // The UID is the object identity, not display data.
+    let meta = bcs::from_bytes::<ParsedCoinMetadata>(data).ok()?;
+    let _ = meta.id;
+    (meta.decimals <= 9).then_some(CoinMetadataView {
+        decimals: meta.decimals,
+        name: String::from_utf8(meta.name.bytes).unwrap_or_default(),
+        symbol: String::from_utf8(meta.symbol.bytes).unwrap_or_default(),
+        description: String::from_utf8(meta.description.bytes).unwrap_or_default(),
+        icon_url: meta
+            .icon_url
+            .vec
+            .into_iter()
+            .next()
+            .and_then(|url| String::from_utf8(url.inner.bytes).ok()),
+    })
+}
+
 impl StateManager {
-    fn save_token_metadata_field<T: Serialize + ?Sized>(
-        &mut self,
-        prefix: &[u8],
-        token_type: &str,
-        value: &T,
-    ) -> Result<()> {
-        // Always key metadata by the canonical token type so lookups never
-        // miss due to `0x02` vs `0x2` style spellings.
-        let normalized = CoinModule::normalize_token_type(token_type);
-        let key = metadata_key(prefix, &normalized);
-        self.save_internal(&key, value)
+    /// Read metadata from the unique canonical `CoinMetadata<T>` object.
+    ///
+    /// A missing, malformed, duplicated or non-canonical object is treated as
+    /// "no metadata" for display purposes. Consensus never depends on this
+    /// value: supply and balances are decoded from `TreasuryCap<T>`/`Coin<T>`.
+    pub fn get_coin_metadata(&self, token_type: &str) -> Result<Option<CoinMetadataView>> {
+        let object_type = CoinModule::coin_metadata_type(token_type);
+        let objects = self.get_objects_by_type(&object_type)?;
+        if objects.len() != 1 {
+            if objects.len() > 1 {
+                log::warn!(
+                    "Multiple CoinMetadata objects for {token_type}: {}; refusing to pick one",
+                    objects.len()
+                );
+            }
+            return Ok(None);
+        }
+        Ok(decode_coin_metadata(&objects[0].1.data))
     }
 
-    fn load_token_metadata_field<T: DeserializeOwned>(
-        &self,
-        prefix: &[u8],
-        token_type: &str,
-    ) -> Result<Option<T>> {
-        // Try canonical key first, then the raw spelling for DBs written
-        // before normalization was enforced. A corrupt entry (key holds
-        // another type's bytes) is treated as unknown, never fatal: metadata
-        // is best-effort display data, and every caller already degrades to
-        // None. Storage errors still propagate via save paths.
-        let normalized = CoinModule::normalize_token_type(token_type);
-        let key = metadata_key(prefix, &normalized);
-        match self.load_internal::<T>(&key) {
-            Ok(Some(value)) => return Ok(Some(value)),
-            Ok(None) => {}
-            Err(_) => return Ok(None),
-        }
-        if normalized != token_type {
-            let raw_key = metadata_key(prefix, token_type);
-            match self.load_internal::<T>(&raw_key) {
-                Ok(value) => return Ok(value),
-                Err(_) => return Ok(None),
-            }
-        }
-        Ok(None)
-    }
-    /// Persist CoinMetadata fields for the given token type.
-    pub(crate) fn persist_coin_metadata(&mut self, token_type: &str, data: &[u8]) -> Result<()> {
-        #[derive(Deserialize)]
-        struct MoveString {
-            bytes: Vec<u8>,
-        }
-        #[derive(Deserialize)]
-        struct MoveUrl {
-            inner: MoveString,
-        }
-        #[derive(Deserialize)]
-        struct MoveOption<T> {
-            vec: Vec<T>,
-        }
-        #[derive(Deserialize)]
-        struct ParsedCoinMetadata {
-            id: AccountAddress,
-            decimals: u8,
-            // On-chain order is `name` then `symbol`
-            // (see kanari_system::coin::CoinMetadata).
-            name: MoveString,
-            symbol: MoveString,
-            description: MoveString,
-            icon_url: MoveOption<MoveUrl>,
-        }
-
-        if let Ok(meta) = bcs::from_bytes::<ParsedCoinMetadata>(data) {
-            // Required for canonical BCS layout; metadata is keyed by token type.
-            let _ = meta.id;
-            self.save_token_metadata_field(b"metadata_decimals:", token_type, &meta.decimals)?;
-
-            if let Ok(name) = String::from_utf8(meta.name.bytes) {
-                self.save_token_metadata_field(b"metadata_name:", token_type, &name)?;
-            }
-            if let Ok(symbol) = String::from_utf8(meta.symbol.bytes) {
-                self.save_token_metadata_field(b"metadata_symbol:", token_type, &symbol)?;
-            }
-            if let Ok(description) = String::from_utf8(meta.description.bytes) {
-                self.save_token_metadata_field(b"metadata_description:", token_type, &description)?;
-            }
-            if let Some(url_obj) = meta.icon_url.vec.into_iter().next()
-                && let Ok(url) = String::from_utf8(url_obj.inner.bytes)
-            {
-                self.save_token_metadata_field(b"metadata_icon_url:", token_type, &url)?;
-            }
-        } else if data.len() > 32 {
-            // Validate: Move caps decimals at 9; never persist a corrupt byte.
-            let decimals = data[32];
-            if decimals <= 9 {
-                self.save_token_metadata_field(b"metadata_decimals:", token_type, &decimals)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Get token decimals for a specific token type
+    /// Get token decimals from the canonical metadata object.
     pub fn get_token_decimals(&self, token_type: &str) -> Result<Option<u8>> {
-        self.load_token_metadata_field(b"metadata_decimals:", token_type)
+        Ok(self.get_coin_metadata(token_type)?.map(|meta| meta.decimals))
     }
 
-    ///  Get token name for a specific token type
+    /// Get token name from the canonical metadata object.
     pub fn get_token_name(&self, token_type: &str) -> Result<Option<String>> {
-        self.load_token_metadata_field(b"metadata_name:", token_type)
+        Ok(self
+            .get_coin_metadata(token_type)?
+            .map(|meta| meta.name)
+            .filter(|name| !name.is_empty()))
     }
 
-    ///  Get token symbol for a specific token type
+    /// Get token symbol from the canonical metadata object.
     pub fn get_token_symbol(&self, token_type: &str) -> Result<Option<String>> {
-        self.load_token_metadata_field(b"metadata_symbol:", token_type)
+        Ok(self
+            .get_coin_metadata(token_type)?
+            .map(|meta| meta.symbol)
+            .filter(|symbol| !symbol.is_empty()))
     }
 
-    /// Get token description for a specific token type
+    /// Get token description from the canonical metadata object.
     pub fn get_token_description(&self, token_type: &str) -> Result<Option<String>> {
-        self.load_token_metadata_field(b"metadata_description:", token_type)
+        Ok(self
+            .get_coin_metadata(token_type)?
+            .map(|meta| meta.description)
+            .filter(|description| !description.is_empty()))
     }
 
-    /// Get token icon URL for a specific token type
+    /// Get token icon URL from the canonical metadata object.
     pub fn get_token_icon_url(&self, token_type: &str) -> Result<Option<String>> {
-        self.load_token_metadata_field(b"metadata_icon_url:", token_type)
+        Ok(self.get_coin_metadata(token_type)?.and_then(|meta| meta.icon_url))
     }
 }

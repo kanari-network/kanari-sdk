@@ -1,6 +1,6 @@
 # Key and Signature Path Audit
 
-Last checked: 2026-09-10
+Last checked: 2026-11-28
 
 ## Policy decision (2026-09-10): slh-dsa ships in default features
 
@@ -45,12 +45,14 @@ outside the crate.
 - `kanari-crypto` production PQC signing/verification now uses the maintained
   `ml-dsa` provider path by default.
 - All 11 `CurveType`s (classical + PQC + hybrid) support deterministic BIP39
-  mnemonic derivation (`keypair_from_mnemonic`, new `keypair_from_seed`,
-  `import_from_seed_phrase`, HD `derive_keypair_from_path`). PQC sub-seeds are
-  SHAKE256 domain-separated per algorithm; behavior is frozen by
-  `tests/kat_test.rs` + `tests/fixtures/pqc_mnemonic_kat.json` (22 vectors),
-  and libFuzzer (`fuzz/key_generation`) plus proptest
-  (`prop_fuzz_pqc_mnemonic_derivation`) assert no-panic + determinism.
+  mnemonic derivation (`keypair_from_mnemonic`, `keypair_from_seed`,
+  `import_from_seed_phrase`, HD `derive_keypair_from_path`). Direct derivation
+  uses `Kanari-Mnemonic-v2` and HD paths use `Kanari-HD-v2`, both SHAKE256 with
+  a per-curve label; no v1 domain, raw BIP39 seed prefix, or BIP32 scalar is
+  reused. Behavior is frozen by `tests/kat_test.rs` +
+  `tests/fixtures/pqc_mnemonic_kat.json`, and libFuzzer (`fuzz/key_generation`)
+  plus proptest (`prop_fuzz_pqc_mnemonic_derivation`) assert no-panic +
+  determinism.
   Known accepted trade-off: a hybrid key's classical half equals the
   standalone classical key for the same mnemonic (linkable by design).
 - Hybrid/PQC dispatch preserves formatted key metadata so provider prefixes are not stripped before signing.
@@ -74,7 +76,8 @@ The safe migration path is:
 
 1. Keep existing `CurveType` wire names stable.
 2. Generate new production PQC private keys with explicit provider prefixes (`kanamldsa`).
-   Generate `kanaslh` keys only when `experimental-slh-dsa` is deliberately enabled.
+   `kanaslh` keys are produced when the `slh-dsa` feature is enabled (default
+   via `pqc`); `experimental-slh-dsa` is an alias, not a separate gate.
 3. Preserve provider metadata through signing dispatch and hybrid private-key packing.
 4. Treat old `kanapqc` imports as legacy material that must be re-keyed/migrated before production signing.
 5. Add wallet/app/node submit tests for old-wallet import rejection, new-wallet signing, and mixed verification.

@@ -46,9 +46,6 @@ blake3 = { workspace = true, optional = true }
 # local assembler on Windows.
 aws-lc-rs.workspace = true
 
-# BIP32/BIP44 HD wallet support
-bip32.workspace = true
-
 rand.workspace = true
 hex.workspace = true
 serde_json = { workspace = true, default-features = true }

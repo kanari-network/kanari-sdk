@@ -1,6 +1,5 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
-
 package com.jamesatomc.kanariapp.ui.screens
 
 import androidx.compose.foundation.layout.*
@@ -18,19 +17,20 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.jamesatomc.kanariapp.ui.components.ScaffoldWithBackBar
 import com.jamesatomc.kanariapp.ui.components.TokenIcon
-import com.jamesatomc.kanariapp.ui.theme.KanariColors
+import com.jamesatomc.kanariapp.ui.components.formatAmountExact
+import com.jamesatomc.kanariapp.ui.theme.KanariAppTheme
+import com.jamesatomc.kanariapp.network.escrow.createEscrowDealAndGetId
+import com.jamesatomc.kanariapp.network.escrow.confirmEscrowDelivery
+import com.jamesatomc.kanariapp.network.escrow.releaseEscrowFunds
+import com.jamesatomc.kanariapp.network.escrow.raiseEscrowDispute
+import com.jamesatomc.kanariapp.network.escrow.getEscrowDealState
+import com.jamesatomc.kanariapp.network.escrow.getAllEscrowDeals
 import com.jamesatomc.kanariapp.wallet.WalletViewModel
-import com.jamesatomc.kanariapp.wallet.createEscrowDealAndGetId
-import com.jamesatomc.kanariapp.wallet.confirmEscrowDelivery
-import com.jamesatomc.kanariapp.wallet.releaseEscrowFunds
-import com.jamesatomc.kanariapp.wallet.raiseEscrowDispute
-import com.jamesatomc.kanariapp.wallet.getEscrowDealState
-import com.jamesatomc.kanariapp.wallet.getAllEscrowDeals
 import kotlinx.coroutines.launch
 import java.math.BigDecimal
 import java.math.RoundingMode
 
-@OptIn(ExperimentalMaterial3Api::class)
+
 @Composable
 fun EscrowScreen(
     viewModel: WalletViewModel,
@@ -50,13 +50,12 @@ fun EscrowScreen(
     var disputeReason by remember { mutableStateOf("") }
     var checkObjectId by remember { mutableStateOf("") }
     var checkTokenType by remember { mutableStateOf("") }
-    var buyerAddress by remember { mutableStateOf("") }
     var allDeals by remember { mutableStateOf<List<Map<String, Any>>>(emptyList()) }
-    var selectedDealIdx by remember { mutableStateOf(0) }
+    var selectedDealIdx by remember { mutableIntStateOf(0) }
     var status by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     var dealState by remember { mutableStateOf<Int?>(null) }
-    var selectedTab by remember { mutableStateOf(0) }
+    var selectedTab by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(tokenBalances) {
         if (tokenType.isEmpty() && tokenBalances.isNotEmpty()) tokenType = tokenBalances.first().tokenType
@@ -64,7 +63,10 @@ fun EscrowScreen(
     }
     LaunchedEffect(activeWallet) {
         if (seller.isEmpty()) activeWallet?.address?.let { seller = it }
-        if (buyerAddress.isEmpty()) activeWallet?.address?.let { buyerAddress = it }
+        allDeals = emptyList()
+        selectedDealIdx = 0
+        dealObjectId = ""
+        proofObjectId = ""
     }
     LaunchedEffect(Unit) { if (dealId.isEmpty()) dealId = makeDealId() }
 
@@ -92,11 +94,11 @@ fun EscrowScreen(
                         )
                         Column(Modifier.weight(1f)) {
                             Text(
-                                wallet.name ?: "Wallet",
+                                wallet.name,
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
                             )
                             Text(
-                                "${wallet.address?.take(8) ?: ""}...${wallet.address?.takeLast(8) ?: ""}",
+                                "${wallet.address.take(8)}...${wallet.address.takeLast(8)}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -121,7 +123,7 @@ fun EscrowScreen(
                     )
                 }
             }
-            TabRow(selectedTabIndex = selectedTab) {
+            PrimaryTabRow(selectedTabIndex = selectedTab) {
                 Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("Create") })
                 Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Manage") })
                 Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("Check") })
@@ -176,12 +178,9 @@ fun EscrowScreen(
                     proofObjectId,
                     { proofObjectId = it },
                     tokenType,
-                    { tokenType = it },
                     tokenBalances,
                     disputeReason,
                     { disputeReason = it },
-                    buyerAddress,
-                    { buyerAddress = it },
                     allDeals,
                     selectedDealIdx,
                     { idx ->
@@ -195,8 +194,7 @@ fun EscrowScreen(
                     {
                         scope.launch {
                             try {
-                                val deals =
-                                    viewModel.getAllEscrowDeals(buyerAddress.ifBlank { activeWallet?.address ?: "" })
+                                val deals = viewModel.getAllEscrowDeals()
                                 allDeals = deals
                                 status = if (deals.isEmpty()) "No deals found" else "Loaded ${deals.size} deal(s)"
                                 if (deals.isNotEmpty()) {
@@ -260,7 +258,6 @@ fun EscrowScreen(
                     checkObjectId,
                     { checkObjectId = it },
                     checkTokenType,
-                    { checkTokenType = it },
                     tokenBalances,
                     dealState,
                     {
@@ -277,8 +274,7 @@ fun EscrowScreen(
                     {
                         scope.launch {
                             try {
-                                val deals =
-                                    viewModel.getAllEscrowDeals(buyerAddress.ifBlank { activeWallet?.address ?: "" })
+                                val deals = viewModel.getAllEscrowDeals()
                                 allDeals = deals
                                 status = if (deals.isEmpty()) "No deals found" else "Loaded ${deals.size} deal(s)"
                                 if (deals.isNotEmpty()) {
@@ -293,10 +289,13 @@ fun EscrowScreen(
                     },
                     allDeals,
                     selectedDealIdx,
-                    {
-                        selectedDealIdx = it;
-                        val d = allDeals.getOrElse(it) { emptyMap() }; checkObjectId = d["object_id"] as? String
-                        ?: checkObjectId; (d["coin_type"] as? String)?.let { checkTokenType = it }
+                    { selectedIndex ->
+                        selectedDealIdx = selectedIndex
+                        val deal = allDeals.getOrElse(selectedIndex) { emptyMap() }
+                        checkObjectId = deal["object_id"] as? String ?: checkObjectId
+                        (deal["coin_type"] as? String)?.let { selectedTokenType ->
+                            checkTokenType = selectedTokenType
+                        }
                     })
             }
         }
@@ -359,15 +358,13 @@ private fun CreateDealCard(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ManageDealCard(
     dealObjectId: String, onDealObjectIdChange: (String) -> Unit,
     proofObjectId: String, onProofObjectIdChange: (String) -> Unit,
-    tokenType: String, onTokenTypeChange: (String) -> Unit,
+    tokenType: String,
     tokenBalances: List<com.jamesatomc.kanariapp.network.models.TokenBalance>,
     disputeReason: String, onDisputeReasonChange: (String) -> Unit,
-    buyerAddress: String, onBuyerAddressChange: (String) -> Unit,
     allDeals: List<Map<String, Any>>, selectedDealIdx: Int, onSelectDeal: (Int) -> Unit,
     loading: Boolean,
     onLoadDeals: () -> Unit,
@@ -380,12 +377,6 @@ private fun ManageDealCard(
     ) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Manage Escrow Deal", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
-            OutlinedTextField(
-                value = buyerAddress,
-                onValueChange = onBuyerAddressChange,
-                label = { Text("Buyer Address (load deals)") },
-                modifier = Modifier.fillMaxWidth()
-            )
             Button(onClick = onLoadDeals, modifier = Modifier.fillMaxWidth()) { Text("Load My Deals") }
             if (allDeals.isNotEmpty()) {
                 var expanded by remember { mutableStateOf(false) }
@@ -396,7 +387,7 @@ private fun ManageDealCard(
                         readOnly = true,
                         label = { Text("Select Deal") },
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-                        modifier = Modifier.menuAnchor().fillMaxWidth()
+                        modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable).fillMaxWidth()
                     )
                     ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                         allDeals.forEachIndexed { idx, d ->
@@ -407,6 +398,26 @@ private fun ManageDealCard(
                         }
                     }
                 }
+                val selectedDeal = allDeals.getOrElse(selectedDealIdx) { emptyMap() }
+                val selectedCoinType = selectedDeal["coin_type"] as? String ?: ""
+                val selectedDecimals = tokenBalances.firstOrNull {
+                    it.tokenType.equals(selectedCoinType, ignoreCase = true)
+                }?.decimals
+                val rawAmount = when (val amt = selectedDeal["amount"]) {
+                    is Number -> amt.toLong()
+                    is String -> amt.toLongOrNull()
+                    is ULong -> amt.toLong()
+                    else -> null
+                }
+                val formattedAmount = when {
+                    rawAmount == null -> "—"
+                    selectedDecimals != null -> "${formatAmountExact(rawAmount, selectedDecimals)} $selectedCoinType"
+                    else -> "$rawAmount (raw${if (selectedCoinType.isNotBlank()) ", $selectedCoinType" else ""})"
+                }
+
+                Text("Buyer: ${selectedDeal["buyer"] ?: "—"}")
+                Text("Seller: ${selectedDeal["seller"] ?: "—"}")
+                Text("Amount: $formattedAmount")
             }
             OutlinedTextField(
                 value = dealObjectId,
@@ -450,11 +461,10 @@ private fun ManageDealCard(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CheckDealCard(
     checkObjectId: String, onCheckObjectIdChange: (String) -> Unit,
-    tokenType: String, onTokenTypeChange: (String) -> Unit,
+    tokenType: String,
     tokenBalances: List<com.jamesatomc.kanariapp.network.models.TokenBalance>,
     dealState: Int?,
     onCheck: () -> Unit,
@@ -488,7 +498,7 @@ private fun CheckDealCard(
                         readOnly = true,
                         label = { Text("Select Deal") },
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-                        modifier = Modifier.menuAnchor().fillMaxWidth()
+                        modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable).fillMaxWidth()
                     )
                     ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                         allDeals.forEachIndexed { idx, d ->
@@ -512,7 +522,6 @@ private fun CheckDealCard(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun TokenDropdown(
     selected: String,
@@ -529,7 +538,7 @@ private fun TokenDropdown(
             label = { Text("Token") },
             leadingIcon = { selectedToken?.let { TokenIcon(it, Modifier.size(24.dp)) } },
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-            modifier = Modifier.menuAnchor().fillMaxWidth()
+            modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable).fillMaxWidth()
         )
         ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             options.forEach { token ->
@@ -580,4 +589,26 @@ private fun SelectedTokenField(
         leadingIcon = { selectedToken?.let { TokenIcon(it, Modifier.size(24.dp)) } },
         modifier = Modifier.fillMaxWidth()
     )
+}
+
+@androidx.compose.ui.tooling.preview.Preview(showBackground = true)
+@Composable
+fun EscrowScreenPreview() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val app = remember(context) {
+        object : android.app.Application() {
+            init {
+                attachBaseContext(context)
+            }
+        }
+    }
+    val viewModel = remember(app) { WalletViewModel(app) }
+    KanariAppTheme {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            EscrowScreen(
+                viewModel = viewModel,
+                onBack = {}
+            )
+        }
+    }
 }

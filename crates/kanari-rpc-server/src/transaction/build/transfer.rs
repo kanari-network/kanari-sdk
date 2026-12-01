@@ -4,6 +4,7 @@
 //! Build handlers for native, coin-consolidation, token, and NFT transfers.
 
 use super::*;
+use kanari_types::pay::PayModule;
 
 fn serialize_move_arg<T: serde::Serialize>(
     id: u64,
@@ -13,6 +14,178 @@ fn serialize_move_arg<T: serde::Serialize>(
     bcs::to_bytes(value).map_err(|error| {
         Box::new(internal_error_response(id, format!("Failed to serialize {field}: {error}")))
     })
+}
+
+/// Maximum number of native coins one consolidation call may join.
+/// This is an RPC-side transport cap only; the Move contract stays generic.
+pub(crate) const MAX_JOIN_VECTOR_COINS: usize = 256;
+
+const COIN_BLOB_BYTES: usize = kanari_types::layout::MOVE_UID_BYTES + 8;
+
+fn push_uleb128(value: usize, out: &mut Vec<u8>) {
+    let mut value = value;
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// Select the smallest set of fungible coins that covers `required_amount`.
+/// The smallest adequate coin is reserved for gas first and is never joined.
+/// All coins not selected stay as separate objects for DeFi callers.
+fn select_coin_join_objects(
+    owned_objects: &[kanari_rpc_api::ObjectInfo],
+    sender: &str,
+    token_type: &str,
+    required_amount: u64,
+    gas_limit: u64,
+    gas_price: u64,
+    excluded_object_ids: &HashSet<String>,
+    pending_access_keys: &HashSet<String>,
+) -> anyhow::Result<(Vec<kanari_rpc_api::ObjectInfo>, GasPayment, u64)> {
+    let excluded = excluded_object_ids.iter().map(|id| normalize_addr(id)).collect::<HashSet<_>>();
+    let wanted_token = CoinModule::normalize_token_type(token_type);
+    let gas_excluded_ids = owned_objects
+        .iter()
+        .filter(|object| {
+            let id = normalize_addr(&object.id);
+            excluded.contains(&id)
+                || pending_access_keys.contains(&format!("mut:object:{}", object.id))
+                || pending_access_keys.contains(&format!("mut:gas:{}", object.id))
+        })
+        .map(|object| object.id.clone())
+        .collect::<Vec<_>>();
+    let (preferred_gas_payment, preferred_gas_price) = select_gas_payment_auto(
+        owned_objects,
+        sender,
+        gas_limit,
+        gas_price,
+        &gas_excluded_ids,
+        pending_access_keys,
+        &std::collections::BTreeMap::new(),
+    )?;
+    let mut gas_options = vec![(preferred_gas_payment.clone(), preferred_gas_price)];
+    if preferred_gas_payment.coin_type.is_some()
+        && let Ok(native_gas_payment) = select_native_gas_payment(
+            owned_objects,
+            sender,
+            gas_limit.saturating_mul(effective_gas_price(gas_price)),
+            gas_limit,
+            gas_price,
+            &gas_excluded_ids,
+            pending_access_keys,
+        )
+    {
+        gas_options.push((native_gas_payment, gas_price));
+    }
+
+    let mut token_coins: Vec<(kanari_rpc_api::ObjectInfo, u64)> = owned_objects
+        .iter()
+        .filter(|object| {
+            coin_token_type_from_object_type(&object.type_)
+                .map(|object_token| CoinModule::normalize_token_type(&object_token) == wanted_token)
+                .unwrap_or(false)
+        })
+        .filter(|object| !excluded.contains(&normalize_addr(&object.id)))
+        .filter(|object| !pending_access_keys.contains(&format!("mut:object:{}", object.id)))
+        .filter(|object| !pending_access_keys.contains(&format!("mut:gas:{}", object.id)))
+        .filter_map(|object| {
+            CoinModule::read_balance(&object.data)
+                .filter(|balance| *balance > 0)
+                .map(|balance| (object.clone(), balance))
+        })
+        .collect();
+
+    if token_coins.is_empty() {
+        anyhow::bail!(
+            "Coin<{}> consolidation requires at least one spendable object",
+            wanted_token
+        );
+    }
+    token_coins.sort_by(|left, right| {
+        right
+            .1
+            .cmp(&left.1)
+            .then_with(|| normalize_addr(&left.0.id).cmp(&normalize_addr(&right.0.id)))
+    });
+
+    let mut last_error = None;
+    for (gas_payment, effective_gas_price_value) in gas_options {
+        let gas_object_id = gas_payment
+            .payment_objects
+            .first()
+            .map(|object_ref| normalize_addr(&object_ref.object_id))
+            .ok_or_else(|| anyhow::anyhow!("Gas selector returned no payment object"))?;
+        let mut selected = Vec::new();
+        let mut total = 0u64;
+        for (object, balance) in &token_coins {
+            if normalize_addr(&object.id) == gas_object_id {
+                continue;
+            }
+            if total >= required_amount {
+                break;
+            }
+            selected.push(object.clone());
+            total = total.saturating_add(*balance);
+        }
+
+        if total < required_amount {
+            last_error = Some(anyhow::anyhow!(
+                "Insufficient Coin<{}> balance for consolidation after reserving a separate gas coin: selected {}, required {}",
+                wanted_token,
+                total,
+                required_amount
+            ));
+            continue;
+        }
+        if selected.len() > MAX_JOIN_VECTOR_COINS {
+            last_error = Some(anyhow::anyhow!(
+                "Consolidation of Coin<{}> amount {} needs {} coin objects, but at most {MAX_JOIN_VECTOR_COINS} can be joined in one transaction",
+                wanted_token,
+                required_amount,
+                selected.len()
+            ));
+            continue;
+        }
+        return Ok((selected, gas_payment, effective_gas_price_value));
+    }
+
+    Err(last_error.unwrap_or_else(|| {
+        anyhow::anyhow!("No supported separate gas coin can pay for consolidation")
+    }))
+}
+
+/// BCS vector of `Coin<T>` blobs: ULEB128 count followed by exactly 40 bytes
+/// per coin (32-byte UID + little-endian u64 balance), with no per-element
+/// length prefix.
+fn serialize_join_coin_vector_arg(
+    id: u64,
+    objects: &[kanari_rpc_api::ObjectInfo],
+) -> Result<Vec<u8>, Box<RpcResponse>> {
+    let mut bytes = Vec::with_capacity(1 + objects.len() * COIN_BLOB_BYTES);
+    push_uleb128(objects.len(), &mut bytes);
+    for object in objects {
+        if object.data.len() < COIN_BLOB_BYTES {
+            return Err(Box::new(internal_error_response(
+                id,
+                format!("Coin object {} has invalid coin bytes", object.id),
+            )));
+        }
+        let Some(balance) = CoinModule::read_balance(&object.data) else {
+            return Err(Box::new(internal_error_response(
+                id,
+                format!("Coin object {} has invalid coin bytes", object.id),
+            )));
+        };
+        bytes.extend_from_slice(&object.data[..kanari_types::layout::MOVE_UID_BYTES]);
+        bytes.extend_from_slice(&balance.to_le_bytes());
+    }
+    Ok(bytes)
 }
 
 pub async fn handle_build_native_transfer(
@@ -40,11 +213,9 @@ pub async fn handle_build_native_transfer(
         return response;
     }
 
-    let Some(owner_info) = state.engine.get_owner_info(&build_data.sender) else {
-        return internal_error_response(request.id, "Owner not found");
-    };
-    let Some(owned_objects) = owner_info.owned_objects else {
-        return internal_error_response(request.id, "Owner has no owned object list");
+    let owned_objects = match get_owned_objects(state, request.id, &build_data.sender) {
+        Ok(objects) => objects,
+        Err(response) => return *response,
     };
 
     let pending_access_keys = state.engine.pending_access_keys_snapshot();
@@ -59,20 +230,14 @@ pub async fn handle_build_native_transfer(
     ) {
         Ok(payment) => payment,
         Err(e) => {
-            return RpcResponse {
-                jsonrpc: "2.0".into(),
-                result: None,
-                error: Some(transaction_error_with_reason(format!(
+            return transaction_error_response(
+                request.id,
+                format!(
                     "{}. Native KANARI transfer needs one coin to cover transfer plus gas, or separate coins for each.",
                     e
-                ))),
-                id: request.id,
-            };
+                ),
+            );
         }
-    };
-    let nonce = match fresh_nonce(build_data.nonce, owner_info.nonce) {
-        Ok(nonce) => nonce,
-        Err(e) => return internal_error_response(request.id, e.to_string()),
     };
     // Normalize id spellings so the hash the client signs is computed from
     // the same strings the client submits back (see `canonical_object_id`).
@@ -90,7 +255,6 @@ pub async fn handle_build_native_transfer(
         coin_object_ref.clone(),
         build_data.recipient.clone(),
         build_data.amount,
-        nonce,
         build_data.gas_limit,
         build_data.gas_price,
     );
@@ -110,7 +274,6 @@ pub async fn handle_build_native_transfer(
             amount: build_data.amount,
             gas_limit: build_data.gas_limit,
             gas_price: build_data.gas_price,
-            nonce: Some(nonce),
             gas_payment: Some(gas_payment),
             signature: None,
             transaction_hash: Some(canonical_tx.hash()),
@@ -135,70 +298,119 @@ pub async fn handle_build_native_coin_consolidation(
     if let Err(response) = parse_hex_address(request.id, &build_data.sender, "sender address") {
         return *response;
     }
+    let recipient = match build_data.recipient.as_deref() {
+        Some(recipient) => match parse_hex_address(request.id, recipient, "recipient") {
+            Ok(address) => Some(address),
+            Err(response) => return *response,
+        },
+        None => None,
+    };
     if let Some(response) =
         invalid_build_gas_response(request.id, build_data.gas_limit, build_data.gas_price)
     {
         return response;
     }
 
-    let Some(owner_info) = state.engine.get_owner_info(&build_data.sender) else {
-        return internal_error_response(request.id, "Owner not found");
-    };
-    let Some(owned_objects) = owner_info.owned_objects else {
-        return internal_error_response(request.id, "Owner has no owned object list");
+    let owned_objects = match get_owned_objects(state, request.id, &build_data.sender) {
+        Ok(objects) => objects,
+        Err(response) => return *response,
     };
 
-    let (primary_object, merge_object, gas_payment) = match select_native_coin_consolidation_step(
+    let token_type = build_data.token_type.as_deref().unwrap_or(GAS_COIN);
+    if token_type.split("::").count() != 3 {
+        return invalid_params_response(
+            request.id,
+            "Invalid token type format. Expected address::module::struct",
+        );
+    }
+
+    let (selected_coins, gas_payment, effective_gas_price_value) = match select_coin_join_objects(
         &owned_objects,
         &build_data.sender,
+        token_type,
         build_data.required_amount,
         build_data.gas_limit,
         build_data.gas_price,
+        &build_data.excluded_object_ids.iter().cloned().collect::<HashSet<_>>(),
+        &state.engine.pending_access_keys_snapshot(),
     ) {
         Ok(selection) => selection,
         Err(e) => {
-            return RpcResponse {
-                jsonrpc: "2.0".into(),
-                result: None,
-                error: Some(transaction_error_with_reason(e.to_string())),
-                id: request.id,
-            };
+            return transaction_error_response(
+                request.id,
+                format!("{e}. One separate gas coin is reserved and never joined."),
+            );
         }
     };
 
-    let primary_input = match build_object_input(&primary_object, &build_data.sender) {
-        Ok(input) => input,
-        Err(e) => {
-            return RpcResponse {
-                jsonrpc: "2.0".into(),
-                result: None,
-                error: Some(transaction_error_with_reason(e.to_string())),
-                id: request.id,
+    // Every selected coin is mutable: the first is the join target in
+    // `join_vec`, and all selected coins are consumed by `join_vec_and_pay`.
+    let mut object_inputs = Vec::with_capacity(selected_coins.len());
+    for object in &selected_coins {
+        let mut input = match build_object_input(object, &build_data.sender) {
+            Ok(input) => input,
+            Err(e) => {
+                return transaction_error_response(request.id, e.to_string());
+            }
+        };
+        input.mutable = true;
+        let Some(canonical_id) = canonical_object_id(&input.object_ref.object_id) else {
+            return internal_error_response(
+                request.id,
+                format!("Invalid selected coin object id {}", input.object_ref.object_id),
+            );
+        };
+        input.object_ref.object_id = canonical_id;
+        object_inputs.push(input);
+    }
+
+    let pay_functions = PayModule::function_names();
+    let (function, args) = match recipient {
+        Some(recipient_addr) => {
+            let amount = build_data.amount.unwrap_or(build_data.required_amount);
+            let selected_total = selected_coins
+                .iter()
+                .filter_map(|object| CoinModule::read_balance(&object.data))
+                .fold(0u64, |sum, balance| sum.saturating_add(balance));
+            if amount == 0 || amount > selected_total {
+                return transaction_error_response(
+                    request.id,
+                    format!(
+                        "{} amount {amount} Mist must be positive and within the selected coin balance {selected_total} Mist",
+                        pay_functions.join_vec_and_pay
+                    ),
+                );
+            }
+            let coins_arg = match serialize_join_coin_vector_arg(request.id, &selected_coins) {
+                Ok(arg) => arg,
+                Err(response) => return *response,
             };
-        }
-    };
-    let merge_input = match build_object_input(&merge_object, &build_data.sender) {
-        Ok(input) => input,
-        Err(e) => {
-            return RpcResponse {
-                jsonrpc: "2.0".into(),
-                result: None,
-                error: Some(transaction_error_with_reason(e.to_string())),
-                id: request.id,
+            let recipient_arg = match serialize_move_arg(
+                request.id,
+                &recipient_addr.to_account_address(),
+                "recipient address",
+            ) {
+                Ok(arg) => arg,
+                Err(response) => return *response,
             };
+            (
+                pay_functions.join_vec_and_pay,
+                vec![coins_arg, amount.to_le_bytes().to_vec(), recipient_arg],
+            )
         }
-    };
-    let nonce = match fresh_nonce(build_data.nonce, owner_info.nonce) {
-        Ok(nonce) => nonce,
-        Err(e) => return internal_error_response(request.id, e.to_string()),
-    };
-    let primary_id = match parse_hex_address(request.id, &primary_object.id, "primary object id") {
-        Ok(address) => address.to_vec(),
-        Err(response) => return *response,
-    };
-    let merge_id = match parse_hex_address(request.id, &merge_object.id, "merge object id") {
-        Ok(address) => address.to_vec(),
-        Err(response) => return *response,
+        None => {
+            let (primary, remaining) =
+                selected_coins.split_first().expect("selector always returns at least one coin");
+            let primary_id = match parse_hex_address(request.id, &primary.id, "primary object id") {
+                Ok(address) => address.to_vec(),
+                Err(response) => return *response,
+            };
+            let coins_arg = match serialize_join_coin_vector_arg(request.id, remaining) {
+                Ok(arg) => arg,
+                Err(response) => return *response,
+            };
+            (pay_functions.join_vec, vec![primary_id, coins_arg])
+        }
     };
 
     respond_with_serialize(
@@ -206,14 +418,13 @@ pub async fn handle_build_native_coin_consolidation(
         CallFunctionRequest {
             sender: build_data.sender,
             package: Address::KANARI_SYSTEM_ADDRESS.to_string(),
-            module: CoinModule::COIN_MODULE.to_string(),
-            function: CoinModule::function_names().join_entry.to_string(),
-            type_args: vec![GAS_COIN.to_string()],
-            args: vec![primary_id, merge_id],
-            object_inputs: Some(vec![primary_input, merge_input]),
+            module: PayModule::PAY_MODULE.to_string(),
+            function: function.to_string(),
+            type_args: vec![CoinModule::normalize_token_type(token_type)],
+            args,
+            object_inputs: Some(object_inputs),
             gas_limit: build_data.gas_limit,
-            gas_price: build_data.gas_price,
-            nonce: Some(nonce),
+            gas_price: effective_gas_price_value,
             gas_payment: Some(gas_payment),
             signature: None,
             execute_immediate: build_data.execute_immediate,
@@ -247,11 +458,9 @@ pub async fn handle_build_token_transfer(
         return response;
     }
 
-    let Some(owner_info) = state.engine.get_owner_info(&build_data.sender) else {
-        return internal_error_response(request.id, "Owner not found");
-    };
-    let Some(owned_objects) = owner_info.owned_objects else {
-        return internal_error_response(request.id, "Owner has no owned object list");
+    let owned_objects = match get_owned_objects(state, request.id, &build_data.sender) {
+        Ok(objects) => objects,
+        Err(response) => return *response,
     };
 
     let coin_object_ref = match select_coin_object_for_token(
@@ -261,12 +470,7 @@ pub async fn handle_build_token_transfer(
     ) {
         Ok(selected) => selected,
         Err(e) => {
-            return RpcResponse {
-                jsonrpc: "2.0".into(),
-                result: None,
-                error: Some(transaction_error_with_reason(e.to_string())),
-                id: request.id,
-            };
+            return transaction_error_response(request.id, e.to_string());
         }
     };
     let object = match state.engine.get_object_by_ref(&coin_object_ref) {
@@ -277,36 +481,22 @@ pub async fn handle_build_token_transfer(
     let object_input = match build_object_input(&object, &build_data.sender) {
         Ok(input) => input,
         Err(e) => {
-            return RpcResponse {
-                jsonrpc: "2.0".into(),
-                result: None,
-                error: Some(transaction_error_with_reason(e.to_string())),
-                id: request.id,
-            };
+            return transaction_error_response(request.id, e.to_string());
         }
     };
     // The transferred tokens come from the selected coin object; any gas coin
     // the wallet can afford may pay for execution.
-    let mut transfer_needs = std::collections::BTreeMap::new();
-    transfer_needs
-        .insert(CoinModule::normalize_token_type(&build_data.token_type), build_data.amount);
-    let (gas_payment, effective_gas_price_value) = match select_gas_payment_auto(
+    let (gas_payment, effective_gas_price_value) = match select_token_transfer_gas_payment(
         &owned_objects,
         &build_data.sender,
         build_data.gas_limit,
         build_data.gas_price,
-        std::slice::from_ref(&coin_object_ref.object_id),
+        &coin_object_ref.object_id,
         &state.engine.pending_access_keys_snapshot(),
-        &transfer_needs,
     ) {
         Ok(selected) => selected,
         Err(e) => {
-            return RpcResponse {
-                jsonrpc: "2.0".into(),
-                result: None,
-                error: Some(transaction_error_with_reason(e.to_string())),
-                id: request.id,
-            };
+            return transaction_error_response(request.id, e.to_string());
         }
     };
 
@@ -317,10 +507,6 @@ pub async fn handle_build_token_transfer(
             "Invalid token type format. Expected address::module::struct",
         );
     }
-    let nonce = match fresh_nonce(build_data.nonce, owner_info.nonce) {
-        Ok(nonce) => nonce,
-        Err(e) => return internal_error_response(request.id, e.to_string()),
-    };
     let coin_object_id =
         match parse_hex_address(request.id, &coin_object_ref.object_id, "coin object id") {
             Ok(address) => address.to_vec(),
@@ -354,7 +540,6 @@ pub async fn handle_build_token_transfer(
             object_inputs: Some(vec![object_input]),
             gas_limit: build_data.gas_limit,
             gas_price: effective_gas_price_value,
-            nonce: Some(nonce),
             gas_payment: Some(gas_payment),
             signature: None,
             execute_immediate: build_data.execute_immediate,
@@ -393,11 +578,9 @@ pub async fn handle_build_nft_transfer(
         return response;
     }
 
-    let Some(owner_info) = state.engine.get_owner_info(&build_data.sender) else {
-        return internal_error_response(request.id, "Owner not found");
-    };
-    let Some(owned_objects) = owner_info.owned_objects else {
-        return internal_error_response(request.id, "Owner has no owned object list");
+    let owned_objects = match get_owned_objects(state, request.id, &build_data.sender) {
+        Ok(objects) => objects,
+        Err(response) => return *response,
     };
 
     // The NFT must already be owned by the sender; look it up in the owner's
@@ -414,14 +597,7 @@ pub async fn handle_build_nft_transfer(
     };
     let nft_input = match build_object_input(&owned_nft, &build_data.sender) {
         Ok(input) => input,
-        Err(e) => {
-            return RpcResponse {
-                jsonrpc: "2.0".into(),
-                result: None,
-                error: Some(transaction_error_with_reason(e.to_string())),
-                id: request.id,
-            };
-        }
+        Err(e) => return transaction_error_response(request.id, e.to_string()),
     };
 
     let package = Address::KANARI_SYSTEM_ADDRESS.to_string();
@@ -442,20 +618,9 @@ pub async fn handle_build_nft_transfer(
         &std::collections::BTreeMap::new(),
     ) {
         Ok(selected) => selected,
-        Err(e) => {
-            return RpcResponse {
-                jsonrpc: "2.0".into(),
-                result: None,
-                error: Some(transaction_error_with_reason(e.to_string())),
-                id: request.id,
-            };
-        }
+        Err(e) => return transaction_error_response(request.id, e.to_string()),
     };
 
-    let nonce = match fresh_nonce(build_data.nonce, owner_info.nonce) {
-        Ok(nonce) => nonce,
-        Err(e) => return internal_error_response(request.id, e.to_string()),
-    };
     let recipient = match serialize_move_arg(
         request.id,
         &recipient.to_account_address(),
@@ -485,7 +650,6 @@ pub async fn handle_build_nft_transfer(
             object_inputs: Some(object_inputs),
             gas_limit: build_data.gas_limit,
             gas_price: effective_gas_price_value,
-            nonce: Some(nonce),
             gas_payment: Some(gas_payment),
             signature: None,
             execute_immediate: build_data.execute_immediate,
@@ -536,11 +700,9 @@ pub async fn handle_build_krc1155_transfer(
         );
     }
 
-    let Some(owner_info) = state.engine.get_owner_info(&build_data.sender) else {
-        return internal_error_response(request.id, "Owner not found");
-    };
-    let Some(owned_objects) = owner_info.owned_objects else {
-        return internal_error_response(request.id, "Owner has no owned object list");
+    let owned_objects = match get_owned_objects(state, request.id, &build_data.sender) {
+        Ok(objects) => objects,
+        Err(response) => return *response,
     };
 
     let selected = match requested_token_type {
@@ -548,12 +710,7 @@ pub async fn handle_build_krc1155_transfer(
             match select_krc1155_balances(&owned_objects, token_type, build_data.amount) {
                 Ok(selected) => selected.into_iter().cloned().collect(),
                 Err(error) => {
-                    return RpcResponse {
-                        jsonrpc: "2.0".into(),
-                        result: None,
-                        error: Some(transaction_error_with_reason(error.to_string())),
-                        id: request.id,
-                    };
+                    return transaction_error_response(request.id, error.to_string());
                 }
             }
         }
@@ -588,12 +745,7 @@ pub async fn handle_build_krc1155_transfer(
         match build_object_input(object, &build_data.sender) {
             Ok(input) => object_inputs.push(input),
             Err(e) => {
-                return RpcResponse {
-                    jsonrpc: "2.0".into(),
-                    result: None,
-                    error: Some(transaction_error_with_reason(e.to_string())),
-                    id: request.id,
-                };
+                return transaction_error_response(request.id, e.to_string());
             }
         }
         excluded_ids.push(object.id.clone());
@@ -610,19 +762,10 @@ pub async fn handle_build_krc1155_transfer(
     ) {
         Ok(payment) => payment,
         Err(e) => {
-            return RpcResponse {
-                jsonrpc: "2.0".into(),
-                result: None,
-                error: Some(transaction_error_with_reason(e.to_string())),
-                id: request.id,
-            };
+            return transaction_error_response(request.id, e.to_string());
         }
     };
 
-    let nonce = match fresh_nonce(build_data.nonce, owner_info.nonce) {
-        Ok(nonce) => nonce,
-        Err(e) => return internal_error_response(request.id, e.to_string()),
-    };
     let mut args = Vec::with_capacity(selected.len() + 2);
     for object in &selected {
         let balance_object_id = match parse_hex_address(request.id, &object.id, "balance object id")
@@ -670,10 +813,163 @@ pub async fn handle_build_krc1155_transfer(
             object_inputs: Some(object_inputs),
             gas_limit: build_data.gas_limit,
             gas_price: effective_gas_price_value,
-            nonce: Some(nonce),
             gas_payment: Some(gas_payment),
             signature: None,
             execute_immediate: build_data.execute_immediate,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kanari_rpc_api::ObjectInfo;
+    use kanari_types::gas_market::GasPriceTable;
+    use kanari_types::transaction::ObjectOwnerKind;
+
+    fn join_coin(index: u64, balance: u64) -> ObjectInfo {
+        join_coin_of_type(index, balance, GAS_COIN)
+    }
+
+    fn join_coin_of_type(index: u64, balance: u64, token_type: &str) -> ObjectInfo {
+        let mut data = vec![0u8; COIN_BLOB_BYTES];
+        data[kanari_types::layout::MOVE_UID_BYTES..].copy_from_slice(&balance.to_le_bytes());
+        ObjectInfo {
+            id: format!("0x{index:x}"),
+            owner: "0xa".to_string(),
+            owner_kind: ObjectOwnerKind::AddressOwner("0xa".to_string()),
+            type_: CoinModule::coin_type(token_type),
+            data,
+            version: 1,
+            digest: Some(format!("d{index}")),
+        }
+    }
+
+    #[test]
+    fn join_vector_selection_reserves_distinct_gas_and_honors_exclusions() {
+        let coins = (0..20u64).map(|index| join_coin(index, 10)).collect::<Vec<_>>();
+        let excluded = HashSet::from(["0x1".to_string()]);
+        let pending = HashSet::from(["mut:object:0x2".to_string()]);
+        let (selected, gas, _) =
+            select_coin_join_objects(&coins, "0xa", GAS_COIN, 50, 1, 1, &excluded, &pending)
+                .unwrap();
+
+        // Only five coins are needed for 50 Mist; the rest stay separate.
+        assert_eq!(selected.len(), 5);
+        assert!(!selected.iter().any(|object| object.id == "0x1" || object.id == "0x2"));
+        let gas_id = &gas.payment_objects[0].object_id;
+        assert_ne!(gas_id, "0x1");
+        assert_ne!(gas_id, "0x2");
+        assert!(!selected.iter().any(|object| &object.id == gas_id));
+    }
+
+    #[test]
+    fn join_vector_selection_uses_one_coin_when_it_already_suffices() {
+        let coins = vec![join_coin(1, 100), join_coin(2, 10), join_coin(3, 10)];
+        let (selected, gas, _) = select_coin_join_objects(
+            &coins,
+            "0xa",
+            GAS_COIN,
+            100,
+            1,
+            1,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .unwrap();
+
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "0x1");
+        assert_ne!(gas.payment_objects[0].object_id, "0x1");
+    }
+
+    #[test]
+    fn join_vector_selection_enforces_the_256_coin_cap() {
+        // 260 one-unit coins: reserving one gas coin leaves 259, so covering
+        // 257 units would need more than one vector can carry.
+        let coins = (0..260u64).map(|index| join_coin(index, 1)).collect::<Vec<_>>();
+        let error = select_coin_join_objects(
+            &coins,
+            "0xa",
+            GAS_COIN,
+            257,
+            1,
+            1,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("at most 256"), "{error}");
+    }
+
+    #[test]
+    fn token_join_selection_uses_usd_coins_and_reserves_native_gas() {
+        const USD: &str = "0x2::usd::USD";
+        let coins =
+            vec![join_coin(1, 10), join_coin_of_type(2, 30, USD), join_coin_of_type(3, 40, USD)];
+        let (selected, gas, _) = select_coin_join_objects(
+            &coins,
+            "0xa",
+            USD,
+            60,
+            1,
+            1,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            selected.iter().map(|coin| coin.id.as_str()).collect::<Vec<_>>(),
+            vec!["0x3", "0x2"]
+        );
+        assert_eq!(gas.payment_objects[0].object_id, "0x1");
+    }
+
+    #[test]
+    fn token_join_selection_uses_a_separate_usd_coin_for_gas() {
+        let usd = kanari_types::usd_coin::USD_COIN;
+        let gas_limit = 100_000;
+        let gas_quote =
+            GasPriceTable::from_env_or_default().quote_in_token(gas_limit, usd).unwrap();
+        let required_amount = 500_000;
+        let coins =
+            vec![join_coin_of_type(1, gas_quote, usd), join_coin_of_type(2, required_amount, usd)];
+
+        let (selected, gas, effective_gas_price_value) = select_coin_join_objects(
+            &coins,
+            "0xa",
+            usd,
+            required_amount,
+            gas_limit,
+            1,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .unwrap();
+
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "0x2");
+        assert_eq!(gas.payment_objects[0].object_id, "0x1");
+        assert_eq!(gas.coin_type.as_deref(), Some(usd));
+        assert_eq!(gas.price, effective_gas_price_value);
+    }
+
+    #[test]
+    fn join_vector_arg_has_uleb_count_and_fixed_size_coin_blobs() {
+        let coins = vec![join_coin(1, 42), join_coin(2, 7)];
+        let bytes = serialize_join_coin_vector_arg(1, &coins).unwrap();
+
+        assert_eq!(bytes.len(), 1 + 2 * COIN_BLOB_BYTES);
+        assert_eq!(bytes[0], 2);
+        assert_eq!(&bytes[1..33], &coins[0].data[..32]);
+        assert_eq!(&bytes[33..41], &42u64.to_le_bytes());
+        assert_eq!(&bytes[41..73], &coins[1].data[..32]);
+        assert_eq!(&bytes[73..81], &7u64.to_le_bytes());
+
+        let mut uleb = Vec::new();
+        push_uleb128(300, &mut uleb);
+        assert_eq!(uleb, vec![0xac, 0x02]);
+    }
 }

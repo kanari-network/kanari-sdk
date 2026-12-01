@@ -32,7 +32,7 @@ Nodes may be placed in different regions when advertised addresses, firewall rul
 
 ## 6.7 Observability
 
-Alert on root divergence, supply mismatch, untracked supply, checkpoint stagnation, pending growth, sync gaps, P2P queue saturation, RocksDB write stalls, compaction debt, failed signatures, and repeated nonce/object-version failures. Logs must never contain passwords or private keys.
+Alert on root divergence, supply mismatch, lost tokens, checkpoint stagnation, pending growth, sync gaps, P2P queue saturation, RocksDB write stalls, compaction debt, failed signatures, and repeated object-version failures. Logs must never contain passwords or private keys.
 
 ## 6.8 Measurement equations
 

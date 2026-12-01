@@ -1,3 +1,4 @@
+﻿[System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword', 'Password', Justification = 'Password is required by the kanari CLI --password argument; kept as a string only at the process boundary.')]
 param(
     [ValidateRange(1, 10080)]
     [int]$Minutes = 30,
@@ -73,7 +74,7 @@ if (-not (Test-Path -LiteralPath $KeystorePath)) {
 }
 
 $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
-$runRoot = Join-Path $repoRoot ".codex-runlogs\security-campaign-$runId"
+$runRoot = Join-Path $repoRoot ".kanari-runlogs\security-campaign-$runId"
 New-Item -ItemType Directory -Force -Path $runRoot | Out-Null
 
 # Reserve one transfer coin and one independent gas coin per transaction.
@@ -82,7 +83,8 @@ New-Item -ItemType Directory -Force -Path $runRoot | Out-Null
 $requiredCoinFanout = (2 * $CountPerSender) + 2
 if ($FaucetCoinsPerSender -le 0) {
     $FaucetCoinsPerSender = $requiredCoinFanout
-} elseif ($FaucetCoinsPerSender -lt $requiredCoinFanout) {
+}
+elseif ($FaucetCoinsPerSender -lt $requiredCoinFanout) {
     throw "FaucetCoinsPerSender=$FaucetCoinsPerSender is too low for CountPerSender=$CountPerSender. Use at least $requiredCoinFanout."
 }
 

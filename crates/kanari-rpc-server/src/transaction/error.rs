@@ -56,3 +56,15 @@ pub(crate) fn transaction_error_with_reason(message: impl Into<String>) -> RpcEr
         RpcError::transaction_error(message)
     }
 }
+
+pub(crate) fn transaction_error_response(
+    request_id: u64,
+    message: impl Into<String>,
+) -> RpcResponse {
+    RpcResponse {
+        jsonrpc: "2.0".into(),
+        result: None,
+        error: Some(transaction_error_with_reason(message)),
+        id: request_id,
+    }
+}

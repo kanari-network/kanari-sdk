@@ -1,21 +1,61 @@
-//! Changeset application logic for the blockchain state.
+//! Apply transaction effects to canonical object state.
+//!
+//! `Coin<T>`, `TreasuryCap<T>`, `CoinMetadata<T>`, `NftCap`, `Collection` and
+//! `Package` are stored as ordinary `StoredObject` values. Owner/object indexes
+//! are derived from those objects; version and access-version bookkeeping is
+//! runtime-local. The `Clock` object is referenced by `system:clock_object_id`.
+//!
+//! The public apply path checks a candidate snapshot with
+//! `validate_no_lost_tokens()` before committing it, so an unbacked mint cannot
+//! enter committed state.
 
 use super::*;
+use kanari_types::address::Address as KanariAddress;
+use kanari_types::clock::ClockModule;
 use kanari_types::coin::CoinModule;
 use kanari_types::collection::CollectionModule;
+use kanari_types::env::env_flag;
+use kanari_types::layout::MOVE_UID_BYTES;
+use kanari_types::object::{INITIAL_OBJECT_VERSION, NEW_OBJECT_VERSION_PLACEHOLDER};
 use kanari_types::transaction::ObjectOwnerKind;
 
-mod apply_balances;
 mod apply_clock;
 mod apply_phases;
-mod apply_snapshots;
 mod apply_treasury;
 
+/// Gas context resolved once per changeset from the referenced `Coin` objects.
+///
+/// Passing a resolved context instead of re-reading loose values at each step
+/// removes the chance of forwarding a placeholder zero and silently disabling a
+/// debit. The fee amount itself is carried by the engine-created DAO fee coin
+/// objects; this struct only records how those objects apply to the sender.
+#[derive(Clone, Copy)]
+struct GasDebitContext {
+    /// Fee amount to collect, derived from the DAO fee coin objects.
+    total: u64,
+    /// Implicit payer derived from the gas payment object (used only when no
+    /// dedicated gas object was declared).
+    implicit_payer: Option<AccountAddress>,
+    /// Whether a dedicated gas `Coin` object is present in this changeset.
+    has_dedicated_object: bool,
+}
+
+impl GasDebitContext {
+    fn enabled(&self, owner: &AccountAddress) -> bool {
+        self.has_dedicated_object && Some(*owner) == self.implicit_payer
+    }
+}
+
 impl StateManager {
-    /// Apply ChangeSet from Move VM execution
-    /// This is the ONLY way to modify state - all changes must come from Move VM
+    /// Apply a `ChangeSet` produced by Move execution.
+    ///
+    /// Supply is authority-checked from `Coin<T>` / `TreasuryCap<T>` objects,
+    /// never from a caller hint. A new `Coin<T>` without a matching
+    /// `TreasuryCap<T>` update makes `validate_no_lost_tokens()` fail after
+    /// apply, so unbacked inflation is rejected atomically.
     pub fn apply_changeset(&mut self, changeset: &ChangeSet) -> Result<()> {
-        // Guard against oversized changesets that could OOM the validation clone.
+        // Guard against oversized object effects that could exhaust memory
+        // while cloning state for validation.
         const MAX_CHANGESET_OBJECTS: usize = 100_000;
         if changeset.created_objects.len() + changeset.deleted_objects.len() > MAX_CHANGESET_OBJECTS
         {
@@ -34,8 +74,15 @@ impl StateManager {
                 MAX_OVERLAY_ENTRIES
             );
         }
-        if changeset.treasuries.is_empty()
-            && self.global_token_supplies.get(GAS_COIN).copied().unwrap_or(0) > self.total_supply
+        // Cheap bounds-only pre-check against the object-derived indexes: reject
+        // an obvious over-issue before cloning state for the strict pass below.
+        // The authoritative check is `validate_no_lost_tokens()` after apply.
+        let has_treasury_cap_object = changeset
+            .created_objects
+            .iter()
+            .any(|(_, object)| CoinModule::treasury_cap_token_type(&object.type_).is_some());
+        if !has_treasury_cap_object
+            && self.indexed_wallet_supply(GAS_COIN)? > self.issued_supply_for_token(GAS_COIN)?
         {
             self.validate_supply_invariants()?;
         }
@@ -50,7 +97,24 @@ impl StateManager {
         self.apply_changeset_with_options(changeset, true)
     }
 
-    /// Apply a ChangeSet without validating supply invariants.
+    /// Apply a changeset without cloning state or validating supply per
+    /// transaction, while still returning runtime-generated audit events to the
+    /// caller (unlike [`Self::apply_changeset_without_supply_validation`]).
+    ///
+    /// Callers that apply a batch must own the strict boundary check with
+    /// `validate_no_lost_tokens()` before the result is committed.
+    pub fn apply_changeset_without_supply_validation_with_audit(
+        &mut self,
+        changeset: &mut ChangeSet,
+    ) -> Result<()> {
+        self.apply_changeset_with_options(changeset, false)
+    }
+
+    /// Apply object effects without the strict pass.
+    ///
+    /// Used for speculative application, checkpoint replay and host-built
+    /// single-object writes. Those callers own the strict boundary check: a
+    /// committed result must still pass `validate_no_lost_tokens()`.
     pub fn apply_changeset_without_supply_validation(
         &mut self,
         changeset: &ChangeSet,
@@ -59,23 +123,60 @@ impl StateManager {
         self.apply_changeset_with_options(&mut changeset, false)
     }
 
+    /// Apply the native consensus-clock prologue while retaining a previously
+    /// validated supply inventory.
+    ///
+    /// The prologue is host-built and may only rewrite the `Clock` object. A
+    /// changeset carrying any other object mutation, dynamic field, Move write
+    /// or gas effect is rejected instead of silently carrying a stale inventory.
+    pub fn apply_clock_prologue_without_supply_validation(
+        &mut self,
+        changeset: &ChangeSet,
+    ) -> Result<()> {
+        ensure!(
+            changeset.created_objects.len() == 1
+                && changeset.deleted_objects.is_empty()
+                && changeset.added_dynamic_fields.is_empty()
+                && changeset.removed_dynamic_fields.is_empty()
+                && changeset.move_writes.is_empty()
+                && changeset.resolver_reads.is_empty()
+                && changeset.shared_inputs.is_empty()
+                && changeset.immutable_inputs.is_empty()
+                && changeset.gas_object_refs.is_empty()
+                && changeset.gas_fee_coins.is_empty()
+                && ClockModule::is_clock_type(&changeset.created_objects[0].1.type_)
+                && CoinModule::treasury_cap_token_type(&changeset.created_objects[0].1.type_)
+                    .is_none(),
+            "Clock prologue changeset contains a non-clock object effect"
+        );
+        let cached = self.cached_object_supply_inventory();
+        let result = self.apply_changeset_without_supply_validation(changeset);
+        if result.is_ok()
+            && let Some(inventory) = cached
+        {
+            self.set_object_supply_inventory_cache(inventory);
+        }
+        result
+    }
+
+    /// Entry point for changeset application. With `validate_supply`, apply to a
+    /// cloned snapshot and run the strict object-derived no-lost check there, so
+    /// a rejected transaction cannot poison live state; otherwise delegate
+    /// directly to [`apply_changeset_core`].
     fn apply_changeset_with_options(
         &mut self,
         changeset: &mut ChangeSet,
         validate_supply: bool,
     ) -> Result<()> {
-        let profile_apply = matches!(
-            std::env::var("KANARI_STATE_APPLY_PROFILE").as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES")
-        );
+        let profile_apply = env_flag("KANARI_STATE_APPLY_PROFILE");
         let apply_started_at = std::time::Instant::now();
         if validate_supply {
-            // Validate on a cloned snapshot so rejected transactions cannot poison live state.
+            // Strict pass on the candidate only: supply must equal wallet-visible
+            // plus object-locked balances decoded from canonical objects.
             let mut candidate = self.clone();
             let mut candidate_changeset = changeset.clone();
             candidate.apply_changeset_with_options(&mut candidate_changeset, false)?;
-            candidate.repair_legacy_native_wallet_overcount()?;
-            if let Err(error) = candidate.validate_cached_supply_invariants() {
+            if let Err(error) = candidate.validate_no_lost_tokens() {
                 Self::report_supply_invariant_violation("after apply_changeset", &error)?;
                 return Err(error);
             }
@@ -84,106 +185,29 @@ impl StateManager {
             return Ok(());
         }
 
-        let supply_delta = changeset.owner_deltas.values().try_fold(0i128, |total, change| {
-            total.checked_add(change.balance_delta).require("Native supply delta overflow")
-        })?;
-        let next_total_supply = if supply_delta > 0 {
-            let mint_amount = u64::try_from(supply_delta)
-                .require("Native supply delta overflowed u64 total supply")?;
-            Some(
-                self.total_supply
-                    .checked_add(mint_amount)
-                    .require("Native total supply overflow")?,
-            )
-        } else if supply_delta < 0 {
-            let burn_amount = u64::try_from(supply_delta.unsigned_abs())
-                .require("Native supply delta overflowed u64 total supply")?;
-            ensure!(
-                self.total_supply >= burn_amount,
-                "Native total supply underflow: tried to burn {} from {}",
-                burn_amount,
-                self.total_supply
-            );
-            Some(
-                self.total_supply
-                    .checked_sub(burn_amount)
-                    .context("Native total supply underflow after burn precheck")?,
-            )
-        } else {
-            None
-        };
-        let native_gas_debit_total =
-            changeset.native_gas_credits.values().try_fold(0u64, |total, credit| {
-                total.checked_add(*credit).require("Native gas debit total overflow")
-            })?;
-        let owner_native_debit = |owner: &AccountAddress| -> Result<u64> {
-            changeset
-                .owner_deltas
-                .get(owner)
-                .map(|change| change.balance_delta)
-                .filter(|delta| *delta < 0)
-                .map(|delta| {
-                    u64::try_from(delta.unsigned_abs())
-                        .require("Native debit overflowed u64 gas object adjustment")
-                })
-                .transpose()
-                .map(|debit| debit.unwrap_or(0))
-        };
-        let gas_payment_owner = changeset
-            .gas_payment
-            .as_ref()
-            .and_then(|payment| AccountAddress::from_hex_literal(&payment.owner).ok());
-        let mut debit_owners = changeset
-            .owner_deltas
-            .iter()
-            .filter(|(_, change)| change.balance_delta < 0)
-            .map(|(owner, _)| *owner);
-        let first_debit_owner = debit_owners.next();
-        let single_debit_owner =
-            if debit_owners.next().is_none() { first_debit_owner } else { None };
-        let implicit_gas_payer = gas_payment_owner.or(single_debit_owner);
-        let owner_native_gas_debit =
-            |owner: &AccountAddress, explicit_gas_object: bool| -> Result<u64> {
-                Ok(if explicit_gas_object || Some(*owner) == implicit_gas_payer {
-                    owner_native_debit(owner)?.min(native_gas_debit_total)
-                } else {
-                    0
-                })
-            };
+        self.apply_changeset_core(changeset, profile_apply, apply_started_at)
+    }
 
-        // Capture native balances once before mutating the state. Debit validation and
-        // post-object recomputation both need this snapshot; independently resolving the
-        // same owner here used to scan every owned Coin object twice before the write pass.
-        let native_balances_before = self.snapshot_native_balances(changeset)?;
-        let snapshots_at = std::time::Instant::now();
+    /// Core changeset application (no validation clone).
+    ///
+    /// Flow: resolve gas context, apply deletions and created objects, debit
+    /// declared gas objects, refresh derived indexes, apply an explicit native
+    /// burn amount when the engine proved one, optionally run the strict
+    /// object-derived audit, then apply Move writes, dynamic fields and access
+    /// versions. `TreasuryCap<T>` updates arrive as ordinary Move-written
+    /// objects; supply is never guessed from an incomplete coin inventory. No
+    /// scalar supply, metadata or NFT-cap state is produced.
+    fn apply_changeset_core(
+        &mut self,
+        changeset: &mut ChangeSet,
+        profile_apply: bool,
+        apply_started_at: std::time::Instant,
+    ) -> Result<()> {
+        // Resolve gas context from gas objects and DAO fee coin objects.
+        // Fee coin objects are materialized by the engine; there is no fee ledger.
+        let gas_debit_total = changeset.gas_fee_total();
 
-        self.validate_owner_debits(changeset, &native_balances_before)?;
-
-        let mut supplies_dirty = false;
-        let mut owner_index_additions = Vec::with_capacity(changeset.owner_deltas.len());
-        let reconcile_object_locked = self.needs_object_locked_reconciliation(changeset)?;
-        let (issued_before, visible_before) = if reconcile_object_locked {
-            self.capture_supply_snapshots(self.supply_tracking_token_types(changeset))?
-        } else {
-            (BTreeMap::new(), BTreeMap::new())
-        };
-        let mut owners_to_recompute: BTreeSet<AccountAddress> = BTreeSet::new();
-        let mut native_object_changed_owners: BTreeSet<AccountAddress> = BTreeSet::new();
-        let mut non_native_object_changed_owners: BTreeSet<AccountAddress> = BTreeSet::new();
-        let mut native_object_owner_changed_owners: BTreeSet<AccountAddress> = BTreeSet::new();
-        let mut native_object_created_owners: BTreeSet<AccountAddress> = BTreeSet::new();
-        let mut native_object_gas_adjusted: BTreeMap<AccountAddress, u64> = BTreeMap::new();
-        let mut native_object_before_from_changes: BTreeMap<AccountAddress, u64> = BTreeMap::new();
-        let mut native_object_after_from_changes: BTreeMap<AccountAddress, u64> = BTreeMap::new();
-        let mut native_balance_after_owner_deltas: BTreeMap<AccountAddress, u64> = BTreeMap::new();
-        let mut object_owner_index_additions = Vec::with_capacity(
-            changeset.created_objects.len().saturating_add(changeset.gas_object_refs.len()),
-        );
-        let mut object_index_additions = Vec::with_capacity(
-            changeset.created_objects.len().saturating_add(changeset.gas_object_refs.len()),
-        );
-        let mut owned_object_index_additions: BTreeMap<AccountAddress, Vec<String>> =
-            BTreeMap::new();
+        // Resolve gas object ids and allocate derived-index bookkeeping.
         let gas_object_ids = changeset
             .gas_object_refs
             .iter()
@@ -194,83 +218,147 @@ impl StateManager {
             .iter()
             .map(|(object_id, created)| (Self::canonical_owned_object_id(object_id), created.owner))
             .collect::<BTreeMap<_, _>>();
+        let implicit_gas_payer = changeset
+            .gas_payment
+            .as_ref()
+            .and_then(|payment| AccountAddress::from_hex_literal(&payment.owner).ok());
+        let has_dedicated_gas_object = gas_debit_total > 0 && !changeset.gas_object_refs.is_empty();
+        let gas_debit_ctx = GasDebitContext {
+            total: gas_debit_total,
+            implicit_payer: implicit_gas_payer,
+            has_dedicated_object: has_dedicated_gas_object,
+        };
+        let mut owner_index_additions = Vec::new();
+        let mut native_object_gas_adjusted: BTreeMap<AccountAddress, u64> = BTreeMap::new();
+        let mut object_owner_index_additions = Vec::with_capacity(
+            changeset.created_objects.len().saturating_add(changeset.gas_object_refs.len()),
+        );
+        let mut object_index_additions = Vec::with_capacity(
+            changeset.created_objects.len().saturating_add(changeset.gas_object_refs.len()),
+        );
+        let mut owned_object_index_additions: BTreeMap<AccountAddress, Vec<String>> =
+            BTreeMap::new();
+        let bookkeeping_at = std::time::Instant::now();
 
-        for (address, change) in &changeset.owner_deltas {
-            let mut owner_state = self.load_owner_state_or_default(*address)?;
-            let old_balances = owner_state.token_balances.clone();
-            let native_token = GAS_COIN.to_string();
-
-            if change.balance_delta > 0 {
-                let amount = u64::try_from(change.balance_delta)
-                    .require("Native credit overflowed u64 owner balance")?;
-                let next = owner_state
-                    .native_balance()
-                    .checked_add(amount)
-                    .require("Native owner balance overflow")?;
-                owner_state.set_token_balance_value(&native_token, next);
-            } else if change.balance_delta < 0 {
-                let debit = u64::try_from(change.balance_delta.unsigned_abs())
-                    .require("Native debit overflowed u64 owner balance")?;
-                let current = owner_state.native_balance();
-                let effective_balance = if current >= debit {
-                    current
-                } else {
-                    let (_, object_balance) =
-                        native_balances_before.get(address).copied().unwrap_or((current, 0));
-                    current.max(object_balance)
-                };
-                let next = effective_balance.checked_sub(debit).with_context(|| {
-                    format!(
-                        "Insufficient native balance for {} while applying owner delta: need {}, have {}",
-                        address.to_hex_literal(),
-                        debit,
-                        effective_balance
-                    )
-                })?;
-                owner_state.set_token_balance_value(&native_token, next);
-            }
-            native_balance_after_owner_deltas
-                .insert(owner_state.address, owner_state.native_balance());
-            for module_name in &change.modules_added {
-                owner_state.add_module(module_name.clone());
-            }
-            if owner_state.is_empty() {
-                self.overlay.insert(Self::owner_state_key(&owner_state.address), None);
-                self.remove_from_index_list(
-                    OWNER_INDEX_KEY,
-                    &owner_state.address.to_hex_literal(),
-                )?;
-            } else {
-                self.save_owner_record(&owner_state)?;
-                owner_index_additions.push(owner_state.address.to_hex_literal());
-            }
-            supplies_dirty |= self.capture_supply_changed(&owner_state, &old_balances)?;
-        }
-
-        self.add_many_to_index_list(OWNER_INDEX_KEY, owner_index_additions)?;
-        let owner_deltas_at = std::time::Instant::now();
-
-        // Update total supply if there was mint/burn (supply_delta != 0)
-        if let Some(next_total_supply) = next_total_supply {
-            self.save_native_total_supply(next_total_supply)?;
-        }
-
-        // Apply treasury records, NFT caps, and token-balance hints; balances
-        // themselves come from objects during the write passes below.
-        self.apply_treasury_nft_balances(changeset, &mut owners_to_recompute)?;
-
-        self.apply_deleted_objects(
-            changeset,
-            &mut native_object_before_from_changes,
-            &mut native_object_after_from_changes,
-            &mut native_object_owner_changed_owners,
-            &mut owners_to_recompute,
-            &mut native_object_changed_owners,
-            &mut non_native_object_changed_owners,
-        )?;
-
+        // Delete objects and refresh the collection membership index.
+        self.apply_deleted_objects(changeset)?;
         self.index_collections(changeset)?;
+        let deletions_at = std::time::Instant::now();
 
+        // Write created objects and their derived indexes.
+        self.apply_created_objects(
+            changeset,
+            &gas_object_ids,
+            &mut native_object_gas_adjusted,
+            gas_debit_ctx,
+            &mut object_index_additions,
+            &mut object_owner_index_additions,
+            &mut owned_object_index_additions,
+        )?;
+        let created_objects_at = std::time::Instant::now();
+
+        // Debit the explicitly declared gas `Coin` objects.
+        self.apply_gas_object_debits(
+            changeset,
+            &gas_object_ids,
+            &created_object_owners_by_id,
+            gas_debit_ctx,
+            &mut native_object_gas_adjusted,
+            &mut object_index_additions,
+            &mut object_owner_index_additions,
+        )?;
+        let gas_objects_at = std::time::Instant::now();
+
+        // Refresh the derived owner/object indexes.
+        for (owner, object_ids) in owned_object_index_additions {
+            self.add_many_owned_object_index(owner, object_ids)?;
+        }
+        self.add_many_to_index_list(b"object_index", object_index_additions)?;
+        owner_index_additions.extend(object_owner_index_additions);
+        self.add_many_to_index_list(OWNER_INDEX_KEY, owner_index_additions)?;
+        let indexes_at = std::time::Instant::now();
+
+        // No locked-supply table is maintained here. Locked amounts are decoded
+        // from `Coin<T>`/`Balance<T>` bytes embedded in holder objects whenever
+        // supply is queried or validated.
+        let native_cap_updated = changeset.created_objects.iter().any(|(_, created)| {
+            CoinModule::treasury_cap_token_type(&created.type_)
+                .is_some_and(|token| CoinModule::normalize_token_type(&token) == GAS_COIN)
+        });
+        self.apply_explicit_native_burn(changeset.native_burn_amount, native_cap_updated)?;
+
+        // Optional strict object-derived audit (diagnostic only).
+        // Checkpoint prepare performs strict object-derived supply validation on
+        // the candidate before commit; keep this full scan opt-in to avoid
+        // hot-path overhead.
+        let post_apply_audit = env_flag("KANARI_POST_APPLY_SUPPLY_AUDIT");
+        if post_apply_audit && let Err(error) = self.validate_no_lost_tokens() {
+            log::warn!("Post-apply supply audit: {}", error);
+        }
+
+        // Apply Move writes, dynamic fields and access versions.
+        self.apply_move_writes(changeset)?;
+        let move_writes_at = std::time::Instant::now();
+
+        self.apply_dynamic_fields(changeset)?;
+        let dynamic_fields_at = std::time::Instant::now();
+
+        self.advance_access_versions(&changeset.deterministic_access_set())?;
+        let access_versions_at = std::time::Instant::now();
+
+        // Emit the optional apply profile.
+        if profile_apply {
+            eprintln!(
+                "state apply profile: objects_created={} gas_refs={} move_write_records={} setup={:.6}s deletions={:.6}s created_objects={:.6}s gas_objects={:.6}s indexes={:.6}s move_writes={:.6}s dynamic={:.6}s access_versions={:.6}s total={:.6}s",
+                changeset.created_objects.len(),
+                changeset.gas_object_refs.len(),
+                changeset.move_writes.len(),
+                bookkeeping_at.duration_since(apply_started_at).as_secs_f64(),
+                deletions_at.duration_since(bookkeeping_at).as_secs_f64(),
+                created_objects_at.duration_since(deletions_at).as_secs_f64(),
+                gas_objects_at.duration_since(created_objects_at).as_secs_f64(),
+                indexes_at.duration_since(gas_objects_at).as_secs_f64(),
+                move_writes_at.duration_since(indexes_at).as_secs_f64(),
+                dynamic_fields_at.duration_since(move_writes_at).as_secs_f64(),
+                access_versions_at.duration_since(dynamic_fields_at).as_secs_f64(),
+                access_versions_at.duration_since(apply_started_at).as_secs_f64(),
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Native gas debit for an owner. The amount is carried by the DAO fee coin
+    /// objects referenced by the changeset; the sender's `Coin<KANARI>` object
+    /// is debited directly. Fee coin objects are created by the engine, not
+    /// synthesized here.
+    fn owner_native_gas_debit(
+        &self,
+        owner: &AccountAddress,
+        explicit_gas_object: bool,
+        ctx: GasDebitContext,
+    ) -> Result<u64> {
+        let enabled = explicit_gas_object || ctx.enabled(owner);
+        Ok(if enabled { ctx.total } else { 0 })
+    }
+
+    /// Write created objects: versioning, gas `Coin` adjustments, canonical
+    /// `StoredObject` writes and derived index updates.
+    ///
+    /// `TreasuryCap<T>`, `NftCap` and `CoinMetadata<T>` arrive as ordinary
+    /// objects and are stored as such; this function never writes a scalar
+    /// supply, NFT or metadata record for them.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_created_objects(
+        &mut self,
+        changeset: &ChangeSet,
+        gas_object_ids: &BTreeSet<String>,
+        native_object_gas_adjusted: &mut BTreeMap<AccountAddress, u64>,
+        gas_debit_ctx: GasDebitContext,
+        object_index_additions: &mut Vec<String>,
+        object_owner_index_additions: &mut Vec<String>,
+        owned_object_index_additions: &mut BTreeMap<AccountAddress, Vec<String>>,
+    ) -> Result<()> {
         for (obj_id, created) in &changeset.created_objects {
             let mut new_obj = created.clone();
             let existing_obj = self.load_stored_object_by_any_id(obj_id)?;
@@ -280,12 +368,13 @@ impl StateManager {
             let obj_key = object_key(&canonical_obj_id);
 
             if let Some((stored_id, existing)) = existing_obj {
-                // Canonical object versions must be derived from the visible state snapshot,
-                // not the runtime object cache, so every authority commits the same version.
-                // Replaying the consensus clock prologue for the same timestamp is idempotent.
-                // Some checkpoint paths can observe the same prologue more than once; allowing
-                // an identical replay to bump only the version would split state roots even
-                // though the canonical clock value is unchanged.
+                // Canonical object versions come from the visible state snapshot
+                // (committed objects plus overlay), never a runtime-local cache,
+                // so every authority commits the same version. Replaying the
+                // consensus `Clock` prologue for the same timestamp is idempotent:
+                // some checkpoint paths observe it more than once, and bumping
+                // the version for an identical payload would split state roots
+                // even though the `Clock` object is unchanged.
                 let identical_clock_replay = self
                     .is_system_clock_object(obj_id, &existing.type_name)?
                     && existing.type_name == new_obj.type_
@@ -303,29 +392,15 @@ impl StateManager {
                     existing_balance.as_ref().is_some_and(|(token_type, _)| {
                         CoinModule::normalize_token_type(token_type) == GAS_COIN
                     });
-                if let Some((token_type, amount)) = existing_balance
-                    && CoinModule::normalize_token_type(&token_type) == GAS_COIN
-                {
-                    let owner_balance =
-                        native_object_before_from_changes.entry(existing.owner).or_insert(0);
-                    *owner_balance = owner_balance
-                        .checked_add(amount)
-                        .require("Native object balance snapshot overflow")?;
-                }
                 let is_designated_gas_object = gas_object_ids.contains(&canonical_obj_id);
-                // Older/internal ChangeSets do not carry an explicit gas object. In that
-                // case, charge a native coin already being written by the transaction so
-                // object-backed balance reconciliation cannot erase the owner debit.
-                // Explicit gas references always take precedence when they are present.
-                let is_implicit_gas_object = changeset.gas_object_refs.is_empty()
-                    && native_gas_debit_total > 0
-                    && changeset
-                        .owner_deltas
-                        .get(&existing.owner)
-                        .is_some_and(|change| change.balance_delta < 0);
-                if existing_native_coin && (is_designated_gas_object || is_implicit_gas_object) {
-                    let sender_native_debit =
-                        owner_native_gas_debit(&existing.owner, is_designated_gas_object)?;
+                // Only explicitly declared gas objects are adjusted here. There is
+                // deliberately no implicit substitution from another Move-written coin.
+                if existing_native_coin && is_designated_gas_object {
+                    let sender_native_debit = self.owner_native_gas_debit(
+                        &existing.owner,
+                        is_designated_gas_object,
+                        gas_debit_ctx,
+                    )?;
                     let already_adjusted =
                         native_object_gas_adjusted.get(&existing.owner).copied().unwrap_or(0);
                     let remaining_debit = sender_native_debit.saturating_sub(already_adjusted);
@@ -351,16 +426,19 @@ impl StateManager {
                             "Failed to write adjusted native coin object balance"
                         );
                         native_object_gas_adjusted.insert(existing.owner, sender_native_debit);
+                        // A gas coin may be transferred by Move in the same
+                        // transaction. The adjustment is applied to the coin's
+                        // post-transfer owner, so remember that owner too or
+                        // the gas-debit step would charge the fee twice.
+                        if new_obj.owner != existing.owner {
+                            native_object_gas_adjusted.insert(new_obj.owner, sender_native_debit);
+                        }
                     }
                 }
 
                 if existing.owner != new_obj.owner
                     && matches!(existing.owner_kind, ObjectOwnerKind::AddressOwner(_))
                 {
-                    if existing_native_coin {
-                        native_object_owner_changed_owners.insert(existing.owner);
-                        native_object_owner_changed_owners.insert(new_obj.owner);
-                    }
                     self.remove_owned_object_index_variants(
                         existing.owner,
                         obj_id,
@@ -368,50 +446,16 @@ impl StateManager {
                     )?;
                 }
                 if stored_id != canonical_obj_id {
-                    self.overlay.insert(object_key(&stored_id), None);
+                    std::sync::Arc::make_mut(&mut self.overlay)
+                        .insert(object_key(&stored_id), None);
                 }
-                Self::record_object_balance_owner_if_needed(
-                    &mut owners_to_recompute,
-                    &mut native_object_changed_owners,
-                    &mut non_native_object_changed_owners,
-                    existing.owner,
-                    &existing.type_name,
-                    &existing.data,
-                );
             } else {
-                // For new objects, use version from ChangeSet or default to 1
-                if new_obj.version == 0 {
-                    new_obj.version = 1;
+                // A placeholder version means the producer did not assign one;
+                // canonical new objects always start at the initial version.
+                if new_obj.version == NEW_OBJECT_VERSION_PLACEHOLDER {
+                    new_obj.version = INITIAL_OBJECT_VERSION;
                 }
             }
-            Self::record_object_balance_owner_if_needed(
-                &mut owners_to_recompute,
-                &mut native_object_changed_owners,
-                &mut non_native_object_changed_owners,
-                new_obj.owner,
-                &new_obj.type_,
-                &new_obj.data,
-            );
-            if let Some((token_type, amount)) =
-                Self::balance_token_amount(&new_obj.type_, &new_obj.data)
-                && CoinModule::normalize_token_type(&token_type) == GAS_COIN
-            {
-                if existing_stored_id.is_none() {
-                    native_object_created_owners.insert(new_obj.owner);
-                }
-                let owner_balance =
-                    native_object_after_from_changes.entry(new_obj.owner).or_insert(0);
-                *owner_balance = owner_balance
-                    .checked_add(amount)
-                    .require("Native object balance snapshot overflow")?;
-            }
-            if let Some((token_type, total_supply)) =
-                Self::treasury_cap_token_supply(&new_obj.type_, &new_obj.data)
-            {
-                supplies_dirty |=
-                    self.persist_treasury_cap_state(&token_type, new_obj.owner, total_supply)?;
-            }
-
             let stored_obj = StoredObject {
                 id: canonical_obj_id.clone(),
                 owner: new_obj.owner,
@@ -422,6 +466,9 @@ impl StateManager {
             };
             self.save_internal(&obj_key, &stored_obj)?;
             object_index_additions.push(canonical_obj_id.clone());
+            if kanari_types::package::PackageModule::is_package_type(&new_obj.type_) {
+                self.add_to_index_list(PACKAGE_INDEX_KEY, canonical_obj_id.clone())?;
+            }
 
             if matches!(new_obj.owner_kind, ObjectOwnerKind::AddressOwner(_)) {
                 object_owner_index_additions.push(new_obj.owner.to_hex_literal());
@@ -440,39 +487,34 @@ impl StateManager {
                     )?;
                 }
             }
-
-            if CoinModule::is_coin_metadata_type(&new_obj.type_)
-                && let Some(start) = new_obj.type_.find('<')
-                && let Some(end) = new_obj.type_.rfind('>')
-            {
-                let token_type = &new_obj.type_[start + 1..end];
-                self.persist_coin_metadata(token_type, &new_obj.data)?;
-            }
         }
-        let created_objects_at = std::time::Instant::now();
+        Ok(())
+    }
 
-        // A separate gas coin is normally not passed into the Move function, so
-        // it will not appear in `created_objects`. Debit the explicitly declared
-        // gas object here instead of charging whichever coin happened to
-        // be mutated first by the transfer. In particular, a transfer coin whose
-        // entire balance was split has amount zero and must never receive gas.
-        //
-        // Multi-coin gas: the expected coin comes from the changeset settlement
-        // type (native KANARI by default). Native fees keep the ledger-backed
-        // debit; other coins debit the `Coin<T>` object directly while the DAO
-        // fee pool (not an owner ledger) receives the credit.
+    /// Debit the explicitly declared gas `Coin` objects rather than charging
+    /// whichever coin happened to be mutated first.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_gas_object_debits(
+        &mut self,
+        changeset: &ChangeSet,
+        _gas_object_ids: &BTreeSet<String>,
+        created_object_owners_by_id: &BTreeMap<String, AccountAddress>,
+        gas_debit_ctx: GasDebitContext,
+        native_object_gas_adjusted: &mut BTreeMap<AccountAddress, u64>,
+        object_index_additions: &mut Vec<String>,
+        object_owner_index_additions: &mut Vec<String>,
+    ) -> Result<()> {
         let gas_coin_normalized = CoinModule::normalize_token_type(changeset.gas_coin_type());
         let is_native_gas = gas_coin_normalized == GAS_COIN;
-        let sender_token_debit = |owner: &AccountAddress| -> Result<u64> {
-            if is_native_gas {
-                return owner_native_gas_debit(owner, true);
-            }
-            Ok(changeset.token_gas_credits.get(&gas_coin_normalized).copied().unwrap_or(0))
-        };
+
         for gas_ref in &changeset.gas_object_refs {
             let canonical_gas_id = Self::canonical_owned_object_id(&gas_ref.object_id);
             if let Some(owner) = created_object_owners_by_id.get(&canonical_gas_id) {
-                let sender_debit = sender_token_debit(owner)?;
+                let sender_debit = if is_native_gas {
+                    self.owner_native_gas_debit(owner, true, gas_debit_ctx)?
+                } else {
+                    changeset.gas_fee_total()
+                };
                 let already_adjusted = native_object_gas_adjusted.get(owner).copied().unwrap_or(0);
                 if sender_debit > 0 && already_adjusted >= sender_debit {
                     continue;
@@ -483,7 +525,11 @@ impl StateManager {
             else {
                 continue;
             };
-            let sender_debit = sender_token_debit(&existing.owner)?;
+            let sender_debit = if is_native_gas {
+                self.owner_native_gas_debit(&existing.owner, true, gas_debit_ctx)?
+            } else {
+                changeset.gas_fee_total()
+            };
             let already_adjusted =
                 native_object_gas_adjusted.get(&existing.owner).copied().unwrap_or(0);
             let remaining_debit = sender_debit.saturating_sub(already_adjusted);
@@ -526,7 +572,7 @@ impl StateManager {
             };
             self.save_internal(&object_key(&canonical_gas_id), &next_object)?;
             if stored_id != canonical_gas_id {
-                self.overlay.insert(object_key(&stored_id), None);
+                std::sync::Arc::make_mut(&mut self.overlay).insert(object_key(&stored_id), None);
             }
             object_index_additions.push(canonical_gas_id.clone());
             if matches!(next_object.owner_kind, ObjectOwnerKind::AddressOwner(_)) {
@@ -537,133 +583,17 @@ impl StateManager {
                     Some(&stored_id),
                 )?;
             }
-            Self::record_object_balance_owner_if_needed(
-                &mut owners_to_recompute,
-                &mut native_object_changed_owners,
-                &mut non_native_object_changed_owners,
-                next_object.owner,
-                &next_object.type_name,
-                &next_object.data,
-            );
-            if let Some((token_type, amount)) =
-                Self::balance_token_amount(&next_object.type_name, &next_object.data)
-                && CoinModule::normalize_token_type(&token_type) == GAS_COIN
-            {
-                let owner_balance =
-                    native_object_after_from_changes.entry(next_object.owner).or_insert(0);
-                *owner_balance = owner_balance
-                    .checked_add(amount)
-                    .require("Native object balance snapshot overflow")?;
-            }
             native_object_gas_adjusted.insert(existing.owner, sender_debit);
         }
-        let gas_objects_at = std::time::Instant::now();
-
-        for (owner, object_ids) in owned_object_index_additions {
-            self.add_many_owned_object_index(owner, object_ids)?;
-        }
-        self.add_many_to_index_list(b"object_index", object_index_additions)?;
-        self.add_many_to_index_list(OWNER_INDEX_KEY, object_owner_index_additions)?;
-        let indexes_at = std::time::Instant::now();
-
-        for owner in owners_to_recompute {
-            let native_delta = changeset
-                .owner_deltas
-                .get(&owner)
-                .map(|change| change.balance_delta)
-                .unwrap_or(0i128);
-            let native_object_changed = native_object_changed_owners.contains(&owner);
-            let native_gas_credit = changeset.native_gas_credits.get(&owner).copied().unwrap_or(0);
-            let (native_ledger_before, native_object_before) =
-                native_balances_before.get(&owner).copied().unwrap_or((0, 0));
-            let native_object_before = if native_object_before > 0 {
-                native_object_before
-            } else {
-                native_object_before_from_changes.get(&owner).copied().unwrap_or(0)
-            };
-            if (native_delta <= 0 || native_gas_credit == 0)
-                && native_object_changed
-                && !non_native_object_changed_owners.contains(&owner)
-                && !native_object_owner_changed_owners.contains(&owner)
-                && !native_object_created_owners.contains(&owner)
-                && let Some(native_object_after) = native_object_after_from_changes.get(&owner)
-                && let Some(current_native_balance) =
-                    native_balance_after_owner_deltas.get(&owner).copied()
-                && current_native_balance > 0
-            {
-                let prior_non_object_balance =
-                    native_ledger_before.saturating_sub(native_object_before);
-                let object_backed_with_ledger = native_object_after
-                    .checked_add(prior_non_object_balance)
-                    .and_then(|amount| amount.checked_add(native_gas_credit))
-                    .require("Native owner balance overflow during object reconciliation")?;
-                let expected_native_balance = if native_delta < 0 {
-                    object_backed_with_ledger.min(current_native_balance)
-                } else {
-                    object_backed_with_ledger
-                };
-                if expected_native_balance == current_native_balance {
-                    continue;
-                }
-            }
-            let changed = self.recompute_token_balances_for_owner(
-                owner,
-                native_delta,
-                native_object_changed,
-                native_gas_credit,
-                native_ledger_before,
-                native_object_before,
-            )?;
-            if changed {
-                supplies_dirty = true;
-            }
-        }
-        let recompute_at = std::time::Instant::now();
-
-        if reconcile_object_locked {
-            self.reconcile_object_locked_coin_records(changeset, &issued_before, &visible_before)?;
-        }
-
-        if supplies_dirty {
-            let supplies_clone = self.global_token_supplies.clone();
-            self.save_internal(b"global_token_supplies", &supplies_clone)?;
-        }
-
-        // Move modules/resources are part of the same canonical overlay as objects and
-        // balances. Keeping them here prevents speculative VM execution from mutating the
-        // shared database before the checkpoint is validated and committed.
-        self.apply_move_writes(changeset)?;
-        let move_writes_at = std::time::Instant::now();
-
-        self.apply_dynamic_fields(changeset)?;
-        let dynamic_fields_at = std::time::Instant::now();
-
-        self.advance_access_versions(&changeset.deterministic_access_set())?;
-        let access_versions_at = std::time::Instant::now();
-        if profile_apply {
-            eprintln!(
-                "state apply profile: owners={} created={} gas_refs={} move_writes={} snapshots={:.6}s owner_deltas={:.6}s created_objects={:.6}s gas_objects={:.6}s indexes={:.6}s recompute={:.6}s move_writes={:.6}s dynamic={:.6}s access_versions={:.6}s total={:.6}s",
-                changeset.owner_deltas.len(),
-                changeset.created_objects.len(),
-                changeset.gas_object_refs.len(),
-                changeset.move_writes.len(),
-                snapshots_at.duration_since(apply_started_at).as_secs_f64(),
-                owner_deltas_at.duration_since(snapshots_at).as_secs_f64(),
-                created_objects_at.duration_since(owner_deltas_at).as_secs_f64(),
-                gas_objects_at.duration_since(created_objects_at).as_secs_f64(),
-                indexes_at.duration_since(gas_objects_at).as_secs_f64(),
-                recompute_at.duration_since(indexes_at).as_secs_f64(),
-                move_writes_at.duration_since(recompute_at).as_secs_f64(),
-                dynamic_fields_at.duration_since(move_writes_at).as_secs_f64(),
-                access_versions_at.duration_since(dynamic_fields_at).as_secs_f64(),
-                access_versions_at.duration_since(apply_started_at).as_secs_f64(),
-            );
-        }
-
         Ok(())
     }
 
-    /// Try to apply a batch of owned native burn changesets without supply validation.
+    /// Fast-path apply for a batch of owned native burns.
+    ///
+    /// Each effect must be a single `Coin<KANARI>` object whose encoded balance
+    /// decreased; the burn is derived from that object's before/after bytes and
+    /// applied to the `TreasuryCap<KANARI>` object. Cap, NFT and package effects
+    /// are rejected from this path. The caller owns the strict supply check.
     pub fn try_apply_owned_native_burn_batch_without_supply_validation(
         &mut self,
         changesets: &[ChangeSet],
@@ -672,187 +602,556 @@ impl StateManager {
             return Ok(true);
         }
 
-        let mut owner_deltas: BTreeMap<AccountAddress, i128> = BTreeMap::new();
-        let mut object_updates = Vec::with_capacity(changesets.len());
-        let mut access = StateAccessSet::default();
-        let mut supply_delta = 0i128;
+        struct OwnedBurnUpdate {
+            burn_amount: u64,
+            object_key: Vec<u8>,
+            object_bytes: Vec<u8>,
+        }
 
-        for changeset in changesets {
-            if !changeset.success
-                || !changeset.events.is_empty()
-                || !changeset.treasuries.is_empty()
-                || !changeset.nft_caps.is_empty()
-                || !changeset.token_balance_sets.is_empty()
-                || !changeset.shared_inputs.is_empty()
-                || !changeset.immutable_inputs.is_empty()
-                || changeset.gas_payment.is_none()
-                || changeset.gas_object_refs.len() != 1
-                || changeset.created_objects.len() != 1
-                || !changeset.deleted_objects.is_empty()
-                || !changeset.added_dynamic_fields.is_empty()
-                || !changeset.removed_dynamic_fields.is_empty()
-                || !changeset.move_writes.is_empty()
-                || !changeset.resolver_reads.is_empty()
-            {
-                return Ok(false);
-            }
+        // Derive each burn from the `Coin<KANARI>` object's before/after bytes.
+        // Read the pre-state balances on this thread so the parallel validation
+        // closure stays independent and deterministic.
+        let stored_balances = changesets
+            .iter()
+            .map(|changeset| {
+                let Some(gas_ref) = changeset.gas_object_refs.first() else {
+                    return Ok(None);
+                };
+                let Some((_, existing)) = self.load_stored_object_by_any_id(&gas_ref.object_id)?
+                else {
+                    return Ok(None);
+                };
+                Ok(Self::balance_token_amount(&existing.type_name, &existing.data).and_then(
+                    |(token_type, balance)| {
+                        (CoinModule::normalize_token_type(&token_type) == GAS_COIN)
+                            .then_some(balance)
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
 
-            let gas_ref = &changeset.gas_object_refs[0];
-            let (object_id, created) = &changeset.created_objects[0];
-            let canonical_object_id = Self::canonical_owned_object_id(object_id);
-            if Self::canonical_owned_object_id(&gas_ref.object_id) != canonical_object_id {
-                return Ok(false);
-            }
-            if !Self::balance_token_amount(&created.type_, &created.data).is_some_and(
-                |(token_type, _)| CoinModule::normalize_token_type(&token_type) == GAS_COIN,
-            ) {
-                return Ok(false);
-            }
-
-            let Some(payment) = &changeset.gas_payment else {
-                return Ok(false);
-            };
-            let payment_owner = AccountAddress::from_hex_literal(&payment.owner)
-                .context("Native owned batch gas payment owner is invalid")?;
-            if payment_owner != created.owner {
-                return Ok(false);
-            }
-
-            let sender_delta = changeset
-                .owner_deltas
-                .get(&created.owner)
-                .map(|delta| delta.balance_delta)
-                .unwrap_or(0);
-            if sender_delta >= 0 {
-                return Ok(false);
-            }
-            let sender_debit = u64::try_from(sender_delta.unsigned_abs())
-                .context("Native owned batch sender debit overflowed u64")?;
-            let gas_credit_total =
-                changeset.native_gas_credits.values().try_fold(0u64, |acc, value| {
-                    acc.checked_add(*value).context("Native gas credit overflow in owned batch")
-                })?;
-            if gas_credit_total > sender_debit {
-                return Ok(false);
-            }
-
-            let (token_type, object_balance) =
-                Self::balance_token_amount(&created.type_, &created.data)
-                    .context("Native owned batch coin object has invalid balance bytes")?;
-            if CoinModule::normalize_token_type(&token_type) != GAS_COIN
-                || object_balance < sender_debit
-            {
-                return Ok(false);
-            }
-
-            let mut next_data = created.data.clone();
-            let struct_tag = StructTag::from_str(&created.type_)
-                .context("Native owned batch coin object type is invalid")?;
-            if !Self::write_balance_to_object_bytes(
-                &mut next_data,
-                &struct_tag,
-                object_balance - sender_debit,
-            ) {
-                return Ok(false);
-            }
-
-            for (owner, delta) in &changeset.owner_deltas {
-                if !delta.modules_added.is_empty() {
-                    return Ok(false);
+        // Per-changeset validation and object rewriting are independent. Prepare
+        // them in parallel, then merge in original order so conflict/serial
+        // decisions and state writes stay deterministic.
+        use rayon::prelude::*;
+        let prepared = changesets
+            .par_iter()
+            .zip(stored_balances.into_par_iter())
+            .map(|(changeset, stored_balance)| -> Result<Option<OwnedBurnUpdate>> {
+                if !changeset.success
+                    || !changeset.events.is_empty()
+                    || changeset.created_objects.iter().any(|(_, object)| {
+                        CoinModule::treasury_cap_token_type(&object.type_).is_some()
+                            || CollectionModule::is_nft_cap_type(&object.type_)
+                    })
+                    || !changeset.shared_inputs.is_empty()
+                    || !changeset.immutable_inputs.is_empty()
+                    || changeset.gas_payment.is_none()
+                    || changeset.gas_fee_total() > 0
+                    || changeset.gas_object_refs.len() != 1
+                    || changeset.created_objects.len() != 1
+                    || !changeset.deleted_objects.is_empty()
+                    || !changeset.added_dynamic_fields.is_empty()
+                    || !changeset.removed_dynamic_fields.is_empty()
+                    || !changeset.move_writes.is_empty()
+                    || !changeset.resolver_reads.is_empty()
+                {
+                    return Ok(None);
                 }
-                let entry = owner_deltas.entry(*owner).or_insert(0);
-                *entry = entry
-                    .checked_add(delta.balance_delta)
-                    .context("Native owned batch owner delta overflow")?;
-                supply_delta = supply_delta
-                    .checked_add(delta.balance_delta)
-                    .context("Native owned batch supply delta overflow")?;
-            }
 
-            object_updates.push(StoredObject {
-                id: canonical_object_id.clone(),
-                owner: created.owner,
-                owner_kind: created.owner_kind.clone(),
-                type_name: created.type_.clone(),
-                data: next_data,
-                version: created.version.saturating_add(1),
-            });
-            access.writes.insert(crate::common::keys::object_key(&canonical_object_id));
-        }
+                let gas_ref = &changeset.gas_object_refs[0];
+                let (object_id, created) = &changeset.created_objects[0];
+                let canonical_object_id = Self::canonical_owned_object_id(object_id);
+                if Self::canonical_owned_object_id(&gas_ref.object_id) != canonical_object_id {
+                    return Ok(None);
+                }
+                let (token_type, object_balance) =
+                    Self::balance_token_amount(&created.type_, &created.data)
+                        .context("Native owned batch coin object has invalid balance bytes")?;
+                if CoinModule::normalize_token_type(&token_type) != GAS_COIN {
+                    return Ok(None);
+                }
 
-        if supply_delta > 0 {
-            return Ok(false);
-        }
-        if supply_delta < 0 {
-            let burn_amount = u64::try_from(supply_delta.unsigned_abs())
-                .context("Native owned batch burn overflowed u64")?;
-            ensure!(
-                self.total_supply >= burn_amount,
-                "Native total supply underflow: tried to burn {} from {}",
-                burn_amount,
-                self.total_supply
-            );
-            let next_total_supply = self
-                .total_supply
-                .checked_sub(burn_amount)
-                .context("Native total supply underflow after burn precheck")?;
-            self.save_native_total_supply(next_total_supply)?;
-            let current_visible = self.global_token_supplies.get(GAS_COIN).copied().unwrap_or(0);
-            ensure!(
-                current_visible >= burn_amount,
-                "Native visible supply underflow in owned batch: visible={}, burn={}",
-                current_visible,
-                burn_amount
-            );
-            let next_visible = current_visible
-                .checked_sub(burn_amount)
-                .context("Native visible supply underflow after burn precheck")?;
-            if next_visible == 0 {
-                self.global_token_supplies.remove(GAS_COIN);
-            } else {
-                self.global_token_supplies.insert(GAS_COIN.to_string(), next_visible);
-            }
-            let supplies_clone = self.global_token_supplies.clone();
-            self.save_internal(b"global_token_supplies", &supplies_clone)?;
-        }
+                let Some(payment) = &changeset.gas_payment else {
+                    return Ok(None);
+                };
+                let payment_owner = payment
+                    .owner_account_strict()
+                    .context("Native owned batch gas payment owner is invalid")?;
+                if payment_owner != created.owner {
+                    return Ok(None);
+                }
 
-        let mut owner_index_additions = Vec::with_capacity(owner_deltas.len());
-        for (owner, delta) in owner_deltas {
-            let mut owner_state = self.load_owner_state_or_default(owner)?;
-            let current = owner_state.native_balance();
-            let next = if delta >= 0 {
-                current
-                    .checked_add(u64::try_from(delta).context("Native credit overflowed u64")?)
-                    .context("Native owner balance overflow")?
-            } else {
-                let debit =
-                    u64::try_from(delta.unsigned_abs()).context("Native debit overflowed u64")?;
-                ensure!(
-                    current >= debit,
-                    "Insufficient native balance for {}: need {}, have {}",
-                    owner.to_hex_literal(),
-                    debit,
-                    current
-                );
-                current
-                    .checked_sub(debit)
-                    .context("Native owner balance underflow after debit precheck")?
+                if !changeset.move_writes.is_empty()
+                    || changeset.created_objects.iter().any(|(_, object)| {
+                        kanari_types::package::PackageModule::is_package_type(&object.type_)
+                    })
+                {
+                    return Ok(None);
+                }
+                let Some(stored_balance) = stored_balance else {
+                    return Ok(None);
+                };
+                let burn_amount = stored_balance.checked_sub(object_balance).context(
+                    "Native owned batch object balance did not decrease; no object-derived burn",
+                )?;
+                if burn_amount == 0 {
+                    return Ok(None);
+                }
+
+                let mut next_data = created.data.clone();
+                let struct_tag = StructTag::from_str(&created.type_)
+                    .context("Native owned batch coin object type is invalid")?;
+                if !Self::write_balance_to_object_bytes(&mut next_data, &struct_tag, object_balance)
+                {
+                    return Ok(None);
+                }
+
+                let object_key = crate::common::keys::object_key(&canonical_object_id);
+                let object = StoredObject {
+                    id: canonical_object_id,
+                    owner: created.owner,
+                    owner_kind: created.owner_kind.clone(),
+                    type_name: created.type_.clone(),
+                    data: next_data,
+                    version: created.version.saturating_add(1),
+                };
+                let object_bytes = bcs::to_bytes(&object)
+                    .context("Native owned batch object serialization failed")?;
+                Ok(Some(OwnedBurnUpdate { burn_amount, object_key, object_bytes }))
+            })
+            .collect::<Vec<_>>();
+
+        // A valid burn lowers both `TreasuryCap<KANARI>` and the visible coin
+        // inventory by the same derived amount. Only a previously validated
+        // inventory may be carried forward; otherwise the caller rescans.
+        let mut cached_inventory = self.cached_object_supply_inventory();
+        let mut object_writes = Vec::with_capacity(prepared.len());
+        let mut written_keys = Vec::with_capacity(prepared.len());
+        let mut burn_total = 0u64;
+        for prepared_update in prepared {
+            let Some(update) = prepared_update? else {
+                return Ok(false);
             };
-            owner_state.set_token_balance_value(GAS_COIN, next);
-            if owner_state.is_empty() {
-                self.overlay.insert(Self::owner_state_key(&owner), None);
-                self.remove_from_index_list(OWNER_INDEX_KEY, &owner.to_hex_literal())?;
-            } else {
-                self.save_owner_record(&owner_state)?;
-                owner_index_additions.push(owner.to_hex_literal());
+            burn_total = burn_total
+                .checked_add(update.burn_amount)
+                .context("Native owned batch burn overflow")?;
+            object_writes.push((update.object_key.clone(), update.object_bytes));
+            written_keys.push(update.object_key);
+        }
+
+        if burn_total > 0 {
+            let current = self.issued_supply_for_token(GAS_COIN)?;
+            ensure!(
+                current >= burn_total,
+                "Native TreasuryCap underflow: tried to burn {} from {}",
+                burn_total,
+                current
+            );
+            let next_total_supply = current
+                .checked_sub(burn_total)
+                .context("Native TreasuryCap underflow after burn precheck")?;
+            self.save_native_total_supply(next_total_supply)?;
+        }
+
+        for (key, bytes) in object_writes {
+            std::sync::Arc::make_mut(&mut self.overlay).insert(key, Some(bytes));
+        }
+        if let Some(inventory) = cached_inventory.as_mut() {
+            let visible = inventory.visible.entry(GAS_COIN.to_string()).or_insert(0);
+            *visible = visible
+                .checked_sub(burn_total)
+                .context("Native owned batch burned more than the cached visible supply")?;
+            self.set_object_supply_inventory_cache(inventory.clone());
+        }
+        // The rewritten coin objects are the canonical balance; holder lookups
+        // are derived from those objects on demand.
+        self.advance_access_versions_for_keys(written_keys)?;
+        Ok(true)
+    }
+
+    /// Strict parser for the canonical `Coin<KANARI>` layout used by the owned
+    /// pay fast path. A host-created fee coin may carry a zero embedded UID
+    /// because its id is supplied explicitly; Move-created coins must carry
+    /// their own object id, otherwise a phantom `0x0` object could be written.
+    fn owned_pay_coin_balance(
+        object_id: &str,
+        type_name: &str,
+        data: &[u8],
+        allow_zero_uid: bool,
+    ) -> Option<u64> {
+        if !CoinModule::is_coin_type_for(type_name, GAS_COIN)
+            || data.len() != MOVE_UID_BYTES + MOVE_U64_BYTES
+        {
+            return None;
+        }
+        let canonical = crate::common::ids::canonical_object_id(object_id)?;
+        let expected = AccountAddress::from_hex_literal(&canonical).ok()?;
+        let embedded: &[u8] = expected.as_ref();
+        if data[..MOVE_UID_BYTES] != embedded[..]
+            && (!allow_zero_uid || data[..MOVE_UID_BYTES].iter().any(|byte| *byte != 0))
+        {
+            return None;
+        }
+        let balance: [u8; MOVE_U64_BYTES] = data[MOVE_UID_BYTES..].try_into().ok()?;
+        Some(u64::from_le_bytes(balance))
+    }
+
+    /// Fast-path apply for the canonical object-centric `0x2::pay::split_and_transfer`
+    /// shape used by owned workloads.
+    ///
+    /// Every effect must write exactly four canonical `Coin<KANARI>` objects:
+    /// the declared mutable source coin, a new recipient coin, a new DAO fee
+    /// coin and the explicitly declared gas coin. Balances must conserve value
+    /// (source decrease == recipient increase, gas decrease == fee increase),
+    /// so this path neither mints nor burns. The caller still owns the strict
+    /// `validate_no_lost_tokens()` boundary before commit.
+    pub fn try_apply_owned_pay_split_batch_without_supply_validation(
+        &mut self,
+        changesets: &[ChangeSet],
+    ) -> Result<bool> {
+        if changesets.is_empty() {
+            return Ok(true);
+        }
+        use rayon::prelude::*;
+
+        struct PaySplitUpdate {
+            object_ids: [String; 4],
+            object_keys: [Vec<u8>; 4],
+            object_bytes: [Vec<u8>; 4],
+            owner_hexes: [String; 4],
+            new_owned: [(AccountAddress, String); 2],
+        }
+        type ExistingStates = (Option<(StoredObject, StoredObject)>, Vec<bool>);
+
+        // Read the pre-state once, before any overlay write. Applying happens
+        // only after every changeset has been validated, so all transactions in
+        // this batch observe the same canonical snapshot.
+        // Sui's scheduler prepares read sets before it mutates state. These
+        // reads are independent and only touch the immutable pre-state view, so
+        // prepare them in parallel with the same rayon pool used below rather
+        // than serially issuing 5N object lookups on the apply critical path.
+        let existing_states = changesets
+            .par_iter()
+            .map(|changeset| -> Result<ExistingStates> {
+                if changeset.input_objects.len() != 1 || changeset.gas_object_refs.len() != 1 {
+                    return Ok((None, Vec::new()));
+                }
+                let Some(source_id) = crate::common::ids::canonical_object_id(
+                    &changeset.input_objects[0].object_ref.object_id,
+                ) else {
+                    return Ok((None, Vec::new()));
+                };
+                let source = self.load_stored_object_by_any_id(&source_id)?;
+                let gas =
+                    self.load_stored_object_by_any_id(&changeset.gas_object_refs[0].object_id)?;
+                // A newly created recipient/fee coin must not overwrite an
+                // existing object: that would invalidate the balance
+                // conservation proof without changing the canonical supply cap.
+                let created_presence = changeset
+                    .created_objects
+                    .iter()
+                    .map(|(object_id, _)| -> Result<bool> {
+                        let Some(canonical_id) = crate::common::ids::canonical_object_id(object_id)
+                        else {
+                            return Ok(true);
+                        };
+                        if canonical_id == source_id {
+                            return Ok(false);
+                        }
+                        Ok(self.load_stored_object_by_any_id(&canonical_id)?.is_some())
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((
+                    match (source, gas) {
+                        (Some((_, source)), Some((_, gas))) => Some((source, gas)),
+                        _ => None,
+                    },
+                    created_presence,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let dao_owner = AccountAddress::from_hex_literal(KanariAddress::DAO_ADDRESS)?;
+        let dao_hex = dao_owner.to_hex_literal();
+        let prepared = changesets
+            .par_iter()
+            .zip(existing_states.into_par_iter())
+            .map(|(changeset, (existing_states, created_presence))| -> Result<Option<PaySplitUpdate>> {
+                let (Some((source_existing, gas_existing)), true) =
+                    (existing_states, changeset.success)
+                else {
+                    return Ok(None);
+                };
+                if created_presence.iter().any(|exists| *exists) {
+                    return Ok(None);
+                }
+                if !changeset.events.is_empty()
+                    || !changeset.shared_inputs.is_empty()
+                    || !changeset.immutable_inputs.is_empty()
+                    || !changeset.deleted_objects.is_empty()
+                    || changeset.explicit_object_changes.len() != changeset.created_objects.len()
+                    || !changeset.added_dynamic_fields.is_empty()
+                    || !changeset.removed_dynamic_fields.is_empty()
+                    || !changeset.move_writes.is_empty()
+                    || changeset.created_objects.len() != 3
+                    || changeset.gas_fee_coins.len() != 1
+                    || changeset.gas_object_refs.len() != 1
+                    || changeset.input_objects.len() != 1
+                    || !changeset.input_objects[0].mutable
+                    || CoinModule::normalize_token_type(changeset.gas_coin_type()) != GAS_COIN
+                {
+                    return Ok(None);
+                }
+                let Some(payment) = &changeset.gas_payment else {
+                    return Ok(None);
+                };
+                if payment.payment_objects.len() != 1 || changeset.gas_fee_total() == 0 {
+                    return Ok(None);
+                }
+                let Some(payment_owner) = payment.owner_account_strict() else {
+                    return Ok(None);
+                };
+                let Some(source_id) = crate::common::ids::canonical_object_id(
+                    &changeset.input_objects[0].object_ref.object_id,
+                ) else {
+                    return Ok(None);
+                };
+                let Some(gas_id) = crate::common::ids::canonical_object_id(
+                    &changeset.gas_object_refs[0].object_id,
+                ) else {
+                    return Ok(None);
+                };
+                let Some(fee_id) =
+                    crate::common::ids::canonical_object_id(&changeset.gas_fee_coins[0])
+                else {
+                    return Ok(None);
+                };
+                let Some(payment_id) =
+                    crate::common::ids::canonical_object_id(&payment.payment_objects[0].object_id)
+                else {
+                    return Ok(None);
+                };
+                if source_id == gas_id
+                    || source_id == fee_id
+                    || gas_id == fee_id
+                    || payment_id != gas_id
+                {
+                    return Ok(None);
+                }
+                if source_existing.owner != payment_owner || gas_existing.owner != payment_owner {
+                    return Ok(None);
+                }
+
+                let mut source_created = None;
+                let mut recipient_created = None;
+                let mut fee_created = None;
+                let mut created_ids = BTreeSet::new();
+                for (raw_id, created) in &changeset.created_objects {
+                    let Some(canonical_id) = crate::common::ids::canonical_object_id(raw_id) else {
+                        return Ok(None);
+                    };
+                    created_ids.insert(canonical_id.clone());
+                    let allow_zero_uid = canonical_id == fee_id;
+                    let Some(balance) = Self::owned_pay_coin_balance(
+                        &canonical_id,
+                        &created.type_,
+                        &created.data,
+                        allow_zero_uid,
+                    ) else {
+                        return Ok(None);
+                    };
+                    if canonical_id == source_id {
+                        if source_created.is_some() {
+                            return Ok(None);
+                        }
+                        source_created = Some((canonical_id, created, balance));
+                    } else if canonical_id == fee_id {
+                        if fee_created.is_some() {
+                            return Ok(None);
+                        }
+                        fee_created = Some((canonical_id, created, balance));
+                    } else if canonical_id == gas_id {
+                        return Ok(None);
+                    } else if recipient_created.is_none() {
+                        recipient_created = Some((canonical_id, created, balance));
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                for change in &changeset.explicit_object_changes {
+                    let Some(change_id) =
+                        crate::common::ids::canonical_object_id(&change.object_ref.object_id)
+                    else {
+                        return Ok(None);
+                    };
+                    if !created_ids.contains(&change_id) {
+                        return Ok(None);
+                    }
+                }
+                let (
+                    Some((source_id, source_created, source_balance)),
+                    Some((recipient_id, recipient_created, recipient_balance)),
+                    Some((fee_id, fee_created, fee_balance)),
+                ) = (source_created, recipient_created, fee_created)
+                else {
+                    return Ok(None);
+                };
+
+                let Some(source_existing_balance) = Self::owned_pay_coin_balance(
+                    &source_id,
+                    &source_existing.type_name,
+                    &source_existing.data,
+                    false,
+                ) else {
+                    return Ok(None);
+                };
+                let Some(gas_existing_balance) = Self::owned_pay_coin_balance(
+                    &gas_id,
+                    &gas_existing.type_name,
+                    &gas_existing.data,
+                    false,
+                ) else {
+                    return Ok(None);
+                };
+                if source_created.owner != payment_owner
+                    || source_created.owner != source_existing.owner
+                    || source_created.owner_kind != source_existing.owner_kind
+                    || source_created.version != source_existing.version.saturating_add(1)
+                    || fee_created.owner != dao_owner
+                    || !matches!(fee_created.owner_kind, ObjectOwnerKind::AddressOwner(_))
+                    || !matches!(recipient_created.owner_kind, ObjectOwnerKind::AddressOwner(_))
+                    || fee_balance != changeset.gas_fee_total()
+                    || source_balance > source_existing_balance
+                    || source_existing_balance - source_balance != recipient_balance
+                    || gas_existing_balance < fee_balance
+                {
+                    return Ok(None);
+                }
+
+                let mut gas_data = gas_existing.data.clone();
+                gas_data[MOVE_UID_BYTES..]
+                    .copy_from_slice(&(gas_existing_balance - fee_balance).to_le_bytes());
+
+                let object_bytes = [
+                    bcs::to_bytes(&StoredObject {
+                        id: source_id.clone(),
+                        owner: source_created.owner,
+                        owner_kind: source_created.owner_kind.clone(),
+                        type_name: source_created.type_.clone(),
+                        data: source_created.data.clone(),
+                        version: source_created.version,
+                    })?,
+                    bcs::to_bytes(&StoredObject {
+                        id: recipient_id.clone(),
+                        owner: recipient_created.owner,
+                        owner_kind: recipient_created.owner_kind.clone(),
+                        type_name: recipient_created.type_.clone(),
+                        data: recipient_created.data.clone(),
+                        version: if recipient_created.version == NEW_OBJECT_VERSION_PLACEHOLDER {
+                            INITIAL_OBJECT_VERSION
+                        } else {
+                            recipient_created.version
+                        },
+                    })?,
+                    bcs::to_bytes(&StoredObject {
+                        id: fee_id.clone(),
+                        owner: fee_created.owner,
+                        owner_kind: fee_created.owner_kind.clone(),
+                        type_name: fee_created.type_.clone(),
+                        data: fee_created.data.clone(),
+                        version: if fee_created.version == NEW_OBJECT_VERSION_PLACEHOLDER {
+                            INITIAL_OBJECT_VERSION
+                        } else {
+                            fee_created.version
+                        },
+                    })?,
+                    bcs::to_bytes(&StoredObject {
+                        id: gas_id.clone(),
+                        owner: gas_existing.owner,
+                        owner_kind: gas_existing.owner_kind.clone(),
+                        type_name: gas_existing.type_name.clone(),
+                        data: gas_data,
+                        version: gas_existing.version.saturating_add(1),
+                    })?,
+                ];
+                let object_keys = [
+                    object_key(&source_id),
+                    object_key(&recipient_id),
+                    object_key(&fee_id),
+                    object_key(&gas_id),
+                ];
+                // source/gas owners are already proven equal to `payment_owner`
+                // above, and fee owner is the DAO. Re-serializing the same
+                // address four times per transaction only fed the derived owner
+                // index; clone the validated hex instead.
+                let sender_hex = payment_owner.to_hex_literal();
+                Ok(Some(PaySplitUpdate {
+                    object_ids: [source_id, recipient_id.clone(), fee_id.clone(), gas_id],
+                    object_keys,
+                    object_bytes,
+                    owner_hexes: [
+                        sender_hex.clone(),
+                        recipient_created.owner.to_hex_literal(),
+                        dao_hex.clone(),
+                        sender_hex,
+                    ],
+                    new_owned: [
+                        (recipient_created.owner, recipient_id),
+                        (fee_created.owner, fee_id),
+                    ],
+                }))
+            })
+            .collect::<Vec<_>>();
+
+        let mut object_writes = Vec::with_capacity(prepared.len() * 4);
+        let mut object_index_additions = Vec::with_capacity(prepared.len() * 4);
+        let mut owner_index_additions = Vec::with_capacity(prepared.len() * 4);
+        let mut owned_by_owner: BTreeMap<AccountAddress, Vec<String>> = BTreeMap::new();
+        let mut written_ids = BTreeSet::new();
+
+        for entry in prepared {
+            let Some(update) = entry? else {
+                return Ok(false);
+            };
+            // The parallel preparation reads the pre-state snapshot. A repeated
+            // object id would make those reads stale for later writes, so such
+            // a batch must fall back to the ordered generic apply.
+            if !update.object_ids.iter().all(|id| written_ids.insert(id.clone())) {
+                return Ok(false);
+            }
+            for (key, bytes) in update.object_keys.into_iter().zip(update.object_bytes) {
+                object_writes.push((key, bytes));
+            }
+            object_index_additions.extend(update.object_ids.iter().cloned());
+            owner_index_additions.extend(update.owner_hexes);
+            for (owner, id) in update.new_owned {
+                owned_by_owner.entry(owner).or_default().push(id);
             }
         }
 
-        for object in object_updates {
-            self.save_internal(&object_key(&object.id), &object)?;
+        for (key, bytes) in object_writes {
+            std::sync::Arc::make_mut(&mut self.overlay).insert(key, Some(bytes));
         }
-        self.add_many_to_index_list(OWNER_INDEX_KEY, owner_index_additions)?;
-        self.advance_access_versions(&access)?;
+
+        self.begin_index_batch();
+        let index_result = (|| -> Result<()> {
+            for (owner, ids) in owned_by_owner {
+                self.add_many_owned_object_index(owner, ids)?;
+            }
+            self.add_many_to_index_list(b"object_index", object_index_additions)?;
+            self.add_many_to_index_list(OWNER_INDEX_KEY, owner_index_additions)?;
+            Ok(())
+        })();
+        self.finish_index_batch()?;
+        index_result?;
+
+        // Every canonical object write bumps access versions. One ordered delta
+        // covers the whole owned batch instead of one blob per transaction.
+        // The duplicate-check set already holds every canonical object id in
+        // this batch. Derive the access-version keys from it instead of cloning
+        // each 34-byte object key into a second vector during the aggregate loop.
+        self.advance_access_versions_for_keys(written_ids.into_iter().map(|id| object_key(&id)))?;
         Ok(true)
     }
 }

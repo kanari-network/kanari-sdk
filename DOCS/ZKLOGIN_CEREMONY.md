@@ -141,14 +141,14 @@ What remains for a node to accept such transactions:
    gossip, vertex validation, commit), so a guard there rejects the
    transaction's own later verifications and stalls the node.
    `admit_zklogin_tx` + caller `ReplayCache` remain for explicit call
-   sites; tx-hash dedup (`mempool.rs`), the sender-nonce watermark,
-   and the committed-tx index remain the durable layers.
+   sites; tx-hash dedup (`mempool.rs`) and the committed-tx index remain
+   the durable layers.
    Regression coverage: `zklogin_replay_ttl_admits_once_and_survives_commit`
    runs the wallet flow (simulate → admit → duplicate → commit →
    resubmit) at TTL 3600.
    What the engine MUST still add: persist the replay log across restarts
    (a restart wipes the caches) and reject re-execution at the execution
-   layer (object versions / sender nonce). Until then, keep TTL sized to
+   layer (object versions / object digests). Until then, keep TTL sized to
    the bundle lifetime (JWT `exp` window; epoch-length x span for proofs).
 4. **Epoch binding (Move side)**: DONE. `verify_session` takes
    `ctx: &TxContext` and aborts `E_EXPIRED` when
