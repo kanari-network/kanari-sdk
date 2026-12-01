@@ -5,6 +5,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.Lock
@@ -18,8 +20,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.jamesatomc.kanariapp.network.KanariClient
 import com.jamesatomc.kanariapp.network.models.KanariEnvironment
@@ -29,15 +29,16 @@ import com.jamesatomc.kanariapp.ui.components.ErrorBanner
 import com.jamesatomc.kanariapp.ui.components.LoadingButton
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RegisterScreen(
     onRegisterSuccess: () -> Unit,
     onNavigateToLogin: () -> Unit
 ) {
     var email by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var confirmPassword by remember { mutableStateOf("") }
+    val passwordState = rememberTextFieldState()
+    val password = passwordState.text.toString()
+    val confirmPasswordState = rememberTextFieldState()
+    val confirmPassword = confirmPasswordState.text.toString()
     var isLoading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var passwordVisible by remember { mutableStateOf(false) }
@@ -94,8 +95,8 @@ fun RegisterScreen(
                         enabled = !isLoading
                     )
 
-                    OutlinedTextField(
-                        value = password, onValueChange = { password = it },
+                    SecureTextField(
+                        state = passwordState,
                         label = { Text("Password") }, placeholder = { Text("Strong password required") },
                         leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null) },
                         trailingIcon = {
@@ -106,9 +107,9 @@ fun RegisterScreen(
                                 )
                             }
                         },
-                        visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        textObfuscationMode = if (passwordVisible) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                         modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
-                        singleLine = true, enabled = !isLoading
+                        enabled = !isLoading
                     )
 
                     Surface(
@@ -133,8 +134,8 @@ fun RegisterScreen(
                         }
                     }
 
-                    OutlinedTextField(
-                        value = confirmPassword, onValueChange = { confirmPassword = it },
+                    SecureTextField(
+                        state = confirmPasswordState,
                         label = { Text("Confirm Password") }, placeholder = { Text("Re-enter your password") },
                         leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null) },
                         trailingIcon = {
@@ -145,9 +146,9 @@ fun RegisterScreen(
                                 )
                             }
                         },
-                        visualTransformation = if (confirmVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        textObfuscationMode = if (confirmVisible) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                         modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
-                        singleLine = true, enabled = !isLoading
+                        enabled = !isLoading
                     )
                 }
             }
@@ -229,15 +230,6 @@ private fun RequirementRow(text: String, isValid: Boolean) {
 @androidx.compose.ui.tooling.preview.Preview(showBackground = true)
 @Composable
 fun RegisterScreenPreview() {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val app = remember(context) {
-        object : android.app.Application() {
-            init {
-                attachBaseContext(context)
-            }
-        }
-    }
-    val viewModel = remember(app) { com.jamesatomc.kanariapp.wallet.WalletViewModel(app) }
     com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
             RegisterScreen(

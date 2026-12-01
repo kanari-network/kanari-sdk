@@ -41,7 +41,7 @@ import com.jamesatomc.kanariapp.wallet.WalletViewModel
  * so the sender's scan fills address *and* amount in one tap. Leaving the
  * amount empty keeps a plain-address QR, which older app versions scan fine.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+
 @Composable
 fun ReceiveScreen(viewModel: WalletViewModel, onBack: () -> Unit) {
     val activeWallet by viewModel.activeWallet.collectAsStateWithLifecycle()
@@ -201,7 +201,7 @@ fun ReceiveScreen(viewModel: WalletViewModel, onBack: () -> Unit) {
 @androidx.compose.ui.tooling.preview.Preview(showBackground = true)
 @Composable
 fun ReceiveScreenPreview() {
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
     val app = remember(context) {
         object : android.app.Application() {
             init {
@@ -209,7 +209,7 @@ fun ReceiveScreenPreview() {
             }
         }
     }
-    val viewModel = remember(app) { com.jamesatomc.kanariapp.wallet.WalletViewModel(app) }
+    val viewModel = remember(app) { WalletViewModel(app) }
     com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
             ReceiveScreen(

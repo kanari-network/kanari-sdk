@@ -2,8 +2,8 @@ package com.jamesatomc.kanariapp.ui.screens
 
 sealed class Screen(val route: String) {
     object Welcome : Screen("welcome")
-    object Login : Screen("login")
-    object Register : Screen("register")
+//    object Login : Screen("login")
+//    object Register : Screen("register")
     object Main : Screen("main")
     object Dashboard : Screen("dashboard")
     object Receive : Screen("receive")

@@ -13,7 +13,7 @@ import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -21,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -37,7 +38,7 @@ import com.jamesatomc.kanariapp.ui.Sfx
 import com.jamesatomc.kanariapp.wallet.WalletViewModel
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
+
 @Composable
 fun SettingsScreen(viewModel: WalletViewModel, onLogout: () -> Unit, onBack: () -> Unit) {
     val currentEnv by viewModel.environment.collectAsState()
@@ -121,7 +122,7 @@ fun SettingsScreen(viewModel: WalletViewModel, onLogout: () -> Unit, onBack: () 
             SettingsSwitchItem(
                 title = "Sound Effects",
                 subtitle = if (soundEnabled) "Tap sounds and success chime" else "Silent",
-                icon = Icons.Default.VolumeUp,
+                icon = Icons.AutoMirrored.Filled.VolumeUp,
                 checked = soundEnabled,
                 onCheckedChange = { on ->
                     soundEnabled = on
@@ -143,15 +144,19 @@ fun SettingsScreen(viewModel: WalletViewModel, onLogout: () -> Unit, onBack: () 
                 icon = Icons.Default.Security,
                 onClick = { showPinDialog = true })
 
-            val biometricManager = remember { BiometricManager.from(context) }
-            val biometricStatus = remember {
-                try {
-                    biometricManager.canAuthenticate(
-                        BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                                BiometricManager.Authenticators.BIOMETRIC_WEAK
-                    )
-                } catch (_: Exception) {
+            val isPreview = LocalInspectionMode.current
+            val biometricStatus = remember(context, isPreview) {
+                if (isPreview) {
                     BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE
+                } else {
+                    try {
+                        BiometricManager.from(context).canAuthenticate(
+                            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                                    BiometricManager.Authenticators.BIOMETRIC_WEAK
+                        )
+                    } catch (_: Throwable) {
+                        BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE
+                    }
                 }
             }
             val biometricAvailable = biometricStatus == BiometricManager.BIOMETRIC_SUCCESS
@@ -382,7 +387,7 @@ fun SettingsSwitchItem(
 @androidx.compose.ui.tooling.preview.Preview(showBackground = true)
 @Composable
 fun SettingsScreenPreview() {
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
     val app = remember(context) {
         object : android.app.Application() {
             init {
@@ -390,7 +395,7 @@ fun SettingsScreenPreview() {
             }
         }
     }
-    val viewModel = remember(app) { com.jamesatomc.kanariapp.wallet.WalletViewModel(app) }
+    val viewModel = remember(app) { WalletViewModel(app) }
     com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
             SettingsScreen(

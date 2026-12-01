@@ -1,3 +1,5 @@
+@file:Suppress("SpellCheckingInspection")
+
 package com.jamesatomc.kanariapp.wallet.zklogin
 
 import com.kanari.kanari_crypto.KanariCrypto
@@ -17,10 +19,10 @@ import kotlinx.serialization.json.jsonObject
  * {"v":1,"auth":{
  *    "ephemeral_pubkey":"<64 hex, lowercase, no 0x>",
  *    "ephemeral_sig":"<128 hex>",
- *    "max_epoch":<u64>,
+ *    "max_epoch":0,
  *    "kind":{"Jwt":{
  *       "jwt":"<raw id_token>",
- *       "jwks":{"keys":[...]},
+ *       "jwks":{"keys":[]},
  *       "iss":"https://accounts.google.com",
  *       "aud":"<web client id>",
  *       "randomness":"<64 hex>",
@@ -29,7 +31,7 @@ import kotlinx.serialization.json.jsonObject
  * }}
  * ```
  *
- * Crypto stays in Rust via `KanariCrypto.zkLogin*` (same vectors as the
+ * Cryptography stays in Rust via `KanariCrypto.zkLogin*` (same vectors as the
  * chain), including the final bundle assembly (`zkLoginBuildBundle`); this
  * file does a full fail-closed re-verify of the session (JWT RS256, nonce
  * binding, address match) BEFORE anything is sent, mirroring what the RPC
@@ -63,12 +65,12 @@ object ZkLoginTxSigner {
 
     /** Externally-tagged enum: `{"Jwt": {...}}`. */
     @Serializable
-    data class JwtKind(val Jwt: JwtAuth)
+    data class JwtKind(@SerialName("Jwt") val jwt: JwtAuth)
 
     @Serializable
     data class JwtAuth(
         val jwt: String,
-        val jwks: JsonElement,
+        @SerialName("jwks") val keySet: JsonElement,
         val iss: String,
         val aud: String,
         val randomness: String,
@@ -88,8 +90,8 @@ object ZkLoginTxSigner {
      * Ed25519 signature over the transaction hash as lowercase hex.
      */
     fun bundleJson(session: ZkLoginAuth.Session, ephemeralSigHex: String): String {
-        val jwks = try {
-            Json.parseToJsonElement(session.jwksJson.ifBlank { "{\"keys\":[]}" }).jsonObject
+        val keySet = try {
+            Json.parseToJsonElement(session.jsonWebKeySetJson.ifBlank { "{\"keys\":[]}" }).jsonObject
         } catch (_: Exception) {
             throw SessionIncompleteException()
         }
@@ -99,9 +101,9 @@ object ZkLoginTxSigner {
                 ephemeralSig = ephemeralSigHex,
                 maxEpoch = session.maxEpoch,
                 kind = JwtKind(
-                    Jwt = JwtAuth(
+                    jwt = JwtAuth(
                         jwt = session.idToken,
-                        jwks = jwks,
+                        keySet = keySet,
                         iss = session.iss,
                         aud = session.aud,
                         randomness = session.randomnessHex,
@@ -122,7 +124,7 @@ object ZkLoginTxSigner {
     /**
      * Sign [txHash] with the session's ephemeral secret, assemble the JWT
      * bundle, and fail-closed re-verify the WHOLE bundle locally (JWT RS256
-     * against the embedded JWKS, nonce binding, address match) before
+     * against the embedded JSON Web Key Set, nonce binding, address match) before
      * returning the bytes to submit as the transaction `signature`.
      */
     suspend fun sign(
@@ -141,18 +143,18 @@ object ZkLoginTxSigner {
             // Mirror node-side verify_zklogin_authenticator fail-closed before emitting.
             val nonce = expectedNonce(session)
             val claims = KanariCrypto.zkLoginVerifyJwt(
-                session.idToken, session.jwksJson, session.iss, session.aud, nonce, nowSecs,
+                session.idToken, session.jsonWebKeySetJson, session.iss, session.aud, nonce, nowSecs,
             )
             val derived = KanariCrypto.zkLoginDeriveAddress(
                 claims.iss, session.aud, claims.sub, ZkLoginCrypto.unhex(session.saltHex),
             )
             require(derived.equals(session.address, ignoreCase = true)) {
-                "zkLogin address mismatch: derived $derived != session ${session.address}"
+                "Zero-knowledge login address mismatch: derived $derived != session ${session.address}"
             }
-            // Rust owns the bundle JSON (no Kotlin manual serde) — `lib.rs:275`
+            // Rust owns bundle serialization (no Kotlin manual JSON assembly) — `lib.rs:275`
             return KanariCrypto.zkLoginBuildBundle(
                 jwt = session.idToken,
-                jwksJson = session.jwksJson,
+                jwksJson = session.jsonWebKeySetJson,
                 iss = session.iss,
                 aud = session.aud,
                 salt = ZkLoginCrypto.unhex(session.saltHex),
@@ -164,7 +166,7 @@ object ZkLoginTxSigner {
         } finally {
             // Best-effort: wipe the transient secret copy (the session file
             // keeps its own hex for future signing; GC may retain copies —
-            // this only shrinks the window, like the Rust Zeroizing half).
+            // this only shrinks the window, like Rust's zeroization wrapper.
             secret.fill(0)
         }
     }

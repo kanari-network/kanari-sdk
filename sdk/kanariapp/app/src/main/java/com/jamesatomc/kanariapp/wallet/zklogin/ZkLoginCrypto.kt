@@ -8,7 +8,7 @@ import java.security.Signature
 import java.security.spec.RSAPublicKeySpec
 
 /**
- * Pure zkLogin cryptography — no Android dependencies (unit-testable on JVM).
+ * Pure zero-knowledge sign-in cryptography — no Android dependencies (unit-testable on JVM).
  *
  * Mirrors `kanari-crypto/src/signatures/zklogin.rs` exactly:
  * - nonce = hex(SHA256("zkLogin-nonce" || pubkey || max_epoch_le64 || randomness))
@@ -89,10 +89,10 @@ object ZkLoginCrypto {
         }
     }
 
-    // --- zkLogin primitives ---
+    // --- zero-knowledge sign-in primitives ---
 
-    /** PKCE S256 challenge. RFC 7636 test vector compatible. */
-    fun pkceChallenge(verifierB64: String): String =
+    /** Proof Key for Code Exchange S256 challenge. RFC 7636 test vector compatible. */
+    fun proofKeyChallenge(verifierB64: String): String =
         b64UrlEncodeNoPad(sha256(verifierB64.toByteArray(Charsets.US_ASCII)))
 
     fun computeNonce(ephemeralPubkey: ByteArray, maxEpoch: Long, randomness: ByteArray): String {
@@ -155,7 +155,7 @@ object ZkLoginCrypto {
     )
 
     @Serializable
-    data class Jwks(val keys: List<Jwk> = emptyList())
+    data class JsonWebKeySet(val keys: List<Jwk> = emptyList())
 
     class JwtError(message: String) : Exception(message)
 
@@ -175,12 +175,18 @@ object ZkLoginCrypto {
     }
 
     /**
-     * Full RS256 verification against a JWKS document. Fail-closed, in order:
+     * Full RS256 verification against a JSON Web Key Set document. Fail-closed, in order:
      * alg == RS256, kid selects a key, signature verifies, iss/aud match,
      * exp fresh (60s leeway), iat/nbf not in the future beyond the leeway
      * (mirrors `verify_claims_timing` in kanari-crypto). Returns claims.
      */
-    fun verifyJwt(jwt: String, jwksJson: String, expectedIss: String, expectedAud: String, nowSecs: Long): JwtClaims {
+    fun verifyJwt(
+        jwt: String,
+        jsonWebKeySet: String,
+        expectedIss: String,
+        expectedAud: String,
+        nowSecs: Long
+    ): JwtClaims {
         val parts = jwt.split(".")
         if (parts.size != 3) throw JwtError("JWT must have 3 parts")
         val header: JwtHeader = try {
@@ -193,12 +199,12 @@ object ZkLoginCrypto {
         }
         if (header.alg != "RS256") throw JwtError("need RS256, got ${header.alg}")
         val kid = header.kid ?: throw JwtError("JWT header has no kid")
-        val jwks = try {
-            json.decodeFromString(Jwks.serializer(), jwksJson)
+        val keySet = try {
+            json.decodeFromString(JsonWebKeySet.serializer(), jsonWebKeySet)
         } catch (_: Exception) {
             throw JwtError("JWKS is not valid JSON")
         }
-        val jwk = jwks.keys.firstOrNull { it.kid == kid && it.kty == "RSA" }
+        val jwk = keySet.keys.firstOrNull { it.kid == kid && it.kty == "RSA" }
             ?: throw JwtError("unknown JWK kid $kid")
         val signingInput = "${parts[0]}.${parts[1]}".toByteArray(Charsets.US_ASCII)
         val sig = try {

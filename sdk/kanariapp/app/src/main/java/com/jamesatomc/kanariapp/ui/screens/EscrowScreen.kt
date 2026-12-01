@@ -1,6 +1,5 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
-
 package com.jamesatomc.kanariapp.ui.screens
 
 import androidx.compose.foundation.layout.*
@@ -13,26 +12,25 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.jamesatomc.kanariapp.ui.components.ScaffoldWithBackBar
 import com.jamesatomc.kanariapp.ui.components.TokenIcon
 import com.jamesatomc.kanariapp.ui.components.formatAmountExact
-import com.jamesatomc.kanariapp.ui.theme.KanariColors
+import com.jamesatomc.kanariapp.ui.theme.KanariAppTheme
+import com.jamesatomc.kanariapp.network.escrow.createEscrowDealAndGetId
+import com.jamesatomc.kanariapp.network.escrow.confirmEscrowDelivery
+import com.jamesatomc.kanariapp.network.escrow.releaseEscrowFunds
+import com.jamesatomc.kanariapp.network.escrow.raiseEscrowDispute
+import com.jamesatomc.kanariapp.network.escrow.getEscrowDealState
+import com.jamesatomc.kanariapp.network.escrow.getAllEscrowDeals
 import com.jamesatomc.kanariapp.wallet.WalletViewModel
-import com.jamesatomc.kanariapp.wallet.createEscrowDealAndGetId
-import com.jamesatomc.kanariapp.wallet.confirmEscrowDelivery
-import com.jamesatomc.kanariapp.wallet.releaseEscrowFunds
-import com.jamesatomc.kanariapp.wallet.raiseEscrowDispute
-import com.jamesatomc.kanariapp.wallet.getEscrowDealState
-import com.jamesatomc.kanariapp.wallet.getAllEscrowDeals
 import kotlinx.coroutines.launch
 import java.math.BigDecimal
 import java.math.RoundingMode
 
-@OptIn(ExperimentalMaterial3Api::class)
+
 @Composable
 fun EscrowScreen(
     viewModel: WalletViewModel,
@@ -53,11 +51,11 @@ fun EscrowScreen(
     var checkObjectId by remember { mutableStateOf("") }
     var checkTokenType by remember { mutableStateOf("") }
     var allDeals by remember { mutableStateOf<List<Map<String, Any>>>(emptyList()) }
-    var selectedDealIdx by remember { mutableStateOf(0) }
+    var selectedDealIdx by remember { mutableIntStateOf(0) }
     var status by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     var dealState by remember { mutableStateOf<Int?>(null) }
-    var selectedTab by remember { mutableStateOf(0) }
+    var selectedTab by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(tokenBalances) {
         if (tokenType.isEmpty() && tokenBalances.isNotEmpty()) tokenType = tokenBalances.first().tokenType
@@ -96,11 +94,11 @@ fun EscrowScreen(
                         )
                         Column(Modifier.weight(1f)) {
                             Text(
-                                wallet.name ?: "Wallet",
+                                wallet.name,
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
                             )
                             Text(
-                                "${wallet.address?.take(8) ?: ""}...${wallet.address?.takeLast(8) ?: ""}",
+                                "${wallet.address.take(8)}...${wallet.address.takeLast(8)}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -125,7 +123,7 @@ fun EscrowScreen(
                     )
                 }
             }
-            TabRow(selectedTabIndex = selectedTab) {
+            PrimaryTabRow(selectedTabIndex = selectedTab) {
                 Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("Create") })
                 Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Manage") })
                 Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("Check") })
@@ -180,7 +178,6 @@ fun EscrowScreen(
                     proofObjectId,
                     { proofObjectId = it },
                     tokenType,
-                    { tokenType = it },
                     tokenBalances,
                     disputeReason,
                     { disputeReason = it },
@@ -261,7 +258,6 @@ fun EscrowScreen(
                     checkObjectId,
                     { checkObjectId = it },
                     checkTokenType,
-                    { checkTokenType = it },
                     tokenBalances,
                     dealState,
                     {
@@ -293,10 +289,13 @@ fun EscrowScreen(
                     },
                     allDeals,
                     selectedDealIdx,
-                    {
-                        selectedDealIdx = it;
-                        val d = allDeals.getOrElse(it) { emptyMap() }; checkObjectId = d["object_id"] as? String
-                        ?: checkObjectId; (d["coin_type"] as? String)?.let { checkTokenType = it }
+                    { selectedIndex ->
+                        selectedDealIdx = selectedIndex
+                        val deal = allDeals.getOrElse(selectedIndex) { emptyMap() }
+                        checkObjectId = deal["object_id"] as? String ?: checkObjectId
+                        (deal["coin_type"] as? String)?.let { selectedTokenType ->
+                            checkTokenType = selectedTokenType
+                        }
                     })
             }
         }
@@ -359,12 +358,11 @@ private fun CreateDealCard(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ManageDealCard(
     dealObjectId: String, onDealObjectIdChange: (String) -> Unit,
     proofObjectId: String, onProofObjectIdChange: (String) -> Unit,
-    tokenType: String, onTokenTypeChange: (String) -> Unit,
+    tokenType: String,
     tokenBalances: List<com.jamesatomc.kanariapp.network.models.TokenBalance>,
     disputeReason: String, onDisputeReasonChange: (String) -> Unit,
     allDeals: List<Map<String, Any>>, selectedDealIdx: Int, onSelectDeal: (Int) -> Unit,
@@ -463,11 +461,10 @@ private fun ManageDealCard(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CheckDealCard(
     checkObjectId: String, onCheckObjectIdChange: (String) -> Unit,
-    tokenType: String, onTokenTypeChange: (String) -> Unit,
+    tokenType: String,
     tokenBalances: List<com.jamesatomc.kanariapp.network.models.TokenBalance>,
     dealState: Int?,
     onCheck: () -> Unit,
@@ -525,7 +522,6 @@ private fun CheckDealCard(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun TokenDropdown(
     selected: String,
@@ -606,8 +602,8 @@ fun EscrowScreenPreview() {
             }
         }
     }
-    val viewModel = remember(app) { com.jamesatomc.kanariapp.wallet.WalletViewModel(app) }
-    com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
+    val viewModel = remember(app) { WalletViewModel(app) }
+    KanariAppTheme {
         Surface(modifier = Modifier.fillMaxSize()) {
             EscrowScreen(
                 viewModel = viewModel,

@@ -2,7 +2,7 @@ package com.jamesatomc.kanariapp
 
 import android.os.Bundle
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
+import androidx.core.view.WindowCompat
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.*
@@ -22,7 +22,7 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         Thread.setDefaultUncaughtExceptionHandler { _, e -> android.util.Log.e("KanariApp", "Uncaught", e) }
         System.setProperty("jna.nosys", "true")
-        enableEdgeToEdge()
+        WindowCompat.enableEdgeToEdge(window)
         setContent {
             val viewModel: WalletViewModel = viewModel()
             val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()

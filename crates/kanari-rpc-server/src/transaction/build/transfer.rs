@@ -40,48 +40,49 @@ fn push_uleb128(value: usize, out: &mut Vec<u8>) {
 /// All coins not selected stay as separate objects for DeFi callers.
 fn select_coin_join_objects(
     owned_objects: &[kanari_rpc_api::ObjectInfo],
+    sender: &str,
     token_type: &str,
     required_amount: u64,
     gas_limit: u64,
     gas_price: u64,
     excluded_object_ids: &HashSet<String>,
     pending_access_keys: &HashSet<String>,
-) -> anyhow::Result<(Vec<kanari_rpc_api::ObjectInfo>, kanari_rpc_api::ObjectInfo)> {
+) -> anyhow::Result<(Vec<kanari_rpc_api::ObjectInfo>, GasPayment, u64)> {
     let excluded = excluded_object_ids.iter().map(|id| normalize_addr(id)).collect::<HashSet<_>>();
     let wanted_token = CoinModule::normalize_token_type(token_type);
-    let required_gas = gas_limit.saturating_mul(effective_gas_price(gas_price));
-    let mut native_coins: Vec<(kanari_rpc_api::ObjectInfo, u64)> = owned_objects
+    let gas_excluded_ids = owned_objects
         .iter()
         .filter(|object| {
-            coin_token_type_from_object_type(&object.type_)
-                .map(|object_token| {
-                    CoinModule::normalize_token_type(&object_token)
-                        == CoinModule::normalize_token_type(GAS_COIN)
-                })
-                .unwrap_or(false)
+            let id = normalize_addr(&object.id);
+            excluded.contains(&id)
+                || pending_access_keys.contains(&format!("mut:object:{}", object.id))
+                || pending_access_keys.contains(&format!("mut:gas:{}", object.id))
         })
-        .filter(|object| !excluded.contains(&normalize_addr(&object.id)))
-        .filter(|object| !pending_access_keys.contains(&format!("mut:object:{}", object.id)))
-        .filter(|object| !pending_access_keys.contains(&format!("mut:gas:{}", object.id)))
-        .filter_map(|object| {
-            CoinModule::read_balance(&object.data)
-                .filter(|balance| *balance > 0)
-                .map(|balance| (object.clone(), balance))
-        })
-        .collect();
-    let gas_index = native_coins
-        .iter()
-        .enumerate()
-        .filter(|(_, candidate)| candidate.1 >= required_gas)
-        .min_by_key(|(_, candidate)| (candidate.1, normalize_addr(&candidate.0.id)))
-        .map(|(index, _)| index)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "No spendable native gas coin object found with at least {} Mist",
-                required_gas
-            )
-        })?;
-    let (gas_object, _) = native_coins.remove(gas_index);
+        .map(|object| object.id.clone())
+        .collect::<Vec<_>>();
+    let (preferred_gas_payment, preferred_gas_price) = select_gas_payment_auto(
+        owned_objects,
+        sender,
+        gas_limit,
+        gas_price,
+        &gas_excluded_ids,
+        pending_access_keys,
+        &std::collections::BTreeMap::new(),
+    )?;
+    let mut gas_options = vec![(preferred_gas_payment.clone(), preferred_gas_price)];
+    if preferred_gas_payment.coin_type.is_some()
+        && let Ok(native_gas_payment) = select_native_gas_payment(
+            owned_objects,
+            sender,
+            gas_limit.saturating_mul(effective_gas_price(gas_price)),
+            gas_limit,
+            gas_price,
+            &gas_excluded_ids,
+            pending_access_keys,
+        )
+    {
+        gas_options.push((native_gas_payment, gas_price));
+    }
 
     let mut token_coins: Vec<(kanari_rpc_api::ObjectInfo, u64)> = owned_objects
         .iter()
@@ -90,7 +91,6 @@ fn select_coin_join_objects(
                 .map(|object_token| CoinModule::normalize_token_type(&object_token) == wanted_token)
                 .unwrap_or(false)
         })
-        .filter(|object| normalize_addr(&object.id) != normalize_addr(&gas_object.id))
         .filter(|object| !excluded.contains(&normalize_addr(&object.id)))
         .filter(|object| !pending_access_keys.contains(&format!("mut:object:{}", object.id)))
         .filter(|object| !pending_access_keys.contains(&format!("mut:gas:{}", object.id)))
@@ -114,34 +114,50 @@ fn select_coin_join_objects(
             .then_with(|| normalize_addr(&left.0.id).cmp(&normalize_addr(&right.0.id)))
     });
 
-    let mut selected = Vec::new();
-    let mut total = 0u64;
-    for (object, balance) in token_coins {
-        if total >= required_amount {
-            break;
+    let mut last_error = None;
+    for (gas_payment, effective_gas_price_value) in gas_options {
+        let gas_object_id = gas_payment
+            .payment_objects
+            .first()
+            .map(|object_ref| normalize_addr(&object_ref.object_id))
+            .ok_or_else(|| anyhow::anyhow!("Gas selector returned no payment object"))?;
+        let mut selected = Vec::new();
+        let mut total = 0u64;
+        for (object, balance) in &token_coins {
+            if normalize_addr(&object.id) == gas_object_id {
+                continue;
+            }
+            if total >= required_amount {
+                break;
+            }
+            selected.push(object.clone());
+            total = total.saturating_add(*balance);
         }
-        selected.push(object);
-        total = total.saturating_add(balance);
+
+        if total < required_amount {
+            last_error = Some(anyhow::anyhow!(
+                "Insufficient Coin<{}> balance for consolidation after reserving a separate gas coin: selected {}, required {}",
+                wanted_token,
+                total,
+                required_amount
+            ));
+            continue;
+        }
+        if selected.len() > MAX_JOIN_VECTOR_COINS {
+            last_error = Some(anyhow::anyhow!(
+                "Consolidation of Coin<{}> amount {} needs {} coin objects, but at most {MAX_JOIN_VECTOR_COINS} can be joined in one transaction",
+                wanted_token,
+                required_amount,
+                selected.len()
+            ));
+            continue;
+        }
+        return Ok((selected, gas_payment, effective_gas_price_value));
     }
 
-    if total < required_amount {
-        anyhow::bail!(
-            "Insufficient Coin<{}> balance for consolidation: selected {}, required {}",
-            wanted_token,
-            total,
-            required_amount
-        );
-    }
-    if selected.len() > MAX_JOIN_VECTOR_COINS {
-        anyhow::bail!(
-            "Consolidation of Coin<{}> amount {} needs {} coin objects, but at most {MAX_JOIN_VECTOR_COINS} can be joined in one transaction",
-            wanted_token,
-            required_amount,
-            selected.len()
-        );
-    }
-
-    Ok((selected, gas_object))
+    Err(last_error.unwrap_or_else(|| {
+        anyhow::anyhow!("No supported separate gas coin can pay for consolidation")
+    }))
 }
 
 /// BCS vector of `Coin<T>` blobs: ULEB128 count followed by exactly 40 bytes
@@ -308,8 +324,9 @@ pub async fn handle_build_native_coin_consolidation(
         );
     }
 
-    let (selected_coins, gas_object) = match select_coin_join_objects(
+    let (selected_coins, gas_payment, effective_gas_price_value) = match select_coin_join_objects(
         &owned_objects,
+        &build_data.sender,
         token_type,
         build_data.required_amount,
         build_data.gas_limit,
@@ -346,25 +363,6 @@ pub async fn handle_build_native_coin_consolidation(
         input.object_ref.object_id = canonical_id;
         object_inputs.push(input);
     }
-
-    let Some(gas_object_id) = canonical_object_id(&gas_object.id) else {
-        return internal_error_response(
-            request.id,
-            format!("Invalid gas coin object id {}", gas_object.id),
-        );
-    };
-    let gas_payment = GasPayment {
-        payment_objects: vec![ObjectRef::new(
-            gas_object_id,
-            Some(gas_object.version),
-            gas_object.digest.clone(),
-        )],
-        owner: build_data.sender.clone(),
-        budget: build_data.gas_limit,
-        price: build_data.gas_price,
-        coin_type: None,
-        price_version: None,
-    };
 
     let pay_functions = PayModule::function_names();
     let (function, args) = match recipient {
@@ -426,7 +424,7 @@ pub async fn handle_build_native_coin_consolidation(
             args,
             object_inputs: Some(object_inputs),
             gas_limit: build_data.gas_limit,
-            gas_price: build_data.gas_price,
+            gas_price: effective_gas_price_value,
             gas_payment: Some(gas_payment),
             signature: None,
             execute_immediate: build_data.execute_immediate,
@@ -826,6 +824,7 @@ pub async fn handle_build_krc1155_transfer(
 mod tests {
     use super::*;
     use kanari_rpc_api::ObjectInfo;
+    use kanari_types::gas_market::GasPriceTable;
     use kanari_types::transaction::ObjectOwnerKind;
 
     fn join_coin(index: u64, balance: u64) -> ObjectInfo {
@@ -851,27 +850,37 @@ mod tests {
         let coins = (0..20u64).map(|index| join_coin(index, 10)).collect::<Vec<_>>();
         let excluded = HashSet::from(["0x1".to_string()]);
         let pending = HashSet::from(["mut:object:0x2".to_string()]);
-        let (selected, gas) =
-            select_coin_join_objects(&coins, GAS_COIN, 50, 1, 1, &excluded, &pending).unwrap();
+        let (selected, gas, _) =
+            select_coin_join_objects(&coins, "0xa", GAS_COIN, 50, 1, 1, &excluded, &pending)
+                .unwrap();
 
         // Only five coins are needed for 50 Mist; the rest stay separate.
         assert_eq!(selected.len(), 5);
         assert!(!selected.iter().any(|object| object.id == "0x1" || object.id == "0x2"));
-        assert_ne!(gas.id, "0x1");
-        assert_ne!(gas.id, "0x2");
-        assert!(!selected.iter().any(|object| object.id == gas.id));
+        let gas_id = &gas.payment_objects[0].object_id;
+        assert_ne!(gas_id, "0x1");
+        assert_ne!(gas_id, "0x2");
+        assert!(!selected.iter().any(|object| &object.id == gas_id));
     }
 
     #[test]
     fn join_vector_selection_uses_one_coin_when_it_already_suffices() {
         let coins = vec![join_coin(1, 100), join_coin(2, 10), join_coin(3, 10)];
-        let (selected, gas) =
-            select_coin_join_objects(&coins, GAS_COIN, 100, 1, 1, &HashSet::new(), &HashSet::new())
-                .unwrap();
+        let (selected, gas, _) = select_coin_join_objects(
+            &coins,
+            "0xa",
+            GAS_COIN,
+            100,
+            1,
+            1,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .unwrap();
 
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].id, "0x1");
-        assert_ne!(gas.id, "0x1");
+        assert_ne!(gas.payment_objects[0].object_id, "0x1");
     }
 
     #[test]
@@ -879,10 +888,18 @@ mod tests {
         // 260 one-unit coins: reserving one gas coin leaves 259, so covering
         // 257 units would need more than one vector can carry.
         let coins = (0..260u64).map(|index| join_coin(index, 1)).collect::<Vec<_>>();
-        let error =
-            select_coin_join_objects(&coins, GAS_COIN, 257, 1, 1, &HashSet::new(), &HashSet::new())
-                .unwrap_err()
-                .to_string();
+        let error = select_coin_join_objects(
+            &coins,
+            "0xa",
+            GAS_COIN,
+            257,
+            1,
+            1,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("at most 256"), "{error}");
     }
 
@@ -891,15 +908,52 @@ mod tests {
         const USD: &str = "0x2::usd::USD";
         let coins =
             vec![join_coin(1, 10), join_coin_of_type(2, 30, USD), join_coin_of_type(3, 40, USD)];
-        let (selected, gas) =
-            select_coin_join_objects(&coins, USD, 60, 1, 1, &HashSet::new(), &HashSet::new())
-                .unwrap();
+        let (selected, gas, _) = select_coin_join_objects(
+            &coins,
+            "0xa",
+            USD,
+            60,
+            1,
+            1,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .unwrap();
 
         assert_eq!(
             selected.iter().map(|coin| coin.id.as_str()).collect::<Vec<_>>(),
             vec!["0x3", "0x2"]
         );
-        assert_eq!(gas.id, "0x1");
+        assert_eq!(gas.payment_objects[0].object_id, "0x1");
+    }
+
+    #[test]
+    fn token_join_selection_uses_a_separate_usd_coin_for_gas() {
+        let usd = kanari_types::usd_coin::USD_COIN;
+        let gas_limit = 100_000;
+        let gas_quote =
+            GasPriceTable::from_env_or_default().quote_in_token(gas_limit, usd).unwrap();
+        let required_amount = 500_000;
+        let coins =
+            vec![join_coin_of_type(1, gas_quote, usd), join_coin_of_type(2, required_amount, usd)];
+
+        let (selected, gas, effective_gas_price_value) = select_coin_join_objects(
+            &coins,
+            "0xa",
+            usd,
+            required_amount,
+            gas_limit,
+            1,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .unwrap();
+
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "0x2");
+        assert_eq!(gas.payment_objects[0].object_id, "0x1");
+        assert_eq!(gas.coin_type.as_deref(), Some(usd));
+        assert_eq!(gas.price, effective_gas_price_value);
     }
 
     #[test]
