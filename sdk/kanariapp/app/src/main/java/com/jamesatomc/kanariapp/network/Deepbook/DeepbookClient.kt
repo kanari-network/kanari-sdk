@@ -29,7 +29,7 @@ const val DEEPBOOK_REGISTRY_MODULE = "registry"
 /** BCS-encode an unsigned 8-bit integer as a single byte. */
 private fun bcsEncodeU8(value: Int): List<Int> = listOf(value and 0xFF)
 
-private fun orderedTradeAmounts(
+internal fun orderedTradeAmounts(
     price: ULong,
     quantity: ULong,
     order: DeepbookTradeArgumentOrder

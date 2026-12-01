@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    apply_committed_effect, base_transaction_details, canonical_object_id,
+    apply_committed_effect, base_transaction_details, canonical_object_id, parse_call_sender,
     classify_transaction_error_data, derive_transaction_state_flags, details_involve_owner,
     enrich_transfer_from_effect, lookup_token_decimals, push_transfer_entry,
     select_krc1155_balances, select_native_transfer_and_gas_payment, transaction_error_with_reason,
@@ -21,6 +21,17 @@ use kanari_types::transaction::Transaction;
 use kanari_types::usd_coin::USD_COIN;
 use proptest::prelude::*;
 use std::collections::HashSet;
+
+#[test]
+fn call_sender_accepts_zklogin_address_tag() {
+    assert!(parse_call_sender(1, "0x1").is_ok());
+    assert!(parse_call_sender(
+        1,
+        "ZkLogin:0x0000000000000000000000000000000000000000000000000000000000000001"
+    )
+    .is_ok());
+    assert!(parse_call_sender(1, "ZkLogin:not-an-address").is_err());
+}
 
 fn test_object_input(
     object_id: impl Into<String>,

@@ -48,7 +48,7 @@ internal suspend fun WalletViewModel.submitWalletTransaction(
     formatFailure: (String) -> String
 ): TransactionResult? {
     return try {
-        if (record.curveType == "ZkLogin") {
+        val result = if (record.curveType == "ZkLogin") {
             val session = try {
                 ZkLoginAuth.loadSession(getApplication(), record.address)
             } catch (_: Exception) {
@@ -57,7 +57,7 @@ internal suspend fun WalletViewModel.submitWalletTransaction(
             }
             client.signAndSubmitCallFunctionZkLogin(
                 session,
-                build("ZkLogin:${session.address}")
+                build(session.address)
             )
         } else {
             val pin = unlockedPin ?: run {
@@ -76,6 +76,10 @@ internal suspend fun WalletViewModel.submitWalletTransaction(
             }
             client.signAndSubmitCallFunction(wallet, build(wallet.taggedAddress))
         }
+        if (result == null) {
+            errorState.value = "$operation failed: RPC returned no transaction result."
+        }
+        result
     } catch (_: ZkLoginTxSigner.SessionExpiredException) {
         errorState.value = "Google session expired — open Login and sign in with Google again, then retry."
         null
@@ -95,8 +99,10 @@ internal fun WalletViewModel.activeWalletOrError(): WalletRecord? =
     }
 
 internal fun WalletViewModel.settleWalletTransaction(result: TransactionResult?): Boolean {
-    val status = result?.status?.lowercase(Locale.US)
-    val success = result?.success == true ||
+    if (result == null) return false
+
+    val status = result.status.lowercase(Locale.US)
+    val success = result.success ||
         status == "success" || status == "executed" ||
         status == "committed" || status == "pending" ||
         status == "simulated_pending"
@@ -106,7 +112,7 @@ internal fun WalletViewModel.settleWalletTransaction(result: TransactionResult?)
         refreshBalanceAfterSend()
         true
     } else {
-        val message = result?.errorMessage ?: "Transaction failed (Status: ${result?.status})"
+        val message = result.errorMessage ?: "Transaction failed (Status: ${result.status})"
         errorState.value = mapTransferError(message)
         false
     }
