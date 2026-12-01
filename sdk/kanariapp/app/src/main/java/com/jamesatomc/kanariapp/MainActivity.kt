@@ -1,11 +1,15 @@
 package com.jamesatomc.kanariapp
 
+import android.app.Activity
+import android.os.SystemClock
 import android.os.Bundle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.core.view.WindowCompat
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.*
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
@@ -15,6 +19,7 @@ import androidx.fragment.app.FragmentActivity
 import com.jamesatomc.kanariapp.ui.screens.*
 import com.jamesatomc.kanariapp.ui.theme.KanariAppTheme
 import com.jamesatomc.kanariapp.compose.KeyGenerationScreen
+import com.jamesatomc.kanariapp.ui.navigation.BackPressGate
 import com.jamesatomc.kanariapp.wallet.WalletViewModel
 
 class MainActivity : FragmentActivity() {
@@ -36,6 +41,8 @@ class MainActivity : FragmentActivity() {
 @Composable
 fun MainNavigation(viewModel: WalletViewModel) {
     val navController = rememberNavController()
+    val backPressGate = remember { BackPressGate() }
+    val activity = LocalContext.current as? Activity
     val isUnlocked by viewModel.isUnlocked.collectAsStateWithLifecycle()
     val wallets by viewModel.wallets.collectAsStateWithLifecycle()
 
@@ -43,6 +50,15 @@ fun MainNavigation(viewModel: WalletViewModel) {
     val startDestination = remember(isUnlocked, wallets) {
         if (isUnlocked) Screen.Main.route else Screen.Welcome.route
     }
+
+    val handleBack = {
+        if (backPressGate.shouldHandle(SystemClock.elapsedRealtime())) {
+            if (!navController.popBackStack()) {
+                checkNotNull(activity) { "MainNavigation requires an Activity context" }.finish()
+            }
+        }
+    }
+    BackHandler(onBack = handleBack)
 
     NavHost(navController = navController, startDestination = startDestination) {
         composable(
@@ -88,27 +104,27 @@ fun MainNavigation(viewModel: WalletViewModel) {
             )
         }
         composable(Screen.Receive.route) {
-            ReceiveScreen(viewModel = viewModel, onBack = { navController.popBackStack() })
+            ReceiveScreen(viewModel = viewModel, onBack = handleBack)
         }
         composable(Screen.Nfts.route) {
-            NftScreen(viewModel = viewModel, onBack = { navController.popBackStack() })
+            NftScreen(viewModel = viewModel, onBack = handleBack)
         }
         composable(Screen.Krc1155.route) {
-            Krc1155Screen(viewModel = viewModel, onBack = { navController.popBackStack() })
+            Krc1155Screen(viewModel = viewModel, onBack = handleBack)
         }
         composable(Screen.Objects.route) {
-            ObjectsScreen(viewModel = viewModel, onBack = { navController.popBackStack() })
+            ObjectsScreen(viewModel = viewModel, onBack = handleBack)
         }
         composable(Screen.DeepBook.route) {
             DeepBookScreen(
                 viewModel = viewModel,
-                onBack = { navController.popBackStack() }
+                onBack = handleBack
             )
         }
         composable(Screen.Escrow.route) {
             EscrowScreen(
                 viewModel = viewModel,
-                onBack = { navController.popBackStack() }
+                onBack = handleBack
             )
         }
         composable(Screen.Settings.route) {
@@ -120,13 +136,13 @@ fun MainNavigation(viewModel: WalletViewModel) {
                         popUpTo(Screen.Dashboard.route) { inclusive = true }
                     }
                 },
-                onBack = { navController.popBackStack() }
+                onBack = handleBack
             )
         }
         composable(Screen.WalletGeneration.route) {
             KeyGenerationScreen(
                 viewModel = viewModel,
-                onBack = { navController.popBackStack() }
+                onBack = handleBack
             )
         }
         composable(Screen.Unlock.route) {
@@ -137,7 +153,7 @@ fun MainNavigation(viewModel: WalletViewModel) {
                         popUpTo(Screen.Welcome.route) { inclusive = true }
                     }
                 },
-                onBack = { navController.popBackStack() }
+                onBack = handleBack
             )
         }
     }

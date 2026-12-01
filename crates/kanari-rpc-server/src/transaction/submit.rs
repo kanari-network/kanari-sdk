@@ -77,7 +77,7 @@ pub async fn handle_call_function(state: &RpcServerState, request: &RpcRequest) 
             Ok(data) => data,
             Err(response) => return *response,
         };
-    if let Err(response) = parse_hex_address(request.id, &call_data.sender, "sender address") {
+    if let Err(response) = parse_call_sender(request.id, &call_data.sender) {
         return *response;
     }
     if let Err(response) = parse_hex_address(request.id, &call_data.package, "package address") {

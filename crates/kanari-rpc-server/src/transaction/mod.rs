@@ -131,6 +131,11 @@ pub(super) fn parse_hex_address(
         .map_err(|e| Box::new(invalid_params_response(id, format!("Invalid {}: {}", field, e))))
 }
 
+pub(super) fn parse_call_sender(id: u64, raw: &str) -> Result<(), Box<RpcResponse>> {
+    let address = raw.strip_prefix("ZkLogin:").unwrap_or(raw);
+    parse_hex_address(id, address, "sender address").map(|_| ())
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/transaction_tests.rs"]
 mod tests;
