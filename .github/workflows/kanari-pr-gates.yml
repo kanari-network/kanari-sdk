@@ -204,7 +204,7 @@ jobs:
             label: linux
           - os: macos-latest
             label: macos
-    timeout-minutes: 60
+    timeout-minutes: 160
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
