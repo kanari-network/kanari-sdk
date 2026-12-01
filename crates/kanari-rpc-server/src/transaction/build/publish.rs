@@ -18,13 +18,7 @@ fn select_build_gas(
         return Err(Box::new(response));
     }
 
-    let owner_info = state
-        .engine
-        .get_owner_info(sender)
-        .ok_or_else(|| Box::new(internal_error_response(request_id, "Owner not found")))?;
-    let owned_objects = owner_info.owned_objects.ok_or_else(|| {
-        Box::new(internal_error_response(request_id, "Owner has no owned object list"))
-    })?;
+    let owned_objects = get_owned_objects(state, request_id, sender)?;
     let pending_access_keys = state.engine.pending_access_keys_snapshot();
     let gas_payment = select_native_gas_payment(
         &owned_objects,
@@ -35,14 +29,7 @@ fn select_build_gas(
         &[],
         &pending_access_keys,
     )
-    .map_err(|error| {
-        Box::new(RpcResponse {
-            jsonrpc: "2.0".into(),
-            result: None,
-            error: Some(transaction_error_with_reason(error.to_string())),
-            id: request_id,
-        })
-    })?;
+    .map_err(|error| Box::new(transaction_error_response(request_id, error.to_string())))?;
     Ok(gas_payment)
 }
 

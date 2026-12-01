@@ -7,4 +7,3 @@ module tester::gas_meter_event_e2e {
     }
 
 }
-

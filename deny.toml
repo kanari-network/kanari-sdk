@@ -10,7 +10,19 @@
 [graph]
 # Check the default feature set (what we ship).
 all-features = false
-targets = []
+# Check every shipped native target. WASM is not a supported release target;
+# libp2p-noise enables snow's curve25519-dalek backend only for wasm32, where
+# the AVX-512 backend covered by RUSTSEC-2026-0620 is unavailable.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-linux-android",
+    "armv7-linux-androideabi",
+    "x86_64-linux-android",
+    "i686-linux-android",
+]
 
 [advisories]
 # Dedicated clone dir: `cargo audit` uses `~/.cargo/advisory-db` by default,

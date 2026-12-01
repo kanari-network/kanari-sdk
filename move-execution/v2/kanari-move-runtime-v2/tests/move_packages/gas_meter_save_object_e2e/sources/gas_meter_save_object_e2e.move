@@ -19,4 +19,3 @@ module tester::gas_meter_save_object_e2e {
     }
 
 }
-

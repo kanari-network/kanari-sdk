@@ -6,6 +6,7 @@
 //! builds one Move entry call (`multisig::*_entry`) with object inputs
 //! resolved from on-chain state.
 
+use crate::command::client_cli::amount::parse_human_amount;
 use crate::command::client_cli::tx_submit::{
     self, EntryObject, ResolvedTx, bcs_addr, bcs_string, bcs_u64, resolve_tx,
 };
@@ -26,96 +27,6 @@ fn system_package() -> String {
 fn parse_addr(addr_normalized: &str) -> Result<move_core_types::account_address::AccountAddress> {
     move_core_types::account_address::AccountAddress::from_hex_literal(addr_normalized)
         .map_err(|e| anyhow::anyhow!("Invalid address {}: {:?}", addr_normalized, e))
-}
-
-/// Parse a human amount into base units using the coin's decimals
-/// (fetched from owner balances via the API).
-///
-/// `"1000"` means 1000 whole coins (scaled by decimals), `"1.5"` means one
-/// and a half. Raw base-unit integers are unambiguous only when they carry
-/// a `mist:` prefix (e.g. `mist:1000`).
-async fn parse_human_amount(
-    client: &RpcClient,
-    owner_normalized: &str,
-    coin_type: &str,
-    raw: &str,
-) -> Result<u64> {
-    let s = raw.trim();
-    // Explicit escape hatch: raw base units.
-    if let Some(mist_str) = s.strip_prefix("mist:") {
-        return mist_str
-            .parse::<u64>()
-            .with_context(|| format!("Invalid mist amount '{}'; use mist:<integer>", s));
-    }
-    let decimals = coin_decimals(client, owner_normalized, coin_type).await?;
-    let (whole, frac) = match s.split_once('.') {
-        Some((w, f)) => (w, f),
-        // Bare integer = whole coins (NOT mist). Use `mist:` for raw units.
-        None => (s, ""),
-    };
-    // Accept ".5" as "0.5"; empty whole is 0 only when a fraction is present.
-    let whole = if whole.is_empty() && !frac.is_empty() { "0" } else { whole };
-    if frac.is_empty() && whole.parse::<u64>().is_err() {
-        anyhow::bail!(
-            "Invalid amount '{}'; use whole coins (e.g. \"1000\"), decimal (e.g. \"1.5\"), or mist:<integer>",
-            s
-        );
-    }
-    if !frac.is_empty() && !frac.bytes().all(|b| b.is_ascii_digit()) {
-        anyhow::bail!(
-            "Invalid amount '{}'; use whole coins (e.g. \"1000\"), decimal (e.g. \"1.5\"), or mist:<integer>",
-            s
-        );
-    }
-    if frac.len() > decimals as usize {
-        anyhow::bail!("Amount '{}' exceeds {} decimals for {}", s, decimals, coin_type);
-    }
-    let scale = 10u64.checked_pow(decimals as u32).context("Decimals overflow")?;
-    let whole: u64 = whole.parse().with_context(|| format!("Invalid amount '{}'", s))?;
-    let mut frac_padded = frac.to_string();
-    while frac_padded.len() < decimals as usize {
-        frac_padded.push('0');
-    }
-    let frac: u64 = if frac_padded.is_empty() {
-        0
-    } else {
-        frac_padded.parse().with_context(|| format!("Invalid amount '{}'", s))?
-    };
-    whole.checked_mul(scale).and_then(|w| w.checked_add(frac)).context("Amount overflow")
-}
-
-/// Look up a coin's decimals from the owner's balances (the node tags every
-/// balance with its decimals from on-chain metadata).
-///
-/// Compares canonicalized type strings: the API may return
-/// `0x2::coin::Coin<...>`-wrapped or legacy spellings while the caller
-/// passes the bare inner `T`, so normalize both sides before comparing.
-async fn coin_decimals(client: &RpcClient, owner_normalized: &str, coin_type: &str) -> Result<u8> {
-    let want = kanari_types::coin::CoinModule::normalize_token_type(coin_type.trim());
-    let value = client
-        .get_owner_balances(owner_normalized)
-        .await
-        .context("Failed to fetch owner balances for decimals")?;
-    let balances =
-        value.get("balances").and_then(|b| b.as_array()).context("Malformed balances response")?;
-    for entry in balances {
-        let entry_type = entry.get("token_type").and_then(|t| t.as_str()).unwrap_or("");
-        let have = kanari_types::coin::CoinModule::normalize_token_type(entry_type);
-        // Accept both the bare `T` and the `Coin<T>` wrapper spelling.
-        let entry_inner =
-            have.split_once('<').and_then(|(_, rest)| rest.strip_suffix('>')).unwrap_or(&have);
-        // Exact match only: substring matching (e.g. CO vs COIN) would
-        // resolve the wrong token's decimals and mis-scale funds.
-        let type_matches = have == want || entry_inner == want;
-        if type_matches && let Some(d) = entry.get("decimals").and_then(|d| d.as_u64()) {
-            return Ok(d as u8);
-        }
-    }
-    anyhow::bail!(
-        "No {} balance for {} — decimals unknown; pass mist integer instead",
-        coin_type,
-        owner_normalized
-    )
 }
 
 fn bcs_address_vec(addrs: &[String]) -> Result<Vec<u8>> {

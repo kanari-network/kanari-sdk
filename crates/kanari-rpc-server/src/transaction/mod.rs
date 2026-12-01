@@ -65,11 +65,13 @@ pub(crate) use details::{
     apply_committed_effect, apply_pending_preview_metadata, format_changeset_json,
     map_transaction_to_details, pending_status,
 };
+pub(crate) use error::transaction_error_response;
+#[cfg(test)]
 pub(crate) use error::transaction_error_with_reason;
 pub(crate) use gas_selection::{
     MAX_KRC1155_TRANSFER_OBJECTS, build_call_native_burn_amount, select_coin_object_for_token,
     select_gas_payment_auto, select_krc1155_balances, select_native_gas_payment,
-    select_native_transfer_and_gas_payment,
+    select_native_transfer_and_gas_payment, select_token_transfer_gas_payment,
 };
 pub(crate) use object_inputs::{
     build_object_input, coin_token_type_from_object_type, infer_object_inputs,

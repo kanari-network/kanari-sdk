@@ -55,4 +55,3 @@ module tester::coin_split_transfer {
     }
 
 }
-

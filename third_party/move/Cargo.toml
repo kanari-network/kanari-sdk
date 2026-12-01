@@ -48,7 +48,7 @@ criterion-cpu-time = { path = "tools/criterion-cpu-time" }
 crossbeam = "0.8.5"
 crossbeam-channel = "0.5.17"
 crossterm = "0.29.0"
-curve25519-dalek = { version = "5.0.0", default-features = false }
+curve25519-dalek = { version = "5.1.0", default-features = false }
 datatest-stable = "0.3.3"
 derivative = "2.2.0"
 difference = "2.0.0"
@@ -59,7 +59,7 @@ dunce = "1.0.5"
 ed25519-dalek = { version = "3.0.0", default-features = false, features = [
     "serde",
 ] }
-blake3 = "1.8.8"
+blake3 = "1.8.9"
 blake2b_simd = "1.0.5"
 ethnum = "1.5.3"
 fail = "0.5.1"
@@ -113,7 +113,7 @@ serde-reflection = "0.7.0"
 serde_bytes = "0.11.19"
 serde_json = "1.0.154"
 serde_yaml = "=0.9.34"
-sha2 = "0.11.2"
+sha2 = "0.11.3"
 sha3 = "0.12.0"
 shell-words = "1.1.1"
 simplelog = "0.12.2"
@@ -143,7 +143,7 @@ x25519-dalek = { version = "3.0.0", default-features = false }
 z3tracer = "0.11.2"
 expect-test = "1.5.1"
 libc = "0.2.191"
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_System_Threading",
     "Win32_Foundation",
 ] }

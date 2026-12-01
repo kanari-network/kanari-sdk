@@ -210,12 +210,7 @@ fn submit_pending_response(
                 }),
             )
         }
-        Err(e) => RpcResponse {
-            jsonrpc: "2.0".into(),
-            result: None,
-            error: Some(transaction_error_with_reason(format!("{}: {}", submit_error, e))),
-            id: request_id,
-        },
+        Err(e) => transaction_error_response(request_id, format!("{}: {}", submit_error, e)),
     }
 }
 
@@ -278,15 +273,10 @@ async fn execute_or_submit_response(
                 },
             ) {
                 error!("Failed to submit executed transaction: {}", e);
-                return RpcResponse {
-                    jsonrpc: "2.0".into(),
-                    result: None,
-                    error: Some(transaction_error_with_reason(format!(
-                        "Simulation successful, but mempool submission failed: {}",
-                        e
-                    ))),
-                    id: request_id,
-                };
+                return transaction_error_response(
+                    request_id,
+                    format!("Simulation successful, but mempool submission failed: {}", e),
+                );
             }
             state.broadcast_submitted_transaction(tx_for_broadcast);
 
@@ -306,15 +296,9 @@ async fn execute_or_submit_response(
                 },
             )
         }
-        Err(e) => RpcResponse {
-            jsonrpc: "2.0".into(),
-            result: None,
-            error: Some(transaction_error_with_reason(format!(
-                "Immediate execution failed: {}",
-                e
-            ))),
-            id: request_id,
-        },
+        Err(e) => {
+            transaction_error_response(request_id, format!("Immediate execution failed: {e}"))
+        }
     }
 }
 

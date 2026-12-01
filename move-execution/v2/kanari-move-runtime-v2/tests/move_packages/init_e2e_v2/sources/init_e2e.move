@@ -1,4 +1,6 @@
+#[allow(unused_function)]
 module tester::init_e2e {
+
     use kanari_system::event;
     use kanari_system::tx_context::TxContext;
 
@@ -7,5 +9,5 @@ module tester::init_e2e {
     fun init(_ctx: &mut TxContext) {
         event::emit<u64>(888);
     }
-}
 
+}

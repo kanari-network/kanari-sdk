@@ -7,4 +7,3 @@ module tester::gas_meter_hash_e2e {
     }
 
 }
-

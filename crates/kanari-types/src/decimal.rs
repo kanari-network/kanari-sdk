@@ -10,7 +10,7 @@
 use anyhow::{Context, Result};
 
 /// Parse `s` into base units with `decimals` fraction digits.
-pub(crate) fn parse_decimal(s: &str, decimals: u32, label: &str) -> Result<u64> {
+pub fn parse_decimal(s: &str, decimals: u32, label: &str) -> Result<u64> {
     let trimmed = s.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') {
         anyhow::bail!("invalid {label} amount: {s:?}");

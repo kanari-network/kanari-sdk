@@ -81,7 +81,13 @@ pub(crate) fn validate_object_inputs_and_gas(
                     format!("Duplicate gas payment object {} is not allowed", payment.object_id),
                 )));
             }
-            if mutable_object_ids.contains(&canonical_payment_id) {
+            // Any supported gas coin may be the same object as a mutable Move
+            // input: the engine reserves the max gas charge before execution
+            // and refunds the unused portion. Unsupported settlement coins are
+            // rejected by admission before this shape is accepted.
+            let allows_gas_coin_overlap = kanari_types::gas_market::GasPriceTable::protocol()
+                .is_supported(&gas_payment.gas_coin_type());
+            if mutable_object_ids.contains(&canonical_payment_id) && !allows_gas_coin_overlap {
                 return Err(Box::new(invalid_params_response(
                     id,
                     format!(

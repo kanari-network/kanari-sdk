@@ -7,7 +7,7 @@ pub mod block;
 pub mod clock;
 pub mod coin;
 pub mod collection;
-mod decimal;
+pub mod decimal;
 pub mod deny_list;
 pub mod encoding;
 pub mod env;

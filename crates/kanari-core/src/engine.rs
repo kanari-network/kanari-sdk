@@ -9,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject, StateAccessSet};
 use kanari_move_runtime_v2::move_runtime::{EntryFunctionObjectContext, MoveRuntime};
 use kanari_move_runtime_v2::state::StateManager;
+use kanari_move_runtime_v2::storage::object_storage::StoredObject;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use kanari_rpc_api::ObjectInfo;
 use kanari_types::address::Address as KanariAddress;
@@ -717,6 +718,130 @@ impl BlockchainEngine {
         Ok(data)
     }
 
+    /// Identify a supported `Coin<T>` that is both a mutable Move input and
+    /// the declared gas payment object. Sui-style transactions use this object
+    /// as the special gas coin; the engine reserves the maximum gas charge
+    /// before Move runs and refunds it after the actual charge is known.
+    fn gas_coin_move_input_id(
+        tx: &Transaction,
+        gas_coin: &str,
+        state: &StateManager,
+    ) -> Result<Option<String>> {
+        if !kanari_types::gas_market::GasPriceTable::protocol().is_supported(gas_coin) {
+            return Ok(None);
+        }
+        let Some(payment) = tx.gas_payment() else {
+            return Ok(None);
+        };
+        let [payment_ref] = payment.payment_objects.as_slice() else {
+            return Ok(None);
+        };
+        let Some(canonical_id) = kanari_types::object::canonical_object_id(&payment_ref.object_id)
+        else {
+            return Ok(None);
+        };
+        let overlaps = tx.object_inputs().iter().any(|input| {
+            input.mutable
+                && kanari_types::object::canonical_object_id(&input.object_ref.object_id).as_deref()
+                    == Some(canonical_id.as_str())
+        });
+        if !overlaps {
+            return Ok(None);
+        }
+        let Some(stored) = state.get_object(&payment_ref.object_id)? else {
+            return Ok(None);
+        };
+        ensure!(
+            Self::is_gas_coin_type(&stored.type_, gas_coin),
+            "Gas coin input {} has unexpected type {}",
+            payment_ref.object_id,
+            stored.type_
+        );
+        Ok(Some(canonical_id))
+    }
+
+    /// Build an execution-only overlay where the gas coin starts with the
+    /// maximum gas charge already withheld. The overlay is never committed;
+    /// the engine refunds the reservation in the changeset after execution.
+    fn overlay_with_reserved_gas(
+        base: Option<kanari_move_runtime_v2::StateOverlay>,
+        state: &StateManager,
+        gas_coin: &str,
+        canonical_gas_id: &str,
+        reserve: u64,
+    ) -> Result<kanari_move_runtime_v2::StateOverlay> {
+        let stored = state
+            .get_object(canonical_gas_id)?
+            .ok_or_else(|| anyhow::anyhow!("Gas coin input {canonical_gas_id} does not exist"))?;
+        let struct_tag = StructTag::from_str(&stored.type_)
+            .with_context(|| format!("Invalid gas coin type {}", stored.type_))?;
+        let balance = CoinModule::read_balance(&stored.data)
+            .context("Gas coin input has invalid balance bytes")?;
+        ensure!(
+            balance >= reserve,
+            "Insufficient gas coin balance for reservation: balance={balance}, reserve={reserve}"
+        );
+        let reserved_balance = balance - reserve;
+        let mut reserved_data = stored.data.clone();
+        ensure!(
+            CoinModule::write_balance_to_object(&mut reserved_data, &struct_tag, reserved_balance),
+            "Failed to reserve gas on coin {canonical_gas_id}"
+        );
+
+        let mut overlay = base.as_deref().cloned().unwrap_or_default();
+        let object = StoredObject {
+            id: canonical_gas_id.to_string(),
+            owner: stored.owner,
+            owner_kind: stored.owner_kind,
+            type_name: stored.type_.clone(),
+            data: reserved_data.clone(),
+            version: stored.version,
+        };
+        overlay.insert(
+            format!("object:{canonical_gas_id}").into_bytes(),
+            Some(bcs::to_bytes(&object)?),
+        );
+        // The Move resolver prefers `resource:` over the object record. Keep
+        // both views on the same reserved balance for the duration of the VM.
+        let address = AccountAddress::from_hex_literal(canonical_gas_id)?;
+        let coin_type = StructTag::from_str(&CoinModule::coin_type(gas_coin))?;
+        let resource_key = format!("resource:{}:{}", address.to_hex_literal(), coin_type);
+        overlay.insert(resource_key.into_bytes(), Some(bcs::to_bytes(&reserved_data)?));
+        Ok(Arc::new(overlay))
+    }
+
+    /// Return the previously reserved budget to the post-Move gas coin object.
+    /// The normal state apply then debits the actual charge once.
+    fn refund_reserved_gas(
+        changeset: &mut ChangeSet,
+        gas_coin: &str,
+        canonical_gas_id: &str,
+        reserve: u64,
+    ) -> Result<bool> {
+        let Some((_, created)) = changeset.created_objects.iter_mut().find(|(object_id, _)| {
+            kanari_types::object::canonical_object_id(object_id).as_deref()
+                == Some(canonical_gas_id)
+        }) else {
+            return Ok(false);
+        };
+        ensure!(
+            Self::is_gas_coin_type(&created.type_, gas_coin),
+            "Reserved gas coin {} was rewritten as {}",
+            canonical_gas_id,
+            created.type_
+        );
+        let struct_tag = StructTag::from_str(&created.type_)
+            .with_context(|| format!("Invalid rewritten gas coin type {}", created.type_))?;
+        let balance = CoinModule::read_balance(&created.data)
+            .context("Rewritten gas coin has invalid balance bytes")?;
+        let refunded = balance.checked_add(reserve).context("Gas coin refund overflow")?;
+        ensure!(
+            CoinModule::write_balance_to_object(&mut created.data, &struct_tag, refunded),
+            "Failed to refund reserved gas on {canonical_gas_id}"
+        );
+        Ok(true)
+    }
+
     fn deterministic_native_transfer_output_id(tx: &Transaction, output_index: u32) -> String {
         let mut seed = NATIVE_TRANSFER_OUTPUT_ID_DOMAIN.to_vec();
         seed.extend_from_slice(&tx.hash());
@@ -871,21 +996,21 @@ impl BlockchainEngine {
 
         let recipient_addr = KanariAddress::parse_to_account_address(recipient)?;
 
-        // Fan the transferred amount out into several distinct recipient coin
-        // objects in this one transaction. The aggregate transfer stays a
-        // single owner-delta event; only the created-object shape changes.
+        // Create one recipient coin, like `0x2::pay::split_and_transfer`.
+        // DeFi calls can reuse that coin as both a mutable input and the gas
+        // coin, so recipient-side fan-out is unnecessary.
         let parts = Self::native_transfer_output_parts(amount);
         ensure!(
             !parts.is_empty() && parts.len() <= MAX_TRANSACTION_OBJECTS,
-            "Native transfer output fan-out must stay within {MAX_TRANSACTION_OBJECTS} objects"
+            "Native transfer outputs must stay within {MAX_TRANSACTION_OBJECTS} objects"
         );
         let coin_type = transfer_object.type_.clone();
         let template_data = transfer_object.data.clone();
         changeset.transfer(sender_addr, recipient_addr, amount);
 
         if transfer_balance == amount {
-            // Reuse the original object id for the first output so no coin is
-            // destroyed; the remaining outputs get deterministic fresh ids.
+            // Reuse the original object id for the output so no coin is
+            // destroyed; the change branch below uses a deterministic fresh id.
             let first_part = parts[0];
             let data = Self::native_coin_data_with_balance(
                 coin_object_id,
@@ -920,7 +1045,7 @@ impl BlockchainEngine {
             }
         } else {
             // Sender keeps the original coin with the untransferred change;
-            // every transferred part becomes a fresh recipient coin object.
+            // the transferred amount becomes one fresh recipient coin object.
             let remaining = transfer_balance
                 .checked_sub(amount)
                 .context("Native transfer coin balance underflow after precheck")?;
@@ -3212,6 +3337,8 @@ impl BlockchainEngine {
         let mut gas_meter = GasMeter::new(tx.gas_limit(), unit_price);
         let mut changeset = ChangeSet::new();
         changeset.set_transaction_context(tx.object_inputs(), tx.gas_payment());
+        let mut execution_overlay = state_overlay.clone();
+        let mut reserved_gas: Option<(String, u64)> = None;
 
         let native_call = tx.native_call();
 
@@ -3248,6 +3375,24 @@ impl BlockchainEngine {
             }
         };
         Self::validate_transaction_object_access(&state, tx, sender_addr)?;
+
+        // Generic Move calls may use one supported `Coin<T>` as both gas and a
+        // mutable input (Sui's gas coin). Reserve the maximum charge in an
+        // execution-only overlay so Move cannot spend the gas budget.
+        if native_call.is_none()
+            && max_gas_cost > 0
+            && let Some(canonical_gas_id) = Self::gas_coin_move_input_id(tx, &gas_coin, &state)?
+        {
+            execution_overlay = Some(Self::overlay_with_reserved_gas(
+                execution_overlay,
+                &state,
+                &gas_coin,
+                &canonical_gas_id,
+                max_gas_cost,
+            )?);
+            reserved_gas = Some((canonical_gas_id, max_gas_cost));
+        }
+
         if max_gas_cost > 0 {
             // Explicit gas payment objects are the canonical source for this
             // transaction. When they already cover the maximum charge, skip the
@@ -3471,7 +3616,7 @@ impl BlockchainEngine {
                             timestamp,
                             tx_hash: Some(tx_hash.to_vec()),
                             persist_runtime_state,
-                            state_overlay: state_overlay.clone(),
+                            state_overlay: execution_overlay.clone(),
                         },
                     ) {
                         Ok(move_cs) => changeset.merge(move_cs),
@@ -3482,6 +3627,16 @@ impl BlockchainEngine {
                     }
                 }
             }
+        }
+
+        if changeset.success
+            && let Some((canonical_gas_id, reserve)) = reserved_gas.as_ref()
+        {
+            ensure!(
+                Self::refund_reserved_gas(&mut changeset, &gas_coin, canonical_gas_id, *reserve)?,
+                "Reserved gas coin {} was not written back by Move",
+                canonical_gas_id
+            );
         }
 
         let charged_gas_units = changeset.gas_used.max(gas_meter.gas_used);
@@ -3776,25 +3931,14 @@ impl BlockchainEngine {
                 let payment_canonical_id =
                     kanari_types::object::canonical_object_id(&payment.object_id)
                         .ok_or_else(|| anyhow::anyhow!("Invalid gas payment object id"))?;
-                // Sui allows only the native transfer coin to double as gas.
-                let is_native_transfer_coin = gas_coin == GAS_COIN
-                    && tx.native_call().is_some_and(|native_call| {
-                        let kanari_types::transaction::NativeCall::Transfer {
-                            coin_object_id, ..
-                        } = native_call
-                        else {
-                            return false;
-                        };
-                        matches!(
-                            (
-                                kanari_types::object::canonical_object_id(&coin_object_id),
-                                kanari_types::object::canonical_object_id(&payment.object_id),
-                            ),
-                            (Some(transfer_id), Some(gas_id)) if transfer_id == gas_id
-                        )
-                    });
+                // A supported `Coin<T>` may double as gas and a mutable Move
+                // input: the engine reserves the max charge before execution
+                // and refunds the unused portion afterward, like Sui's gas coin.
+                let is_gas_coin_input = Self::gas_coin_move_input_id(tx, &gas_coin, state)?
+                    .as_deref()
+                    == Some(payment_canonical_id.as_str());
                 ensure!(
-                    !mutable_input_ids.contains(&payment_canonical_id) || is_native_transfer_coin,
+                    !mutable_input_ids.contains(&payment_canonical_id) || is_gas_coin_input,
                     "Gas payment object {} cannot overlap with a mutable object input",
                     payment.object_id
                 );

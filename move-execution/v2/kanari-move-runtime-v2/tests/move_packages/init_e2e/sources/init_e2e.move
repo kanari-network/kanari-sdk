@@ -1,3 +1,4 @@
+#[allow(unused_function)]
 module tester::init_e2e {
 
     use kanari_system::event;
@@ -10,4 +11,3 @@ module tester::init_e2e {
     }
 
 }
-

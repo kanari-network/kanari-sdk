@@ -1,6 +1,7 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::command::client_cli::amount::parse_human_amount;
 use crate::command::common::{
     check_node_connection, get_rpc_endpoint, get_sender_for_tx, load_wallet_for, normalize_addr,
     resolve_sender, resolve_transaction_gas,
@@ -9,7 +10,7 @@ use crate::command::rpc_helpers::{
     should_wait_for_commit, sign_and_call_function, wait_for_transaction_commit,
 };
 use crate::command::tx_output::print_transaction_status;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use kanari_rpc_api::BuildTokenTransferRequest;
 use kanari_rpc_client::RpcClient;
@@ -23,8 +24,12 @@ pub struct TokenTransfer {
     pub to: String,
     #[arg(long)]
     pub token: String,
-    #[arg(long)]
-    pub amount: u64,
+    #[arg(
+        long,
+        value_name = "AMOUNT",
+        help = "Human token amount (e.g. 1.25); use mist:<integer> for raw base units"
+    )]
+    pub amount: String,
     #[arg(short, long)]
     pub password: String,
     #[clap(long = "rpc")]
@@ -39,12 +44,16 @@ impl TokenTransfer {
         let wallet = load_wallet_for(&from_addr, Some(self.password.clone()))?;
         let (gas_limit, gas_price) = resolve_transaction_gas(None, None);
 
-        eprintln!("Transferring {} units of {} token...", self.amount, self.token);
+        let client = RpcClient::new(&rpc);
+        check_node_connection(&client, &rpc).await?;
+        let amount = parse_human_amount(&client, &from_addr, &self.token, &self.amount).await?;
+        ensure!(amount > 0, "--amount must be greater than zero");
+
+        eprintln!("Transferring {} {} token...", self.amount, self.token);
+        eprintln!("  Amount (base units): {}", amount);
         eprintln!("  From: {}", from_addr);
         eprintln!("  To: {}", to_addr);
 
-        let client = RpcClient::new(&rpc);
-        check_node_connection(&client, &rpc).await?;
         let sender_tagged = get_sender_for_tx(&wallet, &from_addr)?;
 
         let prepared = client
@@ -52,7 +61,7 @@ impl TokenTransfer {
                 sender: sender_tagged.clone(),
                 recipient: to_addr,
                 token_type: self.token.clone(),
-                amount: self.amount,
+                amount,
                 gas_limit,
                 gas_price,
                 execute_immediate: None,

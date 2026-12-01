@@ -1,5 +1,6 @@
 #[allow(unused_field)]
 module tester::uniswap_amm {
+
     use kanari_system::balance::{Self, Balance, Supply};
     use kanari_system::coin::{Self, Coin};
     use kanari_system::event;
@@ -19,9 +20,13 @@ module tester::uniswap_amm {
     /// Test-only marker asset types for the two pool sides. The `pad` field
     /// keeps the witness's BCS encoding non-empty (1 byte), so it survives
     /// the runtime's entry-argument preprocessing.
-    struct USD_MOCK has drop { pad: u8 }
+    struct USD_MOCK has drop {
+        pad: u8
+    }
 
-    struct KAN_MOCK has drop { pad: u8 }
+    struct KAN_MOCK has drop {
+        pad: u8
+    }
 
     /// Constant-product pool: reserves are held as `Balance` values and the
     /// LP share supply tracks who may withdraw them.
@@ -62,7 +67,7 @@ module tester::uniswap_amm {
     /// `balance::new_supply`, so value is always backed by a supply source.
     struct Faucet<phantom T> has key, store {
         id: UID,
-        supply: Supply<T>,
+        supply: Supply<T>
     }
 
     /// Bootstrap the faucet for one coin side: requires the witness, so
@@ -70,7 +75,7 @@ module tester::uniswap_amm {
     public entry fun create_faucet<T: drop>(witness: T, ctx: &mut TxContext) {
         let faucet = Faucet<T> {
             id: object::new(ctx),
-            supply: balance::new_supply(witness),
+            supply: balance::new_supply(witness)
         };
         object::save_object(&faucet);
         transfer::public_transfer(faucet, tx_context::sender(ctx));
@@ -117,24 +122,21 @@ module tester::uniswap_amm {
         let amount_y = coin::value(coin_y);
         assert!(amount_x > 0 && amount_y > 0, E_ZERO_AMOUNT);
 
-        let shares =
-            if (pool.lp_supply == 0) {
-                math::sqrt_u128((amount_x as u128) * (amount_y as u128))
-            } else {
-                let sx =
-                    math::mul_div_u128(
-                        (amount_x as u128),
-                        (pool.lp_supply as u128),
-                        (balance::value(&pool.reserve_x) as u128)
-                    );
-                let sy =
-                    math::mul_div_u128(
-                        (amount_y as u128),
-                        (pool.lp_supply as u128),
-                        (balance::value(&pool.reserve_y) as u128)
-                    );
-                math::min_u128(sx, sy)
-            };
+        let shares = if (pool.lp_supply == 0) {
+            math::sqrt_u128((amount_x as u128) * (amount_y as u128))
+        } else {
+            let sx = math::mul_div_u128(
+                (amount_x as u128),
+                (pool.lp_supply as u128),
+                (balance::value(&pool.reserve_x) as u128)
+            );
+            let sy = math::mul_div_u128(
+                (amount_y as u128),
+                (pool.lp_supply as u128),
+                (balance::value(&pool.reserve_y) as u128)
+            );
+            math::min_u128(sx, sy)
+        };
         assert!(shares > 0, E_ZERO_SHARES);
 
         let bal_x = coin::into_balance(coin::split(coin_x, amount_x, ctx));
@@ -149,7 +151,12 @@ module tester::uniswap_amm {
             shares: (shares as u64)
         };
         transfer::public_transfer(receipt, sender);
-        event::emit(AddLiquidityEvent { sender, shares: (shares as u64) });
+        event::emit(
+            AddLiquidityEvent {
+                sender,
+                shares: (shares as u64)
+            }
+        );
     }
 
     /// Swap an exact input of `X` for `Y` with 0.30% input fee, aborting with
@@ -166,12 +173,11 @@ module tester::uniswap_amm {
         assert!(amount_in > 0, E_ZERO_AMOUNT);
 
         let amount_in_after_fee = math::bps_mul_floor_u128((amount_in as u128), FEE_BPS);
-        let amount_out =
-            math::quote_amount_out(
-                amount_in_after_fee,
-                (balance::value(&pool.reserve_x) as u128),
-                (balance::value(&pool.reserve_y) as u128)
-            );
+        let amount_out = math::quote_amount_out(
+            amount_in_after_fee,
+            (balance::value(&pool.reserve_x) as u128),
+            (balance::value(&pool.reserve_y) as u128)
+        );
         assert!(amount_out > 0, E_ZERO_AMOUNT);
         assert!(amount_out >= (min_out as u128), E_SLIPPAGE);
 
@@ -180,7 +186,13 @@ module tester::uniswap_amm {
         let out_bal = balance::split(&mut pool.reserve_y, (amount_out as u64));
         transfer::public_transfer(coin::from_balance(out_bal, ctx), sender);
         object::save_object(pool);
-        event::emit(SwapEvent { sender, amount_in, amount_out: (amount_out as u64) });
+        event::emit(
+            SwapEvent {
+                sender,
+                amount_in,
+                amount_out: (amount_out as u64)
+            }
+        );
     }
 
     /// Burn an LP `Receipt` and withdraw the pro-rata share of both reserves.
@@ -189,7 +201,9 @@ module tester::uniswap_amm {
     /// parameters through the explicit list) consumes it before the pool binds
     /// through the raw object-id path.
     public entry fun remove_liquidity<X, Y>(
-        receipt: Receipt, pool: &mut Pool<X, Y>, ctx: &mut TxContext
+        receipt: Receipt,
+        pool: &mut Pool<X, Y>,
+        ctx: &mut TxContext
     ) {
         let sender = tx_context::sender(ctx);
         let Receipt { id, shares } = receipt;
@@ -198,18 +212,16 @@ module tester::uniswap_amm {
         let supply = pool.lp_supply;
         assert!(shares <= supply, E_INSUFFICIENT_SHARES);
 
-        let amount_x =
-            math::mul_div_u128(
-                (balance::value(&pool.reserve_x) as u128),
-                (shares as u128),
-                (supply as u128)
-            );
-        let amount_y =
-            math::mul_div_u128(
-                (balance::value(&pool.reserve_y) as u128),
-                (shares as u128),
-                (supply as u128)
-            );
+        let amount_x = math::mul_div_u128(
+            (balance::value(&pool.reserve_x) as u128),
+            (shares as u128),
+            (supply as u128)
+        );
+        let amount_y = math::mul_div_u128(
+            (balance::value(&pool.reserve_y) as u128),
+            (shares as u128),
+            (supply as u128)
+        );
         assert!(amount_x > 0 && amount_y > 0, E_ZERO_AMOUNT);
 
         pool.lp_supply = supply - shares;
@@ -241,12 +253,12 @@ module tester::uniswap_amm {
 
     public fun quote_swap<X, Y>(pool: &Pool<X, Y>, amount_in: u64): u64 {
         let amount_in_after_fee = math::bps_mul_floor_u128((amount_in as u128), FEE_BPS);
-        let amount_out =
-            math::quote_amount_out(
-                amount_in_after_fee,
-                (balance::value(&pool.reserve_x) as u128),
-                (balance::value(&pool.reserve_y) as u128)
-            );
+        let amount_out = math::quote_amount_out(
+            amount_in_after_fee,
+            (balance::value(&pool.reserve_x) as u128),
+            (balance::value(&pool.reserve_y) as u128)
+        );
         (amount_out as u64)
     }
+
 }

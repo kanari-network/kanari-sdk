@@ -31,9 +31,11 @@ pub const MAX_TRANSACTION_BYTES: usize = 256 * 1024;
 pub const MAX_TRANSACTION_GAS_LIMIT: u64 = 10_000_000;
 pub const MAX_TRANSACTION_OBJECTS: usize = 1_000;
 
-/// Backend-chosen fan-out for native transfers. Bounded by
-/// [`MAX_TRANSACTION_OBJECTS`]; tiny amounts naturally produce fewer outputs.
-pub const AUTO_NATIVE_TRANSFER_OUTPUT_PARTS: usize = 4;
+/// Native transfers create one recipient `Coin<T>` object, matching
+/// `0x2::pay::split_and_transfer`. DeFi calls can use that single coin as both
+/// a mutable Move input and the gas coin (Sui-style gas coin overlap), so no
+/// recipient-side fan-out is needed. Bounded by [`MAX_TRANSACTION_OBJECTS`].
+pub const AUTO_NATIVE_TRANSFER_OUTPUT_PARTS: usize = 1;
 /// Domain separator for deterministic native-transfer output object ids.
 pub const NATIVE_TRANSFER_OUTPUT_ID_DOMAIN: &[u8] = b"kanari:native_transfer_output:v2:";
 

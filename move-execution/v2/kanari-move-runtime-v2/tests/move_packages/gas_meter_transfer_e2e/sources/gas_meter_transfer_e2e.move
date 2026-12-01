@@ -18,4 +18,3 @@ module tester::gas_meter_transfer_e2e {
     }
 
 }
-

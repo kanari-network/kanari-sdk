@@ -126,12 +126,12 @@ bincode = { version = "2.0.1", features = ["serde", "alloc"] }
 # Cryptography - Classical (ECC, Signatures, Hashing)
 # ============================================================================
 ## Hash Functions
-sha2 = "0.11.2"
+sha2 = "0.11.3"
 sha3 = "0.12.0"
 shake = "0.1.0"
 blake2 = "0.11.0"
 ripemd = "0.2.0"
-blake3 = { version = "1.8.8" }
+blake3 = { version = "1.8.9" }
 
 ## Elliptic Curve Cryptography (ECC)
 k256 = { version = "0.14.0", features = ["ecdsa", "std", "sha2"] }                  # secp256k1 (Bitcoin/Ethereum)

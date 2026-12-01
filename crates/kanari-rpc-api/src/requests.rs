@@ -36,15 +36,19 @@ pub struct BuildNativeTransferRequest {
     pub execute_immediate: Option<bool>,
 }
 
-/// Build one native coin consolidation call through `0x2::pay`.
+/// Build one coin consolidation call through `0x2::pay`.
 ///
 /// Without `recipient` this prepares `pay::join_vec` (consolidation only).
 /// With `recipient` it prepares `pay::join_vec_and_pay`, using `amount` when
-/// supplied and `required_amount` otherwise for the payment split.
+/// supplied and `required_amount` otherwise for the payment split. If omitted,
+/// `token_type` defaults to native KANARI for existing callers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildNativeCoinConsolidationRequest {
     pub sender: String,
     pub required_amount: u64,
+    /// Coin type to consolidate. Omitted by legacy native-consolidation callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_type: Option<String>,
     /// When present, produce a `join_vec_and_pay` call instead of `join_vec`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipient: Option<String>,
