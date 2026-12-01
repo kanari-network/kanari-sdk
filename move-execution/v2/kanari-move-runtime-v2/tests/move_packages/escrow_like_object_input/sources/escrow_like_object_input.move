@@ -39,4 +39,3 @@ module tester::escrow_like_object_input {
     }
 
 }
-

@@ -602,7 +602,7 @@
     {
       "name": "kanari_buildNativeCoinConsolidation",
       "summary": "Build native coin consolidation step",
-      "description": "Builds one backend-approved coin::join_entry step when NativeTransferPolicyContract cannot yet be satisfied by current native coin layout.",
+      "description": "Builds a backend-approved pay::join_vec step for native KANARI or the requested Coin<T>, reserving a separate native KANARI gas coin.",
       "params": [
         {
           "name": "transaction",
@@ -615,7 +615,7 @@
       ],
       "result": {
         "name": "call",
-        "description": "Prepared call-function request for one native coin join step.",
+        "description": "Prepared call-function request for joining coin objects.",
         "required": true,
         "schema": {
           "type": "object"

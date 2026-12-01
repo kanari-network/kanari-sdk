@@ -4,6 +4,7 @@
 use anyhow::Result;
 use clap::Subcommand;
 
+mod amount;
 pub mod balance;
 pub mod burn;
 pub mod envs;

@@ -53,4 +53,3 @@ module tester::deny_list_friend_violation {
     }
 
 }
-

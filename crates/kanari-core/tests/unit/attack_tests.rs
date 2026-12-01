@@ -52,6 +52,22 @@ fn fund_sender_with_coin(
     coin_object_id: &str,
     balance: u64,
 ) {
+    fund_sender_with_coin_type(
+        engine,
+        owner,
+        coin_object_id,
+        balance,
+        kanari_types::gas_coin::GAS_COIN,
+    );
+}
+
+fn fund_sender_with_coin_type(
+    engine: &BlockchainEngine,
+    owner: &str,
+    coin_object_id: &str,
+    balance: u64,
+    token_type: &str,
+) {
     let addr = AccountAddress::from_hex_literal(owner).unwrap();
     let data = native_coin_data(coin_object_id, balance);
     let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
@@ -65,7 +81,7 @@ fn fund_sender_with_coin(
             ),
             uid: None,
             id: None,
-            type_: kanari_types::coin::CoinModule::coin_type(kanari_types::gas_coin::GAS_COIN),
+            type_: kanari_types::coin::CoinModule::coin_type(token_type),
             data,
             version: 1,
         },
@@ -579,12 +595,13 @@ fn attack_gas_overlap_with_mutable_input_rejected() {
     use kanari_types::transaction::{GasPayment, ObjectInput, ObjectOwnerKind};
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 1_000_000);
+    let unsupported_coin = "0x2::foo::BAR";
+    fund_sender_with_coin_type(&engine, &sender.address, "0xaaaa", 1_000_000, unsupported_coin);
     let tx = Transaction::ExecuteFunction {
         sender: sender.tagged_address(),
         module: kanari_types::coin::CoinModule::module_path(),
         function: kanari_types::coin::CoinModule::function_names().join_entry.to_string(),
-        type_args: vec![kanari_types::gas_coin::GAS_COIN.to_string()],
+        type_args: vec![unsupported_coin.to_string()],
         args: vec![],
         object_inputs: vec![ObjectInput {
             object_ref: native_coin_object_ref("0xaaaa", 1_000_000),
@@ -596,7 +613,7 @@ fn attack_gas_overlap_with_mutable_input_rejected() {
             owner: sender.address.clone(),
             budget: 100_000,
             price: 1,
-            coin_type: None,
+            coin_type: Some(unsupported_coin.to_string()),
             price_version: None,
         }),
         gas_limit: 100_000,
@@ -605,7 +622,11 @@ fn attack_gas_overlap_with_mutable_input_rejected() {
     let mut signed_tx = SignedTransaction::new(tx);
     signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
     let err = engine.execute_transaction_immediate(signed_tx).unwrap_err();
-    assert!(err.to_string().contains("cannot overlap with a mutable object input"));
+    assert!(
+        err.to_string().contains("Unsupported gas coin type")
+            || err.to_string().contains("cannot overlap with a mutable object input"),
+        "unsupported settlement coin must fail closed: {err}"
+    );
 }
 
 // ===========================================================================

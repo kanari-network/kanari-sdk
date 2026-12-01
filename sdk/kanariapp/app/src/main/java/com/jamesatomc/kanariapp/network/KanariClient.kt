@@ -284,6 +284,37 @@ class KanariClient(private val environment: KanariEnvironment) {
         )
     }
 
+    private suspend fun buildCoinConsolidation(
+        sender: String,
+        tokenType: String,
+        requiredAmount: ULong,
+    ): CallFunctionData {
+        val request = RpcRequest(
+            method = "kanari_buildNativeCoinConsolidation",
+            params = buildJsonObject {
+                put("sender", sender)
+                put("token_type", normalizeTokenType(tokenType))
+                put("required_amount", requiredAmount.toLong())
+                putGasSettings()
+                put("execute_immediate", true)
+            }
+        )
+        val response = rpcService.call(request)
+        if (response.error != null) throw Exception(response.error.message)
+        val prepared = json.decodeFromJsonElement<CallFunctionData>(
+            response.result ?: throw Exception("Coin consolidation builder returned no transaction")
+        )
+        val normalizedTokenType = normalizeTokenType(tokenType)
+        if (prepared.module != "pay" || prepared.function != "join_vec" ||
+            prepared.typeArgs.singleOrNull() != normalizedTokenType
+        ) {
+            throw Exception(
+                "RPC node does not support token coin consolidation. Update the node before retrying."
+            )
+        }
+        return prepared
+    }
+
     suspend fun buildTokenTransfer(
         sender: String,
         recipient: String,
@@ -447,6 +478,46 @@ class KanariClient(private val environment: KanariEnvironment) {
         return prepareCallTx(prepared)
     }
 
+    private suspend fun prepareTokenTransferWithConsolidation(
+        sender: String,
+        recipient: String,
+        tokenType: String,
+        amount: ULong,
+        sign: suspend (ByteArray) -> ByteArray,
+    ): TokenPrepared {
+        repeat(32) {
+            try {
+                return prepareTokenTransfer(sender, recipient, tokenType, amount)
+            } catch (e: Exception) {
+                val message = e.message.orEmpty()
+                if (!message.contains("No single Coin<", ignoreCase = true) ||
+                    !message.contains("can cover requested amount", ignoreCase = true)
+                ) throw e
+            }
+
+            val prepared = prepareCallTx(buildCoinConsolidation(sender, tokenType, amount))
+            val signature = sign(prepared.hash)
+            try {
+                val result = submitCallFunction(
+                    prepared.normalized.copy(signature = signature.map { it.toInt() and 0xFF })
+                ) ?: throw Exception("Coin consolidation returned no transaction result")
+                if (!result.success && !result.committed) {
+                    throw Exception(result.errorMessage ?: "Coin consolidation transaction failed")
+                }
+            } catch (e: Exception) {
+                val message = e.message.orEmpty()
+                if (message.contains("object version mismatch", ignoreCase = true) ||
+                    message.contains("object_version_mismatch", ignoreCase = true)
+                ) {
+                    delay(500L)
+                    return@repeat
+                }
+                throw e
+            }
+        }
+        throw Exception("Could not consolidate token coins enough to cover the requested transfer")
+    }
+
     /**
      * Normalize + BCS-encode + hash any server-prepared call
      * (`ExecuteFunction`) that is not yet signed. Works for both token
@@ -532,7 +603,12 @@ class KanariClient(private val environment: KanariEnvironment) {
         tokenType: String,
         amount: ULong
     ): TransactionResult? {
-        val p = prepareTokenTransfer(wallet.taggedAddress, recipient, tokenType, amount)
+        val p = prepareTokenTransferWithConsolidation(
+            wallet.taggedAddress,
+            recipient,
+            tokenType,
+            amount,
+        ) { wallet.sign(it) }
 
         val signature = wallet.sign(p.hash)
 
@@ -581,7 +657,15 @@ class KanariClient(private val environment: KanariEnvironment) {
         tokenType: String,
         amount: ULong,
     ): TransactionResult? {
-        val p = prepareTokenTransfer("ZkLogin:${session.address}", recipient, tokenType, amount)
+        val p = prepareTokenTransferWithConsolidation(
+            "ZkLogin:${session.address}",
+            recipient,
+            tokenType,
+            amount,
+        ) { hash ->
+            com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginTxSigner
+                .sign(session, hash, System.currentTimeMillis() / 1000)
+        }
         val signature = com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginTxSigner
             .sign(session, p.hash, System.currentTimeMillis() / 1000)
         return submitCallFunction(

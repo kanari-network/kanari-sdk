@@ -1,3 +1,4 @@
+#[allow(missing_phantom, unused_field, unused_type_parameter)]
 module tester::locked_holder {
 
     use std::option::Option;

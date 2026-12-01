@@ -20,4 +20,3 @@ module tester::deny_list_cap_forgery {
     }
 
 }
-

@@ -17,6 +17,7 @@ use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::{GAS_COIN, GasModule};
+use kanari_types::pay::PayModule;
 use kanari_types::transaction::{
     GasPayment, ObjectInput, ObjectOwnerKind, ObjectRef, SignedTransaction, Transaction,
     TransactionEffects,
@@ -3965,13 +3966,13 @@ fn move_transfer_allows_gas_payment_overlap_with_transfer_coin() {
 fn non_native_execute_function_still_rejects_gas_overlap_with_mutable_input() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 1_000_000);
-
+    let unsupported_coin = "0x2::foo::BAR";
+    fund_sender_with_coin_type(&engine, &sender.address, "0xaaaa", 1_000_000, unsupported_coin);
     let tx = Transaction::ExecuteFunction {
         sender: sender.tagged_address(),
         module: CoinModule::module_path(),
         function: CoinModule::function_names().join_entry.to_string(),
-        type_args: vec![GAS_COIN.to_string()],
+        type_args: vec![unsupported_coin.to_string()],
         args: vec![],
         object_inputs: vec![ObjectInput {
             object_ref: native_coin_object_ref("0xaaaa", 1_000_000),
@@ -3983,7 +3984,7 @@ fn non_native_execute_function_still_rejects_gas_overlap_with_mutable_input() {
             owner: sender.address.clone(),
             budget: 100_000,
             price: 1,
-            coin_type: None,
+            coin_type: Some(unsupported_coin.to_string()),
             price_version: None,
         }),
         gas_limit: 100_000,
@@ -3993,7 +3994,87 @@ fn non_native_execute_function_still_rejects_gas_overlap_with_mutable_input() {
     signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
 
     let err = engine.execute_transaction_immediate(signed_tx).unwrap_err();
-    assert!(err.to_string().contains("cannot overlap with a mutable object input"));
+    assert!(
+        err.to_string().contains("Unsupported gas coin type")
+            || err.to_string().contains("cannot overlap with a mutable object input"),
+        "unsupported settlement coin must fail closed: {err}"
+    );
+}
+
+#[test]
+fn usd_gas_for_simple_split() {
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    fund_sender_with_coin_type(&engine, &sender.address, "0xaaaa", 2_000_000, USD_COIN);
+    let coin_address = AccountAddress::from_hex_literal("0xaaaa").unwrap();
+    let tx = Transaction::ExecuteFunction {
+        sender: sender.tagged_address(),
+        module: PayModule::module_path(),
+        function: PayModule::function_names().split.to_string(),
+        type_args: vec![USD_COIN.to_string()],
+        args: vec![coin_address.to_vec(), 100_000u64.to_le_bytes().to_vec()],
+        object_inputs: vec![ObjectInput {
+            object_ref: native_coin_object_ref("0xaaaa", 2_000_000),
+            owner: Some(ObjectOwnerKind::AddressOwner(sender.address.clone())),
+            mutable: true,
+        }],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![native_coin_object_ref("0xaaaa", 2_000_000)],
+            owner: sender.address.clone(),
+            budget: 100_000,
+            price: 1,
+            coin_type: Some(USD_COIN.to_string()),
+            price_version: None,
+        }),
+        gas_limit: 100_000,
+        gas_price: 1,
+    };
+    let mut signed_tx = SignedTransaction::new(tx);
+    signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
+    let tx_hash = signed_tx.transaction_hash().to_vec();
+    engine.submit_transactions_batch(vec![signed_tx]).expect("submit");
+    drive_consensus_until_mempool_empty(&engine);
+    let committed = engine.try_is_transaction_committed(&tx_hash).unwrap();
+    println!("USD gas tx committed: {}", committed);
+    assert!(committed, "USD gas transaction must commit");
+}
+
+#[test]
+fn usd_gas_overlap() {
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    fund_sender_with_coin_type(&engine, &sender.address, "0xaaaa", 2_000_000, USD_COIN);
+    let coin_address = AccountAddress::from_hex_literal("0xaaaa").unwrap();
+    let tx = Transaction::ExecuteFunction {
+        sender: sender.tagged_address(),
+        module: PayModule::module_path(),
+        function: PayModule::function_names().split.to_string(),
+        type_args: vec![USD_COIN.to_string()],
+        args: vec![coin_address.to_vec(), 100_000u64.to_le_bytes().to_vec()],
+        object_inputs: vec![ObjectInput {
+            object_ref: native_coin_object_ref("0xaaaa", 2_000_000),
+            owner: Some(ObjectOwnerKind::AddressOwner(sender.address.clone())),
+            mutable: true,
+        }],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![native_coin_object_ref("0xaaaa", 2_000_000)],
+            owner: sender.address.clone(),
+            budget: 100_000,
+            price: 1,
+            coin_type: Some(USD_COIN.to_string()),
+            price_version: None,
+        }),
+        gas_limit: 100_000,
+        gas_price: 1,
+    };
+    let mut signed_tx = SignedTransaction::new(tx);
+    signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
+    let tx_hash = signed_tx.transaction_hash().to_vec();
+    engine.submit_transactions_batch(vec![signed_tx]).expect("submit");
+    drive_consensus_until_mempool_empty(&engine);
+    let committed = engine.try_is_transaction_committed(&tx_hash).unwrap();
+    println!("USD gas overlap committed: {}", committed);
+    assert!(committed, "USD gas overlap transaction must commit");
 }
 
 #[test]

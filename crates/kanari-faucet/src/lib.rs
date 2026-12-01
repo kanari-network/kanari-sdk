@@ -291,6 +291,7 @@ pub async fn request_from_dev_mist(
                 let consolidate_request = BuildNativeCoinConsolidationRequest {
                     sender: sender_for_tx.clone(),
                     required_amount: *part,
+                    token_type: None,
                     recipient: None,
                     amount: None,
                     excluded_object_ids: Vec::new(),

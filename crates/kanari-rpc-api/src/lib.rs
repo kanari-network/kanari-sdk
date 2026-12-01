@@ -213,9 +213,9 @@ pub mod methods {
     pub const BUILD_NATIVE_TRANSFER: &str = "kanari_buildNativeTransfer";
     #[open_rpc_method(
         summary = "Build native coin consolidation step",
-        description = "Builds one backend-approved coin::join_entry step when NativeTransferPolicyContract cannot yet be satisfied by current native coin layout.",
+        description = "Builds a backend-approved pay::join_vec step for native KANARI or the requested Coin<T>, reserving a separate native KANARI gas coin.",
         params = [("transaction", "Unsigned native coin consolidation payload.", true, schema_object())],
-        result = ("call", "Prepared call-function request for one native coin join step.", schema_object()),
+        result = ("call", "Prepared call-function request for joining coin objects.", schema_object()),
         tags = ["transaction"]
     )]
     pub const BUILD_NATIVE_COIN_CONSOLIDATION: &str = "kanari_buildNativeCoinConsolidation";

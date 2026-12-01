@@ -15,11 +15,12 @@ module tester::dynamic_object_field_e2e {
         value: u64
     }
 
+    #[allow(unused_field)]
     /// Same abilities as `Child` but a different layout, used only to probe
     /// `exists_with_type` with a mismatched value type (must be `key` to
     /// satisfy the object-field bound).
     struct OtherChild has key, store {
-        _id: UID
+        id: UID
     }
 
     fun new_child(ctx: &mut TxContext, value: u64): Child {
@@ -81,4 +82,3 @@ module tester::dynamic_object_field_e2e {
     }
 
 }
-

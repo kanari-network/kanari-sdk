@@ -48,4 +48,3 @@ module tester::dynamic_field_e2e {
     }
 
 }
-

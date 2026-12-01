@@ -8,6 +8,6 @@
 //! ownership authority.
 
 pub(crate) mod move_vm_state;
-pub(crate) mod object_storage;
+pub mod object_storage;
 pub mod persistent_store;
 pub(crate) mod resolver;

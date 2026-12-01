@@ -94,4 +94,3 @@ module tester::deny_list_e2e {
     }
 
 }
-

@@ -27,11 +27,9 @@ pub async fn handle_build_call_function(
         return response;
     }
 
-    let Some(owner_info) = state.engine.get_owner_info(&build_data.sender) else {
-        return internal_error_response(request.id, "Owner not found");
-    };
-    let Some(owned_objects) = owner_info.owned_objects else {
-        return internal_error_response(request.id, "Owner has no owned object list");
+    let owned_objects = match get_owned_objects(state, request.id, &build_data.sender) {
+        Ok(objects) => objects,
+        Err(response) => return *response,
     };
 
     let object_ref_arg_indices = function_object_param_indices(
@@ -57,18 +55,29 @@ pub async fn handle_build_call_function(
         ) {
             Ok(inputs) => inputs,
             Err(e) => {
-                return RpcResponse {
-                    jsonrpc: "2.0".into(),
-                    result: None,
-                    error: Some(transaction_error_with_reason(e.to_string())),
-                    id: request.id,
-                };
+                return transaction_error_response(request.id, e.to_string());
             }
         }
     };
+    // A mutable `Coin<T>` may also be the gas coin when T is a supported
+    // settlement coin (Sui-style gas coin); keep those eligible. Other mutable
+    // inputs still need a separate gas object.
     let exclude_ids = object_inputs
         .iter()
         .filter(|input| input.mutable)
+        .filter(|input| {
+            let canonical = kanari_types::object::canonical_object_id(&input.object_ref.object_id);
+            let is_supported_coin = owned_objects.iter().any(|object| {
+                kanari_types::object::canonical_object_id(&object.id) == canonical
+                    && kanari_types::coin::CoinModule::token_type_of_coin_object(&object.type_)
+                        .is_some_and(|token| {
+                            kanari_types::gas_market::GasPriceTable::protocol().is_supported(
+                                &kanari_types::coin::CoinModule::normalize_token_type(&token),
+                            )
+                        })
+            });
+            !is_supported_coin
+        })
         .map(|input| input.object_ref.object_id.clone())
         .collect::<Vec<_>>();
     let pending_access_keys = state.engine.pending_access_keys_snapshot();
@@ -90,12 +99,7 @@ pub async fn handle_build_call_function(
     ) {
         Ok(selected) => selected,
         Err(e) => {
-            return RpcResponse {
-                jsonrpc: "2.0".into(),
-                result: None,
-                error: Some(transaction_error_with_reason(e.to_string())),
-                id: request.id,
-            };
+            return transaction_error_response(request.id, e.to_string());
         }
     };
 

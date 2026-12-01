@@ -607,8 +607,23 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                     text.contains("allows_single_coin_for_transfer_and_gas") ->
                 "Native KANARI transfer needs enough balance to cover both the amount and gas. Reduce the amount or fund this wallet."
 
-            text.contains("no single coin") && text.contains("can cover requested amount") ->
-                "Native KANARI transfer needs one Coin<KANARI> with enough balance to cover amount. Try a smaller amount or fund another coin."
+            text.contains("no single coin") && text.contains("can cover requested amount") -> {
+                val coinType = Regex("""no single coin<([^>]+)>""", RegexOption.IGNORE_CASE)
+                    .find(raw)?.groupValues?.getOrNull(1)
+                val symbol = coinType?.substringAfterLast("::") ?: "token"
+                if (symbol.equals("kanari", ignoreCase = true)) {
+                    "Native KANARI transfer needs one Coin<KANARI> with enough balance to cover amount. Try a smaller amount or fund another coin."
+                } else {
+                    "No single $symbol coin can cover this amount. The app tried to consolidate the wallet's coins; check the available balance or try a smaller amount."
+                }
+            }
+
+            text.contains("insufficient coin<") && text.contains("balance for consolidation") -> {
+                val coinType = Regex("""insufficient coin<([^>]+)>""", RegexOption.IGNORE_CASE)
+                    .find(raw)?.groupValues?.getOrNull(1)
+                val symbol = coinType?.substringAfterLast("::") ?: "token"
+                "Insufficient $symbol balance to send this amount. Check the available balance or try a smaller amount."
+            }
 
             text.contains("no spendable native gas coin") ->
                 "Insufficient gas coin. Need a separate Coin<KANARI> with enough Mist to pay gas (gas_limit * gas_price)."

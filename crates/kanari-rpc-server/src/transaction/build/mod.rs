@@ -19,6 +19,20 @@ pub use transfer::{
     handle_build_native_transfer, handle_build_nft_transfer, handle_build_token_transfer,
 };
 
+fn get_owned_objects(
+    state: &RpcServerState,
+    request_id: u64,
+    sender: &str,
+) -> Result<Vec<kanari_rpc_api::ObjectInfo>, Box<RpcResponse>> {
+    let owner_info = state
+        .engine
+        .get_owner_info(sender)
+        .ok_or_else(|| Box::new(internal_error_response(request_id, "Owner not found")))?;
+    owner_info.owned_objects.ok_or_else(|| {
+        Box::new(internal_error_response(request_id, "Owner has no owned object list"))
+    })
+}
+
 /// Fail-fast gas validation shared by every build handler: a zero/invalid
 /// gas price or limit can never produce an admissible transaction (the engine
 /// rejects it), so tell the caller immediately instead of building a doomed
