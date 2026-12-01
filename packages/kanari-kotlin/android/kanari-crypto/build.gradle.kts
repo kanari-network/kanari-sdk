@@ -60,7 +60,7 @@ mavenPublishing {
     coordinates(
         groupId = "io.github.jamesatomc",
         artifactId = "kanari-crypto",
-        version = "0.3.4",
+        version = "0.3.5",
     )
 
     pom {

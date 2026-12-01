@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    apply_committed_effect, base_transaction_details, canonical_object_id, parse_call_sender,
+    apply_committed_effect, base_transaction_details, canonical_object_id,
     classify_transaction_error_data, derive_transaction_state_flags, details_involve_owner,
-    enrich_transfer_from_effect, lookup_token_decimals, push_transfer_entry,
+    enrich_transfer_from_effect, lookup_token_decimals, parse_call_sender, push_transfer_entry,
     select_krc1155_balances, select_native_transfer_and_gas_payment, transaction_error_with_reason,
     transfers_from_effect, tx_matches_owner, validate_object_inputs_and_gas,
     validate_object_inputs_match_state,
@@ -25,11 +25,13 @@ use std::collections::HashSet;
 #[test]
 fn call_sender_accepts_zklogin_address_tag() {
     assert!(parse_call_sender(1, "0x1").is_ok());
-    assert!(parse_call_sender(
-        1,
-        "ZkLogin:0x0000000000000000000000000000000000000000000000000000000000000001"
-    )
-    .is_ok());
+    assert!(
+        parse_call_sender(
+            1,
+            "ZkLogin:0x0000000000000000000000000000000000000000000000000000000000000001"
+        )
+        .is_ok()
+    );
     assert!(parse_call_sender(1, "ZkLogin:not-an-address").is_err());
 }
 

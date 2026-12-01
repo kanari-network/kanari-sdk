@@ -36,7 +36,7 @@ async-trait = "0.1.92"
 bcs = "0.2.2"
 better_any = { version = "0.2.1", features = ["derive"] }
 bitvec = "1.1.1"
-byteorder = "1.5.0"
+byteorder = "1.5.1"
 bytes = "1.12.2"
 chrono = "0.4.45"
 clap = { version = "4.6.10", features = ["derive"] }
