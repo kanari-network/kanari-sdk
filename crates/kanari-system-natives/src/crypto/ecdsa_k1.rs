@@ -175,15 +175,15 @@ fn make_verify_k1(
     })
 }
 
-pub fn make_ecrecover_native(gas_cost: InternalGas) -> NativeFunction {
+fn make_ecrecover_native(gas_cost: InternalGas) -> NativeFunction {
     make_ecrecover(gas_cost, recover_secp256k1_public_key)
 }
 
-pub fn make_decompress_pubkey_native(gas_cost: InternalGas) -> NativeFunction {
+fn make_decompress_pubkey_native(gas_cost: InternalGas) -> NativeFunction {
     make_decompress_pubkey(gas_cost, decompress_secp256k1_pubkey)
 }
 
-pub fn make_verify_k1_native(gas_cost: InternalGas) -> NativeFunction {
+fn make_verify_k1_native(gas_cost: InternalGas) -> NativeFunction {
     make_verify_k1(gas_cost, verify_signature_k256, verify_schnorr_secp256k1)
 }
 
@@ -196,4 +196,18 @@ fn native_error_code(error: NativeCryptoError) -> u64 {
         NativeCryptoError::InvalidMessage => E_INVALID_MESSAGE,
         NativeCryptoError::InvalidSchnorrSignature => E_INVALID_SCHNORR_SIGNATURE,
     }
+}
+
+pub fn make_ecdsa_k1_natives(
+    ecrecover_cost: InternalGas,
+    decompress_cost: InternalGas,
+    verify_cost: InternalGas,
+) -> impl Iterator<Item = (String, NativeFunction)> {
+    let natives = vec![
+        ("ecrecover".to_string(), make_ecrecover_native(ecrecover_cost)),
+        ("decompress_pubkey".to_string(), make_decompress_pubkey_native(decompress_cost)),
+        ("verify".to_string(), make_verify_k1_native(verify_cost)),
+    ];
+
+    crate::helpers::make_module_natives(natives)
 }

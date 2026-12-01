@@ -17,7 +17,7 @@ android {
         //noinspection OldTargetApi,EditedTargetSdkVersion
         targetSdk = 37
         versionCode = 2
-        versionName = "0.3.4"
+        versionName = "0.3.5"
     }
 
     buildTypes {
