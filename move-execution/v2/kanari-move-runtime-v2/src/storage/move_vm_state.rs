@@ -47,7 +47,7 @@ impl MoveVMState {
 
     /// Open default store for Move VM state.
     pub(crate) fn open_default() -> Result<Self> {
-        // Honor legacy env var for Move VM DB path
+        // Allow an explicit Move VM DB path override.
         let db_path = std::env::var("KANARI_MOVE_VM_DB").ok().map(PathBuf::from);
         let store = PersistentStore::open_with_path(db_path)?;
         Ok(MoveVMState { store: Arc::new(store), overlay: None })

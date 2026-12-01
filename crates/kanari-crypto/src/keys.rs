@@ -44,12 +44,13 @@
 //! `bip39::Mnemonic`), or directly from 64 bytes of seed material via
 //! [`keypair_from_seed`].
 //!
-//! - Classical curves (K256, P256, Ed25519) use the first 32 bytes of the
-//!   BIP39 seed, following the usual BIP39 convention.
-//! - PQC and hybrid curves derive domain-separated sub-seeds with SHAKE256
-//!   (`"Kanari-PQC-Mnemonic-v1" || label || seed`), so every algorithm gets
-//!   independent key material from the same mnemonic and the same
-//!   seed + curve always reproduces the same keypair.
+//! - Every curve derives a domain-separated sub-seed with
+//!   `SHAKE256("Kanari-Mnemonic-v2" || 0x00 || label || 0x00 || bip39_seed)`.
+//!   No v1 domain, raw BIP39 bytes, or legacy BIP32 scalar is reused.
+//! - The classical half of a hybrid key uses the same label as the standalone
+//!   classical key, so both reproduce identically from one mnemonic while the
+//!   PQC half stays independent. Changing a derivation domain is a coordinated
+//!   wallet/address upgrade, not a silent refactor.
 //! - Stored PQC secrets use the exact same format as randomly generated keys,
 //!   so import, validation, signing, and verification paths work unchanged.
 
@@ -349,10 +350,9 @@ pub fn keypair_from_mnemonic(phrase: &str, curve_type: CurveType) -> Result<KeyP
 /// Generate a keypair deterministically from seed material.
 ///
 /// `seed` must hold at least 64 bytes (e.g. a BIP39 seed from
-/// `bip39::Mnemonic::to_seed`). Classical curves use the first 32 bytes;
-/// post-quantum and hybrid curves derive domain-separated sub-seeds from the
-/// full 64 bytes, so the same seed always reproduces the same keypair for a
-/// given curve, while different curves get independent keys.
+/// `bip39::Mnemonic::to_seed`). Every curve derives its own domain-separated
+/// sub-seed from the full seed, so the same seed always reproduces the same
+/// keypair for a given curve while different curves get independent keys.
 pub fn keypair_from_seed(seed: &[u8], curve_type: CurveType) -> Result<KeyPair, KeyError> {
     if seed.len() < 64 {
         return Err(KeyError::GenerationFailed(
@@ -360,9 +360,18 @@ pub fn keypair_from_seed(seed: &[u8], curve_type: CurveType) -> Result<KeyPair, 
         ));
     }
     match curve_type {
-        CurveType::K256 => classical::keypair_from_k256_raw(&seed[0..32], false),
-        CurveType::P256 => classical::keypair_from_p256_raw(&seed[0..32], false),
-        CurveType::Ed25519 => classical::keypair_from_ed25519_raw(&seed[0..32], false),
+        CurveType::K256 => {
+            let s = mnemonic::derive_classical_seed(seed, "K256");
+            classical::keypair_from_k256_raw(s.as_ref(), false)
+        }
+        CurveType::P256 => {
+            let s = mnemonic::derive_classical_seed(seed, "P256");
+            classical::keypair_from_p256_raw(s.as_ref(), false)
+        }
+        CurveType::Ed25519 => {
+            let s = mnemonic::derive_classical_seed(seed, "Ed25519");
+            classical::keypair_from_ed25519_raw(s.as_ref(), false)
+        }
         CurveType::Dilithium2 => {
             let s = mnemonic::derive_mnemonic_seed(seed, "ML-DSA-44", ML_DSA_SEED_BYTES);
             pqc::dilithium2_keypair_from_seed(&s)

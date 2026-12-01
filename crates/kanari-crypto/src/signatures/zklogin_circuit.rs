@@ -18,11 +18,12 @@
 //!   deployment, which doubles as domain separation.
 //!
 //! What this proves in practice: whoever generates a proof knows the
-//! salt+sub behind an address AND the randomness behind a nonce, without
-//! revealing any of them. The JWT itself is still verified off-chain
-//! (CLI login) or on-chain via `kanari_system::zklogin::verify` (linkable
-//! Phase 3b); this circuit is the step that makes the salt/sub half
-//! unlinkable (Phase 3c direction).
+//! salt+sub behind an address without revealing either. Proof-mode bundles
+//! also disclose the nonce randomness so the verifier can bind the public
+//! nonce to the transaction's ephemeral key and epoch. The JWT itself is
+//! still verified off-chain (CLI login) or on-chain via
+//! `kanari_system::zklogin::verify` (linkable Phase 3b); this circuit is the
+//! step that makes the salt/sub half unlinkable (Phase 3c direction).
 //!
 //! DEMO GRADE means:
 //! - The proving/verify keys below come from a local random setup

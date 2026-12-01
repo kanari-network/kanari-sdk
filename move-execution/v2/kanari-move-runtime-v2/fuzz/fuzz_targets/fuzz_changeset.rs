@@ -93,12 +93,6 @@ fuzz_target!(|data: &[u8]| {
         let object_id = object_id_for(&created.data);
         cs.created_objects.push((object_id, created));
     }
-    cs.add_token_balance_set(
-        AccountAddress::new(arb.owner_bytes),
-        arb.token_type,
-        arb.balance,
-    );
-
     // Access manifests are built through the public reads/writes sets.
     let mut access = StateAccessSet::default();
     for key in arb.access_reads {

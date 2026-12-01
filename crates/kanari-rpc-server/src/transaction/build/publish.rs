@@ -5,27 +5,20 @@
 
 use super::*;
 
-fn select_build_gas_and_nonce(
+fn select_build_gas(
     state: &RpcServerState,
     request_id: u64,
     sender: &str,
     gas_limit: u64,
     gas_price: u64,
-    nonce: Option<u64>,
-) -> Result<(GasPayment, u64), Box<RpcResponse>> {
+) -> Result<GasPayment, Box<RpcResponse>> {
     parse_hex_address(request_id, sender, "sender address")?;
 
     if let Some(response) = invalid_build_gas_response(request_id, gas_limit, gas_price) {
         return Err(Box::new(response));
     }
 
-    let owner_info = state
-        .engine
-        .get_owner_info(sender)
-        .ok_or_else(|| Box::new(internal_error_response(request_id, "Owner not found")))?;
-    let owned_objects = owner_info.owned_objects.ok_or_else(|| {
-        Box::new(internal_error_response(request_id, "Owner has no owned object list"))
-    })?;
+    let owned_objects = get_owned_objects(state, request_id, sender)?;
     let pending_access_keys = state.engine.pending_access_keys_snapshot();
     let gas_payment = select_native_gas_payment(
         &owned_objects,
@@ -36,18 +29,8 @@ fn select_build_gas_and_nonce(
         &[],
         &pending_access_keys,
     )
-    .map_err(|error| {
-        Box::new(RpcResponse {
-            jsonrpc: "2.0".into(),
-            result: None,
-            error: Some(transaction_error_with_reason(error.to_string())),
-            id: request_id,
-        })
-    })?;
-    let nonce = fresh_nonce(nonce, owner_info.nonce)
-        .map_err(|error| Box::new(internal_error_response(request_id, error.to_string())))?;
-
-    Ok((gas_payment, nonce))
+    .map_err(|error| Box::new(transaction_error_response(request_id, error.to_string())))?;
+    Ok(gas_payment)
 }
 
 pub async fn handle_build_publish_module(
@@ -60,13 +43,12 @@ pub async fn handle_build_publish_module(
             Err(response) => return *response,
         };
 
-    let (gas_payment, nonce) = match select_build_gas_and_nonce(
+    let gas_payment = match select_build_gas(
         state,
         request.id,
         &build_data.sender,
         build_data.gas_limit,
         build_data.gas_price,
-        build_data.nonce,
     ) {
         Ok(prepared) => prepared,
         Err(response) => return *response,
@@ -80,7 +62,6 @@ pub async fn handle_build_publish_module(
             module_name: build_data.module_name,
             gas_limit: build_data.gas_limit,
             gas_price: build_data.gas_price,
-            nonce: Some(nonce),
             gas_payment: Some(gas_payment),
             signature: None,
             execute_immediate: build_data.execute_immediate,
@@ -102,13 +83,12 @@ pub async fn handle_build_publish_package(
         return invalid_params_response(request.id, "Package publish requires at least one module");
     }
 
-    let (gas_payment, nonce) = match select_build_gas_and_nonce(
+    let gas_payment = match select_build_gas(
         state,
         request.id,
         &build_data.sender,
         build_data.gas_limit,
         build_data.gas_price,
-        build_data.nonce,
     ) {
         Ok(prepared) => prepared,
         Err(response) => return *response,
@@ -121,7 +101,6 @@ pub async fn handle_build_publish_package(
             modules: build_data.modules,
             gas_limit: build_data.gas_limit,
             gas_price: build_data.gas_price,
-            nonce: Some(nonce),
             gas_payment: Some(gas_payment),
             signature: None,
             execute_immediate: build_data.execute_immediate,

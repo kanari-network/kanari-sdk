@@ -7,12 +7,9 @@ use k256::{
     SecretKey as K256SecretKey,
     ecdsa::{
         Signature as K256Signature, SigningKey as K256SigningKey, VerifyingKey as K256VerifyingKey,
+        signature::hazmat::{PrehashSigner, PrehashVerifier},
     },
 };
-
-use p256::ecdsa::signature::Verifier;
-
-use ed25519_dalek::Signer;
 
 use zeroize::Zeroize;
 
@@ -21,32 +18,36 @@ use crate::{
     signatures::{RAW_XY_LEN, SEC1_COMPRESSED_LEN, X_ONLY_LEN},
 };
 
-/// Verify a signature using K256 (secp256k1)
+/// Verify a signature using K256 (secp256k1).
 ///
-/// **⚠️ IMPORTANT: Kanari K256 Uses SHA3-256 Pre-Hashing**
+/// **⚠️ Kanari K256 signs the SHA3-256 prehash directly**
 ///
-/// This verifier expects signatures created with K256 pre-hashing:
-/// - Message was hashed with SHA3-256 before signing
-/// - Verification repeats: `message_hash = SHA3-256(message)` then verifies signature
+/// - `prehash = SHA3-256(message)`
+/// - `verify_prehash(prehash, signature)` — no second SHA-256 digest
+/// - DER, low-S only
 ///
-/// **Incompatible With:**
-/// ❌ Raw K256 signatures (unsigned message hash)
-/// ❌ Other pre-hash schemes (Bitcoin/Ethereum use different hash orders)
-/// ✅ Only Kanari K256 signatures
+/// **`verify_prehash` migration (consensus-breaking when deployed):** older
+/// Kanari releases applied `Verifier::verify` to the SHA3 digest, which added
+/// the curve's SHA-256 digest (`SHA256(SHA3(message))`). This verifier now
+/// uses the canonical prehash API. Wallets signing through this crate follow
+/// automatically; existing chains need a coordinated framework/vector upgrade.
 ///
-/// **Integration Warning:**
-/// If verifying K256 signatures from external sources:
-/// - Check their hashing scheme first
-/// - Kanari K256 is NOT compatible with standard secp256k1 signing
-/// - Use `verify_signature_with_curve()` for explicit curve knowledge
+/// **Integration Warning:** external signers must use SHA3-256 + ECDSA
+/// `PrehashSigner`, not standard `SHA256(message)` secp256k1 signing.
 pub fn verify_signature_k256(
     address_hex: &str,
     message: &[u8],
     signature: &[u8],
 ) -> Result<bool, SignatureError> {
-    // Try to parse the signature from DER format
-    let signature = K256Signature::from_der(signature)
+    // Try to parse the signature from DER format. Re-encoding must reproduce
+    // the exact input: this rejects any non-minimal length/INTEGER encoding
+    // that a permissive parser could otherwise accept.
+    let raw_signature = signature;
+    let signature = K256Signature::from_der(raw_signature)
         .map_err(|_| SignatureError::InvalidFormat("Invalid signature format".to_string()))?;
+    if signature.to_der().as_bytes() != raw_signature {
+        return Err(SignatureError::InvalidFormat("Non-canonical DER encoding".to_string()));
+    }
 
     // Enforce low-S to prevent malleability
     if bool::from(k256::elliptic_curve::scalar::IsHigh::is_high(&signature.s())) {
@@ -55,10 +56,9 @@ pub fn verify_signature_k256(
         ));
     }
 
-    // ⚠️ KANARI-SPECIFIC: Pre-hash the message with SHA3-256 (must match signing path!)
-    let mut hasher = Sha3_256::default();
-    hasher.update(message);
-    let message_hash = hasher.finalize();
+    // ⚠️ KANARI-SPECIFIC: SHA3-256 prehash, signed/verified directly via the
+    // ECDSA prehash API (no extra SHA-256 digest).
+    let message_hash = Sha3_256::digest(message);
 
     // Normalize and decode the address hex (may be raw sec1 bytes or X/Y without prefix)
     let raw_key = crate::keys::extract_raw_key(address_hex);
@@ -73,12 +73,20 @@ pub fn verify_signature_k256(
     // - 65 bytes: full SEC1 (0x04 || X || Y)
     // - 33 bytes: compressed SEC1 (0x02/0x03 || X)
     // - 64 bytes: raw X||Y (add 0x04)
-    // - 32 bytes: x-only (try 0x02/0x03)
+    //
+    // x-only (32-byte) keys are NOT accepted for ECDSA: trying both Y parities
+    // makes one identity match two public keys. BIP-340 Schnorr has its own
+    // explicitly x-only verifier.
+    if decoded_hex.len() == X_ONLY_LEN {
+        return Err(SignatureError::InvalidPublicKey(
+            "x-only ECDSA keys are ambiguous; use SEC1".to_string(),
+        ));
+    }
 
     // Try full SEC1 if present
     if decoded_hex.len() == 65
         && let Ok(verifying_key) = K256VerifyingKey::from_sec1_bytes(&decoded_hex)
-        && verifying_key.verify(&message_hash, &signature).is_ok()
+        && verifying_key.verify_prehash(&message_hash, &signature).is_ok()
     {
         return Ok(true);
     }
@@ -87,7 +95,7 @@ pub fn verify_signature_k256(
     if decoded_hex.len() == SEC1_COMPRESSED_LEN {
         if decoded_hex[0] == 0x02 || decoded_hex[0] == 0x03 {
             if let Ok(verifying_key) = K256VerifyingKey::from_sec1_bytes(&decoded_hex)
-                && verifying_key.verify(&message_hash, &signature).is_ok()
+                && verifying_key.verify_prehash(&message_hash, &signature).is_ok()
             {
                 return Ok(true);
             }
@@ -103,24 +111,7 @@ pub fn verify_signature_k256(
         public_key_bytes.push(0x04);
         public_key_bytes.extend_from_slice(&decoded_hex);
         if let Ok(verifying_key) = K256VerifyingKey::from_sec1_bytes(&public_key_bytes)
-            && verifying_key.verify(&message_hash, &signature).is_ok()
-        {
-            return Ok(true);
-        }
-    }
-
-    // Try x-only (32 bytes) by attempting both even/odd Y prefixes
-    if decoded_hex.len() == X_ONLY_LEN {
-        let mut public_key_bytes = vec![0x02];
-        public_key_bytes.extend_from_slice(&decoded_hex[0..X_ONLY_LEN]);
-        if let Ok(verifying_key) = K256VerifyingKey::from_sec1_bytes(&public_key_bytes)
-            && verifying_key.verify(&message_hash, &signature).is_ok()
-        {
-            return Ok(true);
-        }
-        public_key_bytes[0] = 0x03;
-        if let Ok(verifying_key) = K256VerifyingKey::from_sec1_bytes(&public_key_bytes)
-            && verifying_key.verify(&message_hash, &signature).is_ok()
+            && verifying_key.verify_prehash(&message_hash, &signature).is_ok()
         {
             return Ok(true);
         }
@@ -144,12 +135,11 @@ pub fn verify_signature_k256(
 /// ❌ Wrong:   `sign_message(key, sha256(message), K256)` ← Results in signature mismatch!
 ///
 /// This pre-hashing strategy is **Kanari-specific** for domain separation across curves.
-/// It differs from K256-native tools that may use different hashing.
+/// The SHA3 digest is passed straight to ECDSA `PrehashSigner` (no extra SHA-256);
+/// `verify_signature_k256` and the Move natives mirror it exactly.
 pub fn sign_message_k256(private_key_hex: &str, message: &[u8]) -> Result<Vec<u8>, SignatureError> {
-    // ⚠️ KANARI-SPECIFIC: Pre-hash the message with SHA3-256 for domain separation
-    let mut hasher = Sha3_256::default();
-    hasher.update(message);
-    let message_hash = hasher.finalize();
+    // ⚠️ KANARI-SPECIFIC: SHA3-256 prehash signed directly, for domain separation.
+    let message_hash = Sha3_256::digest(message);
 
     // Convert hex private key to bytes with zeroization
     let mut private_key_bytes = hex::decode(private_key_hex)
@@ -163,8 +153,10 @@ pub fn sign_message_k256(private_key_hex: &str, message: &[u8]) -> Result<Vec<u8
     // Zeroize private key bytes immediately after use
     private_key_bytes.zeroize();
 
-    // Sign the hashed message and enforce low-S (BIP-0062) to prevent malleability
-    let mut signature: K256Signature = signing_key.sign(&message_hash);
+    // Sign the SHA3 prehash directly and enforce low-S (BIP-0062).
+    let mut signature: K256Signature = signing_key
+        .sign_prehash(&message_hash)
+        .map_err(|_| SignatureError::InvalidPrivateKey("Failed to sign prehash".to_string()))?;
     if bool::from(k256::elliptic_curve::scalar::IsHigh::is_high(&signature.s())) {
         let r_bytes = signature.r().to_bytes();
         let s_low = (-signature.s()).to_bytes();

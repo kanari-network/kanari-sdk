@@ -13,7 +13,7 @@ use move_vm_types::{
 use sha2::Digest;
 use smallvec::smallvec;
 
-use kanari_crypto::cryptos::verify_rs256_prehash_native;
+use kanari_crypto::signatures::rs256::verify_signature_rs256;
 use sha2::Sha256;
 
 use move_core_types::gas_algebra::InternalGas;
@@ -28,8 +28,7 @@ pub const E_INVALID_HASH_TYPE: u64 = 3;
 pub const E_INVALID_MESSAGE_LENGTH: u64 = 4;
 
 // Constants from Move module (must match `kanari_system::rs256` and
-// `kanari_crypto::cryptos::verify_rs256_prehash_native`, which caps keys
-// at 512 bytes / 4096 bits).
+// `kanari_crypto::signatures::rs256`, which caps keys at 512 bytes / 4096 bits).
 const RSASSA_PKCS1_V1_5_MINIMUM_MODULUS_LENGTH: u64 = 2048; // bits
 const RSASSA_PKCS1_V1_5_MAXIMUM_MODULUS_LENGTH: u64 = 4096; // bits
 const RSASSA_PKCS1_V1_5_MINIMUM_EXPONENT_LENGTH: u64 = 1; // bytes
@@ -85,7 +84,7 @@ pub fn make_verify_native(gas_cost: InternalGas) -> NativeFunction {
         let hashed_msg = Sha256::digest(&msg_bytes);
 
         // Verify RS256 signature
-        let result = verify_rs256_prehash_native(&n_bytes, &e_bytes, &hashed_msg, &sig_bytes);
+        let result = verify_signature_rs256(&n_bytes, &e_bytes, &hashed_msg, &sig_bytes);
 
         Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(result)]))
     })
@@ -139,7 +138,7 @@ pub fn make_verify_prehash_native(gas_cost: InternalGas) -> NativeFunction {
         }
 
         // Verify signature with pre-hashed message
-        let result = verify_rs256_prehash_native(&n_bytes, &e_bytes, &msg_bytes, &sig_bytes);
+        let result = verify_signature_rs256(&n_bytes, &e_bytes, &msg_bytes, &sig_bytes);
 
         Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(result)]))
     })
@@ -158,79 +157,20 @@ pub fn make_rs256_natives(gas_cost: InternalGas) -> impl Iterator<Item = (String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsa::sha2::Sha256 as RsaSha256;
-    use rsa::{pkcs1v15::SigningKey, signature::Signer, traits::PublicKeyParts};
+
+    // Positive/tampered-signature coverage lives with the verifier in
+    // `kanari_crypto::signatures::rs256`; the native tests only pin the
+    // fail-closed bounds applied before verification.
 
     #[test]
-    fn test_rs256_verify_valid_signature() {
-        let mut rng = rand::rngs::SysRng;
-        let private_key = rsa::PrivateKey::new(&mut rng, 2048).expect("Failed to generate RSA key");
-        let public_key = rsa::PublicKey::from(&private_key);
-
-        let msg = b"Kanari RS256 test";
-        let hashed_msg = RsaSha256::digest(msg);
-
-        let signing_key = SigningKey::<RsaSha256>::new(private_key);
-        let signature = signing_key.sign(msg);
-        let signature_bytes: Box<[u8]> = signature.into();
-
-        let result = verify_rs256_prehash_native(
-            &public_key.n().to_be_bytes(),
-            &public_key.e().to_be_bytes(),
-            hashed_msg.as_slice(),
-            signature_bytes.as_ref(),
-        );
-
-        assert!(result, "RS256 signature should verify successfully");
+    fn test_rs256_rejects_short_modulus() {
+        assert!(!verify_signature_rs256(&[0u8; 255], &[1, 0, 1], &[7u8; 32], &[0u8; 256]));
     }
 
     #[test]
-    fn test_rs256_verify_invalid_signature() {
-        let mut rng = rand::rngs::SysRng;
-        let private_key = rsa::PrivateKey::new(&mut rng, 2048).expect("Failed to generate RSA key");
-        let public_key = rsa::PublicKey::from(&private_key);
-
-        let msg = b"Kanari RS256 test";
-        let hashed_msg = RsaSha256::digest(msg);
-
-        let signing_key = SigningKey::<RsaSha256>::new(private_key);
-        let signature = signing_key.sign(msg);
-        let signature_bytes: Box<[u8]> = signature.into();
-        let mut bad_signature = signature_bytes.to_vec();
-        bad_signature[0] ^= 0xff;
-
-        let result = verify_rs256_prehash_native(
-            &public_key.n().to_be_bytes(),
-            &public_key.e().to_be_bytes(),
-            hashed_msg.as_slice(),
-            &bad_signature,
-        );
-
-        assert!(!result, "Tampered RS256 signature should not verify");
-    }
-
-    #[test]
-    fn test_rs256_verify_invalid_pubkey_returns_false() {
-        let mut rng = rand::rngs::SysRng;
-        let private_key = rsa::PrivateKey::new(&mut rng, 2048).expect("Failed to generate RSA key");
-
-        let msg = b"Kanari RS256 test";
-        let hashed_msg = RsaSha256::digest(msg);
-
-        let signing_key = SigningKey::<RsaSha256>::new(private_key);
-        let signature = signing_key.sign(msg);
-        let signature_bytes: Box<[u8]> = signature.into();
-
-        let invalid_n = vec![0u8; 16];
-        let invalid_e = vec![0u8; 1];
-
-        let result = verify_rs256_prehash_native(
-            invalid_n.as_slice(),
-            invalid_e.as_slice(),
-            hashed_msg.as_slice(),
-            signature_bytes.as_ref(),
-        );
-
-        assert!(!result, "RS256 verification should fail for invalid public key");
+    fn test_rs256_rejects_oversized_inputs() {
+        assert!(!verify_signature_rs256(&[0u8; 513], &[1, 0, 1], &[7u8; 32], &[0u8; 256]));
+        assert!(!verify_signature_rs256(&[0u8; 256], &[1, 0, 1], &[7u8; 65], &[0u8; 256]));
+        assert!(!verify_signature_rs256(&[0u8; 256], &[], &[7u8; 32], &[0u8; 256]));
     }
 }

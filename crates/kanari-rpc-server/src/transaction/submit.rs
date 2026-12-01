@@ -9,7 +9,7 @@ pub async fn handle_publish_module(state: &RpcServerState, request: &RpcRequest)
     let is_upgrade = request.method == methods::UPGRADE_MODULE;
     let action = if is_upgrade { "upgrade_module" } else { "publish" };
     let failure = if is_upgrade { "Module upgrade failed" } else { "Module publication failed" };
-    let mut module_data: PublishModuleRequest =
+    let module_data: PublishModuleRequest =
         match parse_labeled_params(request.id, &request.params, "module data") {
             Ok(data) => data,
             Err(response) => return *response,
@@ -21,9 +21,6 @@ pub async fn handle_publish_module(state: &RpcServerState, request: &RpcRequest)
         validate_object_inputs_and_gas(request.id, &[], module_data.gas_payment.as_ref())
     {
         return *response;
-    }
-    if let Err(message) = module_data.require_nonce() {
-        return invalid_params_response(request.id, &message);
     }
     let immediate = module_data.execute_immediate.unwrap_or(false);
     execute_or_submit_response(
@@ -46,7 +43,7 @@ pub async fn handle_publish_package(state: &RpcServerState, request: &RpcRequest
         "Package publish requires at least one module"
     };
     let failure = if is_upgrade { "Package upgrade failed" } else { "Package publication failed" };
-    let mut package_data: PublishPackageRequest =
+    let package_data: PublishPackageRequest =
         match parse_labeled_params(request.id, &request.params, "package data") {
             Ok(data) => data,
             Err(response) => return *response,
@@ -62,9 +59,6 @@ pub async fn handle_publish_package(state: &RpcServerState, request: &RpcRequest
     {
         return *response;
     }
-    if let Err(message) = package_data.require_nonce() {
-        return invalid_params_response(request.id, &message);
-    }
     let immediate = package_data.execute_immediate.unwrap_or(false);
     execute_or_submit_response(
         state,
@@ -78,12 +72,12 @@ pub async fn handle_publish_package(state: &RpcServerState, request: &RpcRequest
 }
 
 pub async fn handle_call_function(state: &RpcServerState, request: &RpcRequest) -> RpcResponse {
-    let mut call_data: CallFunctionRequest =
+    let call_data: CallFunctionRequest =
         match parse_labeled_params(request.id, &request.params, "call data") {
             Ok(data) => data,
             Err(response) => return *response,
         };
-    if let Err(response) = parse_hex_address(request.id, &call_data.sender, "sender address") {
+    if let Err(response) = parse_call_sender(request.id, &call_data.sender) {
         return *response;
     }
     if let Err(response) = parse_hex_address(request.id, &call_data.package, "package address") {
@@ -95,9 +89,6 @@ pub async fn handle_call_function(state: &RpcServerState, request: &RpcRequest) 
         call_data.gas_payment.as_ref(),
     ) {
         return *response;
-    }
-    if let Err(message) = call_data.require_nonce() {
-        return invalid_params_response(request.id, &message);
     }
     let immediate = call_data.execute_immediate.unwrap_or(false);
     execute_or_submit_response(
@@ -112,9 +103,6 @@ pub async fn handle_call_function(state: &RpcServerState, request: &RpcRequest) 
 }
 
 fn build_publish_signed_tx(module_data: PublishModuleRequest, upgrade: bool) -> SignedTransaction {
-    let nonce = module_data
-        .canonical_nonce()
-        .expect("publish request canonical nonce must be validated before signing");
     let transaction = if upgrade {
         Transaction::UpgradeModule {
             sender: module_data.sender,
@@ -123,7 +111,6 @@ fn build_publish_signed_tx(module_data: PublishModuleRequest, upgrade: bool) -> 
             gas_payment: module_data.gas_payment,
             gas_limit: module_data.gas_limit,
             gas_price: module_data.gas_price,
-            nonce,
         }
     } else {
         Transaction::PublishModule {
@@ -133,7 +120,6 @@ fn build_publish_signed_tx(module_data: PublishModuleRequest, upgrade: bool) -> 
             gas_payment: module_data.gas_payment,
             gas_limit: module_data.gas_limit,
             gas_price: module_data.gas_price,
-            nonce,
         }
     };
     let mut signed_tx = SignedTransaction::new(transaction);
@@ -145,9 +131,6 @@ fn build_publish_package_signed_tx(
     package_data: PublishPackageRequest,
     upgrade: bool,
 ) -> SignedTransaction {
-    let nonce = package_data
-        .canonical_nonce()
-        .expect("publish package request canonical nonce must be validated before signing");
     let modules = package_data
         .modules
         .into_iter()
@@ -163,7 +146,6 @@ fn build_publish_package_signed_tx(
             gas_payment: package_data.gas_payment,
             gas_limit: package_data.gas_limit,
             gas_price: package_data.gas_price,
-            nonce,
         }
     } else {
         Transaction::PublishPackage {
@@ -172,7 +154,6 @@ fn build_publish_package_signed_tx(
             gas_payment: package_data.gas_payment,
             gas_limit: package_data.gas_limit,
             gas_price: package_data.gas_price,
-            nonce,
         }
     };
     let mut signed_tx = SignedTransaction::new(transaction);
@@ -181,9 +162,6 @@ fn build_publish_package_signed_tx(
 }
 
 pub(crate) fn build_call_signed_tx(call_data: CallFunctionRequest) -> SignedTransaction {
-    let nonce = call_data
-        .canonical_nonce()
-        .expect("call request canonical nonce must be validated before signing");
     let mut signed_tx = SignedTransaction::new(Transaction::ExecuteFunction {
         sender: call_data.sender.clone(),
         module: format!("{}::{}", call_data.package, call_data.module),
@@ -194,7 +172,6 @@ pub(crate) fn build_call_signed_tx(call_data: CallFunctionRequest) -> SignedTran
         gas_payment: call_data.gas_payment,
         gas_limit: call_data.gas_limit,
         gas_price: call_data.gas_price,
-        nonce,
     });
     maybe_attach_signature(&mut signed_tx, call_data.signature);
     signed_tx
@@ -233,16 +210,11 @@ fn submit_pending_response(
                 }),
             )
         }
-        Err(e) => RpcResponse {
-            jsonrpc: "2.0".into(),
-            result: None,
-            error: Some(transaction_error_with_reason(format!("{}: {}", submit_error, e))),
-            id: request_id,
-        },
+        Err(e) => transaction_error_response(request_id, format!("{}: {}", submit_error, e)),
     }
 }
 
-async fn submit_after_immediate_execution(
+fn submit_after_immediate_execution(
     state: &RpcServerState,
     signed_tx: SignedTransaction,
     metadata: PendingTransactionMetadata,
@@ -299,19 +271,12 @@ async fn execute_or_submit_response(
                     preview_gas_used: Some(changeset.gas_used),
                     preview_effects: Some(preview_effects.clone()),
                 },
-            )
-            .await
-            {
+            ) {
                 error!("Failed to submit executed transaction: {}", e);
-                return RpcResponse {
-                    jsonrpc: "2.0".into(),
-                    result: None,
-                    error: Some(transaction_error_with_reason(format!(
-                        "Simulation successful, but mempool submission failed: {}",
-                        e
-                    ))),
-                    id: request_id,
-                };
+                return transaction_error_response(
+                    request_id,
+                    format!("Simulation successful, but mempool submission failed: {}", e),
+                );
             }
             state.broadcast_submitted_transaction(tx_for_broadcast);
 
@@ -331,15 +296,9 @@ async fn execute_or_submit_response(
                 },
             )
         }
-        Err(e) => RpcResponse {
-            jsonrpc: "2.0".into(),
-            result: None,
-            error: Some(transaction_error_with_reason(format!(
-                "Immediate execution failed: {}",
-                e
-            ))),
-            id: request_id,
-        },
+        Err(e) => {
+            transaction_error_response(request_id, format!("Immediate execution failed: {e}"))
+        }
     }
 }
 
@@ -348,7 +307,7 @@ pub async fn handle_submit_object_transfer(
     state: &RpcServerState,
     request: &RpcRequest,
 ) -> RpcResponse {
-    let mut tx_data: ObjectTransferData = match serde_json::from_value(request.params.clone()) {
+    let tx_data: ObjectTransferData = match serde_json::from_value(request.params.clone()) {
         Ok(data) => data,
         Err(e) => {
             return invalid_params_response(request.id, format!("Invalid transaction data: {}", e));
@@ -395,11 +354,6 @@ pub async fn handle_submit_object_transfer(
     {
         return *response;
     }
-    let canonical_nonce = match tx_data.require_nonce() {
-        Ok(nonce) => nonce,
-        Err(message) => return invalid_params_response(request.id, &message),
-    };
-
     // Reconstruct the transaction exactly as the client signed it: the build
     // side already hands out canonical id spellings (see `canonical_object_id`
     // in the build handlers), so the payload must never be re-spelled here —
@@ -409,7 +363,6 @@ pub async fn handle_submit_object_transfer(
         coin_object_ref,
         recipient.to_hex_literal(),
         tx_data.amount,
-        canonical_nonce,
         tx_data.gas_limit,
         tx_data.gas_price,
     );

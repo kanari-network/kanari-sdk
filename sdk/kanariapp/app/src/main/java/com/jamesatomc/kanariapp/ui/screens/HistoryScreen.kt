@@ -48,7 +48,7 @@ private fun formatGasFee(tx: TransactionDetails, amount: Long): String {
     val decimals = settlementDecimalsOrNull(coinType)
     val symbol = coinType.substringAfterLast("::").ifBlank { "KANARI" }
     val formattedAmount = decimals?.let { formatAmountExact(amount, it) }
-        ?: "$amount (raw, decimals unknown)"
+        ?: "$amount (raw, decimals unknown; $coinType)"
     return "$formattedAmount $symbol"
 }
 
@@ -127,14 +127,6 @@ fun HistoryItem(
     onClick: () -> Unit
 ) {
     ListItem(
-        headlineContent = {
-            Text(
-                tx.txType,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        },
         supportingContent = {
             Text(
                 if (isIncoming) "From: ${tx.sender.take(12)}..." else "Sent • ${tx.status}",
@@ -171,7 +163,7 @@ fun HistoryItem(
                 transferAmt?.toLong() ?: (tx.gasFee ?: tx.effects?.gasUsed ?: tx.gasUsed ?: 0L)
             val displayToken =
                 if (showingGasFee) tx.gasPayment?.coinType ?: "0x2::kanari::KANARI"
-                else firstTransfer?.transferTokenType
+                else firstTransfer.transferTokenType
             // Decimals source order: transfer entry (on-chain CoinMetadata),
             // then the wallet's balance metadata for the same token, then
             // protocol constants for the settlement coin. Never invent
@@ -179,7 +171,7 @@ fun HistoryItem(
             val displayDecimals: Int? = if (showingGasFee) {
                 settlementDecimalsOrNull(displayToken)
             } else {
-                firstTransfer?.transferDecimals
+                firstTransfer.transferDecimals
                     ?: displayToken?.lowercase()?.let { decimalsByType[it] }
             }
             val tokenSymbol = displayToken?.split("::")?.lastOrNull() ?: "KANARI"
@@ -205,7 +197,14 @@ fun HistoryItem(
             }
         },
         modifier = Modifier.clickable(onClick = onClick)
-    )
+    ) {
+        Text(
+            tx.txType,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
 }
 
 @Composable
@@ -252,11 +251,29 @@ fun TransactionDetailSheet(
         tx.senderAddress?.let { CopyableDetailRow(label = "Sender Address", value = it) }
         tx.module?.let { DetailRowShared(label = "Module", value = it) }
         tx.function?.let { DetailRowShared(label = "Function", value = it) }
-        DetailRowShared(label = "Nonce", value = tx.nonce?.toString() ?: "N/A")
         DetailRowShared(label = "Gas Limit", value = tx.gasLimit.toString())
         DetailRowShared(label = "Gas Price", value = tx.gasPrice.toString())
         tx.gasFee?.let { DetailRowShared(label = "Gas Fee", value = formatGasFee(tx, it)) }
         tx.gasUsed?.let { DetailRowShared(label = "Gas Used", value = it.toString()) }
+        tx.gasPayment?.let { gp ->
+            DetailRowShared(label = "Gas Coin Type", value = gp.coinType ?: "0x2::kanari::KANARI")
+            DetailRowShared(label = "Gas Budget", value = gp.budget.toString())
+            DetailRowShared(label = "Gas Payment Price", value = gp.price.toString())
+            gp.priceVersion?.let { DetailRowShared(label = "Gas Price Version", value = it.toString()) }
+            DetailRowShared(label = "Gas Payment Owner", value = gp.owner)
+            if (gp.paymentObjects.isNotEmpty()) {
+                DetailRowShared(
+                    label = "Gas Payment Objects",
+                    value = gp.paymentObjects.joinToString(" | ") { ref ->
+                        listOfNotNull(
+                            ref.objectId,
+                            ref.version?.let { v -> "v$v" },
+                            ref.digest?.take(12)
+                        ).joinToString(" · ")
+                    }
+                )
+            }
+        }
         tx.blockHeight?.let { DetailRowShared(label = "Block Height", value = it.toString()) }
         tx.effects?.let { eff ->
             DetailRowShared(label = "Effects Status", value = eff.status)
@@ -341,6 +358,27 @@ private fun CopyableDetailRow(label: String, value: String) {
                     tint = MaterialTheme.colorScheme.primary
                 )
             }
+        }
+    }
+}
+
+@androidx.compose.ui.tooling.preview.Preview(showBackground = true)
+@Composable
+fun HistoryScreenPreview() {
+    val context = LocalContext.current
+    val app = remember(context) {
+        object : android.app.Application() {
+            init {
+                attachBaseContext(context)
+            }
+        }
+    }
+    val viewModel = remember(app) { WalletViewModel(app) }
+    com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            HistoryScreen(
+                viewModel = viewModel
+            )
         }
     }
 }

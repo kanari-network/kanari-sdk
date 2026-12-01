@@ -7,7 +7,6 @@ import kotlinx.serialization.Serializable
 data class AccountInfo(
     val address: String? = null,
     val owner: String? = null,
-    val nonce: Long = 0,
     val modules: List<String> = emptyList(),
     @SerialName("token_balances") val tokenBalances: Map<String, Long> = emptyMap(),
     val balances: Map<String, Long> = emptyMap(),
@@ -47,7 +46,6 @@ data class TokenInfo(
     @SerialName("circulating_supply") val circulatingSupply: Long? = null,
     @SerialName("object_locked_supply") val objectLockedSupply: Long? = null,
     @SerialName("accounted_supply") val accountedSupply: Long? = null,
-    @SerialName("untracked_supply") val untrackedSupply: Long? = null,
     val decimals: Int? = null,
     val symbol: String = "",
     @SerialName("icon_url") val iconUrl: String? = null,

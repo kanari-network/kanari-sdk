@@ -6,11 +6,28 @@ use kanari_move_runtime_v2::{ChangeSet, changeset::CreatedObject, state::StateMa
 use move_core_types::account_address::AccountAddress;
 
 fn address_owner(owner: AccountAddress) -> ObjectOwnerKind {
-    ObjectOwnerKind::AddressOwner(owner.to_hex_literal())
+    ObjectOwnerKind::address_owner(&owner)
 }
 
 fn canonical_object_id(object_id: &str) -> String {
     kanari_types::object::canonical_object_id(object_id).invariant("object id should be valid hex")
+}
+
+const JAMES_COIN_TYPE: &str = "0x2::james::JAMES";
+const TREASURY_OWNER: &str = "0x9999";
+
+/// Seed the object-based supply authority for these hand-built coin objects.
+/// Production minting goes through `TreasuryCap<T>`; these tests construct
+/// `Coin<T>` objects directly, so they must also install the matching cap
+/// before the strict post-apply invariant runs.
+fn seed_james_supply(state: &mut StateManager, total_supply: u64) -> Result<()> {
+    let mut changeset = ChangeSet::new();
+    changeset.add_treasury(
+        AccountAddress::from_hex_literal(TREASURY_OWNER)?,
+        JAMES_COIN_TYPE.to_string(),
+        total_supply,
+    );
+    state.apply_changeset_without_supply_validation(&changeset)
 }
 
 #[test]
@@ -184,6 +201,7 @@ fn test_object_transfer_removes_from_old_owner() -> Result<()> {
 fn test_coin_split_inflation() -> Result<()> {
     // 1. Initialize StateManager
     let mut state = StateManager::new_in_memory();
+    seed_james_supply(&mut state, 1_000)?;
     let alice = AccountAddress::from_hex_literal("0x1111")?;
     let bob = AccountAddress::from_hex_literal("0x2222")?;
 
@@ -278,6 +296,7 @@ fn test_coin_split_inflation() -> Result<()> {
 #[test]
 fn test_transfer_with_same_version_is_not_treated_as_collision() -> Result<()> {
     let mut state = StateManager::new_in_memory();
+    seed_james_supply(&mut state, 500)?;
     let alice = AccountAddress::from_hex_literal("0x1111")?;
     let bob = AccountAddress::from_hex_literal("0x2222")?;
     let object_id = "0xABCD";
@@ -334,6 +353,7 @@ fn test_transfer_with_same_version_is_not_treated_as_collision() -> Result<()> {
 #[test]
 fn test_duplicate_created_object_id_keeps_latest_owner() -> Result<()> {
     let mut state = StateManager::new_in_memory();
+    seed_james_supply(&mut state, 1_000)?;
     let alice = AccountAddress::from_hex_literal("0x1111")?;
     let bob = AccountAddress::from_hex_literal("0x2222")?;
     let object_id = "0xDEAD";

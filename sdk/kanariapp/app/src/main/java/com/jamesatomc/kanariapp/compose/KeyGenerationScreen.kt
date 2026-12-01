@@ -41,7 +41,6 @@ import kotlinx.coroutines.withContext
 
 enum class ImportMethod { RECOVERY_PHRASE, PRIVATE_KEY }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun KeyGenerationScreen(
     onBack: () -> Unit,

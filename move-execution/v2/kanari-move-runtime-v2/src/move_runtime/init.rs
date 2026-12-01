@@ -27,7 +27,7 @@ impl MoveRuntime {
         let module_id = ModuleId::new(module_addr, Identifier::new(module_name)?);
         self.execute_entry_function_internal(
             &module_id,
-            "init",
+            GenesisModule::INIT_FUNCTION,
             vec![],
             args,
             ExecutionOptions::new(Some(module_addr), None, timestamp, tx_hash).bypass_entry_check(),
@@ -110,26 +110,26 @@ impl MoveRuntime {
         tx_hash: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
         let sender_addr = sender.unwrap_or(AccountAddress::ZERO);
-        let epoch_timestamp_ms = timestamp.unwrap_or(0);
+        let epoch_timestamp_ms = timestamp.unwrap_or(TxContextModule::DEFAULT_EPOCH_TIMESTAMP_MS);
         let tx_hash = if let Some(raw_tx_hash) = tx_hash {
-            if raw_tx_hash.len() == 32 {
+            if raw_tx_hash.len() == TxContextModule::TX_HASH_LENGTH as usize {
                 raw_tx_hash.to_vec()
             } else {
-                hash_data_blake3(raw_tx_hash).to_vec()
+                blake3(raw_tx_hash).to_vec()
             }
         } else {
             let mut input = Vec::new();
-            input.extend_from_slice(b"kanari-txctx-v1");
+            input.extend_from_slice(TxContextModule::TX_HASH_DOMAIN);
             input.extend_from_slice(sender_addr.as_ref());
             input.extend_from_slice(&epoch_timestamp_ms.to_le_bytes());
-            hash_data_blake3(&input).to_vec()
+            blake3(&input).to_vec()
         };
         let move_value = MoveValue::Struct(MoveStruct(vec![
             MoveValue::Address(sender_addr),
             MoveValue::vector_u8(tx_hash),
-            MoveValue::U64(0),
+            MoveValue::U64(TxContextModule::DEFAULT_EPOCH),
             MoveValue::U64(epoch_timestamp_ms),
-            MoveValue::U64(0),
+            MoveValue::U64(TxContextModule::DEFAULT_IDS_CREATED),
         ]));
         move_value.simple_serialize().require("Failed to serialize TxContext MoveValue")
     }

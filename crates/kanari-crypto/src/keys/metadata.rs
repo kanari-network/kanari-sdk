@@ -79,7 +79,10 @@ impl CurveType {
         !self.is_post_quantum()
     }
 
-    /// Returns true if BIP39/BIP32-style deterministic derivation is supported.
+    /// Returns true if deterministic path derivation is supported.
+    ///
+    /// Paths are BIP44-shaped labels bound with `Kanari-HD-v2` SHAKE256;
+    /// no BIP32 scalar derivation is used for any curve.
     pub fn supports_hd_wallet_derivation(&self) -> bool {
         matches!(self, CurveType::K256 | CurveType::P256 | CurveType::Ed25519)
     }

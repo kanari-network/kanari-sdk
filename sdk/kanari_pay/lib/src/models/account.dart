@@ -15,14 +15,12 @@ String _jsonString(dynamic value, {String fallback = ''}) {
 
 class AccountInfo extends Equatable {
   final String address;
-  final int nonce;
   final List<String> modules;
   final Map<String, int> tokenBalances;
   final List<ObjectInfo>? ownedObjects;
 
   const AccountInfo({
     required this.address,
-    required this.nonce,
     required this.modules,
     required this.tokenBalances,
     this.ownedObjects,
@@ -39,7 +37,6 @@ class AccountInfo extends Equatable {
 
     return AccountInfo(
       address: _jsonString(json['owner'] ?? json['address']),
-      nonce: _jsonInt(json['nonce']),
       modules: (json['modules'] as List<dynamic>? ?? const [])
           .map((item) => item.toString())
           .toList(),
@@ -52,7 +49,6 @@ class AccountInfo extends Equatable {
 
   Map<String, dynamic> toJson() => {
     'owner': address,
-    'nonce': nonce,
     'modules': modules,
     'balances': tokenBalances,
     'owned_objects': ownedObjects?.map((item) => item.toJson()).toList(),
@@ -61,7 +57,6 @@ class AccountInfo extends Equatable {
   @override
   List<Object?> get props => [
     address,
-    nonce,
     modules,
     tokenBalances,
     ownedObjects,
@@ -157,7 +152,6 @@ class TokenInfo extends Equatable {
   final int circulatingSupply;
   final int objectLockedSupply;
   final int accountedSupply;
-  final int untrackedSupply;
   final int? decimals;
   final String symbol;
   final String? iconUrl;
@@ -171,7 +165,6 @@ class TokenInfo extends Equatable {
     required this.circulatingSupply,
     required this.objectLockedSupply,
     required this.accountedSupply,
-    required this.untrackedSupply,
     required this.decimals,
     required this.symbol,
     this.iconUrl,
@@ -201,7 +194,6 @@ class TokenInfo extends Equatable {
         json['accounted_supply'],
         fallback: totalSupply,
       ),
-      untrackedSupply: _jsonInt(json['untracked_supply']),
       decimals: _jsonDecimals(json['decimals']),
       symbol: TokenBalance._normalizeSymbol(json['symbol'], isKanari: isKanari),
       iconUrl: json['icon_url'] as String?,
@@ -217,7 +209,6 @@ class TokenInfo extends Equatable {
     'circulating_supply': circulatingSupply,
     'object_locked_supply': objectLockedSupply,
     'accounted_supply': accountedSupply,
-    'untracked_supply': untrackedSupply,
     'decimals': decimals,
     'symbol': symbol,
     'icon_url': iconUrl,
@@ -233,7 +224,6 @@ class TokenInfo extends Equatable {
     circulatingSupply,
     objectLockedSupply,
     accountedSupply,
-    untrackedSupply,
     decimals,
     symbol,
     iconUrl,

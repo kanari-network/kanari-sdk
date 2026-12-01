@@ -1,71 +1,140 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Gas accounting on a changeset.
+//! Object-derived gas accounting on a changeset.
+//!
+//! There is no fee amount, recipient or settlement-coin metadata here. The
+//! engine creates a real DAO-owned `Coin<T>` object for every non-zero fee and
+//! records only its id. Every consumer reads the amount/owner/type from those
+//! objects, so a fee can never exist as a ledger-only credit.
 
-use crate::changeset::ChangeSet;
+use crate::changeset::{ChangeSet, CreatedObject};
 use kanari_types::coin::CoinModule;
+use kanari_types::gas_coin::GAS_COIN;
+use kanari_types::genesis::GenesisModule;
+use kanari_types::layout::{MOVE_U64_BYTES, MOVE_UID_BYTES};
+use kanari_types::object::INITIAL_OBJECT_VERSION;
 use move_core_types::account_address::AccountAddress;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Test/helper-only seed: distinct calls must not collapse onto one fee object.
+/// Consensus execution uses the transaction hash through
+/// `add_gas_fee_coin_object` and never touches this counter.
+static HELPER_FEE_SEED: AtomicU64 = AtomicU64::new(0);
+
+fn next_helper_fee_seed() -> [u8; MOVE_U64_BYTES] {
+    HELPER_FEE_SEED.fetch_add(1, Ordering::Relaxed).to_le_bytes()
+}
 
 impl ChangeSet {
-    /// Collect gas fees to DAO
-    pub fn collect_gas(&mut self, dao_address: AccountAddress, gas_amount: u64) {
-        self.collect_gas_for_coin(dao_address, kanari_types::gas_coin::GAS_COIN, gas_amount);
-    }
-
-    /// Canonical settlement coin for this changeset (`None` = native KANARI).
-    pub fn gas_coin_type(&self) -> &str {
-        self.gas_coin_type.as_deref().unwrap_or(kanari_types::gas_coin::GAS_COIN)
-    }
-
-    /// Whether gas settles in native KANARI (legacy accounting path).
-    pub fn is_native_gas(&self) -> bool {
-        self.gas_coin_type.as_deref().is_none_or(|coin| coin == kanari_types::gas_coin::GAS_COIN)
-    }
-
-    /// Record the settlement coin before collecting fees.
-    pub fn set_gas_coin_type(&mut self, coin_type: &str) {
+    /// Create a real `Coin<T>` object for a fee and reference it from this
+    /// changeset. `seed` must make the id unique per transaction (the engine
+    /// uses the transaction hash); tests pass a fixed seed.
+    pub fn add_gas_fee_coin_object(
+        &mut self,
+        collector: AccountAddress,
+        coin_type: &str,
+        amount: u64,
+        seed: &[u8],
+    ) -> String {
         let normalized = CoinModule::normalize_token_type(coin_type);
-        if normalized == kanari_types::gas_coin::GAS_COIN {
-            self.gas_coin_type = None;
-        } else {
-            self.gas_coin_type = Some(normalized);
-        }
+        let object_type = CoinModule::coin_type(&normalized);
+        let mut ordinal = GenesisModule::INITIAL_ORDINAL;
+        let object_id = loop {
+            let mut input = CoinModule::FEE_COIN_OBJECT_ID_DOMAIN.to_vec();
+            input.extend_from_slice(seed);
+            input.extend_from_slice(collector.as_ref());
+            input.extend_from_slice(normalized.as_bytes());
+            input.extend_from_slice(&amount.to_le_bytes());
+            input.extend_from_slice(&ordinal.to_le_bytes());
+            let candidate =
+                AccountAddress::new(kanari_types::hash::blake3(&input)).to_hex_literal();
+            if !self.created_objects.iter().any(|(id, _)| id == &candidate) {
+                break candidate;
+            }
+            ordinal = ordinal.saturating_add(1);
+        };
+        let mut data = vec![0u8; MOVE_UID_BYTES];
+        data.extend_from_slice(&amount.to_le_bytes());
+        self.add_created_object(
+            collector,
+            object_type,
+            data,
+            INITIAL_OBJECT_VERSION,
+            None,
+            None,
+            Some(object_id.clone()),
+        );
+        self.add_gas_fee_coin(object_id.clone());
+        object_id
     }
 
-    /// Record gas fees collected for the DAO in any supported coin.
-    ///
-    /// Native KANARI keeps the legacy ledger path (owner delta + native gas
-    /// credits). For other coins, `token_gas_credits` records the sender's
-    /// object debit; the engine adds an equal DAO-owned `Coin<T>` output.
+    /// Convenience for native-gas callers and tests.
+    pub fn collect_gas(&mut self, collector: AccountAddress, amount: u64) -> String {
+        self.add_gas_fee_coin_object(collector, GAS_COIN, amount, &next_helper_fee_seed())
+    }
+
+    /// Convenience for non-native-gas callers and tests.
     pub fn collect_gas_for_coin(
         &mut self,
-        dao_address: AccountAddress,
+        collector: AccountAddress,
         coin_type: &str,
-        gas_amount: u64,
-    ) {
-        let normalized = CoinModule::normalize_token_type(coin_type);
-        if normalized == kanari_types::gas_coin::GAS_COIN {
-            self.get_or_create_owner_delta(dao_address).credit(gas_amount);
-            let collected = self.native_gas_credits.entry(dao_address).or_insert(0);
-            *collected = collected.saturating_add(gas_amount);
-            return;
-        }
-        self.set_gas_coin_type(&normalized);
-        let collected = self.token_gas_credits.entry(normalized).or_insert(0);
-        *collected = collected.saturating_add(gas_amount);
-        // DAO address is retained in the native credit map with zero effect so
-        // conflict analysis still serializes fee collection per collector.
-        self.native_gas_credits.entry(dao_address).or_insert(0);
+        amount: u64,
+    ) -> String {
+        self.add_gas_fee_coin_object(collector, coin_type, amount, &next_helper_fee_seed())
     }
 
-    /// Total gas debited for `coin_type` in this changeset.
-    pub fn gas_debit_for_coin(&self, coin_type: &str) -> u64 {
-        let normalized = CoinModule::normalize_token_type(coin_type);
-        if normalized == kanari_types::gas_coin::GAS_COIN {
-            return self.native_gas_credits.values().copied().sum();
+    /// The canonical fee coin objects created by these effects.
+    pub fn gas_fee_coin_objects(&self) -> impl Iterator<Item = &CreatedObject> {
+        self.gas_fee_coins.iter().filter_map(|fee_id| {
+            let canonical = crate::common::ids::canonical_object_id(fee_id)?;
+            self.created_objects.iter().find_map(|(object_id, object)| {
+                (crate::common::ids::canonical_object_id(object_id).as_deref()
+                    == Some(canonical.as_str()))
+                .then_some(object)
+            })
+        })
+    }
+
+    /// Record the canonical id of a newly created fee coin object.
+    pub fn add_gas_fee_coin(&mut self, object_id: String) {
+        if !self.gas_fee_coins.contains(&object_id) {
+            self.gas_fee_coins.push(object_id);
         }
-        self.token_gas_credits.get(&normalized).copied().unwrap_or(0)
+    }
+
+    /// Total fee, summed from the referenced `Coin<T>` objects.
+    pub fn gas_fee_total(&self) -> u64 {
+        self.gas_fee_coin_objects()
+            .filter_map(|object| CoinModule::read_balance(&object.data))
+            .fold(0u64, |total, amount| total.saturating_add(amount))
+    }
+
+    /// Fee recipient, read from the first referenced object's owner.
+    pub fn gas_fee_collector(&self) -> Option<AccountAddress> {
+        self.gas_fee_coin_objects().next().map(|object| object.owner)
+    }
+
+    /// Settlement coin, read from the first referenced object's `Coin<T>` type.
+    pub fn gas_coin_type(&self) -> &str {
+        let Some(object) = self.gas_fee_coin_objects().next() else {
+            return GAS_COIN;
+        };
+        if !CoinModule::is_coin_object_type(&object.type_) {
+            return GAS_COIN;
+        }
+        let (Some(start), Some(end)) = (object.type_.find('<'), object.type_.rfind('>')) else {
+            return GAS_COIN;
+        };
+        if end <= start {
+            return GAS_COIN;
+        }
+        &object.type_[start + 1..end]
+    }
+
+    /// Whether gas settles in native KANARI.
+    pub fn is_native_gas(&self) -> bool {
+        CoinModule::normalize_token_type(self.gas_coin_type()) == GAS_COIN
     }
 
     /// Sets the total gas consumed by this execution.

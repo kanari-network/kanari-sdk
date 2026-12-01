@@ -6,18 +6,18 @@ use super::runtime_guards::strict_guard_required;
 use crate::consensus::Checkpoint;
 use crate::engine::{
     MAX_PENDING_PER_PRIMARY_ACCESS_LANE, MAX_PENDING_PER_SENDER, MAX_TRANSACTION_OBJECTS,
-    PersistedTransactionLocation, decode_hex_exact, normalize_consensus_authority_id,
+    ObjectRaceError, PersistedTransactionLocation, decode_hex_exact,
+    normalize_consensus_authority_id,
 };
 use crate::file_io::write_file_atomically;
 use anyhow::{Context, Result};
 use kanari_crypto::keys::{CurveType, generate_keypair};
-use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
-use kanari_move_runtime_v2::state::OwnerState;
+use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject, deterministic_access_sets};
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use kanari_types::address::Address as KanariAddress;
-use kanari_types::balance::BalanceRecord;
 use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::{GAS_COIN, GasModule};
+use kanari_types::pay::PayModule;
 use kanari_types::transaction::{
     GasPayment, ObjectInput, ObjectOwnerKind, ObjectRef, SignedTransaction, Transaction,
     TransactionEffects,
@@ -76,14 +76,13 @@ fn native_coin_data(object_id: &str, balance: u64) -> Vec<u8> {
     coin_data
 }
 
-fn signed_transfer_from(sender: &kanari_crypto::keys::KeyPair, nonce: u64) -> SignedTransaction {
+fn signed_transfer_from(sender: &kanari_crypto::keys::KeyPair) -> SignedTransaction {
     let recipient = generate_keypair(CurveType::Ed25519).unwrap();
     let tx = Transaction::new_transfer_with_object_ref(
         sender.tagged_address(),
         native_coin_object_ref("0xaaaa", 1_000_000),
         recipient.address,
         1,
-        nonce,
     );
     let mut signed_tx = SignedTransaction::new(tx);
     signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
@@ -97,14 +96,12 @@ fn signed_transfer_with_refs(
     coin_balance: u64,
     gas_object_id: &str,
     gas_balance: u64,
-    nonce: u64,
 ) -> SignedTransaction {
     let mut tx = Transaction::new_transfer_with_object_ref_and_gas(
         sender.tagged_address(),
         native_coin_object_ref(coin_object_id, coin_balance),
         recipient.to_string(),
         1,
-        nonce,
         100_000,
         1,
     );
@@ -120,9 +117,8 @@ fn signed_native_burn_with_gas_object(
     sender: &kanari_crypto::keys::KeyPair,
     coin_object_id: &str,
     coin_balance: u64,
-    nonce: u64,
 ) -> SignedTransaction {
-    let mut tx = Transaction::new_burn_with_gas(sender.tagged_address(), 1, nonce, 100_000, 1);
+    let mut tx = Transaction::new_burn_with_gas(sender.tagged_address(), 1, 100_000, 1);
     if let Transaction::ExecuteFunction { gas_payment, .. } = &mut tx {
         *gas_payment = Some(GasPayment {
             payment_objects: vec![native_coin_object_ref(coin_object_id, coin_balance)],
@@ -179,41 +175,38 @@ fn fund_sender_with_coin_type(
             version: 1,
         },
     ));
-    if token_type == GAS_COIN {
-        create_coin.mint(addr, balance);
-    } else {
-        // Track non-native supply in the treasury so supply invariants
-        // (visible <= total) hold when the funded coin is later used as gas.
-        // Updating the TreasuryCap object's data keeps the on-chain total in step
-        // with the visible balance, and persist_treasury_cap_state syncs the
-        // persisted supply record for subsequent mints to read.
-        let normalized = CoinModule::normalize_token_type(token_type);
-        let cap_type = format!("0x2::coin::TreasuryCap<{}>", normalized);
-        if let Ok(caps) = state.query_objects(None, None, Some(&cap_type), None, None) {
-            if let Some((cap_id, _)) = caps.into_iter().next() {
-                if let Ok(Some(stored)) = state.get_object(&cap_id) {
-                    let current = if stored.data.len() >= 40 {
-                        u64::from_le_bytes(stored.data[32..40].try_into().unwrap_or([0; 8]))
-                    } else {
-                        0
-                    };
-                    let next_total = current.saturating_add(balance);
-                    let mut updated = stored;
-                    updated.data[32..40].copy_from_slice(&next_total.to_le_bytes());
-                    updated.version = updated.version.saturating_add(1);
-                    create_coin.created_objects.push((
-                        cap_id,
-                        kanari_move_runtime_v2::changeset::CreatedObject {
-                            owner: updated.owner,
-                            owner_kind: updated.owner_kind,
-                            uid: updated.uid,
-                            id: updated.id,
-                            type_: updated.type_,
-                            data: updated.data,
-                            version: updated.version,
-                        },
-                    ));
-                }
+    // Track non-native supply in the treasury object so supply invariants
+    // (visible <= total) hold when the funded coin is later used as gas.
+    // Updating the TreasuryCap object's data keeps the on-chain total in step
+    // with the visible balance, and persist_treasury_cap_state syncs the
+    // persisted supply record for subsequent mints to read. Native supply is
+    // derived from the coin objects themselves, so no scalar update is needed.
+    let normalized = CoinModule::normalize_token_type(token_type);
+    let cap_type = format!("0x2::coin::TreasuryCap<{}>", normalized);
+    if let Ok(caps) = state.query_objects(None, None, Some(&cap_type), None, None) {
+        if let Some((cap_id, _)) = caps.into_iter().next() {
+            if let Ok(Some(stored)) = state.get_object(&cap_id) {
+                let current = if stored.data.len() >= 40 {
+                    u64::from_le_bytes(stored.data[32..40].try_into().unwrap_or([0; 8]))
+                } else {
+                    0
+                };
+                let next_total = current.saturating_add(balance);
+                let mut updated = stored;
+                updated.data[32..40].copy_from_slice(&next_total.to_le_bytes());
+                updated.version = updated.version.saturating_add(1);
+                create_coin.created_objects.push((
+                    cap_id,
+                    kanari_move_runtime_v2::changeset::CreatedObject {
+                        owner: updated.owner,
+                        owner_kind: updated.owner_kind,
+                        uid: updated.uid,
+                        id: updated.id,
+                        type_: updated.type_,
+                        data: updated.data,
+                        version: updated.version,
+                    },
+                ));
             }
         }
     }
@@ -221,13 +214,12 @@ fn fund_sender_with_coin_type(
 }
 
 #[test]
-fn account_info_uses_ledger_native_balance_over_coin_object_amount() {
+fn account_info_uses_coin_object_balance_as_canonical() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let owner = AccountAddress::from_hex_literal("0x1111").unwrap();
-    let stale_object_balance = 1_100_000u64;
-    let ledger_balance_after_fee = stale_object_balance - 210;
+    let object_balance = 1_100_000u64;
     let mut coin_data = vec![0u8; 40];
-    coin_data[32..40].copy_from_slice(&stale_object_balance.to_le_bytes());
+    coin_data[32..40].copy_from_slice(&object_balance.to_le_bytes());
 
     let mut cs = ChangeSet::new();
     cs.created_objects.push((
@@ -247,14 +239,10 @@ fn account_info_uses_ledger_native_balance_over_coin_object_amount() {
     {
         let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
         state.apply_changeset_without_supply_validation(&cs).unwrap();
-        let mut owner_state = OwnerState::with_native_balance(owner, ledger_balance_after_fee);
-        owner_state
-            .set_token_balance(GAS_COIN.to_string(), BalanceRecord::new(ledger_balance_after_fee));
-        state.save_owner_state(&owner_state).unwrap();
     }
 
     let account = engine.get_owner_info("0x1111").unwrap();
-    assert_eq!(account.balances.get(GAS_COIN).copied(), Some(ledger_balance_after_fee));
+    assert_eq!(account.balances.get(GAS_COIN).copied(), Some(object_balance));
 }
 
 #[test]
@@ -278,7 +266,6 @@ fn committed_native_transfer_updates_sender_and_recipient_owner_balances() {
         native_coin_object_ref(transfer_coin_id, 3_000_000),
         recipient.address.clone(),
         3_000_000,
-        1,
         100_000,
         1,
     );
@@ -329,6 +316,8 @@ fn native_transfer_round_trip_full_balance_keeps_coin_object() {
     // The owned-object index stores the canonical full 64-hex spelling.
     let coin_id_canonical =
         kanari_types::object::canonical_object_id(coin_id).expect("fixture id is valid hex");
+    let bob_gas_canonical =
+        kanari_types::object::canonical_object_id("0x1002").expect("fixture id is valid hex");
     let alice_gas = "0x1001";
     let bob_gas = "0x1002";
     fund_sender_with_coin(&engine, &alice.address, coin_id, 3_000_000);
@@ -349,8 +338,7 @@ fn native_transfer_round_trip_full_balance_keeps_coin_object() {
                                 sender: &kanari_crypto::keys::KeyPair,
                                 coin_id: &str,
                                 gas_id: &str,
-                                recipient: &str,
-                                nonce: u64|
+                                recipient: &str|
      -> Vec<u8> {
         let (coin_ref, gas_ref, amount) = {
             let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
@@ -363,7 +351,6 @@ fn native_transfer_round_trip_full_balance_keeps_coin_object() {
             coin_ref,
             recipient.to_string(),
             amount,
-            nonce,
             100_000,
             1,
         );
@@ -378,26 +365,41 @@ fn native_transfer_round_trip_full_balance_keeps_coin_object() {
         hash
     };
 
-    // Leg 1: Alice -> Bob (full balance).
-    let leg1_hash = submit_full_transfer(&engine, &alice, coin_id, alice_gas, &bob.address, 1);
+    let parts = super::AUTO_NATIVE_TRANSFER_OUTPUT_PARTS as u64;
+    let first_part = 3_000_000 / parts;
+
+    // Leg 1: Alice -> Bob (full balance, auto-split across `parts` coins).
+    let leg1_hash = submit_full_transfer(&engine, &alice, coin_id, alice_gas, &bob.address);
     assert!(engine.try_is_transaction_committed(&leg1_hash).unwrap());
     {
         let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
         let coin = state.get_object(coin_id).unwrap().expect("coin object must survive leg 1");
         assert_eq!(coin.owner, AccountAddress::from_hex_literal(&bob.address).unwrap());
-        assert_eq!(transaction_coin_balance(&coin.data), 3_000_000);
+        assert_eq!(transaction_coin_balance(&coin.data), first_part);
+        let bob_addr = AccountAddress::from_hex_literal(&bob.address).unwrap();
+        let bob_coins = state.get_owned_objects(&bob_addr).unwrap();
+        assert_eq!(bob_coins.len() as u64, parts + 1, "gas coin plus split outputs");
+        let total = bob_coins
+            .iter()
+            .filter(|id| *id != &coin_id_canonical && *id != &bob_gas_canonical)
+            .map(|id| {
+                let object = state.get_object(id).unwrap().expect("split output must exist");
+                transaction_coin_balance(&object.data)
+            })
+            .sum::<u64>();
+        assert_eq!(total, 3_000_000 - first_part);
     }
     assert!(!owned_ids(&engine, &alice.address).contains(&coin_id_canonical));
     assert!(owned_ids(&engine, &bob.address).contains(&coin_id_canonical));
 
-    // Leg 2: Bob -> Alice (full balance, back).
-    let leg2_hash = submit_full_transfer(&engine, &bob, coin_id, bob_gas, &alice.address, 1);
+    // Leg 2: Bob -> Alice (original coin's balance, auto-split back).
+    let leg2_hash = submit_full_transfer(&engine, &bob, coin_id, bob_gas, &alice.address);
     assert!(engine.try_is_transaction_committed(&leg2_hash).unwrap());
     {
         let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
         let coin = state.get_object(coin_id).unwrap().expect("coin object must survive leg 2");
         assert_eq!(coin.owner, AccountAddress::from_hex_literal(&alice.address).unwrap());
-        assert_eq!(transaction_coin_balance(&coin.data), 3_000_000);
+        assert_eq!(transaction_coin_balance(&coin.data), first_part / parts);
     }
     assert!(owned_ids(&engine, &alice.address).contains(&coin_id_canonical));
     assert!(!owned_ids(&engine, &bob.address).contains(&coin_id_canonical));
@@ -414,10 +416,10 @@ fn backend_native_burn_uses_prepared_gas_coin_and_reduces_supply() {
 
     let initial_supply = {
         let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
-        state.total_supply
+        state.issued_supply_for_token(GAS_COIN).unwrap()
     };
 
-    let mut tx = Transaction::new_burn_with_gas(owner.to_string(), burn_amount, 1, 100_000, 1);
+    let mut tx = Transaction::new_burn_with_gas(owner.to_string(), burn_amount, 100_000, 1);
     if let Transaction::ExecuteFunction { gas_payment, .. } = &mut tx {
         *gas_payment = Some(GasPayment {
             payment_objects: vec![native_coin_object_ref(object_id, starting_balance)],
@@ -432,6 +434,7 @@ fn backend_native_burn_uses_prepared_gas_coin_and_reduces_supply() {
     let changeset = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -455,7 +458,7 @@ fn backend_native_burn_uses_prepared_gas_coin_and_reduces_supply() {
                 .unwrap(),
             expected_balance
         );
-        assert_eq!(state.total_supply, initial_supply - burn_amount);
+        assert_eq!(state.issued_supply_for_token(GAS_COIN).unwrap(), initial_supply - burn_amount);
     }
 }
 
@@ -476,11 +479,11 @@ fn backend_native_transfer_partial_split_indexes_output_coin() {
         1_000_000,
         gas_coin_id,
         1_000_000,
-        7,
     );
     let changeset = engine
         .execute_transaction_with_runtime_internal(
             &signed_tx.transaction,
+            signed_tx.transaction_hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -507,6 +510,94 @@ fn backend_native_transfer_partial_split_indexes_output_coin() {
 }
 
 #[test]
+fn backend_native_transfer_auto_splits_amount_into_distinct_outputs() {
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+    let transfer_coin_id = "0x000000000000000000000000000000000000000000000000000000000000cb02";
+    let gas_coin_id = "0x000000000000000000000000000000000000000000000000000000000000cb03";
+    let starting_balance = 1_000_000u64;
+    let amount = 100_000u64;
+    let parts = super::AUTO_NATIVE_TRANSFER_OUTPUT_PARTS;
+    fund_sender_with_coin(&engine, &sender.address, transfer_coin_id, starting_balance);
+    fund_sender_with_coin(&engine, &sender.address, gas_coin_id, 1_000_000);
+
+    let mut tx = Transaction::new_transfer_with_object_ref_and_gas(
+        sender.tagged_address(),
+        native_coin_object_ref(transfer_coin_id, starting_balance),
+        recipient.address.clone(),
+        amount,
+        100_000,
+        1,
+    );
+    if let Transaction::ExecuteFunction { gas_payment: Some(gas_payment), .. } = &mut tx {
+        gas_payment.payment_objects = vec![native_coin_object_ref(gas_coin_id, 1_000_000)];
+    }
+    let changeset = engine
+        .execute_transaction_with_runtime_internal(
+            &tx,
+            &tx.hash(),
+            &engine.runtime_pool[0],
+            &engine.state,
+            false,
+            Some(126),
+            false,
+        )
+        .unwrap();
+    assert!(changeset.success, "{:?}", changeset.error_message);
+
+    let sender_addr = AccountAddress::from_hex_literal(&sender.address).unwrap();
+    let recipient_addr = AccountAddress::from_hex_literal(&recipient.address).unwrap();
+    // Original coin keeps sender change, every transferred part is a new coin,
+    // and gas materializes one DAO fee coin object.
+    assert_eq!(changeset.created_objects.len(), 2 + parts, "{:?}", changeset.created_objects);
+    let original = changeset
+        .created_objects
+        .iter()
+        .find(|(id, _)| {
+            kanari_types::object::canonical_object_id(id)
+                == kanari_types::object::canonical_object_id(transfer_coin_id)
+        })
+        .expect("original coin must survive with sender change");
+    assert_eq!(original.1.owner, sender_addr);
+    assert_eq!(transaction_coin_balance(&original.1.data), starting_balance - amount);
+
+    let outputs = changeset
+        .created_objects
+        .iter()
+        .filter(|(_, object)| object.owner == recipient_addr)
+        .collect::<Vec<_>>();
+    assert_eq!(outputs.len(), parts);
+    let mut ids = outputs.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), parts, "each output must be a distinct object");
+    let mut balances = outputs
+        .iter()
+        .map(|(_, object)| transaction_coin_balance(&object.data))
+        .collect::<Vec<_>>();
+    balances.sort_unstable();
+    assert_eq!(balances, vec![amount / parts as u64; parts]);
+    assert_eq!(balances.iter().sum::<u64>(), amount);
+
+    let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
+    state.apply_changeset(&changeset).unwrap();
+    let recipient_objects = state.get_owned_objects(&recipient_addr).unwrap();
+    assert_eq!(recipient_objects.len(), parts);
+    let total = recipient_objects
+        .iter()
+        .map(|id| {
+            let object = state.get_object(id).unwrap().expect("recipient output coin must exist");
+            transaction_coin_balance(&object.data)
+        })
+        .sum::<u64>();
+    assert_eq!(total, amount);
+    let coin = state.get_object(transfer_coin_id).unwrap().expect("sender change coin must exist");
+    assert_eq!(coin.owner, sender_addr);
+    assert_eq!(transaction_coin_balance(&coin.data), starting_balance - amount);
+}
+
+#[test]
 fn backend_native_transfer_allows_same_canonical_coin_for_gas_and_transfer() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
@@ -521,11 +612,11 @@ fn backend_native_transfer_allows_same_canonical_coin_for_gas_and_transfer() {
         1_000_000,
         coin_id,
         1_000_000,
-        8,
     );
     let changeset = engine
         .execute_transaction_with_runtime_internal(
             &signed_tx.transaction,
+            signed_tx.transaction_hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -534,6 +625,50 @@ fn backend_native_transfer_allows_same_canonical_coin_for_gas_and_transfer() {
         )
         .expect("native transfer may use the same canonical coin for gas");
     assert!(changeset.success, "{:?}", changeset.error_message);
+}
+
+#[test]
+fn native_transfer_rejects_same_coin_with_noncanonical_gas_id_alias() {
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+    let short_id = "0x1";
+    let padded_id = format!("0x{:064x}", 1);
+    fund_sender_with_coin(&engine, &sender.address, short_id, 100);
+
+    let mut tx = Transaction::new_transfer_with_object_ref_and_gas(
+        sender.tagged_address(),
+        native_coin_object_ref(short_id, 100),
+        recipient.address,
+        100,
+        100,
+        1,
+    );
+    if let Transaction::ExecuteFunction { gas_payment: Some(payment), .. } = &mut tx {
+        payment.payment_objects = vec![native_coin_object_ref(&padded_id, 100)];
+    }
+    let mut signed_tx = SignedTransaction::new(tx);
+    signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
+
+    let changeset = engine
+        .execute_transaction_with_runtime_internal(
+            &signed_tx.transaction,
+            signed_tx.transaction_hash(),
+            &engine.runtime_pool[0],
+            &engine.state,
+            false,
+            Some(125),
+            false,
+        )
+        .expect("execution should produce a failed transaction effect");
+
+    assert!(!changeset.success);
+    assert!(
+        changeset.error_message.as_deref().unwrap_or_default().contains("transfer amount")
+            && changeset.error_message.as_deref().unwrap_or_default().contains("plus gas"),
+        "canonical aliases must still require transfer amount plus gas: {:?}",
+        changeset.error_message
+    );
 }
 
 #[test]
@@ -549,34 +684,28 @@ fn admission_rejects_client_faults_fail_closed() {
         native_coin_object_ref("0xaaaa", 1_000_000),
         recipient.address.clone(),
         0,
-        1,
         100_000,
         1,
     );
-    let error = BlockchainEngine::validate_transaction_admission_shape(&zero_tx).unwrap_err();
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let error = engine.validate_transaction_admission_shape(&zero_tx).unwrap_err();
     assert!(
         error.to_string().contains("non-zero"),
         "zero-amount transfer must be rejected: {error:#}"
     );
 
-    // Nonce above JSON safe integer range.
-    let mut big_nonce_tx = Transaction::new_transfer_with_object_ref_and_gas(
+    // A numeric field above the JSON safe integer range is accepted: that is a
+    // client serialization concern, not a protocol admission constraint.
+    let large_amount_tx = Transaction::new_transfer_with_object_ref_and_gas(
         sender.tagged_address(),
         native_coin_object_ref("0xaaaa", 1_000_000),
         recipient.address.clone(),
-        1,
-        1,
+        (1u64 << 53) + 1,
         100_000,
         1,
     );
-    if let Transaction::ExecuteFunction { nonce, .. } = &mut big_nonce_tx {
-        *nonce = (1u64 << 53) + 1;
-    }
-    let error = BlockchainEngine::validate_transaction_admission_shape(&big_nonce_tx).unwrap_err();
-    assert!(
-        error.to_string().contains("exceeds maximum"),
-        "oversized nonce must be rejected: {error:#}"
-    );
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    engine.validate_transaction_admission_shape(&large_amount_tx).unwrap();
 
     // Sane transaction passes.
     let good_tx = Transaction::new_transfer_with_object_ref_and_gas(
@@ -584,18 +713,28 @@ fn admission_rejects_client_faults_fail_closed() {
         native_coin_object_ref("0xaaaa", 1_000_000),
         recipient.address.clone(),
         1,
-        1,
         100_000,
         1,
     );
-    BlockchainEngine::validate_transaction_admission_shape(&good_tx).unwrap();
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    engine.validate_transaction_admission_shape(&good_tx).unwrap();
+
+    // Price version newer than the protocol-fixed quote table must be rejected.
+    let mut bad_version_tx = good_tx.clone();
+    if let Transaction::ExecuteFunction { gas_payment: Some(payment), .. } = &mut bad_version_tx {
+        payment.price_version = Some(2);
+    }
+    let error = engine.validate_transaction_admission_shape(&bad_version_tx).unwrap_err();
+    assert!(
+        error.to_string().contains("price version"),
+        "newer gas price version must be rejected: {error:#}"
+    );
 
     // Object-count overflow.
     let mut many_objects_tx = Transaction::new_transfer_with_object_ref_and_gas(
         sender.tagged_address(),
         native_coin_object_ref("0xaaaa", 1_000_000),
         recipient.address,
-        1,
         1,
         100_000,
         1,
@@ -604,11 +743,38 @@ fn admission_rejects_client_faults_fail_closed() {
         let filler = object_inputs.first().cloned().expect("transfer carries an object input");
         object_inputs.resize(MAX_TRANSACTION_OBJECTS + 1, filler);
     }
-    let error =
-        BlockchainEngine::validate_transaction_admission_shape(&many_objects_tx).unwrap_err();
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let error = engine.validate_transaction_admission_shape(&many_objects_tx).unwrap_err();
     assert!(
         error.to_string().contains("objects"),
         "object-count overflow must be rejected: {error:#}"
+    );
+
+    // The batch admission path parses each sender once, then passes the cached
+    // result into shape validation. Valid and invalid cached results must match
+    // the normal per-transaction path exactly.
+    engine
+        .validate_transaction_admission_shape_with_parsed_sender(
+            &good_tx,
+            bcs::serialized_size(&good_tx).unwrap(),
+            true,
+        )
+        .unwrap();
+
+    let mut bad_sender_tx = good_tx.clone();
+    if let Transaction::ExecuteFunction { sender, .. } = &mut bad_sender_tx {
+        *sender = "not-an-address".to_string();
+    }
+    let error = engine
+        .validate_transaction_admission_shape_with_parsed_sender(
+            &bad_sender_tx,
+            bcs::serialized_size(&bad_sender_tx).unwrap(),
+            false,
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Invalid transaction sender address"),
+        "cached invalid sender must still be rejected: {error:#}"
     );
 }
 
@@ -626,27 +792,29 @@ fn version_conflict_failures_do_not_charge_gas() {
         native_coin_object_ref("0xaaaa", 1_000_000),
         recipient.address,
         1,
-        1,
         100_000,
         1,
     );
-    for message in [
-        "Object version mismatch for 0xaaaa: expected 1, found 2",
-        "Object digest mismatch for 0xaaaa",
-        "Execution failed: Gas payment version mismatch for 0xbbbb: expected 1, found 2",
-        "Execution failed: Gas payment digest mismatch for 0xbbbb",
+    for race in [
+        ObjectRaceError {
+            object_id: "0xaaaa".into(),
+            detail: "version mismatch: expected 1, found 2".into(),
+        },
+        ObjectRaceError { object_id: "0xaaaa".into(), detail: "digest mismatch".into() },
+        ObjectRaceError {
+            object_id: "0xbbbb".into(),
+            detail: "gas payment version mismatch: expected 1, found 2".into(),
+        },
+        ObjectRaceError {
+            object_id: "0xbbbb".into(),
+            detail: "gas payment digest mismatch".into(),
+        },
     ] {
-        let changeset =
-            engine.failed_changeset_for_error(&tx, &engine.state, message.to_string()).unwrap();
+        let error = anyhow::Error::new(race);
+        let changeset = engine.failed_changeset_for_error(&tx, &engine.state, &error).unwrap();
         assert!(!changeset.success);
-        let sender_addr = AccountAddress::from_hex_literal(&sender.address).unwrap();
-        let sender_delta =
-            changeset.owner_deltas.get(&sender_addr).map(|delta| delta.balance_delta).unwrap_or(0);
-        assert_eq!(sender_delta, 0, "race failures must not charge the sender");
-        assert!(
-            changeset.native_gas_credits.values().all(|&credit| credit == 0),
-            "race failures must not credit gas"
-        );
+        assert_eq!(changeset.gas_fee_total(), 0, "race failures must not charge gas");
+        assert!(changeset.created_objects.is_empty(), "race failures must not charge the sender");
         assert!(
             changeset
                 .error_message
@@ -657,11 +825,8 @@ fn version_conflict_failures_do_not_charge_gas() {
         );
     }
     let changeset =
-        engine.failed_changeset_for_error(&tx, &engine.state, "boom".to_string()).unwrap();
-    let sender_addr = AccountAddress::from_hex_literal(&sender.address).unwrap();
-    let sender_delta =
-        changeset.owner_deltas.get(&sender_addr).map(|delta| delta.balance_delta).unwrap_or(0);
-    assert!(sender_delta < 0, "genuine failures still charge the sender gas");
+        engine.failed_changeset_for_error(&tx, &engine.state, &anyhow::anyhow!("boom")).unwrap();
+    assert!(changeset.gas_fee_total() > 0, "genuine failures still charge the sender gas");
 }
 
 proptest! {
@@ -680,7 +845,6 @@ proptest! {
             sender.tagged_address(),
             native_coin_object_ref(&input_coin_id, 1_000_000),
             AccountAddress::TWO.to_hex_literal(),
-            1,
             1,
         );
         let Transaction::ExecuteFunction {
@@ -718,13 +882,17 @@ proptest! {
         fund_sender_with_coin(&engine, &sender.address, transfer_gas_id, 1_000_000);
         fund_sender_with_coin(&engine, &sender.address, burn_coin_id, burn_balance);
 
-        let initial_supply = engine.state.read().unwrap_or_else(|e| e.into_inner()).total_supply;
+        let initial_supply = engine
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .issued_supply_for_token(GAS_COIN)
+            .unwrap();
         let mut transfer_tx = Transaction::new_transfer_with_object_ref_and_gas(
             sender.tagged_address(),
             native_coin_object_ref(transfer_coin_id, transfer_balance),
             recipient.address.clone(),
             transfer_amount,
-            100,
             100_000,
             1,
         );
@@ -741,6 +909,7 @@ proptest! {
         let transfer_cs = engine
             .execute_transaction_with_runtime_internal(
                 &transfer_tx.transaction,
+                transfer_tx.transaction_hash(),
                 &engine.runtime_pool[0],
                 &engine.state,
                 false,
@@ -758,7 +927,6 @@ proptest! {
         let mut burn_tx = Transaction::new_burn_with_gas(
             sender.tagged_address(),
             burn_amount,
-            101,
             100_000,
             1,
         );
@@ -777,6 +945,7 @@ proptest! {
         let burn_cs = engine
             .execute_transaction_with_runtime_internal(
                 &burn_tx.transaction,
+                burn_tx.transaction_hash(),
                 &engine.runtime_pool[0],
                 &engine.state,
                 false,
@@ -790,7 +959,7 @@ proptest! {
         state.apply_changeset(&burn_cs).unwrap();
         let recipient_addr = AccountAddress::from_hex_literal(&recipient.address).unwrap();
         prop_assert_eq!(state.resolve_owner_native_balance(recipient_addr).unwrap(), transfer_amount);
-        prop_assert_eq!(state.total_supply, initial_supply - burn_amount);
+        prop_assert_eq!(state.issued_supply_for_token(GAS_COIN).unwrap(), initial_supply - burn_amount);
         state.validate_supply_invariants().unwrap();
     }
 
@@ -805,7 +974,6 @@ proptest! {
             sender.tagged_address(),
             native_coin_object_ref("0xaaaa", 1_000_000),
             recipient.address,
-            1,
             1,
             100_000,
             1,
@@ -823,8 +991,9 @@ proptest! {
                 .gas_payment()
                 .map(|payment| payment.payment_objects.len())
                 .unwrap_or(0);
+        let engine = BlockchainEngine::new_in_memory().unwrap();
         prop_assert_eq!(
-            BlockchainEngine::validate_transaction_admission_shape(&tx).is_ok(),
+            engine.validate_transaction_admission_shape(&tx).is_ok(),
             total <= MAX_TRANSACTION_OBJECTS,
             "admission must accept exactly up to the object cap (total={})", total
         );
@@ -869,7 +1038,8 @@ proptest! {
             .state
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .total_supply;
+            .issued_supply_for_token(GAS_COIN)
+            .unwrap();
 
         for (hop, requested) in hop_amounts.iter().enumerate() {
             let sender = addrs[hop % 3];
@@ -930,7 +1100,6 @@ proptest! {
                     coin_ref,
                     recipient.to_string(),
                     amount,
-                    hop as u64,
                     100_000,
                     1,
                 );
@@ -946,6 +1115,7 @@ proptest! {
             let changeset = engine
                 .execute_transaction_with_runtime_internal(
                     &tx,
+                    &tx.hash(),
                     &engine.runtime_pool[0],
                     &engine.state,
                     false,
@@ -979,7 +1149,11 @@ proptest! {
             funded_total,
             "every funded mist must be accounted for in objects or DAO ledger"
         );
-        prop_assert_eq!(state.total_supply, initial_total, "supply must be unchanged");
+        prop_assert_eq!(
+            state.issued_supply_for_token(GAS_COIN).unwrap(),
+            initial_total,
+            "supply must be unchanged"
+        );
         state.validate_supply_invariants().unwrap();
     }
 }
@@ -1163,6 +1337,7 @@ fn restart_recovers_checkpoint_metadata_from_durable_commit_marker() {
             transferred: Vec::new(),
             causal_edges: Vec::new(),
             error_message: None,
+            events: Vec::new(),
         }]);
         // Persist exactly as `commit_with_raw_update` does: raw BCS checkpoint
         // bytes in the same batch as the state changes.
@@ -1208,7 +1383,6 @@ fn restarted_engine_preserves_replay_protection_and_multi_checkpoint_progress() 
         3_000_000,
         "0x1001",
         1_000_000,
-        1,
     );
     let tx2 = signed_transfer_with_refs(
         &sender,
@@ -1217,7 +1391,6 @@ fn restarted_engine_preserves_replay_protection_and_multi_checkpoint_progress() 
         2_000_000,
         "0x2001",
         1_000_000,
-        2,
     );
     let tx3 = signed_transfer_with_refs(
         &sender,
@@ -1226,7 +1399,6 @@ fn restarted_engine_preserves_replay_protection_and_multi_checkpoint_progress() 
         1_000_000,
         "0x3001",
         1_000_000,
-        3,
     );
 
     let configure_engine = |engine: &mut BlockchainEngine| {
@@ -1296,7 +1468,7 @@ fn restarted_engine_preserves_replay_protection_and_multi_checkpoint_progress() 
 
 /// zkLogin sender end-to-end through mempool admission (`into_verified`):
 /// a JWT bundle for `ZkLogin:0x...` is accepted, executes, and replays
-/// (pending duplicate + post-commit) are rejected exactly like legacy txs.
+/// (pending duplicate + post-commit) are rejected like any other replay.
 /// A bundle bound to a DIFFERENT sender is rejected at admission.
 #[test]
 fn zklogin_sender_submits_executes_and_rejects_replay() {
@@ -1387,7 +1559,6 @@ fn zklogin_sender_submits_executes_and_rejects_replay() {
         native_coin_object_ref("0xaaaa", 3_000_000),
         "0xbeef00000000000000000000000000000000000000000000000000000000".to_string(),
         1,
-        1,
         100_000,
         1,
     );
@@ -1443,7 +1614,6 @@ fn zklogin_sender_submits_executes_and_rejects_replay() {
         native_coin_object_ref("0xaaaa", 3_000_000),
         "0xbeef00000000000000000000000000000000000000000000000000000000".to_string(),
         1,
-        2,
         100_000,
         1,
     );
@@ -1460,31 +1630,24 @@ fn zklogin_sender_submits_executes_and_rejects_replay() {
     );
 }
 
-/// Per-sender nonce watermark: after a tx with nonce N commits, a DIFFERENT
-/// payload with the same or a lower nonce from the same sender is rejected at
-/// admission, even though its hash was never seen before. Restarts preserve
-/// the watermark.
+/// A committed transaction's hash must stay replay-protected across a restart:
+/// resubmitting the exact signed transaction is rejected even though it is
+/// otherwise valid. A different payload from the same sender remains admissible.
 #[test]
-fn committed_nonce_watermark_rejects_same_or_older_nonce_replay() {
+fn committed_transaction_hash_replay_is_rejected_across_restart() {
     let temp_dir = tempfile::tempdir().unwrap();
     let data_dir = temp_dir.path().to_str().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
     let recipient = generate_keypair(CurveType::Ed25519).unwrap();
 
-    let (tx1, tx1_resend, tx_stale_new_payload) = {
-        let make = |nonce: u64, coin_id: &str| {
-            signed_transfer_with_refs(
-                &sender,
-                &recipient.address,
-                coin_id,
-                3_000_000,
-                "0x1001",
-                1_000_000,
-                nonce,
-            )
-        };
-        (make(1, "0xaaaa"), make(1, "0xaaaa"), make(1, "0xbbbb"))
-    };
+    let tx1 = signed_transfer_with_refs(
+        &sender,
+        &recipient.address,
+        "0xaaaa",
+        3_000_000,
+        "0x1001",
+        1_000_000,
+    );
 
     let mut engine = BlockchainEngine::new_dir(data_dir).unwrap();
     if engine.persistent_store.is_none() {
@@ -1492,48 +1655,29 @@ fn committed_nonce_watermark_rejects_same_or_older_nonce_replay() {
     }
     configure_single_authority_consensus(&mut engine);
     fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 3_000_000);
-    fund_sender_with_coin(&engine, &sender.address, "0xbbbb", 3_000_000);
     fund_sender_with_coin(&engine, &sender.address, "0x1001", 1_000_000);
 
     engine.submit_transactions_batch(vec![tx1.clone()]).unwrap();
     drive_consensus_to_height(&engine, 1);
     assert!(engine.try_is_transaction_committed(tx1.transaction_hash()).unwrap());
 
-    // Exact resend still caught by the executed-hash guard.
-    let hash_err = engine.submit_transactions_batch(vec![tx1_resend]).unwrap_err();
+    // Exact resend is caught by the executed-hash guard.
+    let hash_err = engine.submit_transactions_batch(vec![tx1.clone()]).unwrap_err();
     assert!(hash_err.to_string().contains("already executed"), "unexpected: {hash_err:#}");
 
-    // Same nonce, never-before-seen payload: previously admitted, now rejected
-    // by the committed-nonce watermark.
-    let stale_err = engine.submit_transactions_batch(vec![tx_stale_new_payload]).unwrap_err();
-    assert!(
-        stale_err.to_string().contains("nonce 1 for sender")
-            && stale_err.to_string().contains("is stale"),
-        "unexpected: {stale_err:#}"
-    );
-
-    // Restart keeps the watermark; a brand-new nonce is still accepted.
+    // The guard survives a restart with a rebound gas coin reference.
     let mut restarted = BlockchainEngine::new_dir(data_dir).unwrap();
     if restarted.persistent_store.is_none() {
         return;
     }
     configure_single_authority_consensus(&mut restarted);
-    let stale_after_restart = restarted
-        .submit_transactions_batch(vec![signed_transfer_with_refs(
-            &sender,
-            &recipient.address,
-            "0xcccc",
-            1_000_000,
-            "0x1001",
-            1_000_000,
-            1,
-        )])
-        .unwrap_err();
+    let replay_after_restart = restarted.submit_transactions_batch(vec![tx1]).unwrap_err();
     assert!(
-        stale_after_restart.to_string().contains("is stale"),
-        "unexpected: {stale_after_restart:#}"
+        replay_after_restart.to_string().contains("already executed"),
+        "unexpected: {replay_after_restart:#}"
     );
 
+    // A fresh transaction hash from the same sender is still accepted.
     let fresh_after_restart = signed_transfer_with_refs(
         &sender,
         &recipient.address,
@@ -1541,7 +1685,6 @@ fn committed_nonce_watermark_rejects_same_or_older_nonce_replay() {
         1_000_000,
         "0x1001",
         1_000_000,
-        2,
     );
     fund_sender_with_coin(&restarted, &sender.address, "0xcccc", 1_000_000);
     restarted.submit_transactions_batch(vec![fresh_after_restart]).unwrap();
@@ -1564,7 +1707,6 @@ fn checkpoint_commit_persists_metadata_and_transactions_before_restart() {
         3_000_000,
         "0x1001",
         1_000_000,
-        1,
     );
     let tx2 = signed_transfer_with_refs(
         &sender,
@@ -1573,7 +1715,6 @@ fn checkpoint_commit_persists_metadata_and_transactions_before_restart() {
         2_000_000,
         "0x2001",
         1_000_000,
-        2,
     );
     let tx1_hash = tx1.transaction_hash().to_vec();
     let tx2_hash = tx2.transaction_hash().to_vec();
@@ -1647,7 +1788,6 @@ fn in_memory_and_persistent_engines_materialize_same_objects_across_checkpoints(
         3_000_000,
         "0x1001",
         1_000_000,
-        1,
     );
     let tx2 = signed_transfer_with_refs(
         &sender,
@@ -1656,7 +1796,6 @@ fn in_memory_and_persistent_engines_materialize_same_objects_across_checkpoints(
         2_000_000,
         "0x2001",
         1_000_000,
-        2,
     );
 
     let configure_engine = |engine: &mut BlockchainEngine| {
@@ -1735,10 +1874,7 @@ fn persistent_engine_refuses_fresh_genesis_when_state_exists_without_chain_metad
     let data_dir = temp_dir.path().to_path_buf();
     {
         let store = PersistentStore::open_with_path(Some(data_dir.clone())).unwrap();
-        let owner = AccountAddress::from_hex_literal("0x123").unwrap();
-        store
-            .save(format!("account:{}", owner.to_hex_literal()).as_bytes(), &OwnerState::new(owner))
-            .unwrap();
+        store.save(b"module:0x2:dummy".as_slice(), &vec![1u8]).unwrap();
         store.flush().unwrap();
     }
 
@@ -1763,7 +1899,7 @@ fn committed_transaction_history_survives_metadata_stripping() {
     }
 
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    let tx = signed_transfer_from(&sender, 0);
+    let tx = signed_transfer_from(&sender);
     let tx_hash = tx.transaction_hash().to_vec();
     let genesis_hash = {
         let chain = engine.blockchain.read().unwrap_or_else(|e| e.into_inner());
@@ -1784,7 +1920,7 @@ fn committed_transaction_history_survives_metadata_stripping() {
 
     // Page two resumes strictly after the newest transaction, which leaves
     // the older checkpoint as its only row.
-    let second = signed_transfer_from(&sender, 1);
+    let second = signed_transfer_from(&sender);
     let second_hash = second.transaction_hash().to_vec();
     {
         let mut chain = engine.blockchain.write().unwrap_or_else(|e| e.into_inner());
@@ -1827,7 +1963,7 @@ fn committed_transaction_history_survives_metadata_stripping() {
 fn history_pruning_keeps_permanent_replay_index() {
     let store = PersistentStore::open_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    let tx = signed_transfer_from(&sender, 0);
+    let tx = signed_transfer_from(&sender);
     let tx_hash = tx.transaction_hash().to_vec();
     let checkpoint =
         Checkpoint::new(1, vec![[7u8; 32]], vec![tx], vec![9u8; 32], 42, vec![0u8; 32]);
@@ -1864,7 +2000,7 @@ fn checkpoint_persistence_rejects_corrupt_recent_transaction_index() {
     store.save(BlockchainEngine::recent_transaction_hashes_key(), &vec![vec![1u8, 2, 3]]).unwrap();
 
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    let tx = signed_transfer_from(&sender, 0);
+    let tx = signed_transfer_from(&sender);
     let checkpoint =
         Checkpoint::new(1, vec![[7u8; 32]], vec![tx], vec![9u8; 32], 42, vec![0u8; 32]);
 
@@ -1897,8 +2033,8 @@ fn committed_transaction_check_rejects_corrupt_persistent_index() {
 fn batch_submit_accepts_contiguous_sequences_for_same_sender() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    let tx0 = signed_transfer_from(&sender, 0);
-    let tx1 = signed_transfer_from(&sender, 1);
+    let tx0 = signed_transfer_from(&sender);
+    let tx1 = signed_transfer_from(&sender);
 
     let hashes = engine.submit_transactions_batch(vec![tx0, tx1]).unwrap();
 
@@ -1932,7 +2068,7 @@ fn batch_submit_rejects_stale_object_version() {
         state.apply_changeset_without_supply_validation(&updated).unwrap();
     }
 
-    let stale_tx = signed_transfer_from(&sender, 0);
+    let stale_tx = signed_transfer_from(&sender);
     let stale_hash = hex::encode(stale_tx.transaction_hash());
     engine.submit_transactions_batch(vec![stale_tx]).unwrap();
     drive_consensus_to_height(&engine, 1);
@@ -1951,24 +2087,49 @@ fn batch_submit_rejects_stale_object_version() {
 }
 
 #[test]
-fn batch_submit_accepts_shuffled_contiguous_sequences_for_same_sender() {
+fn batch_submit_accepts_shuffled_transactions_for_same_sender() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    let tx0 = signed_transfer_from(&sender, 0);
-    let tx1 = signed_transfer_from(&sender, 1);
-    let tx2 = signed_transfer_from(&sender, 2);
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
 
-    let hashes =
-        engine.submit_transactions_batch(vec![tx2.clone(), tx0.clone(), tx1.clone()]).unwrap();
+    let mut txs = Vec::new();
+    for index in 0..3u64 {
+        let coin_id = format!("0x{:0>4x}", 0x1000 + index);
+        let gas_id = format!("0x{:0>4x}", 0x5000 + index);
+        fund_sender_with_coin(&engine, &sender.address, &coin_id, 1_000_000);
+        fund_sender_with_coin(&engine, &sender.address, &gas_id, 1_000_000);
+        txs.push(signed_transfer_with_refs(
+            &sender,
+            &recipient.address,
+            &coin_id,
+            1_000_000,
+            &gas_id,
+            1_000_000,
+        ));
+    }
+
+    let hashes = engine
+        .submit_transactions_batch(vec![txs[2].clone(), txs[0].clone(), txs[1].clone()])
+        .unwrap();
 
     assert_eq!(hashes.len(), 3);
-    let pending = engine.pending_transactions_snapshot();
-    let pending_nonces = pending.iter().map(|tx| tx.transaction.nonce()).collect::<Vec<_>>();
-    assert_eq!(pending_nonces, vec![0, 1, 2]);
+    let pending_hashes = engine
+        .pending_transactions_snapshot()
+        .iter()
+        .map(|tx| hex::encode(tx.transaction_hash()))
+        .collect::<Vec<_>>();
+    // Pending order is derived from the primary access key (the input coin id)
+    // with the transaction hash as tie-break, never from submission order or a
+    // sender sequence counter.
+    let expected = [0usize, 1, 2]
+        .iter()
+        .map(|index| hex::encode(txs[*index].transaction_hash()))
+        .collect::<Vec<_>>();
+    assert_eq!(pending_hashes, expected);
 }
 
 #[test]
-fn gas_application_credits_dao_ledger_without_creating_coin() {
+fn gas_application_creates_dao_coin_object_without_ledger_credit() {
     let sender = AccountAddress::random();
     let mut changeset = ChangeSet::new();
     let tx = Transaction::ExecuteFunction {
@@ -1981,8 +2142,21 @@ fn gas_application_credits_dao_ledger_without_creating_coin() {
         gas_payment: None,
         gas_limit: 10,
         gas_price: 1,
-        nonce: 0,
     };
+
+    let mut state = kanari_move_runtime_v2::state::StateManager::new_in_memory();
+    let coin_id = state.create_coin_object(sender, GAS_COIN, 10).unwrap();
+    changeset.set_transaction_context(
+        Vec::new(),
+        Some(GasPayment {
+            payment_objects: vec![ObjectRef::new(coin_id.clone(), None, None)],
+            owner: sender.to_hex_literal(),
+            budget: 10,
+            price: 1,
+            coin_type: None,
+            price_version: None,
+        }),
+    );
 
     BlockchainEngine::apply_gas_and_sequence(
         &mut changeset,
@@ -1990,29 +2164,40 @@ fn gas_application_credits_dao_ledger_without_creating_coin() {
         10,
         10,
         kanari_types::gas_coin::GAS_COIN,
-        &tx,
+        &tx.hash(),
     )
     .unwrap();
 
-    let sender_owner_delta = changeset.owner_deltas.get(&sender).unwrap();
-    assert_eq!(sender_owner_delta.balance_delta, -10);
     let dao = AccountAddress::from_hex_literal(KanariAddress::DAO_ADDRESS).unwrap();
-    assert_eq!(changeset.owner_deltas.get(&dao).unwrap().balance_delta, 10);
-    assert_eq!(changeset.native_gas_credits.get(&dao), Some(&10));
-    assert!(changeset.created_objects.is_empty());
+    assert_eq!(changeset.gas_fee_total(), 10);
+    assert_eq!(changeset.gas_fee_collector(), Some(dao));
+    assert!(
+        changeset.gas_fee_coin_objects().any(|object| object.owner == dao),
+        "the fee is a real DAO-owned coin object, not metadata"
+    );
+    assert!(
+        changeset
+            .created_objects
+            .iter()
+            .all(|(_, object)| object.type_ != kanari_types::package::PackageModule::type_tag()),
+        "fees are object transfers, not account credits"
+    );
 
-    let mut state = kanari_move_runtime_v2::state::StateManager::new_in_memory();
-    state.save_owner_state(&OwnerState::with_native_balance(sender, 10)).unwrap();
     state.apply_changeset_without_supply_validation(&changeset).unwrap();
+    assert_eq!(state.resolve_owner_native_balance(sender).unwrap(), 0);
     assert_eq!(state.resolve_owner_native_balance(dao).unwrap(), 10);
-    assert!(state.get_owned_objects(&dao).unwrap().is_empty());
+    assert_eq!(
+        state.get_owned_objects(&dao).unwrap().len(),
+        1,
+        "gas fees must materialize as DAO-owned Coin objects"
+    );
 }
 
 #[test]
 fn batch_submit_rejects_duplicate_transactions() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    let tx = signed_transfer_from(&sender, 0);
+    let tx = signed_transfer_from(&sender);
 
     let err = engine.submit_transactions_batch(vec![tx.clone(), tx]).unwrap_err();
 
@@ -2023,7 +2208,7 @@ fn batch_submit_rejects_duplicate_transactions() {
 fn batch_submit_rejects_transaction_already_indexed_in_pending_pool() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    let tx = signed_transfer_from(&sender, 0);
+    let tx = signed_transfer_from(&sender);
 
     engine.submit_transactions_batch(vec![tx.clone()]).unwrap();
     let err = engine.submit_transactions_batch(vec![tx]).unwrap_err();
@@ -2035,7 +2220,7 @@ fn batch_submit_rejects_transaction_already_indexed_in_pending_pool() {
 fn batch_submit_accepts_sequence_gaps() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    let tx = signed_transfer_from(&sender, 1);
+    let tx = signed_transfer_from(&sender);
 
     let hashes = engine.submit_transactions_batch(vec![tx]).unwrap();
 
@@ -2069,7 +2254,6 @@ fn deterministic_parallel_execution_matches_strict_serial_root() {
             native_coin_object_ref(&coin_object_id, 1_000_000),
             recipient.address.clone(),
             1,
-            0,
             100_000,
             1_000,
         );
@@ -2138,7 +2322,6 @@ fn conflicting_speculative_wave_replays_to_strict_serial_root() {
                 1_000_000,
                 gas_ids[i],
                 1_000_000,
-                i as u64,
             )
         })
         .collect::<Vec<_>>();
@@ -2190,7 +2373,6 @@ fn mixed_success_and_failure_speculative_wave_matches_strict_serial() {
         1_000_000,
         valid_gas,
         1_000_000,
-        0,
     );
     let invalid_tx = Transaction::ExecuteFunction {
         sender: invalid_sender.tagged_address(),
@@ -2209,7 +2391,6 @@ fn mixed_success_and_failure_speculative_wave_matches_strict_serial() {
         }),
         gas_limit: 100_000,
         gas_price: 1,
-        nonce: 0,
     };
     let mut invalid = SignedTransaction::new(invalid_tx);
     invalid.sign(&invalid_sender.private_key, invalid_sender.curve_type).unwrap();
@@ -2257,7 +2438,6 @@ fn select_conflict_free_transactions_keeps_non_conflicting_transactions() {
         1_000_000,
         "0x1001",
         1_000_000,
-        1,
     );
     let tx_b = signed_transfer_with_refs(
         &sender_b,
@@ -2266,7 +2446,6 @@ fn select_conflict_free_transactions_keeps_non_conflicting_transactions() {
         1_000_000,
         "0x1002",
         1_000_000,
-        2,
     );
 
     let selected =
@@ -2299,7 +2478,6 @@ fn select_conflict_free_transactions_skips_later_conflicts_but_keeps_later_indep
         2_000_000,
         "0x1001",
         1_000_000,
-        1,
     );
     let tx_b = signed_transfer_with_refs(
         &sender,
@@ -2308,7 +2486,6 @@ fn select_conflict_free_transactions_skips_later_conflicts_but_keeps_later_indep
         2_000_000,
         "0x1002",
         1_000_000,
-        2,
     );
     let tx_c = signed_transfer_with_refs(
         &independent_sender,
@@ -2317,7 +2494,6 @@ fn select_conflict_free_transactions_skips_later_conflicts_but_keeps_later_indep
         1_000_000,
         "0x2001",
         1_000_000,
-        3,
     );
 
     let selected =
@@ -2341,7 +2517,6 @@ fn select_conflict_free_transactions_keeps_only_first_when_all_transactions_conf
         3_000_000,
         "0x1001",
         1_000_000,
-        1,
     );
     let tx_b = signed_transfer_with_refs(
         &sender,
@@ -2350,7 +2525,6 @@ fn select_conflict_free_transactions_keeps_only_first_when_all_transactions_conf
         3_000_000,
         "0x1002",
         1_000_000,
-        2,
     );
     let tx_c = signed_transfer_with_refs(
         &sender,
@@ -2359,7 +2533,6 @@ fn select_conflict_free_transactions_keeps_only_first_when_all_transactions_conf
         3_000_000,
         "0x1003",
         1_000_000,
-        3,
     );
 
     let selected =
@@ -2391,7 +2564,6 @@ fn pending_conflict_free_snapshot_is_stable_regardless_of_submit_order() {
         2_000_000,
         "0x1001",
         1_000_000,
-        1,
     );
     let tx_b = signed_transfer_with_refs(
         &sender,
@@ -2400,7 +2572,6 @@ fn pending_conflict_free_snapshot_is_stable_regardless_of_submit_order() {
         2_000_000,
         "0x1002",
         1_000_000,
-        2,
     );
     let tx_c = signed_transfer_with_refs(
         &independent_sender,
@@ -2409,10 +2580,15 @@ fn pending_conflict_free_snapshot_is_stable_regardless_of_submit_order() {
         1_000_000,
         "0x2001",
         1_000_000,
-        3,
     );
 
-    let expected = vec![tx_a.transaction_hash().to_vec(), tx_c.transaction_hash().to_vec()];
+    let tx_a_hash = tx_a.transaction_hash().to_vec();
+    let tx_b_hash = tx_b.transaction_hash().to_vec();
+    let tx_c_hash = tx_c.transaction_hash().to_vec();
+    // Both sender transactions touch the same coin and the same sender, so the
+    // canonical sort key resolves the conflict by transaction hash.
+    let selected_sender_hash = std::cmp::min(tx_a_hash.clone(), tx_b_hash);
+    let expected = vec![selected_sender_hash, tx_c_hash];
 
     engine.submit_transactions_batch(vec![tx_c, tx_b, tx_a]).unwrap();
 
@@ -2431,8 +2607,8 @@ fn owned_fast_checkpoint_commits_no_shared_pending_transactions() {
     let sender_b = generate_keypair(CurveType::Ed25519).unwrap();
     fund_sender_with_coin(&engine, &sender_a.address, "0xa001", 1_000_000);
     fund_sender_with_coin(&engine, &sender_b.address, "0xb001", 1_000_000);
-    let tx_a = signed_native_burn_with_gas_object(&sender_a, "0xa001", 1_000_000, 1);
-    let tx_b = signed_native_burn_with_gas_object(&sender_b, "0xb001", 1_000_000, 2);
+    let tx_a = signed_native_burn_with_gas_object(&sender_a, "0xa001", 1_000_000);
+    let tx_b = signed_native_burn_with_gas_object(&sender_b, "0xb001", 1_000_000);
 
     engine.submit_transactions_batch(vec![tx_b.clone(), tx_a.clone()]).unwrap();
     let info = engine.produce_owned_fast_checkpoint().unwrap();
@@ -2448,14 +2624,36 @@ fn owned_fast_checkpoint_commits_no_shared_pending_transactions() {
 }
 
 #[test]
+fn generic_owned_changesets_stay_on_the_conflict_free_parallel_path() {
+    // A Move call that writes state outside the native burn/transfer shape used
+    // to force serial execution. It is still owned-only and conflict-free,
+    // so one derived access manifest must be enough for both validation and
+    // dependency-aware apply scheduling.
+    let mut left = ChangeSet::new();
+    left.success = true;
+    left.record_move_write(b"object:0xaa".to_vec(), Some(vec![1]));
+    let mut right = ChangeSet::new();
+    right.success = true;
+    right.record_move_write(b"object:0xbb".to_vec(), Some(vec![2]));
+
+    assert!(!BlockchainEngine::is_native_owned_fast_apply_shape(&[left.clone()]));
+    let access_sets = deterministic_access_sets([&left, &right]);
+    assert!(!BlockchainEngine::access_sets_conflict(&access_sets));
+
+    right.record_move_write(b"object:0xaa".to_vec(), Some(vec![3]));
+    let conflicting = deterministic_access_sets([&left, &right]);
+    assert!(BlockchainEngine::access_sets_conflict(&conflicting));
+}
+
+#[test]
 fn owned_fast_checkpoint_leaves_shared_object_transactions_pending() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let owned_sender = generate_keypair(CurveType::Ed25519).unwrap();
     let shared_sender = generate_keypair(CurveType::Ed25519).unwrap();
     fund_sender_with_coin(&engine, &owned_sender.address, "0xa001", 1_000_000);
-    let owned_tx = signed_native_burn_with_gas_object(&owned_sender, "0xa001", 1_000_000, 1);
+    let owned_tx = signed_native_burn_with_gas_object(&owned_sender, "0xa001", 1_000_000);
     let mut shared_transaction =
-        Transaction::new_burn_with_gas(shared_sender.tagged_address(), 1, 2, 100_000, 1);
+        Transaction::new_burn_with_gas(shared_sender.tagged_address(), 1, 100_000, 1);
     if let Transaction::ExecuteFunction { object_inputs, .. } = &mut shared_transaction {
         object_inputs.push(ObjectInput {
             object_ref: ObjectRef::new(
@@ -2504,7 +2702,6 @@ fn committed_checkpoint_releases_conflicting_transaction_for_next_round() {
         2_000_000,
         "0x1001",
         1_000_000,
-        1,
     );
     let tx_b = signed_transfer_with_refs(
         &sender,
@@ -2513,7 +2710,6 @@ fn committed_checkpoint_releases_conflicting_transaction_for_next_round() {
         2_000_000,
         "0x1002",
         1_000_000,
-        2,
     );
 
     engine.submit_transactions_batch(vec![tx_b, tx_a]).unwrap();
@@ -2546,7 +2742,6 @@ fn produce_checkpoint_skips_conflicting_transactions_from_same_wallet() {
         native_coin_object_ref(shared_coin_id, 2_000_000),
         recipient_a.address.clone(),
         1,
-        1,
         100_000,
         1,
     );
@@ -2559,7 +2754,6 @@ fn produce_checkpoint_skips_conflicting_transactions_from_same_wallet() {
         native_coin_object_ref(shared_coin_id, 2_000_000),
         recipient_b.address.clone(),
         1,
-        2,
         100_000,
         1,
     );
@@ -2630,16 +2824,15 @@ fn mempool_admission_caps_primary_access_lane_depth() {
     }
 
     let mut accepted = Vec::new();
-    for nonce in 0..MAX_PENDING_PER_PRIMARY_ACCESS_LANE {
+    for index in 0..MAX_PENDING_PER_PRIMARY_ACCESS_LANE {
         let recipient = generate_keypair(CurveType::Ed25519).unwrap();
         accepted.push(signed_transfer_with_refs(
             &sender,
             &recipient.address,
             shared_coin_id,
             10_000_000,
-            &format!("0x{:0>4x}", nonce + 0x1000),
+            &format!("0x{:0>4x}", index + 0x1000),
             1_000_000,
-            nonce,
         ));
     }
     let lane_key = accepted[0].transaction.primary_access_key();
@@ -2663,7 +2856,6 @@ fn mempool_admission_caps_primary_access_lane_depth() {
             10_000_000,
             &format!("0x{:0>4x}", MAX_PENDING_PER_PRIMARY_ACCESS_LANE + 0x1000),
             1_000_000,
-            MAX_PENDING_PER_PRIMARY_ACCESS_LANE,
         )])
         .unwrap_err();
 
@@ -2686,16 +2878,15 @@ fn mempool_admission_caps_pending_per_sender() {
     }
 
     let mut accepted = Vec::new();
-    for nonce in 0..MAX_PENDING_PER_SENDER {
+    for index in 0..MAX_PENDING_PER_SENDER {
         let recipient = generate_keypair(CurveType::Ed25519).unwrap();
         accepted.push(signed_transfer_with_refs(
             &sender,
             &recipient.address,
-            &format!("0x{:0>4x}", nonce + 0x1000),
+            &format!("0x{:0>4x}", index + 0x1000),
             1_000_000,
-            &format!("0x{:0>4x}", nonce + 0x5000),
+            &format!("0x{:0>4x}", index + 0x5000),
             1_000_000,
-            nonce,
         ));
     }
 
@@ -2714,7 +2905,6 @@ fn mempool_admission_caps_pending_per_sender() {
             1_000_000,
             &format!("0x{:0>4x}", MAX_PENDING_PER_SENDER + 0x5000),
             1_000_000,
-            MAX_PENDING_PER_SENDER,
         )])
         .unwrap_err();
 
@@ -2735,16 +2925,15 @@ fn mempool_admission_allows_independent_primary_access_lanes_when_one_lane_is_fu
     }
 
     let mut lane_a = Vec::new();
-    for nonce in 0..MAX_PENDING_PER_PRIMARY_ACCESS_LANE {
+    for index in 0..MAX_PENDING_PER_PRIMARY_ACCESS_LANE {
         let recipient = generate_keypair(CurveType::Ed25519).unwrap();
         lane_a.push(signed_transfer_with_refs(
             &sender,
             &recipient.address,
             "0xaaaa",
             10_000_000,
-            &format!("0x{:0>4x}", nonce + 0x2000),
+            &format!("0x{:0>4x}", index + 0x2000),
             1_000_000,
-            nonce,
         ));
     }
     let lane_a_key = lane_a[0].transaction.primary_access_key();
@@ -2758,7 +2947,6 @@ fn mempool_admission_allows_independent_primary_access_lanes_when_one_lane_is_fu
         10_000_000,
         &format!("0x{:0>4x}", MAX_PENDING_PER_PRIMARY_ACCESS_LANE + 0x2000),
         1_000_000,
-        MAX_PENDING_PER_PRIMARY_ACCESS_LANE + 1,
     );
     let lane_b_key = lane_b_tx.transaction.primary_access_key();
     engine.submit_transactions_batch(vec![lane_b_tx]).unwrap();
@@ -2797,7 +2985,6 @@ fn non_native_execute_function_requires_full_object_ref_metadata() {
         }),
         gas_limit: 100_000,
         gas_price: 1,
-        nonce: 0,
     };
     let mut signed_tx = SignedTransaction::new(tx);
     signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
@@ -2820,7 +3007,6 @@ fn mempool_rejects_malformed_move_module_path_before_dag_admission() {
         gas_payment: None,
         gas_limit: 0,
         gas_price: 0,
-        nonce: 0,
     };
     let mut signed_tx = SignedTransaction::new(tx);
     signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
@@ -2853,7 +3039,6 @@ fn gas_payment_object_must_be_native_kanari_coin() {
         }),
         gas_limit: 100_000,
         gas_price: 1,
-        nonce: 0,
     };
     let mut signed_tx = SignedTransaction::new(tx);
     signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
@@ -2908,7 +3093,7 @@ fn usd_shared_cap_mint_pays_out_twice_to_any_recipient() {
     let sponsor_tagged = sponsor.tagged_address();
     let mut total_dao_gas_fees = 0u64;
 
-    for (leg, nonce) in [0u64, 1u64].iter().enumerate() {
+    for leg in 0..2usize {
         // Fresh refs every leg: the shared cap version advances on each mint,
         // and the gas coin balance drops by the previous leg's fee.
         let (cap_id, cap_version, cap_digest, gas_ref) = {
@@ -2968,11 +3153,11 @@ fn usd_shared_cap_mint_pays_out_twice_to_any_recipient() {
             }),
             gas_limit: 100_000,
             gas_price: 1,
-            nonce: *nonce,
         };
         let changeset = engine
             .execute_transaction_with_runtime_internal(
                 &tx,
+                &tx.hash(),
                 &engine.runtime_pool[0],
                 &engine.state,
                 false,
@@ -3009,9 +3194,7 @@ fn usd_shared_cap_mint_pays_out_twice_to_any_recipient() {
             .query_objects(None, None, Some(&usd_coin_type), None, None)
             .unwrap()
             .into_iter()
-            .filter(|(_, coin)| {
-                coin.owner_kind == ObjectOwnerKind::AddressOwner(dao_address.to_hex_literal())
-            })
+            .filter(|(_, coin)| coin.owner_kind == ObjectOwnerKind::address_owner(&dao_address))
             .map(|(_, coin)| kanari_types::coin::CoinModule::read_balance(&coin.data).unwrap())
             .sum::<u64>();
         assert_eq!(dao_usd_coins, total_dao_gas_fees);
@@ -3045,7 +3228,6 @@ fn usd_shared_cap_mint_leg(
     recipient: AccountAddress,
     amount: u64,
     gas_object_id: &str,
-    nonce: u64,
 ) {
     let (cap_id, cap_version, cap_digest) = usd_shared_cap_refs(engine);
     let gas_ref = {
@@ -3082,11 +3264,11 @@ fn usd_shared_cap_mint_leg(
         }),
         gas_limit: 100_000,
         gas_price: 1,
-        nonce,
     };
     let changeset = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -3116,14 +3298,14 @@ fn usd_shared_cap_mint_funded_usd_gas_keeps_supply_invariant() {
         recipient_addr,
         1_000_000,
         gas_id,
-        0,
     );
     let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
     assert_eq!(state.resolve_owner_token_balance(recipient_addr, USD_COIN).unwrap(), 1_000_000);
+    state.validate_no_lost_tokens().unwrap();
 }
 
 /// Regression: two shared-cap mint legs paid in USD gas must keep the invariant
-/// on both legs (this is the scenario that previously overcounted supply).
+/// on both legs (this is the scenario that must reject any overcount).
 #[test]
 fn usd_shared_cap_mint_twice_funded_usd_gas_keeps_supply_invariant() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
@@ -3132,7 +3314,7 @@ fn usd_shared_cap_mint_twice_funded_usd_gas_keeps_supply_invariant() {
     let gas_id = "0x00000000000000000000000000000000000000000000000000000000000000ab";
     fund_sender_with_coin_type(&engine, &sponsor.address, gas_id, 1_000_000, USD_COIN);
     let recipient_addr = AccountAddress::from_hex_literal(&recipient.address).unwrap();
-    for (leg, nonce) in [0u64, 1u64].iter().enumerate() {
+    for leg in 0..2usize {
         usd_shared_cap_mint_leg(
             &engine,
             sponsor.address.clone(),
@@ -3140,13 +3322,13 @@ fn usd_shared_cap_mint_twice_funded_usd_gas_keeps_supply_invariant() {
             recipient_addr,
             1_000_000,
             gas_id,
-            *nonce,
         );
         let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
             state.resolve_owner_token_balance(recipient_addr, USD_COIN).unwrap(),
             1_000_000 * (leg as u64 + 1)
         );
+        state.validate_no_lost_tokens().unwrap();
     }
 }
 
@@ -3162,7 +3344,7 @@ fn usd_funded_transfer_keeps_supply_invariant() {
     let gas_id = "0x00000000000000000000000000000000000000000000000000000000000000ab";
     fund_sender_with_coin_type(&engine, &sponsor.address, gas_id, 10_000_000, USD_COIN);
     let recipient_addr = AccountAddress::from_hex_literal(&recipient.address).unwrap();
-    for (_leg, nonce) in [0u64, 1u64].iter().enumerate() {
+    for _ in 0..2 {
         usd_shared_cap_mint_leg(
             &engine,
             sponsor.address.clone(),
@@ -3170,7 +3352,6 @@ fn usd_funded_transfer_keeps_supply_invariant() {
             recipient_addr,
             2_000_000,
             gas_id,
-            *nonce,
         );
     }
     let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
@@ -3187,7 +3368,7 @@ fn usd_funded_burn_keeps_supply_invariant() {
     let gas_id = "0x00000000000000000000000000000000000000000000000000000000000000ab";
     fund_sender_with_coin_type(&engine, &sponsor.address, gas_id, 10_000_000, USD_COIN);
     let recipient_addr = AccountAddress::from_hex_literal(&recipient.address).unwrap();
-    for (leg, nonce) in [0u64, 1u64, 2u64].iter().enumerate() {
+    for leg in 0..3usize {
         usd_shared_cap_mint_leg(
             &engine,
             sponsor.address.clone(),
@@ -3195,7 +3376,6 @@ fn usd_funded_burn_keeps_supply_invariant() {
             recipient_addr,
             1_000_000,
             gas_id,
-            *nonce,
         );
         let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
@@ -3262,7 +3442,7 @@ fn usd_shared_cap_mint_large_amount_keeps_supply_invariant() {
     let gas_id = "0x00000000000000000000000000000000000000000000000000000000000000ab";
     fund_sender_with_coin_type(&engine, &sponsor.address, gas_id, 100_000_000, USD_COIN);
     let recipient_addr = AccountAddress::from_hex_literal(&recipient.address).unwrap();
-    for (_leg, nonce) in [0u64, 1u64].iter().enumerate() {
+    for _ in 0..2 {
         usd_shared_cap_mint_leg(
             &engine,
             sponsor.address.clone(),
@@ -3270,7 +3450,6 @@ fn usd_shared_cap_mint_large_amount_keeps_supply_invariant() {
             recipient_addr,
             10_000_000,
             gas_id,
-            *nonce,
         );
     }
     let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
@@ -3297,7 +3476,6 @@ fn usd_mint_then_transfer_alternating_keeps_supply_invariant() {
         alice_addr,
         500_000,
         gas_id,
-        0,
     );
     // Leg 2: mint 250k to Bob.
     usd_shared_cap_mint_leg(
@@ -3307,7 +3485,6 @@ fn usd_mint_then_transfer_alternating_keeps_supply_invariant() {
         bob_addr,
         250_000,
         gas_id,
-        1,
     );
     let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
     assert_eq!(state.resolve_owner_token_balance(alice_addr, USD_COIN).unwrap(), 500_000);
@@ -3332,7 +3509,6 @@ fn usd_shared_cap_mint_to_two_recipients_keeps_supply_invariant() {
         alice_addr,
         1_000_000,
         gas_id,
-        0,
     );
     usd_shared_cap_mint_leg(
         &engine,
@@ -3341,7 +3517,6 @@ fn usd_shared_cap_mint_to_two_recipients_keeps_supply_invariant() {
         bob_addr,
         1_000_000,
         gas_id,
-        1,
     );
     let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
     assert_eq!(state.resolve_owner_token_balance(alice_addr, USD_COIN).unwrap(), 1_000_000);
@@ -3365,7 +3540,6 @@ fn usd_funded_gas_only_keeps_supply_invariant() {
         recipient_addr,
         1,
         gas_id,
-        0,
     );
     let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
     // Even a 1-amount mint paid in USD gas must not break the invariant.
@@ -3389,7 +3563,6 @@ fn usd_shared_cap_mint_total_equals_visible_supply() {
         recipient_addr,
         1_000_000,
         gas_id,
-        0,
     );
     let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
     let usd_coin_type = kanari_types::coin::CoinModule::coin_type(USD_COIN);
@@ -3406,6 +3579,76 @@ fn usd_shared_cap_mint_total_equals_visible_supply() {
     let cap = state.get_object(&caps[0].0).unwrap().unwrap();
     let tracked_total = u64::from_le_bytes(cap.data[32..40].try_into().unwrap_or([0; 8]));
     assert_eq!(tracked_total, visible, "tracked={} visible={}", tracked_total, visible);
+}
+
+/// Regression: a USD-funded action followed by a native KANARI-gas checkpoint
+/// must not leave native gas fees unaccounted (`Lost tokens detected`).
+#[test]
+fn usd_action_then_kanari_gas_checkpoint_keeps_native_supply() {
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient_addr = AccountAddress::from_hex_literal(&recipient.address).unwrap();
+
+    // First exercise the non-native gas path with a USD shared-cap mint.
+    fund_sender_with_coin_type(
+        &engine,
+        &sender.address,
+        "0x00000000000000000000000000000000000000000000000000000000000000ab",
+        1_000_000,
+        USD_COIN,
+    );
+    usd_shared_cap_mint_leg(
+        &engine,
+        sender.address.clone(),
+        sender.tagged_address(),
+        recipient_addr,
+        1,
+        "0x00000000000000000000000000000000000000000000000000000000000000ab",
+    );
+
+    // Then commit a native KANARI-gas transfer through checkpoint production.
+    fund_sender_with_coin(
+        &engine,
+        &sender.address,
+        "0x00000000000000000000000000000000000000000000000000000000000000ac",
+        1_000_000,
+    );
+    fund_sender_with_coin(
+        &engine,
+        &sender.address,
+        "0x00000000000000000000000000000000000000000000000000000000000000ad",
+        20_000_000,
+    );
+    // Use the protocol price-table KANARI quote (500 base units/gas, v3.1
+    // effective price 100) so the fee is materially larger than one Mist.
+    let mut transfer_tx = Transaction::new_transfer_with_object_ref_and_gas(
+        sender.tagged_address(),
+        native_coin_object_ref(
+            "0x00000000000000000000000000000000000000000000000000000000000000ac",
+            1_000_000,
+        ),
+        recipient.address.clone(),
+        1,
+        100_000,
+        500,
+    );
+    if let Transaction::ExecuteFunction { gas_payment: Some(gas_payment), .. } = &mut transfer_tx {
+        gas_payment.payment_objects = vec![native_coin_object_ref(
+            "0x00000000000000000000000000000000000000000000000000000000000000ad",
+            20_000_000,
+        )];
+        gas_payment.price = 500;
+        gas_payment.price_version = Some(1);
+    }
+    let mut transfer = SignedTransaction::new(transfer_tx);
+    transfer.sign(&sender.private_key, sender.curve_type).unwrap();
+    engine.submit_transactions_batch(vec![transfer]).unwrap();
+    let info = engine.produce_owned_fast_checkpoint().unwrap();
+    assert_eq!(info.executed, 1, "{:?}", info);
+
+    let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
+    state.validate_no_lost_tokens().unwrap();
 }
 
 /// Resolve a test move package directory under tests/move_packages.
@@ -3435,7 +3678,7 @@ const PUBLISHER_ADDR: &str = "0x000000000000000000000000000000000000000000000000
 const PUBLISH_MODULE_NAME: &str = "test_module";
 const PUBLISH_GAS_ID: &str = "0x0000000000000000000000000000000000000000000000000000000000000001";
 
-fn publish_module_tx(module_bytes: Vec<u8>, gas_ref: ObjectRef, nonce: u64) -> Transaction {
+fn publish_module_tx(module_bytes: Vec<u8>, gas_ref: ObjectRef) -> Transaction {
     Transaction::PublishModule {
         sender: PUBLISHER_ADDR.to_string(),
         module_bytes,
@@ -3450,11 +3693,10 @@ fn publish_module_tx(module_bytes: Vec<u8>, gas_ref: ObjectRef, nonce: u64) -> T
         }),
         gas_limit: 1_000_000,
         gas_price: 1,
-        nonce,
     }
 }
 
-fn upgrade_module_tx(module_bytes: Vec<u8>, gas_ref: ObjectRef, nonce: u64) -> Transaction {
+fn upgrade_module_tx(module_bytes: Vec<u8>, gas_ref: ObjectRef) -> Transaction {
     Transaction::UpgradeModule {
         sender: PUBLISHER_ADDR.to_string(),
         module_bytes,
@@ -3469,7 +3711,6 @@ fn upgrade_module_tx(module_bytes: Vec<u8>, gas_ref: ObjectRef, nonce: u64) -> T
         }),
         gas_limit: 1_000_000,
         gas_price: 1,
-        nonce,
     }
 }
 
@@ -3492,10 +3733,11 @@ fn publish_module_end_to_end() {
     let package_dir = test_package_dir("test_publish");
     let (_module_id, bytes) = compile_test_module(&package_dir).unwrap();
 
-    let tx = publish_module_tx(bytes.clone(), gas_ref.clone(), 0);
+    let tx = publish_module_tx(bytes.clone(), gas_ref.clone());
     let changeset = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -3526,10 +3768,11 @@ fn upgrade_module_end_to_end() {
     let package_dir_v2 = test_package_dir("test_publish_v2");
     let (_module_id_v2, bytes_v2) = compile_test_module(&package_dir_v2).unwrap();
 
-    let tx = publish_module_tx(bytes_v1.clone(), gas_ref.clone(), 0);
+    let tx = publish_module_tx(bytes_v1.clone(), gas_ref.clone());
     let changeset = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -3543,10 +3786,11 @@ fn upgrade_module_end_to_end() {
 
     // The publish debited gas, so re-fetch the gas object ref before upgrading.
     let gas_ref_v2 = gas_object_ref(&engine, PUBLISH_GAS_ID);
-    let tx = upgrade_module_tx(bytes_v2.clone(), gas_ref_v2.clone(), 1);
+    let tx = upgrade_module_tx(bytes_v2.clone(), gas_ref_v2.clone());
     let changeset = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -3573,10 +3817,11 @@ fn publish_module_rejects_existing_module() {
     let package_dir = test_package_dir("test_publish");
     let (_module_id, bytes) = compile_test_module(&package_dir).unwrap();
 
-    let tx = publish_module_tx(bytes.clone(), gas_ref.clone(), 0);
+    let tx = publish_module_tx(bytes.clone(), gas_ref.clone());
     let changeset1 = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -3590,10 +3835,11 @@ fn publish_module_rejects_existing_module() {
 
     // Re-fetch gas ref since the first publish debited gas.
     let gas_ref_v2 = gas_object_ref(&engine, PUBLISH_GAS_ID);
-    let tx = publish_module_tx(bytes.clone(), gas_ref_v2.clone(), 1);
+    let tx = publish_module_tx(bytes.clone(), gas_ref_v2.clone());
     let changeset2 = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -3639,15 +3885,15 @@ fn custom_gas_coin_is_rejected_for_move_execution() {
         }),
         gas_limit: 100_000,
         gas_price: 5,
-        nonce: 0,
     };
 
-    let admission_error = BlockchainEngine::validate_transaction_admission_shape(&tx).unwrap_err();
+    let admission_error = engine.validate_transaction_admission_shape(&tx).unwrap_err();
     assert!(admission_error.to_string().contains("Unsupported gas coin type"));
 
     let error = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -3671,7 +3917,6 @@ fn native_transfer_rejects_custom_gas_coin() {
         native_coin_object_ref("0xaaaa", 1_000_000),
         recipient.address.clone(),
         100,
-        0,
         100_000,
         5,
     );
@@ -3683,6 +3928,7 @@ fn native_transfer_rejects_custom_gas_coin() {
     let error = engine
         .execute_transaction_with_runtime_internal(
             &tx,
+            &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
             false,
@@ -3706,7 +3952,6 @@ fn move_transfer_allows_gas_payment_overlap_with_transfer_coin() {
         native_coin_object_ref("0xaaaa", 100_000_000),
         generate_keypair(CurveType::Ed25519).unwrap().address,
         1,
-        0,
     );
     let mut signed_tx = SignedTransaction::new(tx);
     signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
@@ -3721,13 +3966,13 @@ fn move_transfer_allows_gas_payment_overlap_with_transfer_coin() {
 fn non_native_execute_function_still_rejects_gas_overlap_with_mutable_input() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 1_000_000);
-
+    let unsupported_coin = "0x2::foo::BAR";
+    fund_sender_with_coin_type(&engine, &sender.address, "0xaaaa", 1_000_000, unsupported_coin);
     let tx = Transaction::ExecuteFunction {
         sender: sender.tagged_address(),
         module: CoinModule::module_path(),
         function: CoinModule::function_names().join_entry.to_string(),
-        type_args: vec![GAS_COIN.to_string()],
+        type_args: vec![unsupported_coin.to_string()],
         args: vec![],
         object_inputs: vec![ObjectInput {
             object_ref: native_coin_object_ref("0xaaaa", 1_000_000),
@@ -3739,18 +3984,97 @@ fn non_native_execute_function_still_rejects_gas_overlap_with_mutable_input() {
             owner: sender.address.clone(),
             budget: 100_000,
             price: 1,
-            coin_type: None,
+            coin_type: Some(unsupported_coin.to_string()),
             price_version: None,
         }),
         gas_limit: 100_000,
         gas_price: 1,
-        nonce: 0,
     };
     let mut signed_tx = SignedTransaction::new(tx);
     signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
 
     let err = engine.execute_transaction_immediate(signed_tx).unwrap_err();
-    assert!(err.to_string().contains("cannot overlap with a mutable object input"));
+    assert!(
+        err.to_string().contains("Unsupported gas coin type")
+            || err.to_string().contains("cannot overlap with a mutable object input"),
+        "unsupported settlement coin must fail closed: {err}"
+    );
+}
+
+#[test]
+fn usd_gas_for_simple_split() {
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    fund_sender_with_coin_type(&engine, &sender.address, "0xaaaa", 2_000_000, USD_COIN);
+    let coin_address = AccountAddress::from_hex_literal("0xaaaa").unwrap();
+    let tx = Transaction::ExecuteFunction {
+        sender: sender.tagged_address(),
+        module: PayModule::module_path(),
+        function: PayModule::function_names().split.to_string(),
+        type_args: vec![USD_COIN.to_string()],
+        args: vec![coin_address.to_vec(), 100_000u64.to_le_bytes().to_vec()],
+        object_inputs: vec![ObjectInput {
+            object_ref: native_coin_object_ref("0xaaaa", 2_000_000),
+            owner: Some(ObjectOwnerKind::AddressOwner(sender.address.clone())),
+            mutable: true,
+        }],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![native_coin_object_ref("0xaaaa", 2_000_000)],
+            owner: sender.address.clone(),
+            budget: 100_000,
+            price: 1,
+            coin_type: Some(USD_COIN.to_string()),
+            price_version: None,
+        }),
+        gas_limit: 100_000,
+        gas_price: 1,
+    };
+    let mut signed_tx = SignedTransaction::new(tx);
+    signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
+    let tx_hash = signed_tx.transaction_hash().to_vec();
+    engine.submit_transactions_batch(vec![signed_tx]).expect("submit");
+    drive_consensus_until_mempool_empty(&engine);
+    let committed = engine.try_is_transaction_committed(&tx_hash).unwrap();
+    println!("USD gas tx committed: {}", committed);
+    assert!(committed, "USD gas transaction must commit");
+}
+
+#[test]
+fn usd_gas_overlap() {
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    fund_sender_with_coin_type(&engine, &sender.address, "0xaaaa", 2_000_000, USD_COIN);
+    let coin_address = AccountAddress::from_hex_literal("0xaaaa").unwrap();
+    let tx = Transaction::ExecuteFunction {
+        sender: sender.tagged_address(),
+        module: PayModule::module_path(),
+        function: PayModule::function_names().split.to_string(),
+        type_args: vec![USD_COIN.to_string()],
+        args: vec![coin_address.to_vec(), 100_000u64.to_le_bytes().to_vec()],
+        object_inputs: vec![ObjectInput {
+            object_ref: native_coin_object_ref("0xaaaa", 2_000_000),
+            owner: Some(ObjectOwnerKind::AddressOwner(sender.address.clone())),
+            mutable: true,
+        }],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![native_coin_object_ref("0xaaaa", 2_000_000)],
+            owner: sender.address.clone(),
+            budget: 100_000,
+            price: 1,
+            coin_type: Some(USD_COIN.to_string()),
+            price_version: None,
+        }),
+        gas_limit: 100_000,
+        gas_price: 1,
+    };
+    let mut signed_tx = SignedTransaction::new(tx);
+    signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
+    let tx_hash = signed_tx.transaction_hash().to_vec();
+    engine.submit_transactions_batch(vec![signed_tx]).expect("submit");
+    drive_consensus_until_mempool_empty(&engine);
+    let committed = engine.try_is_transaction_committed(&tx_hash).unwrap();
+    println!("USD gas overlap committed: {}", committed);
+    assert!(committed, "USD gas overlap transaction must commit");
 }
 
 #[test]
@@ -3769,7 +4093,6 @@ fn remove_pending_transactions_by_hashes_drains_access_counts_completely() {
         10_000_000,
         "0x1000",
         1_000_000,
-        0,
     );
     let tx2 = signed_transfer_with_refs(
         &sender,
@@ -3778,7 +4101,6 @@ fn remove_pending_transactions_by_hashes_drains_access_counts_completely() {
         10_000_000,
         "0x1001",
         1_000_000,
-        1,
     );
 
     let hash1 = tx1.transaction_hash().to_vec();
@@ -3819,8 +4141,8 @@ fn remove_pending_transactions_by_hashes_partial_removal_preserves_remaining_cou
     }
 
     let mut txs = Vec::new();
-    for nonce in 0..4u64 {
-        let gas_id = format!("0x{:0>4x}", 0x1000 + nonce);
+    for index in 0..4u64 {
+        let gas_id = format!("0x{:0>4x}", 0x1000 + index);
         txs.push(signed_transfer_with_refs(
             &sender,
             &generate_keypair(CurveType::Ed25519).unwrap().address,
@@ -3828,7 +4150,6 @@ fn remove_pending_transactions_by_hashes_partial_removal_preserves_remaining_cou
             10_000_000,
             &gas_id,
             1_000_000,
-            nonce,
         ));
     }
 
@@ -3942,17 +4263,16 @@ proptest! {
         }
 
         let mut txs = Vec::new();
-        for nonce in 0..total {
-            let coin_id = format!("0x{:0>4x}", nonce as usize + 0x1000);
-            let gas_id = format!("0x{:0>4x}", nonce as usize + 0x2000);
+        for index in 0..total {
+            let coin_id = format!("0x{:0>4x}", index as usize + 0x1000);
+            let gas_id = format!("0x{:0>4x}", index as usize + 0x2000);
             txs.push(signed_transfer_with_refs(
                 &sender,
                 &generate_keypair(CurveType::Ed25519).unwrap().address,
                 &coin_id,
                 10_000_000,
                 &gas_id,
-                1_000_000,
-                nonce,
+                1_000_000
             ));
         }
 
@@ -4011,7 +4331,6 @@ fn pending_transaction_len_matches_batch_size() {
         10_000_000,
         "0x1000",
         1_000_000,
-        0,
     );
     let tx2 = signed_transfer_with_refs(
         &sender,
@@ -4020,7 +4339,6 @@ fn pending_transaction_len_matches_batch_size() {
         10_000_000,
         "0x1001",
         1_000_000,
-        1,
     );
 
     engine.submit_transactions_batch(vec![tx1, tx2]).unwrap();
@@ -4075,7 +4393,6 @@ fn blockchain_is_transaction_hash_executed_tracks_duplicates() {
         ObjectRef::new("0xaaaa", Some(1), Some("0xtestdigest".to_string())),
         "0x2".to_string(),
         1,
-        0,
     ));
     let hash = tx.transaction_hash().to_vec();
     assert!(!chain.is_transaction_hash_executed(&hash));

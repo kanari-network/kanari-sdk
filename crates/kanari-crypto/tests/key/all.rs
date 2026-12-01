@@ -8,6 +8,7 @@ mod tests {
         generate_ed25519_keypair, generate_hybrid_ed25519_dilithium3_keypair,
         generate_hybrid_k256_dilithium3_keypair, generate_keypair, generate_mnemonic,
         import_from_seed_phrase, keypair_from_mnemonic, keypair_from_private_key,
+        keypair_from_seed,
     };
     use kanari_crypto::signatures::{sign_message, verify_signature, verify_signature_with_curve};
     use sha3::{Digest, Sha3_256};
@@ -301,6 +302,30 @@ mod tests {
         let hybrid_k256 = keypair_from_mnemonic(mnemonic, CurveType::K256Dilithium3).unwrap();
         let hybrid_classical = hybrid_k256.public_key.split(':').next().unwrap();
         assert_eq!(hybrid_classical, k256.public_key);
+    }
+
+    #[test]
+    fn test_classical_seed_derivation_is_domain_separated_per_curve() {
+        // All classical curves must derive independent scalar material from one
+        // BIP39 seed; raw seed bytes must never be reused as a private key.
+        let seed = [0x11u8; 64];
+        let raw_seed_prefix = hex::encode(&seed[..32]);
+
+        let k256 = keypair_from_seed(&seed, CurveType::K256).unwrap();
+        let p256 = keypair_from_seed(&seed, CurveType::P256).unwrap();
+        let ed25519 = keypair_from_seed(&seed, CurveType::Ed25519).unwrap();
+
+        let k256_raw = extract_raw_key(&k256.private_key);
+        let p256_raw = extract_raw_key(&p256.private_key);
+        let ed25519_raw = extract_raw_key(&ed25519.private_key);
+
+        assert_ne!(k256_raw, p256_raw, "K256/P256 must not share scalar bytes");
+        assert_ne!(k256_raw, ed25519_raw, "K256/Ed25519 must not share seed bytes");
+        assert_ne!(p256_raw, ed25519_raw, "P256/Ed25519 must not share seed bytes");
+        for raw in [k256_raw, p256_raw, ed25519_raw] {
+            assert_eq!(raw.len(), 64, "32-byte scalar encoded as hex");
+            assert_ne!(raw, raw_seed_prefix, "raw BIP39 seed must not become a private key");
+        }
     }
 
     // ============================================================================

@@ -10,8 +10,8 @@ use std::error::Error;
 fn main() -> Result<(), Box<dyn Error>> {
     println!("🔐 Kanari Crypto v2.0 - HD Wallet Example");
     println!("==========================================");
-    println!("\nℹ️  Note: HD wallets currently support classical algorithms only.");
-    println!("   Post-quantum algorithms will be added in future versions.\n");
+    println!("\nℹ️  Paths are BIP44-shaped labels bound with Kanari-HD-v2 SHAKE256.");
+    println!("   No BIP32 scalar derivation; every curve gets independent key material.\n");
 
     // 1) Generate a mnemonic (for demo only)
     let mnemonic = generate_mnemonic(12)?;
@@ -44,9 +44,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("\n✅ HD Wallet example completed successfully!");
     println!("\n💡 Note:");
-    println!("   - Classical algorithms (Ed25519, K256, P256) support BIP39/BIP32 HD wallets");
-    println!("   - Post-quantum algorithms don't yet support HD wallet derivation");
-    println!("   - For PQC, use direct key generation: generate_keypair(CurveType::Dilithium3)");
+    println!("   - Classical, PQC, and hybrid curves all support path derivation");
+    println!("   - One path never reuses scalar material across curves");
+    println!("   - Derivation domain: Kanari-HD-v2 (no legacy BIP32/v1 domain)");
 
     Ok(())
 }

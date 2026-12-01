@@ -1,11 +1,12 @@
 use super::*;
 use kanari_types::error::KanariUnwrapExt;
+use kanari_types::layout::{MOVE_U64_BYTES as U64_SIZE, MOVE_UID_BYTES as UID_SIZE};
 use kanari_types::transaction::{ObjectOwnerKind, ObjectRef};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Barrier};
 
 fn address_owner(owner: AccountAddress) -> ObjectOwnerKind {
-    ObjectOwnerKind::AddressOwner(owner.to_hex_literal())
+    ObjectOwnerKind::address_owner(&owner)
 }
 
 /// An address-owned object with no UID/ID record.
@@ -29,6 +30,36 @@ fn address_owned_object(
     }
 }
 
+/// Changeset carrying an immutable `Package` object for one published module.
+fn package_object_changeset(publisher: AccountAddress, module_name: &str) -> ChangeSet {
+    let mut cs = ChangeSet::new();
+    let object_id = format!(
+        "0x{}",
+        hex::encode(kanari_types::hash::blake3(format!("test-package:{module_name}").as_bytes()))
+    );
+    let object_address = AccountAddress::from_hex_literal(&object_id)
+        .invariant("derived package object id must be valid");
+    let data = bcs::to_bytes(&kanari_types::package::Package::new(
+        object_address,
+        publisher,
+        [module_name.to_string()].into_iter().collect(),
+    ))
+    .invariant("package object must serialize");
+    cs.created_objects.push((
+        object_id,
+        CreatedObject {
+            owner: publisher,
+            owner_kind: ObjectOwnerKind::Immutable,
+            uid: None,
+            id: Some(kanari_types::object::IDRecord::new(object_address)),
+            type_: kanari_types::package::PackageModule::type_tag(),
+            data,
+            version: 0,
+        },
+    ));
+    cs
+}
+
 /// Payload of a `Coin<T>` object: a 32-byte UID followed by a u64 amount.
 fn coin_object_data(uid: [u8; UID_SIZE], amount: u64) -> Vec<u8> {
     let mut data = Vec::with_capacity(UID_SIZE + U64_SIZE);
@@ -46,22 +77,49 @@ fn coin_object_data_with_leading_byte(byte: u8, amount: u64) -> Vec<u8> {
 }
 
 fn set_native_supply_for_test(state: &mut StateManager, total_supply: u64) -> Result<()> {
-    state.total_supply = total_supply;
-    state.store.save(b"total_supply", &total_supply)?;
-    state.store.save(&StateManager::supply_key(GAS_COIN), &TreasuryCap { total_supply })?;
-    Ok(())
+    state.save_native_total_supply(total_supply)
+}
+
+/// Publish the holder layout used by object-derived locked-supply tests.
+/// Returns the canonical module address, so object types can be constructed
+/// with the exact address embedded in the compiled module.
+fn publish_locked_holder_module(state: &mut StateManager) -> Result<String> {
+    use crate::move_runtime::move_runtime_tests::{compile_test_module, test_move_package_dir};
+
+    let package_dir = test_move_package_dir("locked_holder")?;
+    let (module_id, module_bytes) = compile_test_module(&package_dir)?;
+    let module_key =
+        crate::common::keys::module_key(module_id.address(), module_id.name().as_str());
+    state.store.save(module_key.as_bytes(), &module_bytes)?;
+    state.add_to_index_list(b"module_index", module_key)?;
+    Ok(module_id.address().to_hex_literal())
+}
+
+/// BCS payload of `Vault<T> { id, funds: Option<Coin<T>> }`.
+fn locked_vault_data(uid: [u8; UID_SIZE], coin_data: &[u8]) -> Vec<u8> {
+    let mut data = uid.to_vec();
+    data.push(1u8); // Option::some is a one-element vector
+    data.extend_from_slice(coin_data);
+    data
+}
+
+/// BCS payload of `Mixed<T>` with primitive fields before `Coin<T>`.
+fn locked_mixed_data(uid: [u8; UID_SIZE], coin_data: &[u8]) -> Vec<u8> {
+    let mut data = uid.to_vec();
+    data.push(1u8);
+    data.push(7u8);
+    data.extend_from_slice(&0x1234u16.to_le_bytes());
+    data.extend_from_slice(&0x89abcdefu32.to_le_bytes());
+    data.extend_from_slice(coin_data);
+    data
 }
 
 #[test]
-fn new_state_persists_runtime_and_wallet_index_versions() -> Result<()> {
+fn new_state_persists_runtime_schema_version() -> Result<()> {
     let state = StateManager::new_in_memory();
     assert_eq!(
         state.load_internal::<u32>(RUNTIME_STATE_SCHEMA_KEY)?,
         Some(RUNTIME_STATE_SCHEMA_VERSION)
-    );
-    assert_eq!(
-        state.load_internal::<u32>(WALLET_SUPPLY_INDEX_VERSION_KEY)?,
-        Some(WALLET_SUPPLY_INDEX_VERSION)
     );
     Ok(())
 }
@@ -90,7 +148,7 @@ fn concurrent_rocksdb_state_initialization_runs_genesis_once() -> Result<()> {
         let barrier = barrier.clone();
         initializers.push(std::thread::spawn(move || -> Result<u64> {
             barrier.wait();
-            Ok(StateManager::try_new(store)?.total_supply)
+            StateManager::try_new(store)?.issued_supply_for_token(GAS_COIN)
         }));
     }
 
@@ -107,7 +165,7 @@ fn concurrent_rocksdb_state_initialization_runs_genesis_once() -> Result<()> {
     );
 
     let reopened = StateManager::try_new(first_store)?;
-    assert_eq!(reopened.total_supply, supplies[0]);
+    assert_eq!(reopened.issued_supply_for_token(GAS_COIN)?, supplies[0]);
     Ok(())
 }
 
@@ -168,16 +226,16 @@ fn access_versions_only_invalidate_keys_that_changed() -> Result<()> {
 }
 
 #[test]
-fn malformed_persisted_access_version_fails_startup_closed() -> Result<()> {
+fn malformed_batched_access_version_fails_startup_closed() -> Result<()> {
     let mut state = StateManager::new_in_memory();
     state.commit()?;
     let store = state.store();
-    let mut key = ACCESS_VERSION_PREFIX.to_vec();
-    key.extend_from_slice(b"resource:corrupt");
+    let mut key = ACCESS_VERSION_BATCH_PREFIX.to_vec();
+    key.extend_from_slice(&1u64.to_be_bytes());
     store.apply_raw_changes(&[(key, vec![0x80])], &[])?;
 
     let error = StateManager::try_new(store).unwrap_err();
-    assert!(error.to_string().contains("Malformed per-key state access version"));
+    assert!(error.to_string().contains("Malformed batched state access versions"));
     Ok(())
 }
 
@@ -198,6 +256,23 @@ fn query_objects_rejects_missing_object_index_entries() -> Result<()> {
 
     let error = state.query_objects(None, None, None, None, None).unwrap_err();
     assert!(error.to_string().contains("Object index references missing object"), "{error:#}");
+    Ok(())
+}
+
+#[test]
+fn speculative_state_clone_shares_overlay_until_first_write() -> Result<()> {
+    let mut state = StateManager::new_in_memory();
+    state.save_internal(b"shared:key", &vec![1u8, 2, 3])?;
+
+    let mut candidate = state.clone();
+    assert!(Arc::ptr_eq(&state.overlay, &candidate.overlay));
+
+    candidate.save_internal(b"candidate:key", &vec![9u8])?;
+    assert!(!Arc::ptr_eq(&state.overlay, &candidate.overlay));
+    assert_eq!(state.overlay.len(), 1);
+    assert_eq!(candidate.overlay.len(), 2);
+    assert_eq!(state.load_internal::<Vec<u8>>(b"candidate:key")?, None);
+    assert_eq!(candidate.load_internal::<Vec<u8>>(b"shared:key")?, Some(vec![1u8, 2, 3]));
     Ok(())
 }
 
@@ -232,9 +307,21 @@ fn state_root_fails_closed_when_canonical_index_is_corrupt() -> Result<()> {
 
 #[test]
 fn supply_validation_fails_closed_when_native_treasury_is_corrupt() -> Result<()> {
-    let state = StateManager::new_in_memory();
-    let supply_key = StateManager::supply_key(GAS_COIN);
-    state.store.apply_raw_changes(&[(supply_key, vec![0x80])], &[])?;
+    let mut state = StateManager::new_in_memory();
+    let cap_type = CoinModule::treasury_cap_type(GAS_COIN);
+    let caps = state.query_objects(None, None, Some(&cap_type), None, None)?;
+    let (object_id, cap) = caps.into_iter().next().require("native TreasuryCap object")?;
+    state.save_internal(
+        &object_key(&object_id),
+        &StoredObject {
+            id: object_id,
+            owner: cap.owner,
+            owner_kind: cap.owner_kind,
+            type_name: cap.type_,
+            data: vec![0x80],
+            version: cap.version,
+        },
+    )?;
 
     assert!(state.validate_supply_invariants().is_err());
     Ok(())
@@ -285,7 +372,7 @@ fn move_writes_commit_with_canonical_state_and_update_module_index() -> Result<(
 fn smt_diagnostics_are_read_only_and_full_audit_is_explicit() -> Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let store = Arc::new(PersistentStore::open_with_path(Some(temp_dir.path().join("state")))?);
-    let state = StateManager::try_new(store)?;
+    let state = StateManager::try_new_with_persisted_smt(store)?;
 
     let status = state.smt_diagnostics(false)?;
     assert!(status.enabled);
@@ -308,25 +395,34 @@ fn smt_diagnostics_are_read_only_and_full_audit_is_explicit() -> Result<()> {
 }
 
 #[test]
-fn native_owner_overflow_is_rejected_without_mutating_state() -> Result<()> {
+fn native_object_supply_overflow_is_rejected_without_mutating_state() -> Result<()> {
     let owner = AccountAddress::from_hex_literal("0xdead")?;
     let mut state = StateManager::new_in_memory();
-    state.save_owner_state(&OwnerState::with_native_balance(owner, u64::MAX))?;
+    let base_visible = state.token_supply_summary(GAS_COIN)?.wallet_visible_supply;
+    let remaining = u64::MAX.checked_sub(base_visible).invariant("genesis supply must fit u64");
+    set_native_supply_for_test(&mut state, u64::MAX)?;
+    // Seed up to u64::MAX without overflowing the object-derived supply index.
+    state.create_coin_object(owner, GAS_COIN, remaining)?;
     let root_before = state.compute_state_root();
+    let balance_before = state.resolve_owner_native_balance(owner)?;
 
+    // One more Mist would overflow the canonical object total. The validator
+    // must reject it atomically without touching live state.
     let mut changeset = ChangeSet::new();
-    changeset.mint(owner, 1);
+    changeset.created_objects.push((
+        "0x0000000000000000000000000000000000000000000000000000000000000001".to_string(),
+        address_owned_object(
+            owner,
+            format!("0x2::coin::Coin<{}>", GAS_COIN),
+            coin_object_data([0x01; UID_SIZE], 1),
+            1,
+        ),
+    ));
     let error = state.apply_changeset(&changeset).unwrap_err();
 
-    assert!(error.to_string().contains("Native owner balance overflow"));
+    assert!(error.to_string().contains("overflow"), "unexpected error: {}", error);
     assert_eq!(state.compute_state_root(), root_before);
-    assert_eq!(
-        state
-            .get_owner_state(&owner)
-            .invariant("overflow test owner should exist")
-            .native_balance(),
-        u64::MAX
-    );
+    assert_eq!(state.resolve_owner_native_balance(owner)?, balance_before);
     Ok(())
 }
 
@@ -400,16 +496,13 @@ fn genesis_seeds_dev_wallet_with_separate_native_gas_coin() -> Result<()> {
 }
 
 #[test]
-fn treasury_update_syncs_native_total_supply() -> Result<()> {
+fn native_treasury_cap_object_is_the_supply_authority() -> Result<()> {
     let mut state = StateManager::new_in_memory();
-    let owner = AccountAddress::from_hex_literal("0x1")?;
-    let updated_supply = state.total_supply + 777;
+    let updated_supply = state.issued_supply_for_token(GAS_COIN)? + 777;
 
-    let mut cs = ChangeSet::new();
-    cs.add_treasury(owner, GAS_COIN.to_string(), updated_supply);
-    state.apply_changeset(&cs)?;
+    set_native_supply_for_test(&mut state, updated_supply)?;
 
-    assert_eq!(state.total_supply, updated_supply);
+    assert_eq!(state.issued_supply_for_token(GAS_COIN)?, updated_supply);
     Ok(())
 }
 
@@ -419,9 +512,21 @@ fn validate_supply_invariants_detects_native_supply_overcount() -> Result<()> {
     let mut state = StateManager::new_in_memory();
     let base = state.token_supply_summary(GAS_COIN)?;
 
-    state.save_owner_state(&OwnerState::with_native_balance(alice, 500))?;
+    // Fund the object first, then corrupt the treasury downwards so the
+    // canonical object inventory exceeds total supply.
+    set_native_supply_for_test(&mut state, base.total_supply + 500)?;
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(
+            alice,
+            format!("0x2::coin::Coin<{}>", GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], 500),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
     set_native_supply_for_test(&mut state, base.total_supply + 400)?;
-    state.global_token_supplies.insert(GAS_COIN.to_string(), base.wallet_visible_supply + 500);
 
     let err = state.validate_supply_invariants().expect_err("validation should detect overcount");
     assert!(
@@ -436,32 +541,276 @@ fn validate_supply_invariants_detects_native_supply_overcount() -> Result<()> {
 fn validate_supply_invariants_allows_native_supply_locked_in_objects() -> Result<()> {
     let alice = AccountAddress::from_hex_literal("0x1111")?;
     let mut state = StateManager::new_in_memory();
+    let module_address = publish_locked_holder_module(&mut state)?;
     let base = state.token_supply_summary(GAS_COIN)?;
 
-    state.save_owner_state(&OwnerState::with_native_balance(alice, 500))?;
     set_native_supply_for_test(&mut state, base.total_supply + 600)?;
-    state.global_token_supplies.insert(GAS_COIN.to_string(), base.wallet_visible_supply + 500);
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(
+            alice,
+            format!("0x2::coin::Coin<{}>", GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], 500),
+            1,
+        ),
+    ));
+    seed.created_objects.push((
+        "0xbbbb".to_string(),
+        address_owned_object(
+            alice,
+            format!("{}::locked_holder::Vault<{}>", module_address, GAS_COIN),
+            locked_vault_data([0xbb; UID_SIZE], &coin_object_data([0xcc; UID_SIZE], 100)),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
 
     let summary = state.token_supply_summary(GAS_COIN)?;
     assert_eq!(summary.total_supply, base.total_supply + 600);
     assert_eq!(summary.wallet_visible_supply, base.wallet_visible_supply + 500);
-    assert_eq!(summary.object_locked_supply, 0);
-    assert_eq!(summary.untracked_supply, 100);
+    assert_eq!(summary.object_locked_supply, 100);
+    assert_eq!(summary.accounted_supply, summary.total_supply);
 
-    state.validate_supply_invariants()?;
+    state.validate_no_lost_tokens()?;
 
     Ok(())
 }
 
 #[test]
-fn native_supply_summary_prefers_cached_visible_supply_when_owner_index_is_stale() -> Result<()> {
+fn moving_native_coin_into_holder_preserves_treasury_cap() -> Result<()> {
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let module_address = publish_locked_holder_module(&mut state)?;
+    let base = state.token_supply_summary(GAS_COIN)?;
+    let escrowed = 500u64;
+
+    // `coin::into_balance` deletes the `Coin` object and embeds its `Balance`
+    // in a holder object. That transfer must not look like a burn: the cap stays
+    // unchanged while wallet-visible balance becomes object-locked balance.
+    set_native_supply_for_test(&mut state, base.total_supply + escrowed)?;
+    let coin_id = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        coin_id.clone(),
+        address_owned_object(
+            alice,
+            CoinModule::coin_type(GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], escrowed),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
+
+    let mut escrow = ChangeSet::new();
+    escrow.deleted_objects.push(coin_id);
+    escrow.created_objects.push((
+        "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        address_owned_object(
+            alice,
+            format!("{}::locked_holder::Vault<{}>", module_address, GAS_COIN),
+            locked_vault_data([0xbb; UID_SIZE], &coin_object_data([0xcc; UID_SIZE], escrowed)),
+            1,
+        ),
+    ));
+    state.apply_changeset(&escrow)?;
+
+    let summary = state.token_supply_summary(GAS_COIN)?;
+    assert_eq!(summary.total_supply, base.total_supply + escrowed);
+    assert_eq!(summary.wallet_visible_supply, base.wallet_visible_supply);
+    assert_eq!(summary.object_locked_supply, escrowed);
+    assert_eq!(summary.accounted_supply, summary.total_supply);
+    state.validate_no_lost_tokens()?;
+
+    Ok(())
+}
+
+#[test]
+fn explicit_native_cap_burn_is_not_derived_twice() -> Result<()> {
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let base = state.token_supply_summary(GAS_COIN)?;
+    let minted = 500u64;
+    let burned = minted;
+
+    set_native_supply_for_test(&mut state, base.total_supply + minted)?;
+    let coin_id = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        coin_id.clone(),
+        address_owned_object(
+            alice,
+            CoinModule::coin_type(GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], minted),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
+
+    // `coin::burn` writes the already-decremented `TreasuryCap` as an ordinary
+    // Move object. Apply must honour that authority instead of deriving a
+    // second burn from the deleted coin inventory.
+    let cap_type = CoinModule::treasury_cap_type(GAS_COIN);
+    let caps = state.query_objects(None, None, Some(&cap_type), None, None)?;
+    let (cap_id, cap) = caps.into_iter().next().require("native TreasuryCap object")?;
+    let expected_supply = base.total_supply + minted - burned;
+    let mut cap_data = cap.data.clone();
+    cap_data[UID_SIZE..UID_SIZE + U64_SIZE].copy_from_slice(&expected_supply.to_le_bytes());
+
+    let mut burn = ChangeSet::new();
+    burn.deleted_objects.push(coin_id);
+    burn.created_objects.push((
+        cap_id,
+        CreatedObject {
+            owner: cap.owner,
+            owner_kind: cap.owner_kind,
+            uid: cap.uid,
+            id: cap.id,
+            type_: cap.type_,
+            data: cap_data,
+            version: cap.version.saturating_add(1),
+        },
+    ));
+    state.apply_changeset(&burn)?;
+
+    let summary = state.token_supply_summary(GAS_COIN)?;
+    assert_eq!(summary.total_supply, expected_supply);
+    assert_eq!(summary.wallet_visible_supply, base.wallet_visible_supply + minted - burned);
+    assert_eq!(summary.accounted_supply, summary.total_supply);
+    state.validate_no_lost_tokens()?;
+
+    Ok(())
+}
+
+#[test]
+fn explicit_native_burn_amount_decrements_cap_once() -> Result<()> {
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let base = state.token_supply_summary(GAS_COIN)?;
+    let minted = 500u64;
+    let burned = 200u64;
+
+    set_native_supply_for_test(&mut state, base.total_supply + minted)?;
+    let coin_id = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        coin_id.clone(),
+        address_owned_object(
+            alice,
+            CoinModule::coin_type(GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], minted),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
+
+    // The native burn path proved `burned` against the coin object and records
+    // it explicitly. Apply must lower the cap by that amount only.
+    let mut burn = ChangeSet::new();
+    burn.created_objects.push((
+        coin_id,
+        address_owned_object(
+            alice,
+            CoinModule::coin_type(GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], minted - burned),
+            2,
+        ),
+    ));
+    burn.record_native_burn(burned);
+    state.apply_changeset(&burn)?;
+
+    let summary = state.token_supply_summary(GAS_COIN)?;
+    assert_eq!(summary.total_supply, base.total_supply + minted - burned);
+    assert_eq!(summary.wallet_visible_supply, base.wallet_visible_supply + minted - burned);
+    assert_eq!(summary.accounted_supply, summary.total_supply);
+    state.validate_no_lost_tokens()?;
+
+    Ok(())
+}
+
+#[test]
+fn explicit_native_burn_rejects_a_second_cap_authority() -> Result<()> {
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let base = state.token_supply_summary(GAS_COIN)?;
+    let minted = 500u64;
+    let burned = 200u64;
+
+    set_native_supply_for_test(&mut state, base.total_supply + minted)?;
+    let coin_id = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        coin_id.clone(),
+        address_owned_object(
+            alice,
+            CoinModule::coin_type(GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], minted),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
+    let root_before = state.compute_state_root();
+
+    let cap_type = CoinModule::treasury_cap_type(GAS_COIN);
+    let caps = state.query_objects(None, None, Some(&cap_type), None, None)?;
+    let (cap_id, cap) = caps.into_iter().next().require("native TreasuryCap object")?;
+    let mut cap_data = cap.data.clone();
+    cap_data[UID_SIZE..UID_SIZE + U64_SIZE]
+        .copy_from_slice(&(base.total_supply + minted - burned).to_le_bytes());
+
+    let mut burn = ChangeSet::new();
+    burn.created_objects.push((
+        coin_id,
+        address_owned_object(
+            alice,
+            CoinModule::coin_type(GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], minted - burned),
+            2,
+        ),
+    ));
+    burn.created_objects.push((
+        cap_id,
+        CreatedObject {
+            owner: cap.owner,
+            owner_kind: cap.owner_kind,
+            uid: cap.uid,
+            id: cap.id,
+            type_: cap.type_,
+            data: cap_data,
+            version: cap.version.saturating_add(1),
+        },
+    ));
+    burn.record_native_burn(burned);
+
+    let error = state.apply_changeset(&burn).unwrap_err();
+    assert!(
+        error.to_string().contains("conflicts with a TreasuryCap"),
+        "unexpected error: {}",
+        error
+    );
+    assert_eq!(state.compute_state_root(), root_before);
+
+    Ok(())
+}
+
+#[test]
+fn native_supply_summary_counts_objects_when_owner_index_is_stale() -> Result<()> {
     let dao = AccountAddress::from_hex_literal("0x2222")?;
     let mut state = StateManager::new_in_memory();
     let base = state.token_supply_summary(GAS_COIN)?;
 
-    state.save_owner_state(&OwnerState::with_native_balance(dao, 210))?;
     set_native_supply_for_test(&mut state, base.total_supply + 210)?;
-    state.global_token_supplies.insert(GAS_COIN.to_string(), base.wallet_visible_supply + 210);
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        "0xdddd".to_string(),
+        address_owned_object(
+            dao,
+            format!("0x2::coin::Coin<{}>", GAS_COIN),
+            coin_object_data([0xdd; UID_SIZE], 210),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
 
     state.store.save(b"owner_index", &Vec::<String>::new())?;
 
@@ -469,7 +818,6 @@ fn native_supply_summary_prefers_cached_visible_supply_when_owner_index_is_stale
     assert_eq!(summary.wallet_visible_supply, base.wallet_visible_supply + 210);
     assert_eq!(summary.object_locked_supply, 0);
     assert_eq!(summary.accounted_supply, summary.total_supply);
-    assert_eq!(summary.untracked_supply, 0);
 
     Ok(())
 }
@@ -479,11 +827,13 @@ fn native_supply_summary_counts_object_fanout_when_owner_ledger_is_stale_low() -
     let owner = AccountAddress::from_hex_literal("0x1111")?;
     let mut state = StateManager::new_in_memory();
     let base = state.token_supply_summary(GAS_COIN)?;
-    set_native_supply_for_test(&mut state, base.total_supply + 51)?;
 
     let coin_type = format!("0x2::coin::Coin<{}>", GAS_COIN);
     for index in 0u8..51 {
         let mut changeset = ChangeSet::new();
+        // Strict post-apply validation requires each minted coin to be backed
+        // by the canonical native treasury cap object.
+        set_native_supply_for_test(&mut state, base.total_supply + u64::from(index) + 1)?;
         let coin_data = coin_object_data([index; UID_SIZE], 1u64);
         changeset.created_objects.push((
             format!("0x{}", hex::encode([index; UID_SIZE])),
@@ -497,29 +847,108 @@ fn native_supply_summary_counts_object_fanout_when_owner_ledger_is_stale_low() -
     let summary = state.token_supply_summary(GAS_COIN)?;
     assert_eq!(summary.wallet_visible_supply, base.wallet_visible_supply + 51);
     assert_eq!(summary.accounted_supply, summary.total_supply);
-    assert_eq!(summary.untracked_supply, 0);
 
     Ok(())
 }
 
 #[test]
-fn state_root_ignores_owner_indexes_and_supply_caches() -> Result<()> {
+fn native_fanout_with_stale_low_ledger_does_not_lose_supply() -> Result<()> {
+    let owner = AccountAddress::from_hex_literal("0x1111")?;
+    let dao = AccountAddress::from_hex_literal(kanari_types::address::Address::DAO_ADDRESS)?;
+    let mut state = StateManager::new_in_memory();
+    let base = state.token_supply_summary(GAS_COIN)?;
+    set_native_supply_for_test(&mut state, base.total_supply + 6_800)?;
+
+    let coin_type = format!("0x2::coin::Coin<{}>", GAS_COIN);
+    let mut seed = ChangeSet::new();
+    for index in 1u8..=68 {
+        let uid = [index; UID_SIZE];
+        seed.created_objects.push((
+            format!("0x{}", hex::encode(uid)),
+            address_owned_object(owner, coin_type.clone(), coin_object_data(uid, 100), 1),
+        ));
+    }
+    state.apply_changeset(&seed)?;
+    assert_eq!(state.resolve_owner_native_balance(owner)?, 6_800);
+
+    let source_uid = [1u8; UID_SIZE];
+    let source_id = format!("0x{}", hex::encode(source_uid));
+    let mut fanout = ChangeSet::new();
+    fanout.collect_gas(dao, 10);
+    fanout.gas_object_refs.push(ObjectRef::new(source_id.clone(), Some(1), None));
+    // The 20-unit remainder is debited 10 for gas. Twenty 4-unit outputs are
+    // added, so the owner's object-backed balance becomes 6,790.
+    fanout.created_objects.push((
+        source_id,
+        address_owned_object(owner, coin_type.clone(), coin_object_data(source_uid, 20), 2),
+    ));
+    for index in 1u8..=20 {
+        let uid = {
+            let mut uid = [0u8; UID_SIZE];
+            uid[0] = 0x80 + index;
+            uid
+        };
+        fanout.created_objects.push((
+            format!("0x{}", hex::encode(uid)),
+            address_owned_object(owner, coin_type.clone(), coin_object_data(uid, 4), 1),
+        ));
+    }
+
+    state.apply_changeset(&fanout)?;
+
+    assert_eq!(state.resolve_owner_native_balance(owner)?, 6_790);
+    assert_eq!(state.resolve_owner_native_balance(dao)?, 10);
+    let summary = state.token_supply_summary(GAS_COIN)?;
+    assert_eq!(summary.wallet_visible_supply, base.wallet_visible_supply + 6_800);
+    assert_eq!(summary.object_locked_supply, 0);
+    assert_eq!(summary.accounted_supply, summary.total_supply);
+    state.validate_no_lost_tokens()?;
+
+    Ok(())
+}
+
+#[test]
+fn startup_fails_closed_on_native_supply_undercount() -> Result<()> {
+    let owner = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let base = state.token_supply_summary(GAS_COIN)?;
+
+    let coin_type = format!("0x2::coin::Coin<{}>", GAS_COIN);
+    set_native_supply_for_test(&mut state, base.total_supply + 20)?;
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(owner, coin_type, coin_object_data([0u8; UID_SIZE], 20), 1),
+    ));
+    state.apply_changeset(&seed)?;
+
+    // Missing coins: only 20 units are discoverable in objects while the
+    // treasury still records 100 newly issued units. A bounds-only check would
+    // accept this as untracked supply; startup must reject it as lost tokens.
+    set_native_supply_for_test(&mut state, base.total_supply + 100)?;
+
+    let store = state.store();
+    state.commit()?;
+
+    let error =
+        StateManager::try_new(store).expect_err("startup must reject a native supply undercount");
+    assert!(
+        error.to_string().contains("Lost tokens detected"),
+        "unexpected startup error: {error:#}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn state_root_ignores_noncanonical_indexes_and_caches() -> Result<()> {
     let owner = AccountAddress::from_hex_literal("0x1111")?;
     let mut state = StateManager::new_in_memory();
 
-    state.save_owner_state(&OwnerState::with_native_balance(owner, 1_000))?;
+    state.create_coin_object(owner, GAS_COIN, 1_000)?;
     let canonical_root = state.compute_state_root();
 
     state.save_internal(b"owner_index", &vec![owner.to_hex_literal()])?;
-    state.save_internal(
-        b"global_token_supplies",
-        &BTreeMap::from([(GAS_COIN.to_string(), 1_000u64)]),
-    )?;
-    state.save_internal(b"metadata_symbol:0x2::kanari::KANARI", &"KANARI".to_string())?;
-    state.save_internal(
-        b"object_locked_coin_records",
-        &vec![serde_json::json!({"not":"canonical"})],
-    )?;
 
     let indexed_root = state.compute_state_root();
     assert_eq!(canonical_root, indexed_root);
@@ -540,13 +969,89 @@ fn token_supply_summary_uses_treasury_supply_for_custom_tokens() -> Result<()> {
     cs.add_treasury(owner, token_type.to_string(), 1_000);
     cs.created_objects
         .push(("0xaaaa".to_string(), address_owned_object(owner, coin_type, coin_data, 1)));
-    state.apply_changeset(&cs)?;
+    // This case intentionally leaves part of issuance unaccounted. The
+    // diagnostic summary reports canonical objects only, and strict no-lost
+    // validation is what rejects the remainder.
+    state.apply_changeset_without_supply_validation(&cs)?;
 
     let summary = state.token_supply_summary(token_type)?;
     assert_eq!(summary.total_supply, 1_000);
     assert_eq!(summary.wallet_visible_supply, 250);
     assert_eq!(summary.object_locked_supply, 0);
-    assert_eq!(summary.untracked_supply, 750);
+    assert_eq!(summary.accounted_supply, 250);
+    assert!(state.validate_no_lost_tokens().is_err());
+
+    Ok(())
+}
+
+#[test]
+fn batched_token_supply_summaries_match_per_token_summaries() -> Result<()> {
+    let owner = AccountAddress::from_hex_literal("0x1111")?;
+    let other = AccountAddress::from_hex_literal("0x2222")?;
+    let custom_token = "0x2::usdc::USDC";
+    let unused_token = "0x2::test::TEST";
+    let mut state = StateManager::new_in_memory();
+    let module_address = publish_locked_holder_module(&mut state)?;
+    let base = state.token_supply_summary(GAS_COIN)?;
+    let native_visible = base.wallet_visible_supply + 10;
+
+    // Native: object fanout coin. Both summary APIs derive wallet supply from
+    // objects, never from a cache or owner record.
+    set_native_supply_for_test(&mut state, base.total_supply + 1_000)?;
+
+    let mut native = ChangeSet::new();
+    native.created_objects.push((
+        "0xaaa1".to_string(),
+        address_owned_object(
+            owner,
+            format!("0x2::coin::Coin<{}>", GAS_COIN),
+            coin_object_data_with_leading_byte(1, 40),
+            1,
+        ),
+    ));
+    state.apply_changeset_without_supply_validation(&native)?;
+
+    // Fungible token: wallet supply is derived from canonical objects, and a
+    // locked record contributes separately.
+    let cap_type = format!("0x2::coin::TreasuryCap<{}>", custom_token);
+    let coin_type = format!("0x2::coin::Coin<{}>", custom_token);
+    let mut setup = ChangeSet::new();
+    setup.created_objects.push((
+        "0xbbb1".to_string(),
+        address_owned_object(owner, cap_type, coin_object_data([1u8; UID_SIZE], 400), 1),
+    ));
+    setup.created_objects.push((
+        "0xbbb2".to_string(),
+        address_owned_object(owner, coin_type.clone(), coin_object_data([2u8; UID_SIZE], 250), 1),
+    ));
+    setup.created_objects.push((
+        "0xbbb3".to_string(),
+        address_owned_object(other, coin_type, coin_object_data([3u8; UID_SIZE], 90), 1),
+    ));
+    setup.created_objects.push((
+        "0xbbb4".to_string(),
+        address_owned_object(
+            owner,
+            format!("{}::locked_holder::Vault<{}>", module_address, custom_token),
+            locked_vault_data([0xb4; UID_SIZE], &coin_object_data([0xb5; UID_SIZE], 10)),
+            1,
+        ),
+    ));
+    state.apply_changeset_without_supply_validation(&setup)?;
+
+    let token_types =
+        vec![GAS_COIN.to_string(), custom_token.to_string(), unused_token.to_string()];
+    let per_token = token_types
+        .iter()
+        .map(|token| state.token_supply_summary(token))
+        .collect::<Result<Vec<_>>>()?;
+    let batched = state.token_supply_summaries(&token_types)?;
+
+    assert_eq!(per_token, batched);
+    assert!(batched[0].wallet_visible_supply >= native_visible);
+    assert_eq!(batched[1].wallet_visible_supply, 340);
+    assert_eq!(batched[1].object_locked_supply, 10);
+    assert_eq!(batched[2].total_supply, 0);
 
     Ok(())
 }
@@ -561,6 +1066,7 @@ fn resolve_owner_token_balances_requires_object_backed_non_native_assets() -> Re
     let coin_data = coin_object_data([0u8; UID_SIZE], 250u64);
 
     let mut changeset = ChangeSet::new();
+    changeset.add_treasury(object_owner, token_type.to_string(), 250);
     changeset
         .created_objects
         .push(("0xaaaa".to_string(), address_owned_object(object_owner, coin_type, coin_data, 1)));
@@ -577,8 +1083,9 @@ fn object_locked_coin_ledger_tracks_defi_lock_and_release() -> Result<()> {
     let owner = AccountAddress::from_hex_literal("0x1111")?;
     let token_type = "0x2::test::TEST";
     let coin_type = format!("0x2::coin::Coin<{}>", token_type);
-    let deal_type = format!("0x2::escrow::EscrowDeal<{}>", token_type);
     let mut state = StateManager::new_in_memory();
+    let module_address = publish_locked_holder_module(&mut state)?;
+    let vault_type = format!("{}::locked_holder::Vault<{}>", module_address, token_type);
 
     let full_coin_data = coin_object_data([0u8; UID_SIZE], 1_000u64);
     let mut init = ChangeSet::new();
@@ -597,7 +1104,12 @@ fn object_locked_coin_ledger_tracks_defi_lock_and_release() -> Result<()> {
     ));
     lock.created_objects.push((
         "0xbbbb".to_string(),
-        address_owned_object(owner, deal_type.clone(), vec![1, 2, 3], 1),
+        address_owned_object(
+            owner,
+            vault_type.clone(),
+            locked_vault_data([0xbb; UID_SIZE], &coin_object_data([0xcc; UID_SIZE], 100)),
+            1,
+        ),
     ));
     state.apply_changeset_with_audit(&mut lock)?;
 
@@ -605,16 +1117,11 @@ fn object_locked_coin_ledger_tracks_defi_lock_and_release() -> Result<()> {
     assert_eq!(summary.total_supply, 1_000);
     assert_eq!(summary.wallet_visible_supply, 900);
     assert_eq!(summary.object_locked_supply, 100);
-    let locked_records = state.load_object_locked_coin_records()?;
-    assert_eq!(locked_records.len(), 1);
-    assert_eq!(locked_records[0].holder_object_id, "0xbbbb");
-    assert_eq!(locked_records[0].amount, 100);
+    assert_eq!(summary.accounted_supply, 1_000);
 
     let released_coin_data = coin_object_data([0u8; UID_SIZE], 100u64);
     let mut release = ChangeSet::new();
-    release
-        .created_objects
-        .push(("0xbbbb".to_string(), address_owned_object(owner, deal_type, vec![4, 5, 6], 2)));
+    release.deleted_objects.push("0xbbbb".to_string());
     release.created_objects.push((
         "0xcccc".to_string(),
         address_owned_object(owner, coin_type, released_coin_data, 1),
@@ -624,7 +1131,7 @@ fn object_locked_coin_ledger_tracks_defi_lock_and_release() -> Result<()> {
     let summary = state.token_supply_summary(token_type)?;
     assert_eq!(summary.wallet_visible_supply, 1_000);
     assert_eq!(summary.object_locked_supply, 0);
-    assert!(state.load_object_locked_coin_records()?.is_empty());
+    assert_eq!(summary.accounted_supply, 1_000);
 
     Ok(())
 }
@@ -666,7 +1173,7 @@ fn owned_object_index_canonicalizes_object_ids_across_alias_updates() -> Result<
 /// removal keyed by any valid-hex input spelling still removes the canonical
 /// index entry — and unrelated entries survive.
 #[test]
-fn remove_owned_object_index_variants_clears_all_legacy_spellings() -> Result<()> {
+fn remove_owned_object_index_variants_clears_all_input_spellings() -> Result<()> {
     let owner = AccountAddress::from_hex_literal("0x2222")?;
     let short_id = "0x0abc";
     let canonical_id =
@@ -692,8 +1199,7 @@ fn compute_state_root_reflects_overlay_before_commit() -> Result<()> {
     let mut state = StateManager::new_in_memory();
     let root_before = state.compute_state_root();
 
-    let mut cs = ChangeSet::new();
-    cs.publish_module(publisher, "example".to_string());
+    let cs = package_object_changeset(publisher, "example");
     state.apply_changeset(&cs)?;
 
     let root_after = state.compute_state_root();
@@ -710,8 +1216,7 @@ fn compute_state_root_is_stable_across_in_memory_commit() -> Result<()> {
     let publisher = AccountAddress::from_hex_literal("0x1111")?;
     let mut state = StateManager::new_in_memory();
 
-    let mut cs = ChangeSet::new();
-    cs.publish_module(publisher, "example".to_string());
+    let cs = package_object_changeset(publisher, "example");
     state.apply_changeset(&cs)?;
 
     let pending_root = state.compute_state_root();
@@ -722,12 +1227,7 @@ fn compute_state_root_is_stable_across_in_memory_commit() -> Result<()> {
         pending_root, committed_root,
         "logical state root must not change when overlay is flushed"
     );
-    assert!(
-        state
-            .get_owner_state(&publisher)
-            .map(|account| account.modules.contains("example"))
-            .unwrap_or(false)
-    );
+    assert_eq!(state.owner_modules(publisher)?, vec!["example".to_string()]);
 
     Ok(())
 }
@@ -737,8 +1237,7 @@ fn compute_state_root_ignores_runtime_local_store_keys() -> Result<()> {
     let owner = AccountAddress::from_hex_literal("0x1111")?;
     let mut state = StateManager::new_in_memory();
 
-    let owner_state = OwnerState::with_native_balance(owner, 100);
-    state.save_owner_state(&owner_state)?;
+    state.create_coin_object(owner, GAS_COIN, 100)?;
     state.commit()?;
     let root_before = state.compute_state_root();
 
@@ -809,8 +1308,7 @@ fn compute_state_root_is_stable_across_rocksdb_commit() -> Result<()> {
     let publisher = AccountAddress::from_hex_literal("0x1111")?;
     let mut state = StateManager::new(store);
 
-    let mut cs = ChangeSet::new();
-    cs.publish_module(publisher, "example".to_string());
+    let cs = package_object_changeset(publisher, "example");
     state.apply_changeset(&cs)?;
 
     let pending_root = state.compute_state_root();
@@ -828,7 +1326,7 @@ fn compute_state_root_is_stable_across_rocksdb_commit() -> Result<()> {
 fn materialized_sparse_root_for_test(state: &StateManager) -> Result<Vec<u8>> {
     let mut entries: BTreeMap<Vec<u8>, Vec<u8>> =
         state.store.logical_entries()?.into_iter().collect();
-    for (key, value_opt) in &state.overlay {
+    for (key, value_opt) in state.overlay.iter() {
         if let Some(value) = value_opt {
             entries.insert(key.clone(), value.clone());
         } else {
@@ -850,8 +1348,7 @@ fn compute_state_root_matches_materialized_sparse_root_for_rocksdb() -> Result<(
 
     let mut state = StateManager::new(Arc::new(store));
 
-    let mut cs = ChangeSet::new();
-    cs.publish_module(publisher, "example".to_string());
+    let mut cs = package_object_changeset(publisher, "example");
     cs.created_objects.push((
         "0xcafe".to_string(),
         address_owned_object(
@@ -885,23 +1382,24 @@ fn apply_changeset_rejects_insufficient_debit_without_partial_writes() -> Result
     let sender = AccountAddress::from_hex_literal("0x1111")?;
     let recipient = AccountAddress::from_hex_literal("0x2222")?;
     let mut state = StateManager::new_in_memory();
-    state.save_owner_state(&OwnerState::with_native_balance(sender, 5))?;
+    let base = state.token_supply_summary(GAS_COIN)?;
+    set_native_supply_for_test(&mut state, base.total_supply + 5)?;
+    let coin_id = state.create_coin_object(sender, GAS_COIN, 5)?;
     let root_before = state.compute_state_root();
 
     let mut changeset = ChangeSet::new();
-    changeset.transfer(sender, recipient, 10);
+    changeset.collect_gas(recipient, 10);
+    changeset.gas_object_refs.push(ObjectRef::new(coin_id, Some(1), None));
 
     let error = state.apply_changeset(&changeset).unwrap_err();
-    assert!(error.to_string().contains("Insufficient native balance"));
-    assert_eq!(state.compute_state_root(), root_before);
-    assert!(state.get_owner_state(&recipient).is_none());
-    assert_eq!(
-        state
-            .get_owner_state(&sender)
-            .invariant("sender owner state should exist")
-            .native_balance(),
-        5
+    assert!(
+        error.to_string().contains("Insufficient gas coin balance"),
+        "unexpected error: {}",
+        error
     );
+    assert_eq!(state.compute_state_root(), root_before);
+    assert!(state.owner_modules(recipient)?.is_empty());
+    assert_eq!(state.resolve_owner_native_balance(sender)?, 5);
 
     Ok(())
 }
@@ -922,12 +1420,10 @@ fn apply_changeset_debits_object_backed_native_balance_without_panicking() -> Re
     ));
     state.apply_changeset(&seed)?;
 
-    state.save_owner_state(&OwnerState::with_native_balance(sender, 0))?;
     assert_eq!(state.resolve_owner_native_balance(sender)?, 10);
     let root_before = state.compute_state_root();
 
     let mut transfer = ChangeSet::new();
-    transfer.transfer(sender, recipient, 8);
     let remaining_coin_data = coin_object_data([0xA5; UID_SIZE], 2u64);
     transfer.created_objects.push((
         "0xa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5".to_string(),
@@ -936,6 +1432,15 @@ fn apply_changeset_debits_object_backed_native_balance_without_panicking() -> Re
             format!("0x2::coin::Coin<{}>", GAS_COIN),
             remaining_coin_data,
             2,
+        ),
+    ));
+    transfer.created_objects.push((
+        "0xb5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5".to_string(),
+        address_owned_object(
+            recipient,
+            format!("0x2::coin::Coin<{}>", GAS_COIN),
+            coin_object_data([0xB5; UID_SIZE], 8),
+            1,
         ),
     ));
 
@@ -953,31 +1458,94 @@ fn apply_changeset_rejects_supply_invariant_violation_without_mutating_live_stat
     let recipient = AccountAddress::from_hex_literal("0x2222")?;
     let mut state = StateManager::new_in_memory();
 
-    state.save_owner_state(&OwnerState::with_native_balance(sender, 500))?;
+    state.create_coin_object(sender, GAS_COIN, 500)?;
     set_native_supply_for_test(&mut state, 400)?;
-    state.global_token_supplies.insert(GAS_COIN.to_string(), 500);
 
     let root_before = state.compute_state_root();
-    let sender_balance_before = state
-        .get_owner_state(&sender)
-        .invariant("sender owner state should exist")
-        .native_balance();
+    let sender_balance_before = state.resolve_owner_native_balance(sender)?;
 
     let mut changeset = ChangeSet::new();
-    changeset.transfer(sender, recipient, 10);
+    changeset.created_objects.push((
+        "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        address_owned_object(
+            recipient,
+            format!("0x2::coin::Coin<{}>", GAS_COIN),
+            coin_object_data([0xBB; UID_SIZE], 10),
+            1,
+        ),
+    ));
 
     let error = state.apply_changeset(&changeset).unwrap_err();
     assert!(error.to_string().contains("native supply overcount"));
     assert_eq!(state.compute_state_root(), root_before);
-    assert!(state.get_owner_state(&recipient).is_none());
-    assert_eq!(
-        state
-            .get_owner_state(&sender)
-            .invariant("sender owner state should exist")
-            .native_balance(),
-        sender_balance_before
+    assert!(state.owner_modules(recipient)?.is_empty());
+    assert_eq!(state.resolve_owner_native_balance(sender)?, sender_balance_before);
+
+    Ok(())
+}
+
+#[test]
+fn batched_index_updates_are_visible_after_flush() -> Result<()> {
+    let owner = AccountAddress::from_hex_literal("0x4242")?;
+    let object_id =
+        "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef".to_string();
+    let canonical_id = crate::common::ids::canonical_object_id_invariant(&object_id);
+    let mut state = StateManager::new_in_memory();
+
+    let mut changeset = ChangeSet::new();
+    changeset
+        .created_objects
+        .push((object_id, address_owned_object(owner, "0x2::test::Thing".to_string(), vec![1], 1)));
+
+    state.begin_index_batch();
+    state.apply_changeset_without_supply_validation_with_audit(&mut changeset)?;
+    // The object is written immediately, but its derived index entry is still
+    // buffered. Genesis may already have initialized the index list itself, so
+    // assert on membership rather than on the key being absent.
+    assert!(
+        !state
+            .load_internal::<Vec<String>>(b"object_index")?
+            .unwrap_or_default()
+            .contains(&canonical_id)
     );
 
+    state.finish_index_batch()?;
+    assert!(
+        state
+            .load_internal::<Vec<String>>(b"object_index")?
+            .is_some_and(|ids| ids.contains(&canonical_id))
+    );
+    assert!(state.load_index_list(b"object_index")?.contains(&canonical_id));
+    assert!(state.get_owned_objects(&owner)?.contains(&canonical_id));
+    Ok(())
+}
+
+#[test]
+fn batched_owned_changesets_still_fail_closed_on_unbacked_mint() -> Result<()> {
+    let sender = AccountAddress::from_hex_literal("0x1111")?;
+    let recipient = AccountAddress::from_hex_literal("0x2222")?;
+    let mut state = StateManager::new_in_memory();
+
+    state.create_coin_object(sender, GAS_COIN, 500)?;
+    set_native_supply_for_test(&mut state, 400)?;
+
+    let mut changeset = ChangeSet::new();
+    changeset.created_objects.push((
+        "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        address_owned_object(
+            recipient,
+            format!("0x2::coin::Coin<{}>", GAS_COIN),
+            coin_object_data([0xBB; UID_SIZE], 10),
+            1,
+        ),
+    ));
+
+    state.begin_index_batch();
+    state.apply_changeset_without_supply_validation_with_audit(&mut changeset)?;
+    state.finish_index_batch()?;
+
+    let error = state.validate_no_lost_tokens().unwrap_err();
+    assert!(error.to_string().contains("native supply overcount"));
     Ok(())
 }
 
@@ -985,8 +1553,7 @@ fn apply_changeset_rejects_supply_invariant_violation_without_mutating_live_stat
 fn unrelated_object_creation_preserves_native_balance_cache() -> Result<()> {
     let owner = kanari_types::address::Address::dev_account_address();
     let mut state = StateManager::new_in_memory();
-    let before_balance =
-        state.get_owner_state(&owner).invariant("owner state should exist").native_balance();
+    let before_balance = state.resolve_owner_native_balance(owner)?;
     let before_visible = state.indexed_wallet_supply(GAS_COIN)?;
 
     let mut changeset = ChangeSet::new();
@@ -1001,49 +1568,58 @@ fn unrelated_object_creation_preserves_native_balance_cache() -> Result<()> {
     ));
     state.apply_changeset(&changeset)?;
 
-    assert_eq!(
-        state.get_owner_state(&owner).invariant("owner state should exist").native_balance(),
-        before_balance
-    );
+    assert_eq!(state.resolve_owner_native_balance(owner)?, before_balance);
     assert_eq!(state.indexed_wallet_supply(GAS_COIN)?, before_visible);
 
     Ok(())
 }
 
 #[test]
-fn recompute_owner_balances_preserves_native_gas_adjustments() -> Result<()> {
+fn recompute_owner_balances_tracks_coin_objects_after_gas() -> Result<()> {
     let owner = AccountAddress::from_hex_literal("0x1111")?;
     let dao = AccountAddress::from_hex_literal("0x2222")?;
     let token_type = "0x2::test::TEST";
     let coin_type = format!("0x2::coin::Coin<{}>", token_type);
     let mut state = StateManager::new_in_memory();
     let base = state.token_supply_summary(GAS_COIN)?;
-
-    state.save_owner_state(&OwnerState::with_native_balance(owner, 500))?;
     set_native_supply_for_test(&mut state, base.total_supply + 500)?;
-    state.global_token_supplies.insert(GAS_COIN.to_string(), base.wallet_visible_supply + 500);
 
-    let before_balance =
-        state.get_owner_state(&owner).invariant("owner state should exist").native_balance();
+    let native_coin_type = format!("0x2::coin::Coin<{}>", GAS_COIN);
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(
+            owner,
+            native_coin_type.clone(),
+            coin_object_data([0xaa; UID_SIZE], 500),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
+    assert_eq!(state.resolve_owner_native_balance(owner)?, 500);
 
     let mut gas_only = ChangeSet::new();
-    gas_only.get_or_create_owner_delta(owner).debit(210);
     gas_only.collect_gas(dao, 210);
+    gas_only.gas_object_refs.push(ObjectRef::new("0xaaaa", Some(1), None));
+    gas_only.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(owner, native_coin_type, coin_object_data([0xaa; UID_SIZE], 500), 2),
+    ));
     state.apply_changeset(&gas_only)?;
-    let after_gas_balance =
-        state.get_owner_state(&owner).invariant("owner state should exist").native_balance();
-    assert_eq!(after_gas_balance, before_balance - 210);
+    assert_eq!(state.resolve_owner_native_balance(owner)?, 290);
+    assert_eq!(state.resolve_owner_native_balance(dao)?, 210);
 
-    let coin_data = coin_object_data([0u8; UID_SIZE], 1_000u64);
     let mut mint = ChangeSet::new();
-    mint.created_objects
-        .push(("0xcafe".to_string(), address_owned_object(owner, coin_type, coin_data, 1)));
+    mint.add_treasury(owner, token_type.to_string(), 1_000);
+    mint.created_objects.push((
+        "0xcafe".to_string(),
+        address_owned_object(owner, coin_type, coin_object_data([0u8; UID_SIZE], 1_000), 1),
+    ));
     state.apply_changeset(&mint)?;
 
-    assert_eq!(
-        state.get_owner_state(&owner).invariant("owner state should exist").native_balance(),
-        after_gas_balance
-    );
+    assert_eq!(state.resolve_owner_native_balance(owner)?, 290);
+    assert_eq!(state.resolve_owner_token_balance(owner, token_type)?, 1_000);
+    state.validate_supply_invariants()?;
 
     Ok(())
 }
@@ -1070,8 +1646,8 @@ fn native_coin_object_transfer_applies_gas_delta_without_supply_overcount() -> R
     let bob_coin_data = coin_object_data_with_leading_byte(0xbb, 100u64);
 
     let mut transfer = ChangeSet::new();
-    transfer.get_or_create_owner_delta(alice).debit(10);
     transfer.collect_gas(gas_collector, 10);
+    transfer.gas_object_refs.push(ObjectRef::new("0xaaaa", Some(1), None));
     transfer.created_objects.push((
         "0xaaaa".to_string(),
         address_owned_object(alice, coin_type.clone(), alice_remaining_data, 2),
@@ -1082,28 +1658,15 @@ fn native_coin_object_transfer_applies_gas_delta_without_supply_overcount() -> R
 
     state.apply_changeset(&transfer)?;
 
-    assert_eq!(
-        state.get_owner_state(&alice).invariant("alice owner state should exist").native_balance(),
-        890
-    );
-    assert_eq!(
-        state.get_owner_state(&bob).invariant("bob owner state should exist").native_balance(),
-        100
-    );
-    assert_eq!(
-        state
-            .get_owner_state(&gas_collector)
-            .invariant("gas collector owner state should exist")
-            .native_balance(),
-        10
-    );
+    assert_eq!(state.resolve_owner_native_balance(alice)?, 890);
+    assert_eq!(state.resolve_owner_native_balance(bob)?, 100);
+    assert_eq!(state.resolve_owner_native_balance(gas_collector)?, 10);
     assert_eq!(
         state.token_supply_summary(GAS_COIN)?.wallet_visible_supply,
         base.wallet_visible_supply + 1_000
     );
     let summary = state.token_supply_summary(GAS_COIN)?;
     assert_eq!(summary.accounted_supply, summary.total_supply);
-    assert_eq!(summary.untracked_supply, 0);
     state.validate_supply_invariants()?;
 
     Ok(())
@@ -1161,26 +1724,36 @@ fn native_token_balance_hints_do_not_double_count_transfers() -> Result<()> {
     let bob = AccountAddress::from_hex_literal("0x2222")?;
     let mut state = StateManager::new_in_memory();
     let base = state.token_supply_summary(GAS_COIN)?;
-
-    state.save_owner_state(&OwnerState::with_native_balance(alice, 1_000))?;
     set_native_supply_for_test(&mut state, base.total_supply + 1_000)?;
-    state.global_token_supplies.insert(GAS_COIN.to_string(), base.wallet_visible_supply + 1_000);
+
+    let coin_type = format!("0x2::coin::Coin<{}>", GAS_COIN);
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(
+            alice,
+            coin_type.clone(),
+            coin_object_data([0xaa; UID_SIZE], 1_000),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
     let before_summary = state.token_supply_summary(GAS_COIN)?;
 
     let mut transfer = ChangeSet::new();
-    transfer.transfer(alice, bob, 100);
-    transfer.add_token_balance_set(bob, GAS_COIN.to_string(), 100);
+    transfer.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(alice, coin_type.clone(), coin_object_data([0xaa; UID_SIZE], 900), 2),
+    ));
+    transfer.created_objects.push((
+        "0xbbbb".to_string(),
+        address_owned_object(bob, coin_type, coin_object_data([0xbb; UID_SIZE], 100), 1),
+    ));
 
     state.apply_changeset(&transfer)?;
 
-    assert_eq!(
-        state.get_owner_state(&alice).invariant("alice owner state should exist").native_balance(),
-        900
-    );
-    assert_eq!(
-        state.get_owner_state(&bob).invariant("bob owner state should exist").native_balance(),
-        100
-    );
+    assert_eq!(state.resolve_owner_native_balance(alice)?, 900);
+    assert_eq!(state.resolve_owner_native_balance(bob)?, 100);
     assert_eq!(
         state.token_supply_summary(GAS_COIN)?.wallet_visible_supply,
         before_summary.wallet_visible_supply
@@ -1191,23 +1764,31 @@ fn native_token_balance_hints_do_not_double_count_transfers() -> Result<()> {
 }
 
 #[test]
-fn native_self_transfer_preserves_balance_except_explicit_gas() -> Result<()> {
+fn empty_changeset_preserves_native_balance() -> Result<()> {
     let alice = AccountAddress::from_hex_literal("0x1111")?;
     let mut state = StateManager::new_in_memory();
     let base = state.token_supply_summary(GAS_COIN)?;
 
-    state.save_owner_state(&OwnerState::with_native_balance(alice, 1_000))?;
     set_native_supply_for_test(&mut state, base.total_supply + 1_000)?;
-    state.global_token_supplies.insert(GAS_COIN.to_string(), base.wallet_visible_supply + 1_000);
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(
+            alice,
+            format!("0x2::coin::Coin<{}>", GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], 1_000),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
 
-    let mut transfer = ChangeSet::new();
-    transfer.transfer(alice, alice, 100);
+    let transfer = ChangeSet::new();
     state.apply_changeset(&transfer)?;
 
     assert_eq!(
         state.resolve_owner_native_balance(alice)?,
         1_000,
-        "self-transfer must not mint or burn native balance"
+        "an empty changeset must not mint or burn native balance"
     );
     assert_eq!(
         state.token_supply_summary(GAS_COIN)?.wallet_visible_supply,
@@ -1219,12 +1800,11 @@ fn native_self_transfer_preserves_balance_except_explicit_gas() -> Result<()> {
 }
 
 #[test]
-fn get_owner_state_returns_none_for_missing_owner() -> Result<()> {
+fn owner_modules_are_empty_without_package_objects() -> Result<()> {
     let state = StateManager::new_in_memory();
     let missing = AccountAddress::from_hex_literal("0x4242")?;
 
-    assert!(state.get_owner_state(&missing).is_none());
-    assert!(state.get_owner_state_by_hex("0x4242").is_none());
+    assert!(state.owner_modules(missing)?.is_empty());
 
     Ok(())
 }
@@ -1250,29 +1830,17 @@ fn native_coin_object_full_transfer_subtracts_gas_from_moved_coin() -> Result<()
     let moved_coin_data = coin_object_data([0u8; UID_SIZE], 1_000u64);
 
     let mut transfer = ChangeSet::new();
-    transfer.get_or_create_owner_delta(alice).debit(10);
     transfer.collect_gas(gas_collector, 10);
+    transfer.gas_object_refs.push(ObjectRef::new("0xaaaa", Some(1), None));
     transfer
         .created_objects
         .push(("0xaaaa".to_string(), address_owned_object(bob, coin_type, moved_coin_data, 2)));
 
     state.apply_changeset(&transfer)?;
 
-    assert_eq!(
-        state.get_owner_state(&alice).map(|account| account.native_balance()).unwrap_or(0),
-        0
-    );
-    assert_eq!(
-        state.get_owner_state(&bob).invariant("bob owner state should exist").native_balance(),
-        990
-    );
-    assert_eq!(
-        state
-            .get_owner_state(&gas_collector)
-            .invariant("gas collector owner state should exist")
-            .native_balance(),
-        10
-    );
+    assert_eq!(state.resolve_owner_native_balance(alice)?, 0);
+    assert_eq!(state.resolve_owner_native_balance(bob)?, 990);
+    assert_eq!(state.resolve_owner_native_balance(gas_collector)?, 10);
     assert_eq!(
         state.token_supply_summary(GAS_COIN)?.wallet_visible_supply,
         base.wallet_visible_supply + 1_000
@@ -1283,7 +1851,7 @@ fn native_coin_object_full_transfer_subtracts_gas_from_moved_coin() -> Result<()
 }
 
 #[test]
-fn object_backed_gas_recompute_preserves_prior_owner_only_native_debits() -> Result<()> {
+fn object_backed_gas_recompute_tracks_coin_objects() -> Result<()> {
     let alice = AccountAddress::from_hex_literal("0x1111")?;
     let gas_collector = AccountAddress::from_hex_literal("0x3333")?;
     let mut state = StateManager::new_in_memory();
@@ -1297,47 +1865,41 @@ fn object_backed_gas_recompute_preserves_prior_owner_only_native_debits() -> Res
     init.created_objects
         .push(("0xaaaa".to_string(), address_owned_object(alice, coin_type.clone(), coin_data, 1)));
     state.apply_changeset(&init)?;
-    assert_eq!(
-        state.get_owner_state(&alice).invariant("alice owner state should exist").native_balance(),
-        1_000
-    );
+    assert_eq!(state.resolve_owner_native_balance(alice)?, 1_000);
 
-    // Simulate a legacy owner-only gas debit path like module publish.
-    let mut publish_like = ChangeSet::new();
-    publish_like.get_or_create_owner_delta(alice).debit(7);
-    publish_like.collect_gas(gas_collector, 7);
-    state.apply_changeset(&publish_like)?;
-    assert_eq!(
-        state.get_owner_state(&alice).invariant("alice owner state should exist").native_balance(),
-        993
-    );
+    // First object-backed gas call: Move writes the reduced coin and the state
+    // layer materializes the DAO fee coin.
+    let mut first_call = ChangeSet::new();
+    first_call.collect_gas(gas_collector, 7);
+    first_call.gas_object_refs.push(ObjectRef::new("0xaaaa", Some(1), None));
+    first_call.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(alice, coin_type.clone(), coin_object_data([0u8; UID_SIZE], 1_000), 2),
+    ));
+    state.apply_changeset(&first_call)?;
+    assert_eq!(state.resolve_owner_native_balance(alice)?, 993);
+    assert_eq!(state.resolve_owner_native_balance(gas_collector)?, 7);
 
-    // Then simulate an object-backed gas path touching the same coin object.
-    let touched_coin_data = coin_object_data([0u8; UID_SIZE], 1_000u64);
-    let mut object_backed_call = ChangeSet::new();
-    object_backed_call.get_or_create_owner_delta(alice).debit(3);
-    object_backed_call.collect_gas(gas_collector, 3);
-    object_backed_call
-        .created_objects
-        .push(("0xaaaa".to_string(), address_owned_object(alice, coin_type, touched_coin_data, 2)));
-    state.apply_changeset(&object_backed_call)?;
+    // A later object-backed call must derive from the current coin object.
+    let mut second_call = ChangeSet::new();
+    second_call.collect_gas(gas_collector, 3);
+    second_call.gas_object_refs.push(ObjectRef::new("0xaaaa", Some(2), None));
+    second_call.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(alice, coin_type, coin_object_data([0u8; UID_SIZE], 993), 3),
+    ));
+    state.apply_changeset(&second_call)?;
 
-    assert_eq!(
-        state.resolve_owner_native_balance(alice)?,
-        990,
-        "later object-backed gas must not erase earlier owner-only gas debits"
-    );
-    assert_eq!(
-        state.get_owner_state(&alice).invariant("alice owner state should exist").native_balance(),
-        990
-    );
+    assert_eq!(state.resolve_owner_native_balance(alice)?, 990);
+    assert_eq!(state.resolve_owner_native_balance(gas_collector)?, 10);
+    let summary = state.token_supply_summary(GAS_COIN)?;
+    assert_eq!(summary.accounted_supply, summary.total_supply);
 
     Ok(())
 }
 
 #[test]
-fn implicit_gas_object_adjustment_does_not_apply_total_gas_to_multiple_debit_owners() -> Result<()>
-{
+fn declared_gas_object_debits_only_its_owner_when_other_coins_are_mutated() -> Result<()> {
     let alice = AccountAddress::from_hex_literal("0x1111")?;
     let bob = AccountAddress::from_hex_literal("0x2222")?;
     let gas_collector = AccountAddress::from_hex_literal("0x3333")?;
@@ -1359,12 +1921,12 @@ fn implicit_gas_object_adjustment_does_not_apply_total_gas_to_multiple_debit_own
     ));
     state.apply_changeset(&init)?;
 
+    // Move writes the pre-gas coin; the state layer applies the fee.
     let alice_touched = coin_object_data([0u8; UID_SIZE], 1_000u64);
     let bob_touched = coin_object_data_with_leading_byte(0xbb, 1_000u64);
     let mut changeset = ChangeSet::new();
-    changeset.get_or_create_owner_delta(alice).debit(3);
-    changeset.get_or_create_owner_delta(bob).debit(4);
     changeset.collect_gas(gas_collector, 7);
+    changeset.gas_object_refs.push(ObjectRef::new("0xaaaa", Some(1), None));
     changeset.created_objects.push((
         "0xaaaa".to_string(),
         address_owned_object(alice, coin_type.clone(), alice_touched, 2),
@@ -1375,15 +1937,17 @@ fn implicit_gas_object_adjustment_does_not_apply_total_gas_to_multiple_debit_own
 
     state.apply_changeset(&changeset)?;
 
-    assert_eq!(state.resolve_owner_native_balance(alice)?, 997);
-    assert_eq!(state.resolve_owner_native_balance(bob)?, 996);
+    assert_eq!(state.resolve_owner_native_balance(alice)?, 993);
+    assert_eq!(state.resolve_owner_native_balance(bob)?, 1_000);
     assert_eq!(state.resolve_owner_native_balance(gas_collector)?, 7);
+    let summary = state.token_supply_summary(GAS_COIN)?;
+    assert_eq!(summary.accounted_supply, summary.total_supply);
 
     Ok(())
 }
 
 #[test]
-fn explicit_gas_object_adjusts_its_owner_even_with_multiple_debit_owners() -> Result<()> {
+fn explicit_gas_object_debits_only_the_declared_gas_owner() -> Result<()> {
     let alice = AccountAddress::from_hex_literal("0x1111")?;
     let bob = AccountAddress::from_hex_literal("0x2222")?;
     let gas_collector = AccountAddress::from_hex_literal("0x3333")?;
@@ -1405,10 +1969,10 @@ fn explicit_gas_object_adjusts_its_owner_even_with_multiple_debit_owners() -> Re
     ));
     state.apply_changeset(&init)?;
 
+    // Only the declared gas object is debited. A coin merely written by Move
+    // stays intact, otherwise the fee would be burned twice.
     let bob_touched = coin_object_data_with_leading_byte(0xbb, 1_000u64);
     let mut changeset = ChangeSet::new();
-    changeset.get_or_create_owner_delta(alice).debit(7);
-    changeset.get_or_create_owner_delta(bob).debit(4);
     changeset.collect_gas(gas_collector, 7);
     changeset.gas_object_refs.push(ObjectRef::new("0xaaaa".to_string(), Some(1), None));
     changeset
@@ -1418,14 +1982,16 @@ fn explicit_gas_object_adjusts_its_owner_even_with_multiple_debit_owners() -> Re
     state.apply_changeset(&changeset)?;
 
     assert_eq!(state.resolve_owner_native_balance(alice)?, 993);
-    assert_eq!(state.resolve_owner_native_balance(bob)?, 996);
+    assert_eq!(state.resolve_owner_native_balance(bob)?, 1_000);
     assert_eq!(state.resolve_owner_native_balance(gas_collector)?, 7);
+    let summary = state.token_supply_summary(GAS_COIN)?;
+    assert_eq!(summary.accounted_supply, summary.total_supply);
 
     Ok(())
 }
 
 #[test]
-fn custom_token_mint_repairs_stale_native_visible_supply_cache() -> Result<()> {
+fn custom_token_mint_keeps_native_supply_object_only() -> Result<()> {
     let sender = AccountAddress::from_hex_literal("0x1111")?;
     let gas_collector = AccountAddress::from_hex_literal("0x3333")?;
     let custom_token = "0x2::usdc::USDC";
@@ -1433,16 +1999,33 @@ fn custom_token_mint_repairs_stale_native_visible_supply_cache() -> Result<()> {
     let mut state = StateManager::new_in_memory();
     let base = state.token_supply_summary(GAS_COIN)?;
 
-    state.save_owner_state(&OwnerState::with_native_balance(sender, 10_000))?;
+    let native_coin_type = format!("0x2::coin::Coin<{}>", GAS_COIN);
     set_native_supply_for_test(&mut state, base.total_supply + 10_000)?;
-    state
-        .global_token_supplies
-        .insert(GAS_COIN.to_string(), base.wallet_visible_supply + 10_000 + 6_614);
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(
+            sender,
+            native_coin_type.clone(),
+            coin_object_data([0xaa; UID_SIZE], 10_000),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
 
     let mut mint = ChangeSet::new();
-    mint.get_or_create_owner_delta(sender).debit(210);
     mint.collect_gas(gas_collector, 210);
-    mint.add_treasury(sender, custom_token.to_string(), 1_000_000);
+    mint.gas_object_refs.push(ObjectRef::new("0xaaaa", Some(1), None));
+    mint.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(
+            sender,
+            native_coin_type,
+            coin_object_data([0xaa; UID_SIZE], 10_000),
+            2,
+        ),
+    ));
+    mint.add_treasury(sender, custom_token.to_string(), 1_000);
     let custom_coin_data = coin_object_data([0u8; UID_SIZE], 1_000u64);
     mint.created_objects.push((
         "0xc001".to_string(),
@@ -1455,20 +2038,8 @@ fn custom_token_mint_repairs_stale_native_visible_supply_cache() -> Result<()> {
         state.token_supply_summary(GAS_COIN)?.wallet_visible_supply,
         base.wallet_visible_supply + 10_000
     );
-    assert_eq!(
-        state
-            .get_owner_state(&sender)
-            .invariant("sender owner state should exist")
-            .native_balance(),
-        9_790
-    );
-    assert_eq!(
-        state
-            .get_owner_state(&gas_collector)
-            .invariant("gas collector owner state should exist")
-            .native_balance(),
-        210
-    );
+    assert_eq!(state.resolve_owner_native_balance(sender)?, 9_790);
+    assert_eq!(state.resolve_owner_native_balance(gas_collector)?, 210);
     assert_eq!(state.token_supply_summary(custom_token)?.wallet_visible_supply, 1_000);
     state.validate_supply_invariants()?;
 
@@ -1499,8 +2070,12 @@ fn native_transfer_to_dao_accounts_object_balance_and_gas_credit() -> Result<()>
     let recipient_coin = coin_object_data([0xBB; UID_SIZE], 200u64);
 
     let mut transfer = ChangeSet::new();
-    transfer.get_or_create_owner_delta(alice).debit(10);
     transfer.collect_gas(gas_collector, 10);
+    transfer.gas_object_refs.push(ObjectRef::new(
+        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        Some(1),
+        None,
+    ));
     transfer.created_objects.push((
         "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         address_owned_object(alice, coin_type.clone(), sender_coin_after, 2),
@@ -1522,15 +2097,18 @@ fn native_transfer_to_dao_accounts_object_balance_and_gas_credit() -> Result<()>
         "recipient must receive the transferred native coin amount plus gas credit"
     );
     let summary = state.token_supply_summary(GAS_COIN)?;
-    assert_eq!(summary.untracked_supply, 0);
     assert_eq!(summary.accounted_supply, summary.total_supply);
 
     let sender_coin_second = coin_object_data([0xAA; UID_SIZE], 690u64);
     let recipient_coin_second = coin_object_data([0xCC; UID_SIZE], 100u64);
 
     let mut second_transfer = ChangeSet::new();
-    second_transfer.get_or_create_owner_delta(alice).debit(10);
     second_transfer.collect_gas(bob, 10);
+    second_transfer.gas_object_refs.push(ObjectRef::new(
+        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        Some(2),
+        None,
+    ));
     second_transfer.created_objects.push((
         "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         address_owned_object(alice, coin_type.clone(), sender_coin_second, 3),
@@ -1548,7 +2126,6 @@ fn native_transfer_to_dao_accounts_object_balance_and_gas_credit() -> Result<()>
         "DAO must preserve prior gas credits while receiving another object and gas credit"
     );
     let summary = state.token_supply_summary(GAS_COIN)?;
-    assert_eq!(summary.untracked_supply, 0);
     assert_eq!(summary.accounted_supply, summary.total_supply);
 
     Ok(())
@@ -1578,7 +2155,7 @@ fn deleting_coin_discards_its_prior_mutable_writeback() -> Result<()> {
 #[test]
 fn apply_changeset_rejects_non_native_token_supply_overcount_atomically() -> Result<()> {
     let owner = AccountAddress::from_hex_literal("0x1111")?;
-    let token_type = "0x2::usd::USD";
+    let token_type = "0x2::testusd::TUSD";
     let cap_type = format!("0x2::coin::TreasuryCap<{}>", token_type);
     let coin_type = format!("0x2::coin::Coin<{}>", token_type);
     let mut state = StateManager::new_in_memory();
@@ -1610,12 +2187,13 @@ fn apply_changeset_rejects_non_native_token_supply_overcount_atomically() -> Res
 }
 
 #[test]
-fn generic_supply_validation_counts_locked_token_records() -> Result<()> {
+fn generic_supply_validation_counts_locked_token_from_holder_object() -> Result<()> {
     let owner = AccountAddress::from_hex_literal("0x1111")?;
     let token_type = "0x2::usdc::USDC";
     let cap_type = format!("0x2::coin::TreasuryCap<{}>", token_type);
     let coin_type = format!("0x2::coin::Coin<{}>", token_type);
     let mut state = StateManager::new_in_memory();
+    let module_address = publish_locked_holder_module(&mut state)?;
 
     let mut setup = ChangeSet::new();
     setup.created_objects.push((
@@ -1626,22 +2204,23 @@ fn generic_supply_validation_counts_locked_token_records() -> Result<()> {
         "0xbeef".to_string(),
         address_owned_object(owner, coin_type, coin_object_data([1u8; UID_SIZE], 90), 1),
     ));
+    setup.created_objects.push((
+        "0xcbba".to_string(),
+        address_owned_object(
+            owner,
+            format!("{}::locked_holder::Vault<{}>", module_address, token_type),
+            locked_vault_data([0xcb; UID_SIZE], &coin_object_data([0xba; UID_SIZE], 10)),
+            1,
+        ),
+    ));
     state.apply_changeset(&setup)?;
-    state.save_object_locked_coin_records(&[ObjectLockedCoinRecord {
-        holder_object_id: "0x000000000000000000000000000000000000000000000000000000000000cafe"
-            .to_string(),
-        holder_type: "0x2::escrow::Vault".to_string(),
-        owner,
-        token_type: "0x2::usdc::USDC".to_string(),
-        amount: 10,
-    }])?;
 
     let summary = state.token_supply_summary(token_type)?;
     assert_eq!(summary.wallet_visible_supply, 90);
     assert_eq!(summary.object_locked_supply, 10);
     assert_eq!(summary.accounted_supply, 100);
-    state.validate_cached_supply_invariants()?;
     state.validate_supply_invariants()?;
+    state.validate_no_lost_tokens()?;
     Ok(())
 }
 
@@ -1700,7 +2279,10 @@ fn custom_token_incoming_coin_adds_to_existing_wallet_balance() -> Result<()> {
         "0xaaaa".to_string(),
         address_owned_object(owner, coin_type.clone(), first_coin_data, 1),
     ));
-    state.apply_changeset(&setup)?;
+    // This test intentionally leaves part of issuance unaccounted while
+    // exercising object-derived wallet aggregation. Strict no-lost validation
+    // must reject the remainder; bounds-only validation still accepts it.
+    state.apply_changeset_without_supply_validation(&setup)?;
     assert_eq!(state.resolve_owner_token_balance(owner, token_type)?, 100);
 
     let incoming_coin_data = coin_object_data([0u8; UID_SIZE], 50u64);
@@ -1709,7 +2291,7 @@ fn custom_token_incoming_coin_adds_to_existing_wallet_balance() -> Result<()> {
         "0xbbbb".to_string(),
         address_owned_object(owner, coin_type, incoming_coin_data, 1),
     ));
-    state.apply_changeset(&incoming)?;
+    state.apply_changeset_without_supply_validation(&incoming)?;
 
     assert_eq!(
         state.resolve_owner_token_balance(owner, token_type)?,
@@ -1720,31 +2302,49 @@ fn custom_token_incoming_coin_adds_to_existing_wallet_balance() -> Result<()> {
     assert_eq!(summary.total_supply, 200);
     assert_eq!(summary.wallet_visible_supply, 150);
     assert_eq!(summary.object_locked_supply, 0);
-    assert_eq!(summary.untracked_supply, 50);
+    assert_eq!(summary.accounted_supply, 150);
+    assert!(state.validate_no_lost_tokens().is_err());
     state.validate_supply_invariants()?;
 
     Ok(())
 }
 
 #[test]
-fn apply_changeset_repairs_existing_native_wallet_overcount_before_custom_token_mint() -> Result<()>
-{
+fn custom_token_mint_updates_native_supply_from_coin_objects() -> Result<()> {
     let sender = AccountAddress::from_hex_literal("0x1111")?;
     let gas_collector = AccountAddress::from_hex_literal("0x3333")?;
-    let stale_account = AccountAddress::from_hex_literal("0xffff")?;
     let custom_token = "0x2::usdc::USDC";
     let custom_coin_type = format!("0x2::coin::Coin<{}>", custom_token);
     let mut state = StateManager::new_in_memory();
     let base = state.token_supply_summary(GAS_COIN)?;
 
-    state.save_owner_state(&OwnerState::with_native_balance(sender, 10_000))?;
-    state.save_owner_state(&OwnerState::with_native_balance(stale_account, 6_614))?;
+    let native_coin_type = format!("0x2::coin::Coin<{}>", GAS_COIN);
     set_native_supply_for_test(&mut state, base.total_supply + 10_000)?;
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(
+            sender,
+            native_coin_type.clone(),
+            coin_object_data([0xaa; UID_SIZE], 10_000),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
 
     let mut mint = ChangeSet::new();
-    mint.get_or_create_owner_delta(sender).debit(210);
     mint.collect_gas(gas_collector, 210);
-    mint.add_treasury(sender, custom_token.to_string(), 1_000_000);
+    mint.gas_object_refs.push(ObjectRef::new("0xaaaa", Some(1), None));
+    mint.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(
+            sender,
+            native_coin_type,
+            coin_object_data([0xaa; UID_SIZE], 10_000),
+            2,
+        ),
+    ));
+    mint.add_treasury(sender, custom_token.to_string(), 1_000);
     let custom_coin_data = coin_object_data([0u8; UID_SIZE], 1_000u64);
     mint.created_objects.push((
         "0xc002".to_string(),
@@ -1753,32 +2353,13 @@ fn apply_changeset_repairs_existing_native_wallet_overcount_before_custom_token_
 
     state.apply_changeset(&mint)?;
 
-    assert_eq!(
-        state
-            .get_owner_state(&stale_account)
-            .invariant("stale account should still exist")
-            .native_balance(),
-        0
-    );
-    assert_eq!(
-        state
-            .get_owner_state(&sender)
-            .invariant("sender owner state should exist")
-            .native_balance(),
-        9_790
-    );
-    assert_eq!(
-        state
-            .get_owner_state(&gas_collector)
-            .invariant("gas collector owner state should exist")
-            .native_balance(),
-        210
-    );
+    assert_eq!(state.resolve_owner_native_balance(sender)?, 9_790);
+    assert_eq!(state.resolve_owner_native_balance(gas_collector)?, 210);
     assert_eq!(
         state.token_supply_summary(GAS_COIN)?.wallet_visible_supply,
         base.wallet_visible_supply + 10_000
     );
-    assert_eq!(state.token_supply_summary(custom_token)?.total_supply, 1_000_000);
+    assert_eq!(state.token_supply_summary(custom_token)?.total_supply, 1_000);
     assert_eq!(state.token_supply_summary(custom_token)?.wallet_visible_supply, 1_000);
     state.validate_supply_invariants()?;
 
@@ -1786,59 +2367,120 @@ fn apply_changeset_repairs_existing_native_wallet_overcount_before_custom_token_
 }
 
 #[test]
-fn repair_legacy_native_wallet_overcount_reserves_locked_native_supply() -> Result<()> {
+fn object_locked_native_supply_is_read_from_holder_object_bytes() -> Result<()> {
     let sender = AccountAddress::from_hex_literal("0x1111")?;
-    let stale_account = AccountAddress::from_hex_literal(
-        "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-    )?;
     let holder_owner = AccountAddress::from_hex_literal("0x2222")?;
     let mut state = StateManager::new_in_memory();
+    let module_address = publish_locked_holder_module(&mut state)?;
     let base = state.token_supply_summary(GAS_COIN)?;
 
-    state.save_owner_state(&OwnerState::with_native_balance(sender, 10_000))?;
-    state.save_owner_state(&OwnerState::with_native_balance(stale_account, 6_614))?;
-    state.save_object_locked_coin_records(&[ObjectLockedCoinRecord {
-        holder_object_id: "0x000000000000000000000000000000000000000000000000000000000000010c"
-            .to_string(),
-        holder_type: "0x2::escrow::Vault".to_string(),
-        owner: holder_owner,
-        token_type: GAS_COIN.to_string(),
-        amount: 1_000,
-    }])?;
     set_native_supply_for_test(&mut state, base.total_supply + 10_000)?;
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(
+            sender,
+            format!("0x2::coin::Coin<{}>", GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], 9_000),
+            1,
+        ),
+    ));
+    seed.created_objects.push((
+        "0xbbbb".to_string(),
+        address_owned_object(
+            holder_owner,
+            format!("{}::locked_holder::Vault<{}>", module_address, GAS_COIN),
+            locked_vault_data([0xbb; UID_SIZE], &coin_object_data([0xcc; UID_SIZE], 1_000)),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
 
-    state.repair_legacy_native_wallet_overcount()?;
-
-    assert_eq!(
-        state
-            .get_owner_state(&stale_account)
-            .invariant("stale account should still exist")
-            .native_balance(),
-        0
-    );
-    assert_eq!(
-        state
-            .get_owner_state(&sender)
-            .invariant("sender owner state should exist")
-            .native_balance(),
-        10_000
-    );
+    assert_eq!(state.resolve_owner_native_balance(sender)?, 9_000);
+    assert_eq!(state.resolve_owner_native_balance(holder_owner)?, 0);
 
     let summary = state.token_supply_summary(GAS_COIN)?;
     assert_eq!(summary.total_supply, base.total_supply + 10_000);
     assert_eq!(summary.wallet_visible_supply, base.wallet_visible_supply + 9_000);
     assert_eq!(summary.object_locked_supply, 1_000);
     assert_eq!(summary.accounted_supply, summary.total_supply);
-    state.validate_supply_invariants()?;
+    state.validate_no_lost_tokens()?;
 
     Ok(())
 }
 
-/// E2E for the THB decimals incident: on-chain `CoinMetadata` with decimals 6
-/// must round-trip through `persist_coin_metadata` as decimals 6 (not a
-/// fallback), with name/symbol in Move declaration order, resolvable under
-/// both `0x2` and `0x02` spellings, so that raw `100_000_000` displays as
-/// `100` THB and never as `100,000,000`.
+#[test]
+fn object_locked_supply_decodes_primitive_fields_before_coin() -> Result<()> {
+    let owner = AccountAddress::from_hex_literal("0x1111")?;
+    let token_type = "0x2::test::TEST";
+    let mut state = StateManager::new_in_memory();
+    let module_address = publish_locked_holder_module(&mut state)?;
+
+    let mut seed = ChangeSet::new();
+    seed.add_treasury(owner, token_type.to_string(), 42);
+    seed.created_objects.push((
+        "0xcccc".to_string(),
+        address_owned_object(
+            owner,
+            format!("{}::locked_holder::Mixed<{}>", module_address, token_type),
+            locked_mixed_data([0xcc; UID_SIZE], &coin_object_data([0xdd; UID_SIZE], 42)),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
+
+    let summary = state.token_supply_summary(token_type)?;
+    assert_eq!(summary.wallet_visible_supply, 0);
+    assert_eq!(summary.object_locked_supply, 42);
+    assert_eq!(summary.accounted_supply, summary.total_supply);
+    state.validate_no_lost_tokens()?;
+
+    Ok(())
+}
+
+#[test]
+fn embedded_coin_matching_a_standalone_object_is_counted_once() -> Result<()> {
+    let owner = AccountAddress::from_hex_literal("0x1111")?;
+    let token_type = "0x2::test::TEST";
+    let mut state = StateManager::new_in_memory();
+    let module_address = publish_locked_holder_module(&mut state)?;
+    let coin_data = coin_object_data([0xaa; UID_SIZE], 100u64);
+
+    let mut seed = ChangeSet::new();
+    seed.add_treasury(owner, token_type.to_string(), 100);
+    seed.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(
+            owner,
+            format!("0x2::coin::Coin<{}>", token_type),
+            coin_data.clone(),
+            1,
+        ),
+    ));
+    seed.created_objects.push((
+        "0xbbbb".to_string(),
+        address_owned_object(
+            owner,
+            format!("{}::locked_holder::Vault<{}>", module_address, token_type),
+            locked_vault_data([0xbb; UID_SIZE], &coin_data),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
+
+    let summary = state.token_supply_summary(token_type)?;
+    assert_eq!(summary.wallet_visible_supply, 0);
+    assert_eq!(summary.object_locked_supply, 100);
+    assert_eq!(summary.accounted_supply, 100);
+    state.validate_no_lost_tokens()?;
+
+    Ok(())
+}
+
+/// E2E for the THB decimals incident: the canonical `CoinMetadata<THB>`
+/// object must be read directly as decimals 6 (not a default), with name/symbol
+/// in Move declaration order and resolvable under both `0x2` and `0x02`
+/// spellings, so raw `100_000_000` displays as `100` THB.
 #[test]
 fn thb_metadata_decimals_six_end_to_end() -> Result<()> {
     #[derive(serde::Serialize)]
@@ -1865,9 +2507,29 @@ fn thb_metadata_decimals_six_end_to_end() -> Result<()> {
         icon_url: TestMoveOption,
     }
 
+    fn coin_metadata_changeset(token_type: &str, id: AccountAddress, data: Vec<u8>) -> ChangeSet {
+        let owner = AccountAddress::from_hex_literal("0x1111")
+            .invariant("metadata test owner must be valid");
+        let mut changeset = ChangeSet::new();
+        changeset.created_objects.push((
+            id.to_hex_literal(),
+            CreatedObject {
+                owner,
+                owner_kind: ObjectOwnerKind::Immutable,
+                uid: Some(kanari_types::object::UIDRecord::new(id)),
+                id: None,
+                type_: CoinModule::coin_metadata_type(token_type),
+                data,
+                version: 1,
+            },
+        ));
+        changeset
+    }
+
     let token_type = "0xabc::thb::THB";
+    let meta_id = AccountAddress::from_hex_literal("0xdead")?;
     let data = bcs::to_bytes(&TestCoinMetadata {
-        id: AccountAddress::from_hex_literal("0xdead")?,
+        id: meta_id,
         decimals: 6,
         name: TestMoveString { bytes: b"THB Token".to_vec() },
         symbol: TestMoveString { bytes: b"THB".to_vec() },
@@ -1876,67 +2538,165 @@ fn thb_metadata_decimals_six_end_to_end() -> Result<()> {
     })?;
 
     let mut state = StateManager::new_in_memory();
-    state.persist_coin_metadata(token_type, &data)?;
+    state.apply_changeset(&coin_metadata_changeset(token_type, meta_id, data))?;
 
-    // Decimals must be exactly 6 — no silent 9 fallback.
+    // Decimals must be exactly 6 — no silent 9 default.
     assert_eq!(state.get_token_decimals(token_type)?, Some(6));
     // Name/symbol must not be swapped (parser order matches Move).
     assert_eq!(state.get_token_name(token_type)?.as_deref(), Some("THB Token"));
     assert_eq!(state.get_token_symbol(token_type)?.as_deref(), Some("THB"));
-    // Raw-spelling lookup hits the canonical record.
+    // Raw-spelling lookup hits the canonical object through type normalization.
     assert_eq!(state.get_token_decimals("0x000abc::thb::THB")?, Some(6));
 
     // Display math: 100 THB in base units renders as 100, not 100,000,000.
     let raw: u64 = 100_000_000;
-    let decimals = state.get_token_decimals(token_type)?.unwrap_or_else(|| {
-        panic!("THB decimals must be indexed");
-    });
+    let decimals = state
+        .get_token_decimals(token_type)?
+        .unwrap_or_else(|| panic!("THB decimals must come from the metadata object"));
     assert_eq!(decimals, 6);
     let scale = 10u64.checked_pow(decimals as u32).expect("decimals overflow");
     assert_eq!(raw / scale, 100);
     assert_eq!(raw % scale, 0);
 
-    // Corrupt trailing byte never persists as bogus decimals.
+    // Corrupt object bytes never yield bogus decimals.
+    let corrupt_id = AccountAddress::from_hex_literal("0xbeef")?;
     let mut corrupt = vec![0u8; 33];
     corrupt[32] = 255;
-    state.persist_coin_metadata("0xabc::corrupt::C", &corrupt)?;
+    state.apply_changeset(&coin_metadata_changeset("0xabc::corrupt::C", corrupt_id, corrupt))?;
     assert_eq!(state.get_token_decimals("0xabc::corrupt::C")?, None);
 
     Ok(())
 }
 
-/// Holders index: membership follows balance deltas incrementally, and reads
-/// fall back to scan until the index is built.
 #[test]
-fn token_holders_index_tracks_membership_incrementally() -> Result<()> {
-    use kanari_types::balance::BalanceRecord;
+fn coin_metadata_is_read_from_object_not_scalar_cache() -> Result<()> {
+    let token_type = "0xabc::object::OBJ";
+    let meta_id = AccountAddress::from_hex_literal("0xc0ffee")?;
+    #[derive(serde::Serialize)]
+    struct TestCoinMetadata {
+        id: AccountAddress,
+        decimals: u8,
+        name: Vec<u8>,
+        symbol: Vec<u8>,
+        description: Vec<u8>,
+        icon_url: Vec<Vec<u8>>,
+    }
 
+    let data = bcs::to_bytes(&TestCoinMetadata {
+        id: meta_id,
+        decimals: 6,
+        name: b"Object Token".to_vec(),
+        symbol: b"OBJ".to_vec(),
+        description: vec![],
+        icon_url: vec![],
+    })?;
+    let owner = AccountAddress::from_hex_literal("0x1111")?;
+    let mut changeset = ChangeSet::new();
+    changeset.created_objects.push((
+        meta_id.to_hex_literal(),
+        CreatedObject {
+            owner,
+            owner_kind: ObjectOwnerKind::Immutable,
+            uid: Some(kanari_types::object::UIDRecord::new(meta_id)),
+            id: None,
+            type_: CoinModule::coin_metadata_type(token_type),
+            data,
+            version: 1,
+        },
+    ));
+
+    let mut state = StateManager::new_in_memory();
+    state.apply_changeset(&changeset)?;
+
+    assert_eq!(state.get_token_decimals(token_type)?, Some(6));
+    assert_eq!(state.get_token_symbol(token_type)?.as_deref(), Some("OBJ"));
+    Ok(())
+}
+
+/// Holder membership is derived directly from canonical coin objects on every
+/// read, so it follows object creation and deletion without an index rebuild.
+#[test]
+fn token_holders_are_derived_from_coin_objects() -> Result<()> {
     let token = "0xabc::thb::THB";
+    let coin_type = format!("0x2::coin::Coin<{}>", token);
     let alice = AccountAddress::from_hex_literal("0xa11ce")?;
     let bob = AccountAddress::from_hex_literal("0xb0b")?;
 
     let mut state = StateManager::new_in_memory();
-    // Startup builds the index; a repeat call is a no-op.
-    assert!(state.token_holder_index_ready()?);
-    assert!(!state.ensure_token_holders_index()?);
-    // Empty for unknown tokens once built.
     assert!(state.token_holder_set(token)?.is_empty());
 
-    // Alice gains a balance through the normal save path.
-    let mut alice_state = OwnerState::new(alice);
-    alice_state.set_token_balance(token.to_string(), BalanceRecord::new(100_000_000));
-    state.save_owner_state(&alice_state)?;
+    let mut mint = ChangeSet::new();
+    mint.add_treasury(alice, token.to_string(), 100_000_000);
+    mint.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(
+            alice,
+            coin_type.clone(),
+            coin_object_data([0xaa; UID_SIZE], 100_000_000),
+            1,
+        ),
+    ));
+    state.apply_changeset(&mint)?;
     assert!(state.token_holder_set(token)?.contains(&alice));
-
-    // Bob with zero balance is not a member.
-    let bob_state = OwnerState::new(bob);
-    state.save_owner_state(&bob_state)?;
     assert!(!state.token_holder_set(token)?.contains(&bob));
 
-    // Alice drains to zero via an empty state: membership removed.
-    state.save_owner_state(&OwnerState::new(alice))?;
+    // Draining the coin object removes membership immediately. Burn the
+    // matching treasury supply too, otherwise fail-closed validation correctly
+    // reports lost tokens.
+    let mut drain = ChangeSet::new();
+    drain.deleted_objects.push("0xaaaa".to_string());
+    drain.add_treasury(alice, token.to_string(), 0);
+    state.apply_changeset(&drain)?;
     assert!(!state.token_holder_set(token)?.contains(&alice));
     assert!(state.token_holder_set(token)?.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn genesis_seeds_gas_market_price_table_and_usd_treasury_objects() -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct MoveGasCoinConfig {
+        coin_type: String,
+        decimals: u8,
+        active: bool,
+    }
+
+    let state = StateManager::new_in_memory();
+
+    let treasury_type =
+        kanari_types::coin::CoinModule::treasury_cap_type(kanari_types::usd_coin::USD_COIN);
+    assert_eq!(state.get_objects_by_type(&treasury_type)?.len(), 1);
+    let metadata_type = format!(
+        "{}::CoinMetadata<{}>",
+        kanari_types::coin::CoinModule::module_path(),
+        kanari_types::usd_coin::USD_COIN
+    );
+    assert_eq!(state.get_objects_by_type(&metadata_type)?.len(), 1);
+
+    let price_table_type =
+        format!("{}::PriceTable", kanari_types::gas_market::GasMarketModule::module_path());
+    let tables = state.get_objects_by_type(&price_table_type)?;
+    assert_eq!(tables.len(), 1, "genesis must publish exactly one gas market PriceTable");
+    let (_, table) = tables.into_iter().next().invariant("PriceTable exists");
+    assert!(matches!(table.owner_kind, ObjectOwnerKind::Shared));
+
+    let mut deserializer =
+        bcs::Deserializer::new(&table.data[UID_SIZE + 2 * U64_SIZE..], bcs::MAX_CONTAINER_DEPTH);
+    let configs = <Vec<MoveGasCoinConfig> as serde::Deserialize>::deserialize(&mut deserializer)
+        .invariant("PriceTable configs must decode");
+    let native = configs
+        .iter()
+        .find(|entry| entry.coin_type == kanari_types::gas_coin::GAS_COIN)
+        .invariant("PriceTable must contain KANARI");
+    assert_eq!(native.decimals, 9);
+    assert!(native.active);
+    let usd = configs
+        .iter()
+        .find(|entry| entry.coin_type == kanari_types::usd_coin::USD_COIN)
+        .invariant("PriceTable must contain USD");
+    assert_eq!(usd.decimals, 6);
+    assert!(usd.active);
 
     Ok(())
 }

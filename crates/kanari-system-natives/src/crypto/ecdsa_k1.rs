@@ -3,24 +3,26 @@
 
 //! ECDSA secp256k1 (K1) native functions
 
-use move_vm_runtime::native_charge_gas_early_exit;
-use move_vm_runtime::native_functions::{NativeContext, NativeFunction};
-use move_vm_types::natives::function::{NativeResult, PartialVMResult};
+use kanari_crypto::signatures::{
+    SignatureError,
+    k256::verify_signature_k256,
+    secp256k1_helpers::{
+        ClassicalVerificationError as NativeCryptoError, decompress_secp256k1_pubkey,
+        has_valid_sec1_pubkey_shape, recover_secp256k1_public_key, verify_schnorr_secp256k1,
+    },
+};
+use move_core_types::gas_algebra::InternalGas;
+use move_vm_runtime::{native_charge_gas_early_exit, native_functions::NativeFunction};
 use move_vm_types::{
+    natives::function::{NativeResult, PartialVMResult},
     pop_arg,
     values::{Value, VectorRef},
 };
+use sha2::{Digest, Sha256};
+use sha3::Keccak256;
 use smallvec::smallvec;
 
-use kanari_crypto::cryptos::{
-    NativeCryptoError, NativeEcdsaHash, decompress_secp256k1_pubkey, native_ecdsa_message_hash,
-    recover_secp256k1_public_key, verify_secp256k1_ecdsa_native, verify_secp256k1_schnorr_native,
-};
-
-use move_core_types::gas_algebra::InternalGas;
-
-use crate::crypto::make_native;
-use crate::helpers::expect_native_signature;
+use crate::{crypto::make_native, helpers::expect_native_signature};
 
 // Error codes for ECDSA K1 native functions
 pub const E_INVALID_RECOVERY: u64 = 1;
@@ -33,128 +35,156 @@ pub const E_INVALID_SCHNORR_SIGNATURE: u64 = 7;
 // Maximum message length accepted by natives (prevent large-memory DoS)
 pub const MAX_MSG_BYTES: usize = 1_000_000; // 1 MB
 
-/// Creates the ecdsa_k1::ecrecover native function
-pub fn make_ecrecover_native(gas_cost: InternalGas) -> NativeFunction {
-    make_native(move |context, ty_args, mut arguments| -> PartialVMResult<NativeResult> {
-        use move_vm_types::natives::function::NativeResult as NR;
+/// Hash selected by the Move `hash_type` argument, consumed only by
+/// `ecrecover`/`decompress`/legacy native entry points. K256/R1 verification
+/// stays on the wallet path in `kanari_crypto::signatures`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeEcdsaHash {
+    Keccak256,
+    Sha256,
+}
 
+impl NativeEcdsaHash {
+    #[must_use]
+    pub const fn from_move_selector(hash_type: u8) -> Self {
+        if hash_type == 0 { Self::Keccak256 } else { Self::Sha256 }
+    }
+}
+
+#[must_use]
+pub fn native_ecdsa_message_hash(msg: &[u8], hash: NativeEcdsaHash) -> [u8; 32] {
+    match hash {
+        NativeEcdsaHash::Keccak256 => Keccak256::digest(msg).into(),
+        NativeEcdsaHash::Sha256 => Sha256::digest(msg).into(),
+    }
+}
+
+type Recover = fn(&[u8], &[u8]) -> Result<Vec<u8>, NativeCryptoError>;
+type Decompress = fn(&[u8]) -> Result<Vec<u8>, NativeCryptoError>;
+type Verifier = fn(&str, &[u8], &[u8]) -> Result<bool, SignatureError>;
+type SchnorrVerifier = fn(&[u8], &[u8], &[u8]) -> Result<bool, NativeCryptoError>;
+
+fn make_ecrecover(gas_cost: InternalGas, recover: Recover) -> NativeFunction {
+    make_native(move |context, ty_args, mut arguments| -> PartialVMResult<NativeResult> {
         native_charge_gas_early_exit!(context, gas_cost);
         expect_native_signature(arguments.len(), 3, ty_args.len(), 0)?;
 
-        // pop in reverse order: hash, msg, signature
+        // Pop in reverse order: hash_type, msg, signature.
         let hash_type: u8 = pop_arg!(arguments, u8);
-        let msg_ref: VectorRef = pop_arg!(arguments, VectorRef);
-        let signature_ref: VectorRef = pop_arg!(arguments, VectorRef);
-        let msg: Vec<u8> = msg_ref.as_bytes_ref().to_vec();
-        let signature: Vec<u8> = signature_ref.as_bytes_ref().to_vec();
+        let msg: VectorRef = pop_arg!(arguments, VectorRef);
+        let signature: VectorRef = pop_arg!(arguments, VectorRef);
+        let msg = msg.as_bytes_ref().to_vec();
+        let signature = signature.as_bytes_ref().to_vec();
 
-        // Validate signature length
         if signature.len() != 65 {
-            return Ok(NR::err(context.gas_used(), E_INVALID_SIGNATURE));
+            return Ok(NativeResult::err(context.gas_used(), E_INVALID_SIGNATURE));
         }
-
-        // Prevent overly large messages
         if msg.len() > MAX_MSG_BYTES {
-            return Ok(NR::err(context.gas_used(), E_INVALID_MESSAGE));
+            return Ok(NativeResult::err(context.gas_used(), E_INVALID_MESSAGE));
         }
 
         let msg_hash =
             native_ecdsa_message_hash(&msg, NativeEcdsaHash::from_move_selector(hash_type));
-
-        // Recover public key from signature
-        match recover_secp256k1_public_key(&signature, &msg_hash) {
+        match recover(&signature, &msg_hash) {
             Ok(pubkey_bytes) => {
-                Ok(NR::ok(context.gas_used(), smallvec![Value::vector_u8(pubkey_bytes)]))
+                Ok(NativeResult::ok(context.gas_used(), smallvec![Value::vector_u8(pubkey_bytes)]))
             }
-            Err(error) => Ok(NR::err(context.gas_used(), native_error_code(error))),
+            Err(error) => Ok(NativeResult::err(context.gas_used(), native_error_code(error))),
         }
     })
 }
 
-/// Creates the ecdsa_k1::decompress_pubkey native function
-pub fn make_decompress_pubkey_native(gas_cost: InternalGas) -> NativeFunction {
+fn make_decompress_pubkey(gas_cost: InternalGas, decompress: Decompress) -> NativeFunction {
     make_native(move |context, ty_args, mut arguments| -> PartialVMResult<NativeResult> {
-        use move_vm_types::natives::function::NativeResult as NR;
         native_charge_gas_early_exit!(context, gas_cost);
         expect_native_signature(arguments.len(), 1, ty_args.len(), 0)?;
 
         let pubkey_ref: VectorRef = pop_arg!(arguments, VectorRef);
-        let pubkey: Vec<u8> = pubkey_ref.as_bytes_ref().to_vec();
+        let pubkey = pubkey_ref.as_bytes_ref().to_vec();
 
-        match decompress_secp256k1_pubkey(&pubkey) {
-            Ok(out) => Ok(NR::ok(context.gas_used(), smallvec![Value::vector_u8(out)])),
-            Err(error) => Ok(NR::err(context.gas_used(), native_error_code(error))),
+        match decompress(&pubkey) {
+            Ok(out) => Ok(NativeResult::ok(context.gas_used(), smallvec![Value::vector_u8(out)])),
+            Err(error) => Ok(NativeResult::err(context.gas_used(), native_error_code(error))),
         }
     })
 }
 
-/// Creates the ecdsa_k1::verify native function
-pub fn make_verify_k1_native(gas_cost: InternalGas) -> NativeFunction {
+fn make_verify_k1(
+    gas_cost: InternalGas,
+    verifier: Verifier,
+    schnorr_verify: SchnorrVerifier,
+) -> NativeFunction {
     make_native(move |context, ty_args, mut arguments| -> PartialVMResult<NativeResult> {
-        use move_vm_types::natives::function::NativeResult as NR;
         native_charge_gas_early_exit!(context, gas_cost);
         expect_native_signature(arguments.len(), 4, ty_args.len(), 0)?;
 
-        let hash_type: u8 = pop_arg!(arguments, u8);
-        let msg_ref: VectorRef = pop_arg!(arguments, VectorRef);
-        let public_key_ref: VectorRef = pop_arg!(arguments, VectorRef);
-        let signature_ref: VectorRef = pop_arg!(arguments, VectorRef);
+        // Pop in reverse order: hash_type, msg, public_key, signature.
+        // `verify_signature_k256` uses Kanari's SHA3-256 prehash; the Move
+        // hash selector is still consumed to preserve the ABI.
+        let _hash_type: u8 = pop_arg!(arguments, u8);
+        let msg: VectorRef = pop_arg!(arguments, VectorRef);
+        let public_key: VectorRef = pop_arg!(arguments, VectorRef);
+        let signature: VectorRef = pop_arg!(arguments, VectorRef);
+        let msg = msg.as_bytes_ref().to_vec();
+        let public_key = public_key.as_bytes_ref().to_vec();
+        let signature = signature.as_bytes_ref().to_vec();
 
-        let msg: Vec<u8> = msg_ref.as_bytes_ref().to_vec();
-        let public_key: Vec<u8> = public_key_ref.as_bytes_ref().to_vec();
-        let signature: Vec<u8> = signature_ref.as_bytes_ref().to_vec();
-
-        // Validate inputs
         if signature.is_empty() {
-            return Ok(NR::err(context.gas_used(), E_INVALID_SIGNATURE));
+            return Ok(NativeResult::err(context.gas_used(), E_INVALID_SIGNATURE));
         }
-
         if msg.len() > MAX_MSG_BYTES {
-            return Ok(NR::err(context.gas_used(), E_INVALID_MESSAGE));
+            return Ok(NativeResult::err(context.gas_used(), E_INVALID_MESSAGE));
         }
 
-        // Try Schnorr verification first (64-byte signature with 32-byte x-only pubkey)
+        // Schnorr: 64-byte signature with 32-byte x-only pubkey.
         if signature.len() == 64 && public_key.len() == 32 {
-            return verify_schnorr_signature(context, &msg, &public_key, &signature);
+            return match schnorr_verify(&public_key, &signature, &msg) {
+                Ok(verified) => {
+                    Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(verified)]))
+                }
+                Err(error) => Ok(NativeResult::err(context.gas_used(), native_error_code(error))),
+            };
         }
 
-        // Handle invalid x-only pubkey scenarios
+        // Invalid x-only pubkey / Schnorr signature shape.
         if signature.len() == 64 && public_key.len() < 33 {
-            return Ok(NR::err(context.gas_used(), E_INVALID_XONLY_PUBKEY));
+            return Ok(NativeResult::err(context.gas_used(), E_INVALID_XONLY_PUBKEY));
         }
-
         if signature.len() != 64 && public_key.len() == 32 {
-            return Ok(NR::err(context.gas_used(), E_INVALID_SCHNORR_SIGNATURE));
+            return Ok(NativeResult::err(context.gas_used(), E_INVALID_SCHNORR_SIGNATURE));
         }
 
-        // Perform ECDSA verification with proper error handling
-        match verify_secp256k1_ecdsa_native(
-            &public_key,
-            &signature,
-            &msg,
-            NativeEcdsaHash::from_move_selector(hash_type),
-        ) {
-            Ok(verified) => Ok(NR::ok(context.gas_used(), smallvec![Value::bool(verified)])),
-            Err(error) => Ok(NR::err(context.gas_used(), native_error_code(error))),
+        // Validate the key before parsing the signature so malformed signatures
+        // cannot mask an invalid public key.
+        if !has_valid_sec1_pubkey_shape(&public_key) {
+            return Ok(NativeResult::err(context.gas_used(), E_INVALID_PUBKEY));
+        }
+
+        let key = hex::encode(&public_key);
+        match verifier(&key, &msg, &signature) {
+            Ok(verified) => {
+                Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(verified)]))
+            }
+            Err(SignatureError::InvalidPublicKey(_)) => {
+                Ok(NativeResult::err(context.gas_used(), E_INVALID_PUBKEY))
+            }
+            // Invalid signatures (including malformed DER) are verification
+            // failures, not aborts.
+            Err(_) => Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(false)])),
         }
     })
 }
 
-/// Verifies a Schnorr signature
-fn verify_schnorr_signature(
-    context: &mut NativeContext,
-    msg: &[u8],
-    public_key: &[u8],
-    signature: &[u8],
-) -> PartialVMResult<NativeResult> {
-    use move_vm_types::natives::function::NativeResult as NR;
+fn make_ecrecover_native(gas_cost: InternalGas) -> NativeFunction {
+    make_ecrecover(gas_cost, recover_secp256k1_public_key)
+}
 
-    match verify_secp256k1_schnorr_native(public_key, signature, msg) {
-        Ok(verified) => {
-            NR::map_partial_vm_result_one(context.gas_used(), Ok(Value::bool(verified)))
-        }
-        Err(error) => Ok(NR::err(context.gas_used(), native_error_code(error))),
-    }
+fn make_decompress_pubkey_native(gas_cost: InternalGas) -> NativeFunction {
+    make_decompress_pubkey(gas_cost, decompress_secp256k1_pubkey)
+}
+
+fn make_verify_k1_native(gas_cost: InternalGas) -> NativeFunction {
+    make_verify_k1(gas_cost, verify_signature_k256, verify_schnorr_secp256k1)
 }
 
 fn native_error_code(error: NativeCryptoError) -> u64 {
@@ -166,4 +196,18 @@ fn native_error_code(error: NativeCryptoError) -> u64 {
         NativeCryptoError::InvalidMessage => E_INVALID_MESSAGE,
         NativeCryptoError::InvalidSchnorrSignature => E_INVALID_SCHNORR_SIGNATURE,
     }
+}
+
+pub fn make_ecdsa_k1_natives(
+    ecrecover_cost: InternalGas,
+    decompress_cost: InternalGas,
+    verify_cost: InternalGas,
+) -> impl Iterator<Item = (String, NativeFunction)> {
+    let natives = vec![
+        ("ecrecover".to_string(), make_ecrecover_native(ecrecover_cost)),
+        ("decompress_pubkey".to_string(), make_decompress_pubkey_native(decompress_cost)),
+        ("verify".to_string(), make_verify_k1_native(verify_cost)),
+    ];
+
+    crate::helpers::make_module_natives(natives)
 }

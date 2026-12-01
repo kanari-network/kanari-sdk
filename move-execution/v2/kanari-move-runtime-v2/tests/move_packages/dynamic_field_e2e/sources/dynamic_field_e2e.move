@@ -1,4 +1,5 @@
 module tester::dynamic_field_e2e {
+
     use kanari_system::dynamic_field;
     use kanari_system::object::{Self, UID};
     use kanari_system::transfer;
@@ -9,7 +10,9 @@ module tester::dynamic_field_e2e {
     }
 
     public entry fun create_host(ctx: &mut TxContext) {
-        let host = Host { id: object::new(ctx) };
+        let host = Host {
+            id: object::new(ctx)
+        };
         transfer::public_transfer(host, tx_context::sender(ctx));
     }
 
@@ -43,5 +46,5 @@ module tester::dynamic_field_e2e {
     public fun has_value_with_wrong_type(host: &Host, key: u64): bool {
         dynamic_field::exists_with_type<u64, bool>(&host.id, key)
     }
-}
 
+}

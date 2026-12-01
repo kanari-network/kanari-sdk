@@ -42,7 +42,6 @@ async fn unfunded_wallet_cannot_drain_network() {
             gas_limit: 10_000_000,
             gas_price: 1_000,
             excluded_object_ids: vec![],
-            nonce: None,
             execute_immediate: Some(false),
         })
         .await;

@@ -13,7 +13,7 @@ use crate::{
         dilithium2::{sign_message_dilithium2, verify_signature_dilithium2},
         dilithium3::{sign_message_dilithium3, verify_signature_dilithium3},
         dilithium5::{sign_message_dilithium5, verify_signature_dilithium5},
-        ed25519::{sign_message_ed25519, verify_batch_ed25519_native, verify_signature_ed25519},
+        ed25519::{sign_message_ed25519, verify_batch_ed25519, verify_signature_ed25519},
         falcon::{
             sign_message_falcon512, sign_message_falcon1024, verify_signature_falcon512,
             verify_signature_falcon1024,
@@ -39,6 +39,8 @@ pub mod hybrid;
 pub mod k256;
 pub(crate) mod ml_dsa_provider;
 pub mod p256;
+pub mod rs256;
+pub mod secp256k1_helpers;
 #[cfg(feature = "slh-dsa")]
 pub(crate) mod slh_dsa_provider;
 pub mod sphincs;

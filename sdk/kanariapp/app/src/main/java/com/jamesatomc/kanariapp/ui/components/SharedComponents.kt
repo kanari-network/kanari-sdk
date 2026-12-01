@@ -9,6 +9,7 @@ import android.widget.Toast
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.*
+import androidx.core.graphics.createBitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,17 +17,23 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Contacts
+import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -40,6 +47,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import com.jamesatomc.kanariapp.ui.Sfx
@@ -52,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import qrcode.QRCode
 import com.jamesatomc.kanariapp.network.models.TokenBalance
+import com.jamesatomc.kanariapp.ui.theme.KanariColors
 import com.jamesatomc.kanariapp.wallet.WalletRecord
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
@@ -130,6 +139,7 @@ fun parseAmountToMist(amountStr: String, decimals: Int): ULong? {
     }
 }
 
+@Suppress("UsePropertyAccessSyntax")
 fun copyToClipboard(
     context: Context,
     text: String,
@@ -157,7 +167,7 @@ data class PaymentRequest(
     val token: String? = null,
 )
 
-/// Build the QR payload for a receive request. Without an amount this is the
+/// Build the QR payload for a Receive request. Without an amount this is the
 /// bare address, which keeps older app builds scanning it correctly.
 fun buildPaymentUri(address: String, amount: String?, token: String?): String {
     val raw = amount?.trim().orEmpty()
@@ -194,6 +204,7 @@ fun parsePaymentQr(raw: String): PaymentRequest {
 
 data class CurveInfo(val displayName: String, val description: String, val isPostQuantum: Boolean)
 
+@Suppress("SpellCheckingInspection")
 fun getCurveInfo(curveType: String): CurveInfo = when (curveType) {
     "K256" -> CurveInfo("K256 (secp256k1)", "Bitcoin/Ethereum", isPostQuantum = false)
     "P256" -> CurveInfo("P256 (secp256r1)", "NIST P-256", false)
@@ -222,6 +233,247 @@ fun KanariLogo(modifier: Modifier = Modifier) {
         contentDescription = "Kanari Logo",
         modifier = modifier.clip(CircleShape)
     )
+}
+
+@Composable
+fun CollectibleImage(
+    imageUrl: String?,
+    contentDescription: String?,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier.background(MaterialTheme.colorScheme.surfaceVariant),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            Icons.Default.CollectionsBookmark,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+            modifier = Modifier.size(40.dp)
+        )
+        if (!imageUrl.isNullOrBlank()) {
+            coil3.compose.AsyncImage(
+                model = imageUrl,
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
+@Composable
+fun CollectibleCard(
+    imageUrl: String?,
+    imageDescription: String?,
+    badge: String,
+    title: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Card(
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column {
+            CollectibleImage(
+                imageUrl = imageUrl,
+                contentDescription = imageDescription,
+                modifier = Modifier.fillMaxWidth().aspectRatio(1f)
+            )
+            Column(
+                Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        badge,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                content()
+            }
+        }
+    }
+}
+
+@Composable
+fun <T> CollectibleGrid(
+    items: List<T>,
+    key: (T) -> Any,
+    itemContent: @Composable (T) -> Unit,
+) {
+    Column {
+        Text(
+            "${items.size} item${if (items.size == 1) "" else "s"}",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(8.dp))
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 150.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(bottom = 24.dp)
+        ) {
+            items(items, key = { item -> key(item) }) { item ->
+                itemContent(item)
+            }
+        }
+    }
+}
+
+@Composable
+fun CollectibleDetailDialog(
+    title: String,
+    imageUrl: String?,
+    typeLabel: String,
+    description: String?,
+    onDismiss: () -> Unit,
+    onSend: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(28.dp),
+        title = {
+            Text(
+                title,
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            ) {
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    CollectibleImage(
+                        imageUrl = imageUrl,
+                        contentDescription = title,
+                        modifier = Modifier.fillMaxWidth().aspectRatio(1f)
+                    )
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.2f),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        typeLabel,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                description?.takeIf { it.isNotBlank() }?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                content()
+            }
+        },
+        confirmButton = {
+            LoadingButton(
+                onClick = onSend,
+                text = "Send",
+                icon = Icons.AutoMirrored.Filled.Send,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = KanariColors.Lime,
+                    contentColor = KanariColors.Ink
+                ),
+                modifier = Modifier.height(48.dp)
+            )
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", fontWeight = FontWeight.SemiBold)
+            }
+        }
+    )
+}
+
+@Composable
+fun WalletSelector(
+    wallets: List<WalletRecord>,
+    activeWallet: WalletRecord?,
+    onWalletSelected: (WalletRecord) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    if (wallets.size > 1) {
+        Box {
+            TextButton(onClick = { expanded = true }) {
+                Text(
+                    "Wallet: ${activeWallet?.name ?: "Select wallet"} · ${activeWallet?.address?.takeLast(8) ?: ""}"
+                )
+            }
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false }
+            ) {
+                wallets.forEach { wallet ->
+                    DropdownMenuItem(
+                        text = { Text("${wallet.name} · ${wallet.address.takeLast(8)}") },
+                        onClick = {
+                            expanded = false
+                            onWalletSelected(wallet)
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CollectibleEmptyState(text: String) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(
+                Icons.Default.CollectionsBookmark,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                modifier = Modifier.size(64.dp)
+            )
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
 }
 
 @Composable
@@ -289,7 +541,6 @@ fun LoadingButton(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ScaffoldWithBackBar(
     title: String,
@@ -541,8 +792,7 @@ fun rememberBiometricAvailable(viewModel: com.jamesatomc.kanariapp.wallet.Wallet
                     androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG or
                             androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
                 )
-            available = if (!enabled) false
-            else status == androidx.biometric.BiometricManager.BIOMETRIC_SUCCESS
+            available = enabled && status == androidx.biometric.BiometricManager.BIOMETRIC_SUCCESS
         } catch (_: Exception) {
             available = false
         }
@@ -564,13 +814,13 @@ fun CurveBadge(curveInfo: CurveInfo, modifier: Modifier = Modifier) {
     )
 
     val bgColor = if (curveInfo.isPostQuantum) {
-        com.jamesatomc.kanariapp.ui.theme.KanariColors.Lime.copy(alpha = alpha)
+        KanariColors.Lime.copy(alpha = alpha)
     } else {
         MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8f)
     }
 
     val contentColor = if (curveInfo.isPostQuantum) {
-        com.jamesatomc.kanariapp.ui.theme.KanariColors.Ink
+        KanariColors.Ink
     } else {
         MaterialTheme.colorScheme.onSurfaceVariant
     }
@@ -673,7 +923,6 @@ fun FullScreenDialog(onDismiss: () -> Unit, content: @Composable () -> Unit) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SmartTabRow(
     selectedTabIndex: Int,
@@ -831,7 +1080,6 @@ fun SecretRevealCard(
 
 // ---------- Reusable UI (shared across Dashboard/History/Receive) ----------
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun KanariTopBar(
     environmentName: String,
@@ -884,8 +1132,8 @@ fun KanariTopBar(
                                 Box(
                                     Modifier.size(6.dp).background(
                                         when (environmentName.lowercase()) {
-                                            "dev" -> com.jamesatomc.kanariapp.ui.theme.KanariColors.Lime
-                                            "mainnet" -> com.jamesatomc.kanariapp.ui.theme.KanariColors.Lavender
+                                            "dev" -> KanariColors.Lime
+                                            "mainnet" -> KanariColors.Lavender
                                             else -> MaterialTheme.colorScheme.primary
                                         }, CircleShape
                                     )
@@ -994,7 +1242,7 @@ fun generateQrBitmap(content: String): Bitmap? {
     if (content.isBlank()) return null
     return try {
         val qrBitmap = QRCode(content).render().nativeImage() as Bitmap
-        Bitmap.createBitmap(qrBitmap.width, qrBitmap.height, Bitmap.Config.ARGB_8888).also { bitmap ->
+        createBitmap(qrBitmap.width, qrBitmap.height, Bitmap.Config.ARGB_8888).also { bitmap ->
             android.graphics.Canvas(bitmap).apply {
                 drawColor(android.graphics.Color.WHITE)
                 drawBitmap(qrBitmap, 0f, 0f, null)
@@ -1025,7 +1273,6 @@ fun WalletPickerDialog(
                 } else {
                     wallets.forEach { w ->
                         ListItem(
-                            headlineContent = { Text(w.name, style = MaterialTheme.typography.titleSmall) },
                             supportingContent = {
                                 Text(
                                     w.address,
@@ -1036,7 +1283,9 @@ fun WalletPickerDialog(
                             },
                             leadingContent = { Icon(Icons.Default.AccountBalanceWallet, contentDescription = null) },
                             modifier = Modifier.clickable { onPick(w) }
-                        )
+                        ) {
+                            Text(w.name, style = MaterialTheme.typography.titleSmall)
+                        }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
                     }
                 }
@@ -1050,12 +1299,12 @@ fun WalletPickerDialog(
 @Composable
 fun TokenIcon(token: TokenBalance, modifier: Modifier = Modifier) {
     val isKanari = token.symbol.equals("KANARI", true) || token.tokenType.endsWith("::KANARI", true)
-    val isUsdc = token.symbol.equals("USDC", true)
+    val isDollarCoin = token.symbol.equals("USDC", true)
     val container = when {
-        isKanari -> MaterialTheme.colorScheme.primaryContainer; isUsdc -> MaterialTheme.colorScheme.secondaryContainer; else -> MaterialTheme.colorScheme.tertiaryContainer
+        isKanari -> MaterialTheme.colorScheme.primaryContainer; isDollarCoin -> MaterialTheme.colorScheme.secondaryContainer; else -> MaterialTheme.colorScheme.tertiaryContainer
     }
     val content = when {
-        isKanari -> MaterialTheme.colorScheme.onPrimaryContainer; isUsdc -> MaterialTheme.colorScheme.onSecondaryContainer; else -> MaterialTheme.colorScheme.onTertiaryContainer
+        isKanari -> MaterialTheme.colorScheme.onPrimaryContainer; isDollarCoin -> MaterialTheme.colorScheme.onSecondaryContainer; else -> MaterialTheme.colorScheme.onTertiaryContainer
     }
     Surface(shape = CircleShape, color = container, modifier = modifier.size(40.dp)) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1066,7 +1315,7 @@ fun TokenIcon(token: TokenBalance, modifier: Modifier = Modifier) {
                     modifier = Modifier.fillMaxSize().padding(6.dp)
                 )
             } else {
-                if (isKanari || isUsdc) Text(
+                if (isKanari || isDollarCoin) Text(
                     token.symbol.take(1).uppercase(),
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                     color = content

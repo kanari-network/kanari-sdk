@@ -9,7 +9,7 @@ use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::GAS_COIN;
 use kanari_types::transaction::{GasPayment, ObjectInput, ObjectOwnerKind, ObjectRef};
 
-use crate::command::rpc_helpers::{map_nonce_error, sign_and_call_function};
+use crate::command::rpc_helpers::sign_and_call_function;
 
 fn read_coin_balance(data: &[u8]) -> Option<u64> {
     if data.len() < 40 {
@@ -171,7 +171,7 @@ pub async fn consolidate_coin_objects(
     _starting_sequence: u64,
     gas_limit: u64,
     gas_price: u64,
-) -> Result<(SelectedCoinObject, u64)> {
+) -> Result<SelectedCoinObject> {
     let mut coins = spendable_coins.to_vec();
     coins.sort_by_key(|coin| std::cmp::Reverse(coin.balance));
 
@@ -180,7 +180,6 @@ pub async fn consolidate_coin_objects(
     };
 
     let mut accumulated = primary.balance;
-    let mut last_prepared_nonce = 0;
 
     for coin in coins.iter().skip(1) {
         if accumulated >= required_balance {
@@ -209,12 +208,10 @@ pub async fn consolidate_coin_objects(
                 object_inputs: None,
                 gas_limit,
                 gas_price,
-                nonce: None,
                 execute_immediate: Some(true),
             })
             .await
             .context("Failed to build coin consolidation transaction")?;
-        last_prepared_nonce = join_req.canonical_nonce().map_err(map_nonce_error)?;
         let status = sign_and_call_function(client, wallet, join_req).await?;
         eprintln!(
             "  Consolidated coin {} into {} (tx: {})",
@@ -223,17 +220,14 @@ pub async fn consolidate_coin_objects(
         accumulated = accumulated.saturating_add(coin.balance);
     }
 
-    Ok((
-        SelectedCoinObject {
-            coin_object_id: primary.coin_object_id,
-            coin_object_ref: primary.coin_object_ref,
-            selected_balance: accumulated,
-            total_balance: spendable_coins
-                .iter()
-                .fold(0u64, |sum, coin| sum.saturating_add(coin.balance)),
-        },
-        last_prepared_nonce,
-    ))
+    Ok(SelectedCoinObject {
+        coin_object_id: primary.coin_object_id,
+        coin_object_ref: primary.coin_object_ref,
+        selected_balance: accumulated,
+        total_balance: spendable_coins
+            .iter()
+            .fold(0u64, |sum, coin| sum.saturating_add(coin.balance)),
+    })
 }
 
 /// Auto-select gas payment for CLI-constructed transactions: USD first, then

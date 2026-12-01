@@ -38,9 +38,10 @@ pub(super) fn generate_k256_keypair() -> Result<KeyPair, KeyError> {
     let encoded_point = public_key.to_sec1_point(false);
     let public_key_hex = hex::encode(skip_uncompressed_point_prefix(encoded_point.as_bytes()));
     let address = address_from_public_key_hex(&public_key_hex);
-    let secret_bytes = signing_key.to_bytes();
+    let mut secret_bytes = signing_key.to_bytes();
     let raw_private_key = secure_hex_encode(&secret_bytes);
 
+    secret_bytes.as_mut_slice().zeroize();
     let mut secret_bytes_mut = secret_bytes.to_vec();
     secret_bytes_mut.zeroize();
 
@@ -68,9 +69,10 @@ pub(super) fn generate_p256_keypair() -> Result<KeyPair, KeyError> {
     let public_key = VerifyingKey::from(&signing_key).to_sec1_point(false);
     let public_key_hex = hex::encode(skip_uncompressed_point_prefix(public_key.as_bytes()));
     let address = address_from_public_key_hex(&public_key_hex);
-    let secret_bytes = secret_key.to_bytes();
+    let mut secret_bytes = secret_key.to_bytes();
     let raw_private_key = secure_hex_encode(&secret_bytes);
 
+    secret_bytes.as_mut_slice().zeroize();
     let mut secret_bytes_mut = secret_bytes.to_vec();
     secret_bytes_mut.zeroize();
 
@@ -95,12 +97,17 @@ pub fn generate_ed25519_keypair() -> Result<KeyPair, KeyError> {
 
     let signing_key = Ed25519SigningKey::from_bytes(&seed);
     let verifying_key = Ed25519VerifyingKey::from(&signing_key);
-    let private_key_bytes = signing_key.to_bytes();
+    if verifying_key.is_weak() {
+        seed.zeroize();
+        return Err(KeyError::GenerationFailed("Weak Ed25519 public key".to_string()));
+    }
+    let mut private_key_bytes = signing_key.to_bytes();
     let raw_private_key = secure_hex_encode(&private_key_bytes);
     let public_key_hex = hex::encode(verifying_key.to_bytes());
     let address = address_from_public_key_hex(&public_key_hex);
 
     seed.zeroize();
+    private_key_bytes.zeroize();
     let mut private_key_bytes_mut = private_key_bytes.to_vec();
     private_key_bytes_mut.zeroize();
 
@@ -217,6 +224,10 @@ pub(super) fn keypair_from_ed25519_raw(
     key_array.zeroize();
 
     let verifying_key = Ed25519VerifyingKey::from(&signing_key);
+    if verifying_key.is_weak() {
+        key_array.zeroize();
+        return Err(KeyError::InvalidPrivateKey);
+    }
     let public_key_hex = hex::encode(verifying_key.to_bytes());
     let private_key_hex = secure_hex_encode(&signing_key.to_bytes());
     let private_key = format_private_key(&private_key_hex);

@@ -26,7 +26,7 @@ class ZkLoginTxSignerTest {
         maxEpoch = 1000,
         randomnessHex = "0707070707070707070707070707070707070707070707070707070707070707",
         idToken = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2FjY291bnRzLmdvb2dsZS5jb20iLCJhdWQiOiJjYW5hcmktdGVzdC1jbGllbnQiLCJzdWIiOiIxMjM0Iiwibm9uY2UiOiIxM2FmNDZmYmJmZmY3NWZjMTc4YWFhMzc3ZDU4NTJkNCIsImV4cCI6MjAwMDAwMDAwMH0.placeholder",
-        jwksJson = """{"keys":[{"kty":"RSA","kid":"k1","alg":"RS256","n":"abc","e":"AQAB"}]}""",
+        jsonWebKeySetJson = """{"keys":[{"kty":"RSA","kid":"k1","alg":"RS256","n":"abc","e":"AQAB"}]}""",
         obtainedAtSecs = 1_700_000_000L,
         idTokenExpSecs = idTokenExpSecs,
     )

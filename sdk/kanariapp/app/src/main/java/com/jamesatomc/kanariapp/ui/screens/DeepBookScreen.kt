@@ -3,6 +3,7 @@
 
 package com.jamesatomc.kanariapp.ui.screens
 
+import android.annotation.SuppressLint
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -23,9 +24,16 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.jamesatomc.kanariapp.network.models.DEEPBOOK_ORDER_TYPES
-import com.jamesatomc.kanariapp.network.models.DeepbookBookInfo
-import com.jamesatomc.kanariapp.network.models.DeepbookOrderLevel
+import com.jamesatomc.kanariapp.network.deepbook.DEEPBOOK_ORDER_TYPES
+import com.jamesatomc.kanariapp.network.deepbook.DeepbookBookInfo
+import com.jamesatomc.kanariapp.network.deepbook.DeepbookOrderLevel
+import com.jamesatomc.kanariapp.network.deepbook.cancelDeepbookOrder
+import com.jamesatomc.kanariapp.network.deepbook.discoverDeepbookBooks
+import com.jamesatomc.kanariapp.network.deepbook.getAskCount
+import com.jamesatomc.kanariapp.network.deepbook.getBidCount
+import com.jamesatomc.kanariapp.network.deepbook.getDeepbookOrderLevels
+import com.jamesatomc.kanariapp.network.deepbook.placeAsk
+import com.jamesatomc.kanariapp.network.deepbook.placeBid
 import com.jamesatomc.kanariapp.network.typeTagsEqual
 import com.jamesatomc.kanariapp.ui.components.LoadingButton
 import com.jamesatomc.kanariapp.ui.components.ScaffoldWithBackBar
@@ -33,19 +41,11 @@ import com.jamesatomc.kanariapp.ui.components.formatAmountExactOrUnknown
 import com.jamesatomc.kanariapp.ui.components.parseAmountToMist
 import com.jamesatomc.kanariapp.ui.theme.KanariColors
 import com.jamesatomc.kanariapp.wallet.WalletViewModel
-import com.jamesatomc.kanariapp.wallet.cancelDeepbookOrder
-import com.jamesatomc.kanariapp.wallet.discoverDeepbookBooks
-import com.jamesatomc.kanariapp.wallet.getAskCount
-import com.jamesatomc.kanariapp.wallet.getBidCount
-import com.jamesatomc.kanariapp.wallet.getBookAddress
-import com.jamesatomc.kanariapp.wallet.getOrderBookLevels
-import com.jamesatomc.kanariapp.wallet.placeAsk
-import com.jamesatomc.kanariapp.wallet.placeBid
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.math.BigDecimal
 import java.math.BigInteger
-import java.util.Locale
+import kotlin.time.Duration.Companion.milliseconds
 
 // The on-chain price representation uses nine decimal places regardless of
 // the base and quote tokens' own decimal counts.
@@ -71,7 +71,7 @@ private fun quoteAmountRaw(
 private fun formatRawAmount(amount: BigInteger, decimals: Int): String =
     BigDecimal(amount).movePointLeft(decimals).stripTrailingZeros().toPlainString()
 
-@OptIn(ExperimentalMaterial3Api::class)
+@SuppressLint("AutoboxingStateCreation")
 @Composable
 fun DeepBookScreen(
     viewModel: WalletViewModel,
@@ -105,7 +105,7 @@ fun DeepBookScreen(
     // --- Order form state ---
     var price by remember { mutableStateOf("") }
     var quantity by remember { mutableStateOf("") }
-    var orderTypeIndex by remember { mutableStateOf(0) }
+    var orderTypeIndex by remember { mutableIntStateOf(0) }
     var isBidSide by remember { mutableStateOf(true) } // true = Bid (buy), false = Ask (sell)
     var dropdownExpanded by remember { mutableStateOf(false) }
     var orderResult by remember { mutableStateOf<String?>(null) }
@@ -124,8 +124,8 @@ fun DeepBookScreen(
     // caller's success message (e.g. "Bid submitted") is not overwritten.
     val refreshOrderBook = {
         scope.launch {
-            bidLevels = viewModel.getOrderBookLevels(bookId, isBid = true, MAX_BOOK_LEVELS, baseType, quoteType)
-            askLevels = viewModel.getOrderBookLevels(bookId, isBid = false, MAX_BOOK_LEVELS, baseType, quoteType)
+            bidLevels = viewModel.getDeepbookOrderLevels(bookId, isBid = true, MAX_BOOK_LEVELS, baseType, quoteType)
+            askLevels = viewModel.getDeepbookOrderLevels(bookId, isBid = false, MAX_BOOK_LEVELS, baseType, quoteType)
         }
     }
 
@@ -169,10 +169,10 @@ fun DeepBookScreen(
             ) {
                 lastBid = bidCount
                 lastAsk = askCount
-                bidLevels = viewModel.getOrderBookLevels(bookId, isBid = true, MAX_BOOK_LEVELS, baseType, quoteType)
-                askLevels = viewModel.getOrderBookLevels(bookId, isBid = false, MAX_BOOK_LEVELS, baseType, quoteType)
+                bidLevels = viewModel.getDeepbookOrderLevels(bookId, isBid = true, MAX_BOOK_LEVELS, baseType, quoteType)
+                askLevels = viewModel.getDeepbookOrderLevels(bookId, isBid = false, MAX_BOOK_LEVELS, baseType, quoteType)
             }
-            delay(4_000)
+            delay(4_000.milliseconds)
         }
     }
 
@@ -218,11 +218,11 @@ fun DeepBookScreen(
                         )
                         Column(Modifier.weight(1f)) {
                             Text(
-                                wallet.name ?: "Wallet",
+                                wallet.name,
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
                             )
                             Text(
-                                "${wallet.address?.take(8) ?: ""}...${wallet.address?.takeLast(8) ?: ""}",
+                                "${wallet.address.take(8)}...${wallet.address.takeLast(8)}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -324,7 +324,7 @@ fun DeepBookScreen(
                                     modifier = Modifier.height(28.dp)
                                 ) {
                                     if (discoveringBooks) {
-                                        androidx.compose.material3.CircularProgressIndicator(modifier = Modifier.size(14.dp))
+                                        CircularProgressIndicator(modifier = Modifier.size(14.dp))
                                     } else {
                                         Icon(
                                             Icons.Default.Refresh,
@@ -470,7 +470,7 @@ fun DeepBookScreen(
                     }
 
                     // Wallet Capability Check
-                    activeWallet?.let { wallet ->
+                    activeWallet?.let {
                         val canBid = quoteBalance > 0
                         val canAsk = baseBalance > 0
                         val hasGas = tokenBalances.any {
@@ -537,7 +537,7 @@ fun DeepBookScreen(
                                         )
                                     }
                                     Text(
-                                        "Switch wallet in Dashboard or claim devnet tokens",
+                                        "Switch wallet in Dashboard or claim dev tokens",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f)
                                     )
@@ -747,7 +747,7 @@ fun DeepBookScreen(
                                         orderResult = "Not enough $quoteSymbol for this bid — " +
                                                 "need ~${formatRawAmount(needed, quoteDecimals)} $quoteSymbol, " +
                                                 "have ${formatAmountExactOrUnknown(quoteBalance, quoteDecimals)}. " +
-                                                "Claim devnet USD from the faucet first."
+                                                "Claim dev USD from the faucet first."
                                         return@launch
                                     }
                                 } else if (q > baseBalance.toULong()) {
@@ -967,6 +967,28 @@ private fun OrderBookColumn(
                     }
                 }
             }
+        }
+    }
+}
+
+@androidx.compose.ui.tooling.preview.Preview(showBackground = true)
+@Composable
+fun DeepBookScreenPreview() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val app = remember(context) {
+        object : android.app.Application() {
+            init {
+                attachBaseContext(context)
+            }
+        }
+    }
+    val viewModel = remember(app) { WalletViewModel(app) }
+    com.jamesatomc.kanariapp.ui.theme.KanariAppTheme {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            DeepBookScreen(
+                viewModel = viewModel,
+                onBack = {}
+            )
         }
     }
 }

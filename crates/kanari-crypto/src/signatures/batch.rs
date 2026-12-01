@@ -6,8 +6,8 @@ use rayon::prelude::*;
 use crate::CurveType;
 
 use super::{
-    SignatureError, validation::validate_batch_items, verify_batch_ed25519_native,
-    verify_signature, verify_signature_with_curve,
+    SignatureError, validation::validate_batch_items, verify_batch_ed25519, verify_signature,
+    verify_signature_with_curve,
 };
 
 /// One signature verification item used by batch APIs.
@@ -42,7 +42,7 @@ pub fn verify_batch_with_curve(
     validate_batch_items(items)?;
 
     if matches!(curve_type, CurveType::Ed25519) {
-        return verify_batch_ed25519_native(items);
+        return verify_batch_ed25519(items);
     }
 
     items

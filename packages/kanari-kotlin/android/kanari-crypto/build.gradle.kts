@@ -7,7 +7,11 @@ plugins {
 
 android {
     namespace = "com.kanari.kanari_crypto"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         minSdk = 24
@@ -56,7 +60,7 @@ mavenPublishing {
     coordinates(
         groupId = "io.github.jamesatomc",
         artifactId = "kanari-crypto",
-        version = "0.3.2",
+        version = "0.3.5",
     )
 
     pom {

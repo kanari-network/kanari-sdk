@@ -1,4 +1,5 @@
 module tester::witness_init_e2e {
+
     use kanari_system::event;
     use kanari_system::tx_context::TxContext;
 
@@ -6,9 +7,10 @@ module tester::witness_init_e2e {
 
     public entry fun noop() {}
 
-    fun init(_witness: WITNESS_INIT_E2E, ctx: &mut TxContext) {
+    #[allow(unused_function)]
+    fun init(_witness: WITNESS_INIT_E2E, ctx: TxContext) {
         let _ = ctx;
         event::emit<u64>(999);
     }
-}
 
+}

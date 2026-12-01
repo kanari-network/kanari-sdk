@@ -101,536 +101,309 @@ mod tests {
     }
 }
 
+// Keys come from `kanari_crypto::keys`; signing/verification and the classical
+// recovery/Schnorr helpers come from `kanari_crypto::signatures`. Native-only
+// glue (hash selector) lives with the K1 native that consumes it.
 use super::ecdsa_k1::MAX_MSG_BYTES;
-use ed25519_dalek::Verifier;
-use k256::ecdsa::signature::hazmat::PrehashVerifier;
-use k256::{
-    PublicKey as K256PublicKey,
-    ecdsa::{Signature as K256Signature, VerifyingKey as K256VerifyingKey},
-    elliptic_curve::sec1::ToSec1Point,
+use super::ecdsa_k1::{NativeEcdsaHash, native_ecdsa_message_hash};
+use kanari_crypto::keys::{
+    CurveType, KeyPair, extract_raw_key, generate_keypair, keypair_from_private_key,
 };
-use p256::ecdsa::{
-    Signature as P256Signature, SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey,
-    signature::Signer as P256Signer,
+use kanari_crypto::signatures::secp256k1_helpers::{
+    ClassicalVerificationError, decompress_secp256k1_pubkey, has_valid_sec1_pubkey_shape,
+    recover_secp256k1_public_key, verify_schnorr_secp256k1,
+};
+use kanari_crypto::signatures::{
+    ed25519::verify_signature_ed25519, k256::verify_signature_k256, p256::verify_signature_p256,
+    sign_message, verify_signature, verify_signature_with_curve, verify_signature_with_keypair,
 };
 use rand::TryRng;
 use rand::rngs::SysRng;
-use secp256k1::{
-    Keypair, Secp256k1, SecretKey, XOnlyPublicKey, ecdsa::RecoveryId as SecpRecoveryId,
-};
-use sha2::{Digest, Sha256};
-use sha3::Keccak256;
 
-// Helper to generate random bytes for key generation using SysRng (same as keys.rs)
+// Vectors from the `crypto::ecdsa_k1` Move tests (Keccak recovery, Schnorr).
+const ECRECOVER_SIG: &str = "7e4237ebfbc36613e166bfc5f6229360a9c1949242da97ca04867e4de57b2df30c8340bcb320328cf46d71bda51fcb519e3ce53b348eec62de852e350edbd88600";
+const ECRECOVER_PUBKEY: &str = "02337cca2171fdbfcfd657fa59881f46269f1e590b5ffab6023686c7ad2ecc2c1c";
+const SCHNORR_MSG: &str = "f08285dc969c9cdfa65a5a29dc592371acb80534ae301965f38b0583817ea33f";
+const SCHNORR_PUBKEY: &str = "cddcc4a1d4a94d627e7808f904d0477cf16ae9d4fafa1eb883ab7a498bdda777";
+const SCHNORR_SIG: &str = "6c2565ceabff153609aa9ccdeb13421a1181a54d0ca4fe10cd074b0c2da44c641c98992701c9a4d3e24391db3e358eff190510be46e73d0e517d5e5b13bb06fd";
+
 fn generate_random_bytes<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
     SysRng.try_fill_bytes(&mut bytes).expect("Failed to get OS randomness");
     bytes
 }
 
+fn classical_key_vector(curve: CurveType) -> ([u8; 32], KeyPair) {
+    let keypair = generate_keypair(curve).expect("classical key generation must succeed");
+    let raw = hex::decode(extract_raw_key(&keypair.private_key))
+        .expect("classical raw private key must be hex");
+    let bytes: [u8; 32] = raw.try_into().expect("classical raw private key must be 32 bytes");
+    (bytes, keypair)
+}
+
+fn recovery_fixture() -> ([u8; 65], Vec<u8>, [u8; 32]) {
+    let mut signature = [0u8; 65];
+    signature.copy_from_slice(&hex::decode(ECRECOVER_SIG).unwrap());
+    let expected = hex::decode(ECRECOVER_PUBKEY).unwrap();
+    let digest = native_ecdsa_message_hash(b"Hello, world!", NativeEcdsaHash::Keccak256);
+    (signature, expected, digest)
+}
+
 #[test]
 fn test_secp256k1_ecrecover_and_verify() {
-    // Test ecdsa_k1 (secp256k1) signature recovery and verification
+    let (mut signature, expected, digest) = recovery_fixture();
+    assert_eq!(recover_secp256k1_public_key(&signature, &digest).unwrap(), expected);
 
-    let _secp = Secp256k1::new();
-    let secret_bytes = generate_random_bytes::<32>();
-    let secret_key = SecretKey::from_secret_bytes(secret_bytes).unwrap();
-    let public_key = secp256k1::PublicKey::from_secret_key(&secret_key);
+    // Legacy Ethereum-style recovery id (27/28) recovers the same key.
+    signature[64] = 27;
+    assert_eq!(recover_secp256k1_public_key(&signature, &digest).unwrap(), expected);
 
-    // Create message
+    // Sign/verify through the shared `signatures` facade (DER, SHA3-256).
+    let key_pair = generate_keypair(CurveType::K256).unwrap();
     let msg = b"Hello, Kanari Network!";
-    let msg_hash = Sha256::digest(msg);
-    let message = secp256k1::Message::from_digest(msg_hash.into());
-
-    // Sign the message
-    let signature = secp256k1::ecdsa::sign(message, &secret_key);
-
-    // serialize_compact returns [u8; 64], not a tuple
-    let sig_bytes = signature.serialize_compact();
-
-    // For recovery, we need to sign with recoverable signature
-    let recoverable_sig =
-        secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(message, &secret_key);
-    let (_recovery_id, _rec_sig_bytes) = recoverable_sig.serialize_compact();
-
-    // Test decompress_pubkey
-    let compressed_pk = public_key.serialize(); // 33 bytes
-    assert_eq!(compressed_pk.len(), 33);
-
-    // Decompress using k256
-    let decompressed = K256PublicKey::from_sec1_bytes(&compressed_pk).unwrap();
-    let uncompressed = decompressed.to_sec1_point(false);
-    assert_eq!(uncompressed.as_bytes().len(), 65);
-
-    // Test verify with SHA256
-    let vk = K256VerifyingKey::from_sec1_bytes(&compressed_pk).unwrap();
-    // Use raw 64-byte signature format instead of DER
-    let sig = K256Signature::try_from(sig_bytes.as_slice()).unwrap();
-
-    // For k256, we need to use the signature verification API correctly
-    // The signature was created over msg_hash, so we verify against that hash
-    use k256::ecdsa::signature::hazmat::PrehashVerifier;
-    let verified = vk.verify_prehash(msg_hash.as_slice(), &sig).is_ok();
-    assert!(verified, "SHA256 signature verification should succeed");
-
-    // Test verify with Keccak256
-    let msg_hash_keccak = Keccak256::digest(msg);
-    let sig_keccak = secp256k1::ecdsa::sign(
-        secp256k1::Message::from_digest(msg_hash_keccak.into()),
-        &secret_key,
-    );
-    let sig_bytes_keccak = sig_keccak.serialize_compact();
-    let sig_keccak_parsed = K256Signature::try_from(sig_bytes_keccak.as_slice()).unwrap();
-    let verified_keccak = vk.verify_prehash(msg_hash_keccak.as_slice(), &sig_keccak_parsed).is_ok();
-    assert!(verified_keccak, "Keccak256 signature verification should succeed");
+    let der = sign_message(&key_pair.private_key, msg, CurveType::K256).unwrap();
+    assert!(verify_signature_k256(&key_pair.public_key, msg, &der).unwrap());
+    assert!(!verify_signature_k256(&key_pair.public_key, b"Wrong message", &der).unwrap_or(false));
+    assert!(verify_signature_with_curve(&key_pair.public_key, msg, &der, CurveType::K256).unwrap());
+    assert!(verify_signature_with_keypair(&key_pair, msg, &der).unwrap());
+    assert!(verify_signature(&format!("K256:{}", key_pair.public_key), msg, &der).unwrap());
+    assert_eq!(key_pair.curve_type, CurveType::K256);
+    assert!(key_pair.address.starts_with("0x"));
 }
 
 #[test]
 fn test_secp256k1_schnorr_signature() {
-    // Test Schnorr signatures with x-only public keys
+    let msg = hex::decode(SCHNORR_MSG).unwrap();
+    let pubkey = hex::decode(SCHNORR_PUBKEY).unwrap();
+    let signature = hex::decode(SCHNORR_SIG).unwrap();
+    assert!(verify_schnorr_secp256k1(&pubkey, &signature, &msg).unwrap());
 
-    let _secp = Secp256k1::new();
-    let secret_bytes = generate_random_bytes::<32>();
-    let secret_key = SecretKey::from_secret_bytes(secret_bytes).unwrap();
-    let keypair = Keypair::from_secret_key(&secret_key);
-    let (xonly_pubkey, _parity) = XOnlyPublicKey::from_keypair(&keypair);
-
-    // Create exactly 32-byte message (required for Schnorr)
-    let msg_bytes = generate_random_bytes::<32>();
-
-    // Sign with Schnorr (using no auxiliary randomness for deterministic testing)
-    let schnorr_sig = secp256k1::schnorr::sign_no_aux_rand(&msg_bytes, &keypair);
-
-    // Verify
-    let verified = secp256k1::schnorr::verify(&schnorr_sig, &msg_bytes, &xonly_pubkey).is_ok();
-    assert!(verified, "Schnorr signature verification should succeed");
-
-    // Test with wrong message
     let wrong_msg = generate_random_bytes::<32>();
-    let verified_wrong =
-        secp256k1::schnorr::verify(&schnorr_sig, &wrong_msg, &xonly_pubkey).is_ok();
-    assert!(!verified_wrong, "Schnorr should fail with wrong message");
+    assert!(!verify_schnorr_secp256k1(&pubkey, &signature, &wrong_msg).unwrap());
 }
 
 #[test]
 fn test_p256_ecdsa_verify() {
-    // Test ecdsa_r1 (P-256) signature verification
+    let (_, key_pair) = classical_key_vector(CurveType::P256);
+    assert_eq!(key_pair.curve_type, CurveType::P256);
+    assert_eq!(hex::decode(&key_pair.public_key).expect("hex public key").len(), 64);
+    assert!(key_pair.address.starts_with("0x"));
 
-    // Generate P-256 keypair using SysRng
-    let random_bytes = generate_random_bytes::<32>();
-    // For P-256, we need to ensure the bytes form a valid scalar
-    // Use from_slice which handles validation properly
-    let signing_key = match P256SigningKey::from_slice(&random_bytes) {
-        Ok(key) => key,
-        Err(_) => {
-            // If invalid, use a known-good test key
-            let test_bytes = [0x42u8; 32];
-            P256SigningKey::from_slice(&test_bytes).unwrap()
-        }
-    };
-    let verifying_key = signing_key.verifying_key();
-
-    // Create message
     let msg = b"P-256 test message";
-    let msg_hash = Sha256::digest(msg);
-
-    // Sign the message
-    let signature: P256Signature = signing_key.sign(msg);
-
-    // Verify with SHA256
-    use p256::ecdsa::signature::hazmat::PrehashVerifier as P256PrehashVerifier;
-    let verified = verifying_key.verify_prehash(msg_hash.as_slice(), &signature).is_ok();
-    assert!(verified, "P-256 SHA256 signature verification should succeed");
-
-    // Test with DER encoding
-    let der_sig = signature.to_der();
-    let sig_from_der = P256Signature::from_der(der_sig.as_bytes()).unwrap();
-    let verified_der = verifying_key.verify_prehash(msg_hash.as_slice(), &sig_from_der).is_ok();
-    assert!(verified_der, "P-256 DER signature verification should succeed");
-
-    // Test with raw 64-byte encoding
-    let raw_bytes = signature.to_bytes();
-    assert_eq!(raw_bytes.len(), 64);
-    let sig_from_raw = P256Signature::try_from(raw_bytes.as_slice()).unwrap();
-    let verified_raw = verifying_key.verify_prehash(msg_hash.as_slice(), &sig_from_raw).is_ok();
-    assert!(verified_raw, "P-256 raw signature verification should succeed");
+    let signature = sign_message(&key_pair.private_key, msg, CurveType::P256).unwrap();
+    assert_eq!(signature[0], 0x30, "shared signer must emit DER");
+    assert!(verify_signature_p256(&key_pair.public_key, msg, &signature).unwrap());
+    assert!(
+        !verify_signature_p256(&key_pair.public_key, b"Wrong message", &signature).unwrap_or(false)
+    );
+    assert!(verify_signature_with_keypair(&key_pair, msg, &signature).unwrap());
 }
 
 #[test]
 fn test_ed25519_verify() {
-    // Test Ed25519 signature verification
-
-    // Generate Ed25519 keypair using SysRng
-    let random_bytes = generate_random_bytes::<32>();
-    let signing_key = ed25519_dalek::SigningKey::from_bytes(&random_bytes);
-    let verifying_key = signing_key.verifying_key();
-
-    // Create message
+    let key_pair = generate_keypair(CurveType::Ed25519).unwrap();
     let msg = b"Ed25519 test message";
+    let signature = sign_message(&key_pair.private_key, msg, CurveType::Ed25519).unwrap();
 
-    // Sign the message
-    let signature = signing_key.sign(msg);
+    assert!(verify_signature_ed25519(&key_pair.public_key, msg, &signature).unwrap());
+    assert!(
+        !verify_signature_ed25519(&key_pair.public_key, b"Wrong message", &signature)
+            .unwrap_or(false)
+    );
+    assert_eq!(hex::decode(&key_pair.public_key).unwrap().len(), 32);
+    assert_eq!(signature.len(), 64);
+}
 
-    // Verify
-    let verified = verifying_key.verify(msg, &signature).is_ok();
-    assert!(verified, "Ed25519 signature verification should succeed");
-
-    // Test with wrong message
-    let wrong_msg = b"Wrong message";
-    let verified_wrong = verifying_key.verify(wrong_msg, &signature).is_ok();
-    assert!(!verified_wrong, "Ed25519 should fail with wrong message");
-
-    // Test key and signature sizes
-    assert_eq!(verifying_key.to_bytes().len(), 32);
-    assert_eq!(signature.to_bytes().len(), 64);
+#[test]
+fn test_wallet_signatures_match_native_verifiers() {
+    // `kanari_crypto::keys` generates the wallet and `sign_message` signs for
+    // it. Natives delegate to the same verifiers, so this pins wallet parity:
+    // K256/P256 sign SHA3-256 via ECDSA's prehash API; Ed25519 signs raw.
+    let msg = b"wallet -> Move native parity";
+    for curve in [CurveType::K256, CurveType::P256, CurveType::Ed25519] {
+        let key_pair = generate_keypair(curve).unwrap();
+        let signature = sign_message(&key_pair.private_key, msg, curve).unwrap();
+        assert!(
+            verify_signature_with_curve(&key_pair.public_key, msg, &signature, curve).unwrap(),
+            "{curve} wallet signature must verify"
+        );
+        assert!(
+            verify_signature_with_keypair(&key_pair, msg, &signature).unwrap(),
+            "{curve} keypair verifier must agree"
+        );
+        assert!(
+            !verify_signature_with_curve(&key_pair.public_key, b"tampered", &signature, curve)
+                .unwrap_or(false),
+            "{curve} must reject a different message"
+        );
+    }
 }
 
 #[test]
 fn test_invalid_signatures() {
-    // Test error handling for invalid inputs
-
-    let _secp = Secp256k1::new();
-    let secret_bytes = generate_random_bytes::<32>();
-    let secret_key = SecretKey::from_secret_bytes(secret_bytes).unwrap();
-    let public_key = secp256k1::PublicKey::from_secret_key(&secret_key);
+    let (_, key_pair) = classical_key_vector(CurveType::K256);
     let msg = b"Test message";
-    let msg_hash = Sha256::digest(msg);
-    let message = secp256k1::Message::from_digest(msg_hash.into());
-    let signature = secp256k1::ecdsa::sign(message, &secret_key);
-    let sig_bytes = signature.serialize_compact();
 
-    // Test invalid signature length (not 64 or 65 bytes)
-    let invalid_sig_short = vec![0u8; 32];
-    let parsed = K256Signature::from_der(&invalid_sig_short);
-    assert!(parsed.is_err(), "Should fail to parse invalid short signature");
+    // Malformed DER is a failed verification, never an abort.
+    assert!(verify_signature_k256(&key_pair.public_key, msg, &[0u8; 2]).is_err());
+    assert!(!verify_signature_k256(&hex::encode([0u8; 33]), msg, &[0u8; 2]).unwrap_or(false));
 
-    // Test invalid public key
-    let invalid_pk = vec![0u8; 33]; // All zeros
-    let result = K256VerifyingKey::from_sec1_bytes(&invalid_pk);
-    assert!(result.is_err(), "Should fail to parse invalid public key");
+    // Invalid public key shape is rejected by the native shape check.
+    assert!(!has_valid_sec1_pubkey_shape(&[0u8; 33]));
+    assert!(!verify_signature_k256(&hex::encode([0u8; 33]), msg, &[0x30, 0x00]).unwrap_or(false));
 
-    // Test wrong signature for message
-    let wrong_msg = b"Wrong message";
-    let wrong_hash = Sha256::digest(wrong_msg);
-    let vk = K256VerifyingKey::from_sec1_bytes(&public_key.serialize()).unwrap();
-    // Use raw signature format
-    let sig = K256Signature::try_from(sig_bytes.as_slice()).unwrap();
-    let verified = vk.verify(&wrong_hash, &sig).is_ok();
-    assert!(!verified, "Should fail verification with wrong message");
+    let ed25519 = generate_keypair(CurveType::Ed25519).unwrap();
+    assert!(verify_signature_ed25519(&ed25519.public_key, msg, &[0u8; 63]).is_err());
 }
 
 #[test]
 fn test_pubkey_normalization() {
-    // Test public key format normalization (64-byte without prefix -> 65-byte with 0x04)
+    let (_, key_pair) = classical_key_vector(CurveType::K256);
+    let xy = hex::decode(&key_pair.public_key).expect("K256 public key must be hex");
+    assert_eq!(xy.len(), 64);
 
-    let _secp = Secp256k1::new();
-    let secret_bytes = generate_random_bytes::<32>();
-    let secret_key = SecretKey::from_secret_bytes(secret_bytes).unwrap();
-    let public_key = secp256k1::PublicKey::from_secret_key(&secret_key);
+    // Helper adds the 0x04 prefix for raw X||Y keys.
+    let uncompressed = decompress_secp256k1_pubkey(&xy).unwrap();
+    assert_eq!(uncompressed.len(), 65);
+    assert_eq!(uncompressed[0], 0x04);
+    assert_eq!(&uncompressed[1..], xy.as_slice());
 
-    // Get uncompressed pubkey (65 bytes with 0x04 prefix)
-    let uncompressed_full = public_key.serialize_uncompressed();
-    assert_eq!(uncompressed_full.len(), 65);
-    assert_eq!(uncompressed_full[0], 0x04);
-
-    // Extract X||Y without prefix (64 bytes)
-    let xy_only = &uncompressed_full[1..];
-    assert_eq!(xy_only.len(), 64);
-
-    // Normalize by adding 0x04 prefix
-    let mut normalized = Vec::with_capacity(65);
-    normalized.push(0x04);
-    normalized.extend_from_slice(xy_only);
-    assert_eq!(normalized, uncompressed_full);
-
-    // Should be able to parse both formats
-    let pk_from_full = K256PublicKey::from_sec1_bytes(&uncompressed_full).unwrap();
-    let pk_from_normalized = K256PublicKey::from_sec1_bytes(&normalized).unwrap();
-    assert_eq!(pk_from_full, pk_from_normalized);
+    let mut compressed = vec![if xy[63] & 1 == 0 { 0x02 } else { 0x03 }];
+    compressed.extend_from_slice(&xy[..32]);
+    assert!(has_valid_sec1_pubkey_shape(&xy));
+    assert!(has_valid_sec1_pubkey_shape(&uncompressed));
+    assert!(has_valid_sec1_pubkey_shape(&compressed));
+    assert_eq!(decompress_secp256k1_pubkey(&compressed).unwrap(), uncompressed);
 }
 
 #[test]
 fn test_message_size_limits() {
-    // Test that large messages are rejected
-
-    // Create message at the limit
     let msg_at_limit = vec![0u8; MAX_MSG_BYTES];
     assert_eq!(msg_at_limit.len(), MAX_MSG_BYTES);
 
-    // Create message over the limit
     let msg_over_limit = vec![0u8; MAX_MSG_BYTES + 1];
     assert!(msg_over_limit.len() > MAX_MSG_BYTES);
 
-    // Hash operations should still work (native would reject based on size check)
-    let _hash = Sha256::digest(&msg_at_limit);
-    let _hash_over = Sha256::digest(&msg_over_limit);
+    // Hashing still works; size enforcement belongs to the native wrapper.
+    let _hash = native_ecdsa_message_hash(&msg_at_limit, NativeEcdsaHash::Sha256);
+    let _hash_over = native_ecdsa_message_hash(&msg_over_limit, NativeEcdsaHash::Sha256);
 }
 
 #[test]
 fn test_recovery_id_handling() {
-    // Test recovery ID conversion (0-3 vs 27-28)
+    let (mut signature, expected, digest) = recovery_fixture();
+    assert_eq!(signature[64], 0, "fixture uses recovery id 0");
 
-    let _secp = Secp256k1::new();
-    let secret_bytes = generate_random_bytes::<32>();
-    let secret_key = SecretKey::from_secret_bytes(secret_bytes).unwrap();
-    let msg = b"Recovery ID test";
-    let msg_hash = Sha256::digest(msg);
-    let message = secp256k1::Message::from_digest(msg_hash.into());
+    let standard = recover_secp256k1_public_key(&signature, &digest).unwrap();
+    assert_eq!(standard, expected);
 
-    // Sign and get recovery ID
-    let signature =
-        secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(message, &secret_key);
-    let (rec_id, _sig_bytes) = signature.serialize_compact();
+    // Legacy `27` recovery id maps to `0`.
+    signature[64] = 27;
+    assert_eq!(recover_secp256k1_public_key(&signature, &digest).unwrap(), standard);
 
-    let rec_id_value: i32 = rec_id.to_u8() as i32;
-    assert!((0..=3).contains(&rec_id_value), "Recovery ID should be 0-3");
-
-    // Test legacy format (27-28)
-    let legacy_v = (rec_id_value + 27) as u8;
-    assert!(legacy_v == 27 || legacy_v == 28, "Legacy v should be 27 or 28");
-
-    // Both should convert back correctly
-    let rec_id_from_standard = SecpRecoveryId::try_from(rec_id_value).unwrap();
-    let rec_id_from_legacy = SecpRecoveryId::try_from((legacy_v - 27) as i32).unwrap();
-    assert_eq!(rec_id_from_standard, rec_id_from_legacy);
+    // Out-of-range recovery id must fail.
+    signature[64] = 4;
+    assert_eq!(
+        recover_secp256k1_public_key(&signature, &digest),
+        Err(ClassicalVerificationError::InvalidRecovery)
+    );
 }
 
 #[test]
 fn test_hash_functions() {
-    // Test SHA256 and Keccak256 hash functions
-
     let msg = b"Hash function test";
 
-    // SHA256
-    let sha256_hash = Sha256::digest(msg);
+    let sha256_hash = native_ecdsa_message_hash(msg, NativeEcdsaHash::from_move_selector(1));
+    let keccak_hash = native_ecdsa_message_hash(msg, NativeEcdsaHash::from_move_selector(0));
     assert_eq!(sha256_hash.len(), 32);
-
-    // Keccak256
-    let keccak_hash = Keccak256::digest(msg);
     assert_eq!(keccak_hash.len(), 32);
-
-    // Different hashes for same message
-    assert_ne!(sha256_hash.as_slice(), keccak_hash.as_slice());
-
-    // Same message produces same hash
-    let sha256_hash2 = Sha256::digest(msg);
-    assert_eq!(sha256_hash.as_slice(), sha256_hash2.as_slice());
+    assert_ne!(sha256_hash, keccak_hash);
+    assert_eq!(sha256_hash, native_ecdsa_message_hash(msg, NativeEcdsaHash::Sha256));
 }
 
 #[test]
 fn test_xonly_pubkey_conversion() {
-    // Test x-only public key operations for Schnorr
-
-    let _secp = Secp256k1::new();
-    let secret_bytes = generate_random_bytes::<32>();
-    let secret_key = SecretKey::from_secret_bytes(secret_bytes).unwrap();
-    let keypair = Keypair::from_secret_key(&secret_key);
-    let (xonly, _parity) = XOnlyPublicKey::from_keypair(&keypair);
-
-    // X-only pubkey should be 32 bytes
-    let xonly_bytes = xonly.to_byte_array();
-    assert_eq!(xonly_bytes.len(), 32);
-
-    // Should be able to reconstruct from bytes
-    let xonly_from_bytes = XOnlyPublicKey::from_byte_array(xonly_bytes).unwrap();
-    assert_eq!(xonly, xonly_from_bytes);
+    let xonly = hex::decode(SCHNORR_PUBKEY).unwrap();
+    assert_eq!(xonly.len(), 32);
+    assert!(has_valid_sec1_pubkey_shape(&xonly));
+    assert!(!has_valid_sec1_pubkey_shape(&xonly[..31]));
 }
 
 #[test]
 fn generate_test_vectors_for_move() {
-    // Generate correct test vectors for Move tests
-    // This test prints the correct signature, pubkey, and message that can be used in Move tests
-
-    let _secp = Secp256k1::new();
-
-    // Use a fixed seed for reproducible test vectors
-    let secret_bytes = [0x42u8; 32];
-    let secret_key = SecretKey::from_secret_bytes(secret_bytes).unwrap();
-    let public_key = secp256k1::PublicKey::from_secret_key(&secret_key);
-
-    // Test message: 0x00010203 (same as in Move test)
+    // Deterministic wallet-compatible vectors for the Move `verify` tests.
+    let private_hex = hex::encode([0x42u8; 32]);
     let msg = vec![0x00u8, 0x01, 0x02, 0x03];
-    let msg_hash = Sha256::digest(&msg);
-    let message = secp256k1::Message::from_digest(msg_hash.into());
 
-    // Sign with ECDSA
-    let signature = secp256k1::ecdsa::sign(message, &secret_key);
-    let sig_bytes = signature.serialize_compact();
-
-    // Get compressed public key (33 bytes)
-    let compressed_pk = public_key.serialize();
-
-    println!("\n=== ECDSA K1 Test Vectors ===");
+    let k256_key = keypair_from_private_key(&private_hex, CurveType::K256).unwrap();
+    let k256_sig = sign_message(&private_hex, &msg, CurveType::K256).unwrap();
+    assert!(verify_signature_k256(&k256_key.public_key, &msg, &k256_sig).unwrap());
+    println!("\n=== K256 wallet-compatible Move vector ===");
     println!("Message: {}", hex::encode(&msg));
-    println!("Public Key (compressed): {}", hex::encode(compressed_pk));
-    println!("Signature (r||s): {}", hex::encode(sig_bytes));
-    println!("Hash Type: SHA256 (1)");
+    println!("Public Key (X||Y): {}", k256_key.public_key);
+    println!("Signature (DER): {}", hex::encode(&k256_sig));
 
-    // Verify it works
-    let vk = K256VerifyingKey::from_sec1_bytes(&compressed_pk).unwrap();
-    use k256::ecdsa::signature::hazmat::PrehashVerifier;
-    let sig = K256Signature::try_from(sig_bytes.as_slice()).unwrap();
-    let verified = vk.verify_prehash(msg_hash.as_slice(), &sig).is_ok();
-    assert!(verified, "Generated test vector should verify correctly");
-
-    // Generate Schnorr test vector
-    let keypair = Keypair::from_secret_key(&secret_key);
-    let (xonly, _parity) = XOnlyPublicKey::from_keypair(&keypair);
-
-    // Schnorr requires 32-byte message
-    let schnorr_msg = generate_random_bytes::<32>();
-    let schnorr_sig = secp256k1::schnorr::sign_no_aux_rand(&schnorr_msg, &keypair);
-
+    // Schnorr vector from the Move tests, verified through the shared helper.
+    let schnorr_msg = hex::decode(SCHNORR_MSG).unwrap();
+    let schnorr_pubkey = hex::decode(SCHNORR_PUBKEY).unwrap();
+    let schnorr_sig = hex::decode(SCHNORR_SIG).unwrap();
+    assert!(verify_schnorr_secp256k1(&schnorr_pubkey, &schnorr_sig, &schnorr_msg).unwrap());
     println!("\n=== Schnorr Test Vectors ===");
-    println!("Message (32 bytes): {}", hex::encode(schnorr_msg));
-    println!("Public Key (x-only): {}", hex::encode(xonly.to_byte_array()));
-    println!("Signature (r||s): {}", hex::encode(schnorr_sig.to_byte_array()));
+    println!("Message (32 bytes): {}", SCHNORR_MSG);
+    println!("Public Key (x-only): {}", SCHNORR_PUBKEY);
+    println!("Signature (r||s): {}", SCHNORR_SIG);
 
-    // Verify Schnorr
-    let schnorr_verified = secp256k1::schnorr::verify(&schnorr_sig, &schnorr_msg, &xonly).is_ok();
-    assert!(schnorr_verified, "Schnorr test vector should verify correctly");
+    let p256_key = keypair_from_private_key(&private_hex, CurveType::P256).unwrap();
+    let p256_sig = sign_message(&private_hex, &msg, CurveType::P256).unwrap();
+    assert!(verify_signature_p256(&p256_key.public_key, &msg, &p256_sig).unwrap());
+    println!("\n=== P256 wallet-compatible Move vector ===");
+    println!("Message: {}", hex::encode(&msg));
+    println!("Public Key (X||Y): {}", p256_key.public_key);
+    println!("Signature (DER): {}", hex::encode(&p256_sig));
+
+    let p256_move_msg = b"hello world";
+    let p256_move_sig = sign_message(&private_hex, p256_move_msg, CurveType::P256).unwrap();
+    assert!(verify_signature_p256(&p256_key.public_key, p256_move_msg, &p256_move_sig).unwrap());
+    println!("\n=== P256 Move test vector (hello world) ===");
+    println!("Message: {}", hex::encode(p256_move_msg));
+    println!("Public Key (X||Y): {}", p256_key.public_key);
+    println!("Signature (DER): {}", hex::encode(&p256_move_sig));
 }
 
 #[test]
 fn test_move_ecdsa_k1_vector() {
-    // Test the exact vector from Move test to see if it works
+    // Exact vector from `crypto::ecdsa_k1` Move tests.
     let msg = hex::decode("00010203").unwrap();
     let pubkey =
-        hex::decode("033e99a541db69bd32040dfe5037fbf5210dafa8151a71e21c5204b05d95ce0a62").unwrap();
-    let sig = hex::decode("416a21d50b3c838328d4f03213f8ef0c3776389a972ba1ecd37b56243734eba208ea6aaa6fc076ad7accd71d355f693a6fe54fe69b3c168eace9803827bc9046").unwrap();
+        hex::decode("0324653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c").unwrap();
+    let sig = hex::decode("304402200171930ef3c07c5fdaf7d0d70bce060a8a0c5f9edaebf663d4ad8030c63565a80220382f59c2a56588b7dd03503d718995563aae371ced059ca7a5bcba9b4955e92a").unwrap();
 
-    println!("\n=== Testing Move ECDSA K1 Vector ===");
-    println!("Message length: {}", msg.len());
-    println!("Pubkey length: {}", pubkey.len());
-    println!("Signature length: {}", sig.len());
-
-    // Parse pubkey
-    let vk = match K256VerifyingKey::from_sec1_bytes(&pubkey) {
-        Ok(vk) => {
-            println!("✓ Public key parsed successfully");
-            vk
-        }
-        Err(e) => {
-            println!("✗ Failed to parse public key: {:?}", e);
-            panic!("Invalid public key");
-        }
-    };
-
-    // Parse signature (raw 64 bytes)
-    let sig_parsed = match K256Signature::try_from(sig.as_slice()) {
-        Ok(s) => {
-            println!("✓ Signature parsed successfully");
-            s
-        }
-        Err(e) => {
-            println!("✗ Failed to parse signature: {:?}", e);
-            panic!("Invalid signature");
-        }
-    };
-
-    // Hash message with SHA256
-    let msg_hash = Sha256::digest(&msg);
-    println!("Message hash: {}", hex::encode(msg_hash.as_slice()));
-
-    // Verify
-    use k256::ecdsa::signature::hazmat::PrehashVerifier;
-    let verified = vk.verify_prehash(msg_hash.as_slice(), &sig_parsed).is_ok();
-    println!("Verification result: {}", if verified { "✓ PASS" } else { "✗ FAIL" });
-
-    if !verified {
-        println!("\n⚠️  The Move test vector is INVALID!");
-        println!("This means the signature doesn't match the pubkey+message combination.");
-        println!("The test data in Move code needs to be regenerated.");
-    }
-
-    assert!(verified, "Move test vector should verify correctly");
+    assert!(verify_signature_k256(&hex::encode(&pubkey), &msg, &sig).unwrap_or(false));
+    assert!(!verify_signature_k256(&hex::encode(&pubkey), b"wrong", &sig).unwrap_or(false));
 }
 
 #[test]
 fn generate_p256_test_vectors() {
-    // Generate correct test vectors for P-256 (ECDSA R1)
-    use p256::ecdsa::{SigningKey as P256SigningKey, signature::Signer};
-
-    // Use a fixed secret key for reproducible test vectors
-    let secret_bytes = [0x42u8; 32];
-    let signing_key = P256SigningKey::from_bytes((&secret_bytes).into()).unwrap();
-    let public_key = signing_key.verifying_key();
-
-    // Test message: "hello world" (same as in Move test)
+    let private_hex = hex::encode([0x42u8; 32]);
+    let key_pair = keypair_from_private_key(&private_hex, CurveType::P256).unwrap();
     let msg = b"hello world";
+    let signature = sign_message(&private_hex, msg, CurveType::P256).unwrap();
 
-    // Sign with P-256
-    let signature: P256Signature = signing_key.sign(msg);
-    let sig_bytes = signature.to_bytes();
-
-    // Get compressed public key (33 bytes) - using to_sec1_point with compress=true
-    let encoded = public_key.to_sec1_point(true); // true = compressed
-    let compressed_pk = encoded.as_bytes();
-
+    assert!(verify_signature_p256(&key_pair.public_key, msg, &signature).unwrap());
     println!("\n=== P-256 (ECDSA R1) Test Vectors ===");
     println!("Message: {}", String::from_utf8_lossy(msg));
-    println!("Public Key length: {} bytes", compressed_pk.len());
-    println!("Public Key (compressed): {}", hex::encode(compressed_pk));
-    println!("Signature (r||s): {}", hex::encode(sig_bytes));
-
-    // Verify it works
-    use p256::ecdsa::signature::Verifier;
-    let vk = P256VerifyingKey::from_sec1_bytes(compressed_pk).unwrap();
-    let sig = P256Signature::from_bytes(&sig_bytes).unwrap();
-    let verified = vk.verify(msg, &sig).is_ok();
-    println!("Verification result: {}", if verified { "✓ PASS" } else { "✗ FAIL" });
-    assert!(verified, "Generated P-256 test vector should verify correctly");
+    println!("Public Key (X||Y): {}", key_pair.public_key);
+    println!("Signature (DER): {}", hex::encode(&signature));
 }
 
 #[test]
 fn test_move_p256_vector() {
-    // Test the exact vector from Move ecdsa_r1 test
+    // Exact vector from `crypto::ecdsa_r1` Move tests.
     let msg = b"hello world";
     let pubkey =
-        hex::decode("0258a618066814098f8ddb3cbde73838b59028d843958031e50be0a5f4b0a9796d").unwrap();
-    let sig = hex::decode("74133905657c1992d8d6bd72ffa7ccf8d2adf3e4a3ca25f8dc8eec175752cb5a40459f71b549a25cba3cddf4157e946bbff7b18fc82774e9c4c54e362b97ccb5").unwrap();
+        hex::decode("033ad3861a95621392516bb593ef05583ed2e5866f5cb6260a3017237fd89b90af").unwrap();
+    let sig = hex::decode("30450221008c45bc9433f97501461e41686b2288a7524b23c687608bc5e194c65fe026986602204faab682ceb0faedbb9d7f9ba95fe2307557288bcc2372b18c7347572e3babee").unwrap();
 
-    println!("\n=== Testing Move P-256 Vector ===");
-    println!("Message: {}", String::from_utf8_lossy(msg));
-    println!("Pubkey length: {} bytes", pubkey.len());
-    println!("Signature length: {} bytes", sig.len());
-
-    // Parse pubkey
-    let vk = match P256VerifyingKey::from_sec1_bytes(&pubkey) {
-        Ok(vk) => {
-            println!("✓ Public key parsed successfully");
-            vk
-        }
-        Err(e) => {
-            println!("✗ Failed to parse public key: {:?}", e);
-            panic!("Invalid public key");
-        }
-    };
-
-    // Parse signature (raw 64 bytes)
-    let sig_parsed = match P256Signature::try_from(sig.as_slice()) {
-        Ok(s) => {
-            println!("✓ Signature parsed successfully");
-            s
-        }
-        Err(e) => {
-            println!("✗ Failed to parse signature: {:?}", e);
-            panic!("Invalid signature");
-        }
-    };
-
-    // Verify with SHA256 hash
-
-    let msg_hash = Sha256::digest(msg);
-    println!("Message hash: {}", hex::encode(msg_hash.as_slice()));
-
-    let verified = vk.verify_prehash(msg_hash.as_slice(), &sig_parsed).is_ok();
-    println!("Verification result: {}", if verified { "✓ PASS" } else { "✗ FAIL" });
-
-    if !verified {
-        println!("\n⚠️  The Move test vector is INVALID!");
-        println!("The signature doesn't match the pubkey+message combination.");
-    }
-
-    assert!(verified, "Move P-256 test vector should verify correctly");
+    assert!(verify_signature_p256(&hex::encode(&pubkey), msg, &sig).unwrap_or(false));
+    assert!(!verify_signature_p256(&hex::encode(&pubkey), b"wrong", &sig).unwrap_or(false));
 }

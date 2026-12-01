@@ -140,37 +140,10 @@ impl MoveRuntime {
             return Ok(cached);
         }
 
-        // Handle primitive types directly before falling back to struct parsing.
-        let result = match type_str {
-            "u8" => TypeTag::U8,
-            "u16" => TypeTag::U16,
-            "u32" => TypeTag::U32,
-            "u64" => TypeTag::U64,
-            "u128" => TypeTag::U128,
-            "u256" => TypeTag::U256,
-            "bool" => TypeTag::Bool,
-            "address" => TypeTag::Address,
-            "signer" => TypeTag::Signer,
-            _ => {
-                // Fall back to simple `address::module::name` struct parsing.
-                if type_str.contains("::") {
-                    let parts: Vec<&str> = type_str.split("::").collect();
-                    if parts.len() >= 3 {
-                        TypeTag::Struct(Box::new(StructTag {
-                            address: AccountAddress::from_hex_literal(parts[0])
-                                .require("Invalid address in type")?,
-                            module: Identifier::new(parts[1]).require("Invalid module in type")?,
-                            name: Identifier::new(parts[2]).require("Invalid name in type")?,
-                            type_params: vec![],
-                        }))
-                    } else {
-                        return Err(anyhow::anyhow!("Unsupported type: {}", type_str));
-                    }
-                } else {
-                    return Err(anyhow::anyhow!("Unsupported type: {}", type_str));
-                }
-            }
-        };
+        // Use the single canonical Move type-tag parser. Primitive and struct
+        // spellings are handled by the same implementation; an invalid spelling
+        // is an error rather than a signal to interpret the string differently.
+        let result = type_str.parse::<TypeTag>().require("Invalid type tag")?;
 
         // Cache the parsed result for later calls.
         self.cache_type_tag(type_str.to_string(), result.clone());

@@ -9,6 +9,7 @@
 
 use super::*;
 use kanari_types::{coin::CoinModule, krc_721::Krc721Module};
+use std::collections::BTreeSet;
 
 /// Gas budget for one framework deny-policy read inside a consensus gate.
 pub(crate) const DENY_POLICY_GAS_BUDGET: u64 = 1_000_000;
@@ -20,11 +21,13 @@ impl MoveRuntime {
         vm_guard: &'r std::sync::RwLockReadGuard<'r, MoveVM>,
         resolver: KanariMoveResolver,
         state_overlay: Option<crate::StateOverlay>,
+        dynamic_field_read_trace: Option<Arc<Mutex<BTreeSet<Vec<u8>>>>>,
     ) -> Session<'r, 'r, KanariMoveResolver> {
         // Register the core extensions used by object, event, and dynamic-field natives.
         let mut extensions = NativeContextExtensions::default();
         extensions.add(DynamicFieldsExt::default());
-        extensions.add(self.dynamic_field_storage_ext(state_overlay.clone()));
+        extensions
+            .add(self.dynamic_field_storage_ext(state_overlay.clone(), dynamic_field_read_trace));
         extensions.add(EventsExt::default());
         extensions.add(SavedObjectsExt::default());
         extensions.add(DeletedObjectsExt::default());
@@ -163,9 +166,9 @@ impl MoveRuntime {
             crate::storage::resolver::KanariMoveResolver,
         >,
         sender: Option<AccountAddress>,
-        object_inputs: &[ObjectInput],
-        raw_args: &[Vec<u8>],
-        overlay: Option<&std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+        input_snapshots: &[PolicyObjectSnapshot],
+        arg_snapshots: &[PolicyObjectSnapshot],
+        singleton_snapshot: Option<&PolicyObjectSnapshot>,
         bypass_entry_check: bool,
     ) -> Result<()> {
         if bypass_entry_check {
@@ -176,25 +179,9 @@ impl MoveRuntime {
         };
 
         let mut collections = Vec::new();
-        for input in object_inputs {
-            if let Some(stored) =
-                self.get_object_for_execution(&input.object_ref.object_id, overlay)?
-                && let Some(collection) =
-                    Self::krc721_collection_candidate(&stored.type_name, &stored.data)?
-            {
-                collections.push(collection);
-            }
-        }
-        for arg in raw_args {
-            if arg.len() != AccountAddress::LENGTH {
-                continue;
-            }
-            let Some(object_id) = kanari_types::object::object_id_from_address_bytes(arg) else {
-                continue;
-            };
-            if let Some(stored) = self.get_object_for_execution(&object_id, overlay)?
-                && let Some(collection) =
-                    Self::krc721_collection_candidate(&stored.type_name, &stored.data)?
+        for snapshot in input_snapshots.iter().chain(arg_snapshots.iter()) {
+            if let Some(collection) =
+                Self::krc721_collection_candidate(&snapshot.type_name, &snapshot.data)?
             {
                 collections.push(collection);
             }
@@ -205,9 +192,7 @@ impl MoveRuntime {
             return Ok(());
         }
 
-        let Some(singleton) =
-            self.get_object_for_execution(&Self::deny_list_singleton_full_id(), overlay)?
-        else {
+        let Some(singleton) = singleton_snapshot else {
             anyhow::bail!(
                 "KRC-721 policy: shared deny-list singleton {} is missing; refusing NFT movement",
                 Self::deny_list_singleton_full_id(),
@@ -278,9 +263,9 @@ impl MoveRuntime {
             crate::storage::resolver::KanariMoveResolver,
         >,
         sender: Option<AccountAddress>,
-        object_inputs: &[ObjectInput],
-        raw_args: &[Vec<u8>],
-        overlay: Option<&std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+        input_snapshots: &[PolicyObjectSnapshot],
+        arg_snapshots: &[PolicyObjectSnapshot],
+        singleton_snapshot: Option<&PolicyObjectSnapshot>,
         bypass_entry_check: bool,
     ) -> Result<()> {
         use std::str::FromStr;
@@ -296,24 +281,8 @@ impl MoveRuntime {
         // args resolving to stored Coin objects (undeclared reads bind
         // through the same path, so they must be policed too).
         let mut coin_types: Vec<String> = Vec::new();
-        for input in object_inputs {
-            if let Some(stored) =
-                self.get_object_for_execution(&input.object_ref.object_id, overlay)?
-                && let Some(inner) = CoinModule::inner_type(&stored.type_name)
-            {
-                coin_types.push(inner);
-            }
-        }
-        for arg in raw_args {
-            if arg.len() != AccountAddress::LENGTH {
-                continue;
-            }
-            let Some(object_id) = kanari_types::object::object_id_from_address_bytes(arg) else {
-                continue;
-            };
-            if let Some(stored) = self.get_object_for_execution(&object_id, overlay)?
-                && let Some(inner) = CoinModule::inner_type(&stored.type_name)
-            {
+        for snapshot in input_snapshots.iter().chain(arg_snapshots.iter()) {
+            if let Some(inner) = CoinModule::inner_type(&snapshot.type_name) {
                 coin_types.push(inner);
             }
         }
@@ -323,9 +292,7 @@ impl MoveRuntime {
             return Ok(());
         }
 
-        let Some(singleton) =
-            self.get_object_for_execution(&Self::deny_list_singleton_full_id(), overlay)?
-        else {
+        let Some(singleton) = singleton_snapshot else {
             // Fail closed: deny state must be verifiable for any coin
             // movement. A missing singleton after genesis is corruption.
             anyhow::bail!(
@@ -437,6 +404,7 @@ impl MoveRuntime {
         cs: &ChangeSet,
         transferred: &[TransferredObject],
         state_overlay: Option<crate::StateOverlay>,
+        read_trace: &Arc<Mutex<BTreeSet<Vec<u8>>>>,
     ) -> Result<()> {
         use std::str::FromStr;
 
@@ -471,9 +439,15 @@ impl MoveRuntime {
                 Self::deny_list_singleton_full_id(),
             );
         };
-        let (resolver, _resolver_trace) =
-            self.resolver.tracing_clone_with_overlay(state_overlay.clone());
-        let mut session = self.create_session_with_resolver(vm_guard, resolver, state_overlay);
+        let resolver = self
+            .resolver
+            .tracing_clone_with_overlay_and_trace(state_overlay.clone(), read_trace.clone());
+        let mut session = self.create_session_with_resolver(
+            vm_guard,
+            resolver,
+            state_overlay,
+            Some(read_trace.clone()),
+        );
         let coin_module = ModuleId::new(
             kanari_types::address::Address::kanari_system_account_address(),
             move_core_types::identifier::Identifier::new(CoinModule::COIN_MODULE)?,
@@ -566,6 +540,7 @@ impl MoveRuntime {
         _cs: &ChangeSet,
         transferred: &[TransferredObject],
         state_overlay: Option<crate::StateOverlay>,
+        read_trace: &Arc<Mutex<BTreeSet<Vec<u8>>>>,
     ) -> Result<()> {
         // Unlike fungible coins, a freshly minted KRC-721 object is not a
         // transfer.  Restrict this scan to transfer-native records: that
@@ -601,9 +576,15 @@ impl MoveRuntime {
                 Self::deny_list_singleton_full_id(),
             );
         };
-        let (resolver, _resolver_trace) =
-            self.resolver.tracing_clone_with_overlay(state_overlay.clone());
-        let mut session = self.create_session_with_resolver(vm_guard, resolver, state_overlay);
+        let resolver = self
+            .resolver
+            .tracing_clone_with_overlay_and_trace(state_overlay.clone(), read_trace.clone());
+        let mut session = self.create_session_with_resolver(
+            vm_guard,
+            resolver,
+            state_overlay,
+            Some(read_trace.clone()),
+        );
         let mut policy_gas = crate::kanari_gas_meter::KanariGasMeter::new(DENY_POLICY_GAS_BUDGET);
         for (collection, recipient) in targets {
             let collection_bytes = bcs::to_bytes(&collection)?;

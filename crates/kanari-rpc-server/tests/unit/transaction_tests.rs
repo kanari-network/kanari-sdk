@@ -4,13 +4,15 @@
 use super::{
     apply_committed_effect, base_transaction_details, canonical_object_id,
     classify_transaction_error_data, derive_transaction_state_flags, details_involve_owner,
-    enrich_transfer_from_effect, fresh_nonce, lookup_token_decimals, push_transfer_entry,
-    select_krc1155_balances, select_native_coin_consolidation_step,
-    select_native_transfer_and_gas_payment, transaction_error_with_reason, transfers_from_effect,
-    tx_matches_owner, validate_object_inputs_and_gas, validate_object_inputs_match_state,
+    enrich_transfer_from_effect, lookup_token_decimals, parse_call_sender, push_transfer_entry,
+    select_krc1155_balances, select_native_transfer_and_gas_payment, transaction_error_with_reason,
+    transfers_from_effect, tx_matches_owner, validate_object_inputs_and_gas,
+    validate_object_inputs_match_state,
 };
 use crate::RpcServerState;
-use crate::transaction::gas_selection::select_gas_payment_with_table;
+use crate::transaction::gas_selection::{
+    select_gas_payment_with_table, select_token_transfer_gas_payment,
+};
 use kanari_move_runtime_v2::changeset::ChangeSet;
 use kanari_rpc_api::TransactionErrorReason;
 use kanari_types::coin::CoinModule;
@@ -19,6 +21,52 @@ use kanari_types::transaction::Transaction;
 use kanari_types::usd_coin::USD_COIN;
 use proptest::prelude::*;
 use std::collections::HashSet;
+
+#[test]
+fn call_sender_accepts_zklogin_address_tag() {
+    assert!(parse_call_sender(1, "0x1").is_ok());
+    assert!(
+        parse_call_sender(
+            1,
+            "ZkLogin:0x0000000000000000000000000000000000000000000000000000000000000001"
+        )
+        .is_ok()
+    );
+    assert!(parse_call_sender(1, "ZkLogin:not-an-address").is_err());
+}
+
+fn test_object_input(
+    object_id: impl Into<String>,
+    mutable: bool,
+) -> kanari_types::transaction::ObjectInput {
+    kanari_types::transaction::ObjectInput {
+        object_ref: kanari_types::transaction::ObjectRef::new(
+            object_id,
+            Some(1),
+            Some("digest".to_string()),
+        ),
+        owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner("0xa".to_string())),
+        mutable,
+    }
+}
+
+fn overlap_gas_payment(
+    object_id: impl Into<String>,
+    coin_type: &str,
+) -> kanari_types::transaction::GasPayment {
+    kanari_types::transaction::GasPayment {
+        payment_objects: vec![kanari_types::transaction::ObjectRef::new(
+            object_id,
+            Some(1),
+            Some("digest".to_string()),
+        )],
+        owner: "0xa".to_string(),
+        budget: 1,
+        price: 1,
+        coin_type: Some(coin_type.to_string()),
+        price_version: None,
+    }
+}
 
 #[test]
 fn transaction_state_flags_match_pending_status() {
@@ -51,7 +99,6 @@ fn committed_failed_effect_is_not_reported_as_success() {
         "transfer",
         "sender".to_string(),
         "0x1".to_string(),
-        1,
         100_000,
         1,
     );
@@ -242,31 +289,12 @@ fn equivalent_hex_mutable_object_inputs_are_rejected_at_rpc_boundary() {
 }
 
 #[test]
-fn gas_payment_cannot_overlap_mutable_object_input_at_rpc_boundary() {
-    let input = kanari_types::transaction::ObjectInput {
-        object_ref: kanari_types::transaction::ObjectRef::new(
-            "0x1",
-            Some(1),
-            Some("digest".to_string()),
-        ),
-        owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner("0xa".to_string())),
-        mutable: true,
-    };
-    let gas_payment = kanari_types::transaction::GasPayment {
-        payment_objects: vec![kanari_types::transaction::ObjectRef::new(
-            "0x1",
-            Some(1),
-            Some("digest".to_string()),
-        )],
-        owner: "0xa".to_string(),
-        budget: 1,
-        price: 1,
-        coin_type: None,
-        price_version: None,
-    };
+fn unsupported_gas_payment_cannot_overlap_mutable_object_input_at_rpc_boundary() {
+    let input = test_object_input("0x1", true);
+    let gas_payment = overlap_gas_payment("0x1", "0x2::unlisted::UNLISTED");
 
     let err = validate_object_inputs_and_gas(46, &[input], Some(&gas_payment))
-        .expect_err("gas must not overlap mutable input");
+        .expect_err("unsupported gas coin must not overlap mutable input");
 
     assert_eq!(err.error.as_ref().expect("rpc error").code, -32602);
     assert!(
@@ -279,31 +307,23 @@ fn gas_payment_cannot_overlap_mutable_object_input_at_rpc_boundary() {
 }
 
 #[test]
-fn equivalent_hex_gas_overlap_is_rejected_at_rpc_boundary() {
-    let input = kanari_types::transaction::ObjectInput {
-        object_ref: kanari_types::transaction::ObjectRef::new(
-            "0x1",
-            Some(1),
-            Some("digest".to_string()),
-        ),
-        owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner("0xa".to_string())),
-        mutable: true,
-    };
-    let gas_payment = kanari_types::transaction::GasPayment {
-        payment_objects: vec![kanari_types::transaction::ObjectRef::new(
-            "0x0000000000000000000000000000000000000000000000000000000000000001",
-            Some(1),
-            Some("digest".to_string()),
-        )],
-        owner: "0xa".to_string(),
-        budget: 1,
-        price: 1,
-        coin_type: None,
-        price_version: None,
-    };
+fn supported_gas_payment_may_overlap_mutable_object_input_at_rpc_boundary() {
+    let input = test_object_input("0x1", true);
+    let gas_payment = overlap_gas_payment("0x1", USD_COIN);
+
+    assert!(validate_object_inputs_and_gas(56, &[input], Some(&gas_payment)).is_ok());
+}
+
+#[test]
+fn equivalent_hex_unsupported_gas_overlap_is_rejected_at_rpc_boundary() {
+    let input = test_object_input("0x1", true);
+    let gas_payment = overlap_gas_payment(
+        "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "0x2::unlisted::UNLISTED",
+    );
 
     let err = validate_object_inputs_and_gas(49, &[input], Some(&gas_payment))
-        .expect_err("equivalent gas/mutable input ids must fail overlap check");
+        .expect_err("equivalent unsupported gas/mutable input ids must fail overlap check");
 
     assert_eq!(err.error.as_ref().expect("rpc error").code, -32602);
     assert!(
@@ -338,6 +358,34 @@ fn duplicate_gas_payment_objects_are_rejected_at_rpc_boundary() {
 }
 
 #[test]
+fn multiple_gas_payment_objects_are_rejected_at_rpc_boundary() {
+    let gas_payment = kanari_types::transaction::GasPayment {
+        payment_objects: vec![
+            kanari_types::transaction::ObjectRef::new(
+                "0x1",
+                Some(1),
+                Some("digest-one".to_string()),
+            ),
+            kanari_types::transaction::ObjectRef::new(
+                "0x2",
+                Some(1),
+                Some("digest-two".to_string()),
+            ),
+        ],
+        owner: "0xa".to_string(),
+        budget: 1,
+        price: 1,
+        coin_type: Some(USD_COIN.to_string()),
+        price_version: None,
+    };
+
+    let err = validate_object_inputs_and_gas(55, &[], Some(&gas_payment))
+        .expect_err("multiple gas objects are unsupported");
+
+    assert!(err.error.as_ref().expect("rpc error").message.contains("exactly one object"));
+}
+
+#[test]
 fn invalid_object_input_id_is_rejected_at_rpc_boundary() {
     let input = kanari_types::transaction::ObjectInput {
         object_ref: kanari_types::transaction::ObjectRef::new(
@@ -359,9 +407,8 @@ fn invalid_object_input_id_is_rejected_at_rpc_boundary() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
-    /// Hex encodings of the same object must remain the same conflict domain.
-    /// This prevents a client from bypassing mutable-input/gas overlap checks by
-    /// changing only leading zeroes or letter case in an object id.
+    /// Hex encodings of the same object must remain the same conflict domain
+    /// when the declared gas coin does not support input overlap.
     #[test]
     fn canonical_object_id_overlap_cannot_bypass_rpc_validation(
         object_id in 1u64..u64::MAX,
@@ -375,32 +422,11 @@ proptest! {
             format!("{object_id:x}")
         };
         let padded = format!("0x{}{}", "0".repeat(leading_zeroes), digits);
-        let input = kanari_types::transaction::ObjectInput {
-            object_ref: kanari_types::transaction::ObjectRef::new(
-                compact,
-                Some(1),
-                Some("input-digest".to_string()),
-            ),
-            owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner(
-                "0xa".to_string(),
-            )),
-            mutable: true,
-        };
-        let gas_payment = kanari_types::transaction::GasPayment {
-            payment_objects: vec![kanari_types::transaction::ObjectRef::new(
-                padded,
-                Some(1),
-                Some("gas-digest".to_string()),
-            )],
-            owner: "0xa".to_string(),
-            budget: 1,
-            price: 1,
-            coin_type: None,
-            price_version: None,
-        };
+        let input = test_object_input(compact, true);
+        let gas_payment = overlap_gas_payment(padded, "0x2::unlisted::UNLISTED");
 
         let error = validate_object_inputs_and_gas(51, &[input], Some(&gas_payment))
-            .expect_err("canonical-equivalent gas and mutable input must conflict");
+            .expect_err("canonical-equivalent unsupported gas and mutable input must conflict");
         prop_assert!(error
             .error
             .as_ref()
@@ -409,10 +435,8 @@ proptest! {
             .contains("cannot overlap with a mutable object input"));
     }
 
-    /// A client cannot turn a mutable object/gas overlap into an allowed input
-    /// by changing the object-id spelling.  Conversely, the same reference is
-    /// valid as a read-only input: authorization is tied to mutability, not
-    /// representation.
+    /// Unsupported gas cannot overlap a mutable input regardless of object-id
+    /// spelling. The same reference is valid as a read-only input.
     #[test]
     fn overlap_policy_is_invariant_under_object_id_encodings(
         object_id in 1u64..u64::MAX,
@@ -427,29 +451,8 @@ proptest! {
             format!("{object_id:x}")
         };
         let padded = format!("0x{}{}", "0".repeat(leading_zeroes), digits);
-        let input = kanari_types::transaction::ObjectInput {
-            object_ref: kanari_types::transaction::ObjectRef::new(
-                compact,
-                Some(1),
-                Some("input-digest".to_string()),
-            ),
-            owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner(
-                "0xa".to_string(),
-            )),
-            mutable,
-        };
-        let gas_payment = kanari_types::transaction::GasPayment {
-            payment_objects: vec![kanari_types::transaction::ObjectRef::new(
-                padded,
-                Some(1),
-                Some("gas-digest".to_string()),
-            )],
-            owner: "0xa".to_string(),
-            budget: 1,
-            price: 1,
-            coin_type: None,
-            price_version: None,
-        };
+        let input = test_object_input(compact, mutable);
+        let gas_payment = overlap_gas_payment(padded, "0x2::unlisted::UNLISTED");
 
         let result = validate_object_inputs_and_gas(52, &[input], Some(&gas_payment));
         if mutable {
@@ -767,84 +770,6 @@ fn native_transfer_selection_skips_client_excluded_object_refs() {
     assert_eq!(coin.object_id, gas.payment_objects[0].object_id);
 }
 
-#[test]
-fn selects_native_coin_consolidation_step_with_reserved_gas_coin() {
-    use kanari_rpc_api::ObjectInfo;
-    use kanari_types::transaction::ObjectOwnerKind;
-
-    let owned_objects = vec![
-        ObjectInfo {
-            id: "0x1".to_string(),
-            owner: "0xa".to_string(),
-            owner_kind: ObjectOwnerKind::AddressOwner("0xa".to_string()),
-            type_: CoinModule::coin_type(GAS_COIN),
-            data: {
-                let mut bytes = vec![0u8; 40];
-                bytes[32..40].copy_from_slice(&120u64.to_le_bytes());
-                bytes
-            },
-            version: 1,
-            digest: Some("d1".to_string()),
-        },
-        ObjectInfo {
-            id: "0x2".to_string(),
-            owner: "0xa".to_string(),
-            owner_kind: ObjectOwnerKind::AddressOwner("0xa".to_string()),
-            type_: CoinModule::coin_type(GAS_COIN),
-            data: {
-                let mut bytes = vec![0u8; 40];
-                bytes[32..40].copy_from_slice(&90u64.to_le_bytes());
-                bytes
-            },
-            version: 1,
-            digest: Some("d2".to_string()),
-        },
-        ObjectInfo {
-            id: "0x3".to_string(),
-            owner: "0xa".to_string(),
-            owner_kind: ObjectOwnerKind::AddressOwner("0xa".to_string()),
-            type_: CoinModule::coin_type(GAS_COIN),
-            data: {
-                let mut bytes = vec![0u8; 40];
-                bytes[32..40].copy_from_slice(&20u64.to_le_bytes());
-                bytes
-            },
-            version: 1,
-            digest: Some("d3".to_string()),
-        },
-    ];
-
-    let (primary, merge, gas) =
-        select_native_coin_consolidation_step(&owned_objects, "0xa", 180, 10, 1).unwrap();
-    assert_eq!(gas.payment_objects[0].object_id, "0x3");
-    assert_eq!(primary.id, "0x1");
-    assert_eq!(merge.id, "0x2");
-}
-
-#[test]
-fn fresh_nonce_honors_client_value_and_watermark_floor() {
-    // Explicit client nonces pass through (zero is rejected).
-    assert_eq!(fresh_nonce(Some(42), None).unwrap(), 42);
-    assert_eq!(fresh_nonce(Some(42), Some(5000)).unwrap(), 42);
-    assert!(fresh_nonce(Some(0), None).is_err());
-
-    // Without a watermark (fresh sender) fall back to floor 1, which the
-    // engine accepts since the per-sender watermark defaults to 0.
-    assert!(
-        fresh_nonce(None, None).unwrap() >= 1,
-        "must generate nonce from default floor without watermark"
-    );
-
-    // Simulated post-restart state: the global counter starts at 1 but the
-    // sender's watermark floor is high. Generated nonces must clear the floor
-    // immediately instead of producing thousands of stale rejections, and
-    // stay strictly increasing afterwards.
-    let first = fresh_nonce(None, Some(5000)).unwrap();
-    assert!(first >= 5000, "floor not honored: {first}");
-    let second = fresh_nonce(None, Some(5000)).unwrap();
-    assert!(second > first, "nonces must be strictly increasing");
-}
-
 fn coin_change(
     object_id: &str,
     owner: &str,
@@ -882,6 +807,7 @@ fn empty_success_effect() -> kanari_types::transaction::TransactionEffects {
         transferred: Vec::new(),
         causal_edges: Vec::new(),
         error_message: None,
+        events: Vec::new(),
     }
 }
 
@@ -923,7 +849,6 @@ fn enrich_merges_arg_amount_with_effect_owner_by_coin_id() {
         "transfer",
         "0x1".to_string(),
         "0x1".to_string(),
-        1,
         100_000,
         1,
     );
@@ -960,7 +885,6 @@ fn effect_only_sender_change_back_is_filtered_as_noise() {
         "transfer",
         "0xsender".to_string(),
         "0xsender".to_string(),
-        1,
         100_000,
         1,
     );
@@ -985,7 +909,6 @@ fn arg_backed_self_transfer_survives_noise_filter() {
         "transfer",
         "0xsender".to_string(),
         "0xsender".to_string(),
-        1,
         100_000,
         1,
     );
@@ -1035,7 +958,6 @@ fn typeless_arg_entry_backfills_from_matching_effect_entry() {
         "transfer",
         "0xsender".to_string(),
         "0xsender".to_string(),
-        1,
         100_000,
         1,
     );
@@ -1073,7 +995,6 @@ fn ambiguous_backfill_never_mislabels_funds() {
         "transfer",
         "0xsender".to_string(),
         "0xsender".to_string(),
-        1,
         100_000,
         1,
     );
@@ -1120,7 +1041,6 @@ fn recipient_sees_incoming_token_transfer_in_activity() {
         "transfer",
         sender.to_string(),
         sender.to_string(),
-        1,
         100_000,
         1,
     );
@@ -1147,7 +1067,6 @@ fn recipient_sees_incoming_token_transfer_in_activity() {
         gas_payment: None,
         gas_limit: 100_000,
         gas_price: 1,
-        nonce: 1,
     };
     assert!(!tx_matches_owner(&entry_tx, Some(owner_norm)));
     assert!(details_involve_owner(&details, Some(owner_norm)));
@@ -1165,7 +1084,6 @@ fn multiple_transfers_are_all_preserved() {
         "transfer",
         "0x1".to_string(),
         "0x1".to_string(),
-        1,
         100_000,
         1,
     );
@@ -1199,21 +1117,6 @@ fn multiple_transfers_are_all_preserved() {
     assert_eq!(transfers[1].transfer_amount, Some(6));
 }
 
-#[test]
-fn concurrent_nonce_generation_stays_unique_above_floor() {
-    use std::collections::HashSet;
-    let floor = 9000u64;
-    let handles: Vec<_> = (0..8)
-        .map(|_| std::thread::spawn(move || fresh_nonce(None, Some(floor)).unwrap()))
-        .collect();
-    let mut seen = HashSet::new();
-    for h in handles {
-        let n = h.join().expect("nonce thread panicked");
-        assert!(n >= floor, "floor not honored under concurrency: {n}");
-        assert!(seen.insert(n), "duplicate nonce generated concurrently: {n}");
-    }
-}
-
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
@@ -1229,7 +1132,6 @@ proptest! {
             "transfer",
             "0x1".to_string(),
             "0x1".to_string(),
-            1,
             100_000,
             1,
         );
@@ -1434,6 +1336,22 @@ fn auto_gas_prefers_usd_when_available() {
 }
 
 #[test]
+fn token_transfer_uses_separate_usd_coin_for_gas_only() {
+    let owned = vec![
+        coin_object_info("0x1", USD_COIN, 500_000),
+        coin_object_info("0x2", USD_COIN, 100_000),
+        coin_object_info("0x3", GAS_COIN, 1_000_000_000),
+    ];
+    let (payment, price) =
+        select_token_transfer_gas_payment(&owned, "0xa", 100_000, 1000, "0x1", &HashSet::new())
+            .unwrap();
+
+    assert_eq!(payment.gas_coin_type(), USD_COIN);
+    assert_eq!(payment.payment_objects[0].object_id, "0x2");
+    assert_eq!(price, 1);
+}
+
+#[test]
 fn auto_gas_falls_back_to_kanari_when_usd_is_unavailable() {
     let owned = vec![coin_object_info("0x2", kanari_types::gas_coin::GAS_COIN, 1_000_000_000)];
     let (payment, price) = select_gas_payment_with_table(
@@ -1450,6 +1368,50 @@ fn auto_gas_falls_back_to_kanari_when_usd_is_unavailable() {
     assert!(payment.is_native_payment());
     assert_eq!(payment.budget, 100_000);
     assert_eq!(price, 1000);
+}
+
+#[test]
+fn native_gas_uses_protocol_price_not_usd_market_quote() {
+    // At the default USD table price, a 100k-unit quote is 0.05 KANARI.
+    // Native gas actually settles at gas_limit * effective_gas_price = 100k
+    // Mist (0.0001 KANARI), so an object covering the real max cost is enough.
+    let owned = vec![coin_object_info("0x2", GAS_COIN, 100_000)];
+    let (payment, price) = select_gas_payment_with_table(
+        &owned,
+        "0xa",
+        100_000,
+        1,
+        &[],
+        &std::collections::HashSet::new(),
+        &std::collections::BTreeMap::new(),
+        &usd_price_table(),
+    )
+    .unwrap();
+
+    assert!(payment.is_native_payment());
+    assert_eq!(payment.payment_objects[0].object_id, "0x2");
+    assert_eq!(price, 1);
+}
+
+#[test]
+fn one_native_coin_used_as_mutable_input_still_requires_separate_gas_coin() {
+    // Sui-style object separation: the only KANARI coin is a mutable Move
+    // input, so it must be excluded from gas selection. The RPC must fail
+    // instead of silently assigning the same object to both roles.
+    let owned = vec![coin_object_info("0x2", GAS_COIN, 100_000)];
+    let err = select_gas_payment_with_table(
+        &owned,
+        "0xa",
+        100_000,
+        1,
+        &["0x2".to_string()],
+        &std::collections::HashSet::new(),
+        &std::collections::BTreeMap::new(),
+        &usd_price_table(),
+    )
+    .expect_err("the mutable input must not be reused as the gas object");
+
+    assert!(err.to_string().contains("No spendable gas coin object found"));
 }
 
 #[test]
@@ -1502,7 +1464,6 @@ fn transfer_hash_agrees_across_id_spellings_once_canonicalized() {
             ),
             "0x2".to_string(),
             10_000_000_000,
-            1,
             100_000,
             1,
         )
@@ -1534,7 +1495,6 @@ fn framework_object_transfer_is_visible_to_the_recipient() {
         gas_payment: None,
         gas_limit: 100_000,
         gas_price: 1,
-        nonce: 1,
     };
     let owner_norm = hex::encode(recipient.as_ref());
     assert!(

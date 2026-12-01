@@ -6,9 +6,10 @@
 /// then the `DenyCap`-gated `coin` wrappers perform the write. Reads stay
 /// `public` and are called directly.
 module tester::deny_list_e2e {
+
     use std::option;
     use kanari_system::coin;
-    use kanari_system::deny_list::{Self, DenyCap, DenyList};
+    use kanari_system::deny_list::{DenyCap, DenyList};
     use kanari_system::transfer;
     use kanari_system::tx_context::TxContext;
     use kanari_system::url;
@@ -26,7 +27,7 @@ module tester::deny_list_e2e {
             b"Test Coin",
             b"Deny-list e2e fixture",
             option::none<url::Url>(),
-            ctx,
+            ctx
         );
         transfer::public_transfer(treasury, sender);
         transfer::public_transfer(metadata, sender);
@@ -37,7 +38,7 @@ module tester::deny_list_e2e {
         dl: &mut DenyList,
         cap: &DenyCap<TEST_COIN>,
         addr: address,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ) {
         coin::deny_list_add(dl, cap, addr, ctx);
     }
@@ -46,7 +47,7 @@ module tester::deny_list_e2e {
         dl: &mut DenyList,
         cap: &DenyCap<TEST_COIN>,
         addr: address,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ) {
         coin::deny_list_remove(dl, cap, addr, ctx);
     }
@@ -54,7 +55,7 @@ module tester::deny_list_e2e {
     public entry fun pause(
         dl: &mut DenyList,
         cap: &DenyCap<TEST_COIN>,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ) {
         coin::deny_list_pause(dl, cap, ctx);
     }
@@ -62,7 +63,7 @@ module tester::deny_list_e2e {
     public entry fun unpause(
         dl: &mut DenyList,
         cap: &DenyCap<TEST_COIN>,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ) {
         coin::deny_list_unpause(dl, cap, ctx);
     }
@@ -91,4 +92,5 @@ module tester::deny_list_e2e {
     public entry fun assert_not_denied(addr: address) {
         assert!(!coin::is_denied<TEST_COIN>(addr), 1);
     }
+
 }

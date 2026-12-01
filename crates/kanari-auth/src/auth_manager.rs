@@ -342,7 +342,6 @@ impl AuthManager {
             coin_object_ref,
             to.to_string(),
             amount,
-            0,
         );
         if let Transaction::ExecuteFunction {
             gas_limit: tx_gas_limit,

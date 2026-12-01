@@ -3,7 +3,7 @@
 
 # Module `0x2::signature_multisig`
 
-Threshold multisig over raw signature verification.
+Threshold multisig over Kanari wallet-compatible signature verification.
 
 Unlike <code><a href="multisig.md#0x2_multisig">multisig</a></code> (which custodies <code>Coin&lt;T&gt;</code> and executes proposals),
 this module verifies that at least <code>threshold</code> of <code>n</code> DISTINCT public
@@ -262,7 +262,8 @@ malformed input (length mismatch, bad threshold, bad scheme).
 
 ## Function `count_valid_ecdsa_k1`
 
-Count valid secp256k1 ECDSA signatures (<code><a href="dependencies/move-stdlib/hash.md#0x1_hash">hash</a></code>: 0 = Keccak256, 1 = Sha256).
+Count valid DER-encoded secp256k1 ECDSA signatures. <code><a href="dependencies/move-stdlib/hash.md#0x1_hash">hash</a></code> is retained
+for ABI compatibility; verification follows the wallet SHA3-256 scheme.
 
 
 <pre><code><b>public</b> <b>fun</b> <a href="signature_multisig.md#0x2_signature_multisig_count_valid_ecdsa_k1">count_valid_ecdsa_k1</a>(public_keys: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;&gt;, signatures: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;&gt;, msg: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, <a href="dependencies/move-stdlib/hash.md#0x1_hash">hash</a>: u8): u64
@@ -307,7 +308,7 @@ Count valid secp256k1 ECDSA signatures (<code><a href="dependencies/move-stdlib/
 
 ## Function `count_valid_ecdsa_r1`
 
-Count valid P-256 ECDSA signatures (SHA-256, 64-byte raw <code>(r, s)</code>).
+Count valid DER-encoded P-256 ECDSA signatures (wallet SHA3-256 scheme).
 
 
 <pre><code><b>public</b> <b>fun</b> <a href="signature_multisig.md#0x2_signature_multisig_count_valid_ecdsa_r1">count_valid_ecdsa_r1</a>(public_keys: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;&gt;, signatures: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;&gt;, msg: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;): u64

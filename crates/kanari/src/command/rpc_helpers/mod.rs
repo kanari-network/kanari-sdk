@@ -18,9 +18,6 @@ use tokio::time::sleep;
 
 use crate::command::common::normalize_addr;
 use crate::command::tx_output::{print_json_value, print_rpc_error, print_transaction_result};
-pub(crate) fn map_nonce_error(error: String) -> anyhow::Error {
-    anyhow::anyhow!(error)
-}
 
 pub fn should_wait_for_commit(
     success: bool,
@@ -50,7 +47,6 @@ pub fn sign_call_function_request(
         gas_payment: request.gas_payment.clone(),
         gas_limit: request.gas_limit,
         gas_price: request.gas_price,
-        nonce: request.canonical_nonce().map_err(map_nonce_error)?,
     };
 
     let mut signed_tx = SignedTransaction::new(transaction);
@@ -77,7 +73,6 @@ pub fn sign_publish_module_request(
         gas_payment: request.gas_payment.clone(),
         gas_limit: request.gas_limit,
         gas_price: request.gas_price,
-        nonce: request.canonical_nonce().map_err(map_nonce_error)?,
     };
 
     let mut signed_tx = SignedTransaction::new(transaction);
@@ -115,7 +110,6 @@ pub fn sign_publish_package_request_as(
             module_bytes: module.module_bytes.clone(),
         })
         .collect();
-    let nonce = request.canonical_nonce().map_err(map_nonce_error)?;
     let transaction = if upgrade {
         Transaction::UpgradePackage {
             sender: request.sender.clone(),
@@ -123,7 +117,6 @@ pub fn sign_publish_package_request_as(
             gas_payment: request.gas_payment.clone(),
             gas_limit: request.gas_limit,
             gas_price: request.gas_price,
-            nonce,
         }
     } else {
         Transaction::PublishPackage {
@@ -132,7 +125,6 @@ pub fn sign_publish_package_request_as(
             gas_payment: request.gas_payment.clone(),
             gas_limit: request.gas_limit,
             gas_price: request.gas_price,
-            nonce,
         }
     };
 
@@ -165,7 +157,6 @@ pub fn sign_object_transfer_request(
         coin_object_ref,
         request.recipient.clone(),
         request.amount,
-        request.canonical_nonce().map_err(map_nonce_error)?,
         request.gas_limit,
         request.gas_price,
     );

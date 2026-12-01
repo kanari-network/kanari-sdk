@@ -6,33 +6,37 @@
 use super::*;
 
 impl StateManager {
-    pub(crate) fn persist_treasury_cap_state(
-        &mut self,
-        token_type: &str,
-        owner: AccountAddress,
-        total_supply: u64,
-    ) -> Result<bool> {
-        // supply_key normalizes internally; treasury keys normalized here so
-        // 0x02/0x2 spellings share one record going forward.
-        let normalized = CoinModule::normalize_token_type(token_type);
-        let key = Self::supply_key(&normalized);
-        self.save_internal(&key, &TreasuryCap { total_supply })?;
-
-        let mut key_owner = b"treasury:".to_vec();
-        key_owner.extend_from_slice(normalized.as_bytes());
-        self.save_internal(&key_owner, &owner)?;
-        self.add_to_index_list(b"treasury_index", format!("treasury:{}", normalized))?;
-
-        if CoinModule::normalize_token_type(token_type) == GAS_COIN {
-            self.save_native_total_supply(total_supply)?;
-        }
-
-        Ok(true)
-    }
-
     /// Canonical owned-object id used as the index key.
     pub(crate) fn canonical_owned_object_id(object_id: &str) -> String {
         crate::common::ids::canonical_object_id_invariant(object_id)
+    }
+
+    /// Lower the native cap for an explicitly authorised native burn.
+    ///
+    /// The amount comes from the native burn path, which proved it against the
+    /// canonical `Coin<KANARI>` object. A concurrent Move-written cap update is
+    /// a second authority for the same supply and must fail closed instead of
+    /// being applied twice.
+    pub(crate) fn apply_explicit_native_burn(
+        &mut self,
+        burn_amount: u64,
+        native_cap_updated: bool,
+    ) -> Result<()> {
+        if burn_amount == 0 {
+            return Ok(());
+        }
+        ensure!(
+            !native_cap_updated,
+            "Explicit native burn conflicts with a TreasuryCap<KANARI> object update"
+        );
+        let issued = self.issued_supply_for_token(GAS_COIN)?;
+        ensure!(
+            issued >= burn_amount,
+            "Native TreasuryCap underflow: explicit burn {} exceeds issued {}",
+            burn_amount,
+            issued
+        );
+        self.save_native_total_supply(issued - burn_amount)
     }
 
     /// Remove one object from the owner's index using its single canonical

@@ -384,9 +384,9 @@ fn attack_simulation_rejects_hd_wallet_derivation_abuse() {
         Err(HdError::InvalidDerivationPath(_))
     ));
 
-    // PQC curves are intentionally supported via path-bound SHAKE256 derivation
-    // (BIP32 itself is secp256k1-specific): same mnemonic + template yields
-    // deterministic, index-distinct keys.
+    // All curves are supported via path-bound SHAKE256 derivation. The path is
+    // a domain-separated label, not a BIP32 scalar: same mnemonic + template
+    // yields deterministic, index-distinct keys.
     let batch = derive_multiple_addresses(
         &mnemonic,
         "",

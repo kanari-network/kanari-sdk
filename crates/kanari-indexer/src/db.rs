@@ -139,8 +139,8 @@ impl IndexerDB {
     ) -> Result<()> {
         let mut insert_tx_stmt = self.conn.prepare_cached(
             "INSERT OR REPLACE INTO transactions
-                 (tx_hash, block_height, sender, tx_type, nonce, gas_limit, gas_price, status, signature, raw_data, timestamp)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 (tx_hash, block_height, sender, tx_type, gas_limit, gas_price, status, signature, raw_data, timestamp)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
         let mut insert_arg_stmt = self.conn.prepare_cached(
             "INSERT INTO transaction_args (tx_hash, arg_index, arg_value) VALUES (?1, ?2, ?3)",
@@ -160,7 +160,6 @@ impl IndexerDB {
                     block_height as i64,
                     sender,
                     tx_type,
-                    signed_tx.transaction.nonce() as i64,
                     signed_tx.transaction.gas_limit() as i64,
                     signed_tx.transaction.gas_price() as i64,
                     "success",
@@ -188,7 +187,7 @@ impl IndexerDB {
     /// Get a transaction by hash
     pub fn get_transaction_by_hash(&self, tx_hash: &str) -> Result<Option<IndexedTransaction>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, tx_hash, block_height, sender, tx_type, nonce,
+            "SELECT id, tx_hash, block_height, sender, tx_type,
                     gas_limit, gas_price, gas_used, status, signature, raw_data, timestamp, created_at
              FROM transactions WHERE tx_hash = ?1"
         )?;
@@ -201,15 +200,14 @@ impl IndexerDB {
                     block_height: row.get::<_, i64>(2)? as u64,
                     sender: row.get(3)?,
                     tx_type: row.get(4)?,
-                    nonce: row.get::<_, i64>(5)? as u64,
-                    gas_limit: row.get::<_, i64>(6)? as u64,
-                    gas_price: row.get::<_, i64>(7)? as u64,
-                    gas_used: row.get::<_, i64>(8)? as u64,
-                    status: row.get(9)?,
-                    signature: row.get(10)?,
-                    raw_data: row.get(11)?,
-                    timestamp: row.get::<_, i64>(12)? as u64,
-                    created_at: row.get(13)?,
+                    gas_limit: row.get::<_, i64>(5)? as u64,
+                    gas_price: row.get::<_, i64>(6)? as u64,
+                    gas_used: row.get::<_, i64>(7)? as u64,
+                    status: row.get(8)?,
+                    signature: row.get(9)?,
+                    raw_data: row.get(10)?,
+                    timestamp: row.get::<_, i64>(11)? as u64,
+                    created_at: row.get(12)?,
                 })
             })
             .optional()?;
@@ -220,7 +218,7 @@ impl IndexerDB {
     /// Get transactions by block height
     pub fn get_transactions_by_block(&self, block_height: u64) -> Result<Vec<IndexedTransaction>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, tx_hash, block_height, sender, tx_type, nonce,
+            "SELECT id, tx_hash, block_height, sender, tx_type,
                     gas_limit, gas_price, gas_used, status, signature, raw_data, timestamp, created_at
              FROM transactions WHERE block_height = ?1 ORDER BY id"
         )?;
@@ -233,15 +231,14 @@ impl IndexerDB {
                     block_height: row.get::<_, i64>(2)? as u64,
                     sender: row.get(3)?,
                     tx_type: row.get(4)?,
-                    nonce: row.get::<_, i64>(5)? as u64,
-                    gas_limit: row.get::<_, i64>(6)? as u64,
-                    gas_price: row.get::<_, i64>(7)? as u64,
-                    gas_used: row.get::<_, i64>(8)? as u64,
-                    status: row.get(9)?,
-                    signature: row.get(10)?,
-                    raw_data: row.get(11)?,
-                    timestamp: row.get::<_, i64>(12)? as u64,
-                    created_at: row.get(13)?,
+                    gas_limit: row.get::<_, i64>(5)? as u64,
+                    gas_price: row.get::<_, i64>(6)? as u64,
+                    gas_used: row.get::<_, i64>(7)? as u64,
+                    status: row.get(8)?,
+                    signature: row.get(9)?,
+                    raw_data: row.get(10)?,
+                    timestamp: row.get::<_, i64>(11)? as u64,
+                    created_at: row.get(12)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -256,7 +253,7 @@ impl IndexerDB {
         limit: u32,
     ) -> Result<Vec<IndexedTransaction>> {
         let mut stmt = self.conn.prepare(
-        "SELECT id, tx_hash, block_height, sender, tx_type, nonce,
+        "SELECT id, tx_hash, block_height, sender, tx_type,
                     gas_limit, gas_price, gas_used, status, signature, raw_data, timestamp, created_at
              FROM transactions WHERE sender = ?1 ORDER BY id DESC LIMIT ?2"
         )?;
@@ -269,15 +266,14 @@ impl IndexerDB {
                     block_height: row.get::<_, i64>(2)? as u64,
                     sender: row.get(3)?,
                     tx_type: row.get(4)?,
-                    nonce: row.get::<_, i64>(5)? as u64,
-                    gas_limit: row.get::<_, i64>(6)? as u64,
-                    gas_price: row.get::<_, i64>(7)? as u64,
-                    gas_used: row.get::<_, i64>(8)? as u64,
-                    status: row.get(9)?,
-                    signature: row.get(10)?,
-                    raw_data: row.get(11)?,
-                    timestamp: row.get::<_, i64>(12)? as u64,
-                    created_at: row.get(13)?,
+                    gas_limit: row.get::<_, i64>(5)? as u64,
+                    gas_price: row.get::<_, i64>(6)? as u64,
+                    gas_used: row.get::<_, i64>(7)? as u64,
+                    status: row.get(8)?,
+                    signature: row.get(9)?,
+                    raw_data: row.get(10)?,
+                    timestamp: row.get::<_, i64>(11)? as u64,
+                    created_at: row.get(12)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

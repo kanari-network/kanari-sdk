@@ -81,13 +81,10 @@ Canonical state is applied through `StateManager` and `PersistentStore`. Derived
 Native supply must satisfy:
 
 ```text
-total_supply
-  = circulating_supply
-  + object_locked_supply
-  + untracked_supply
+total_supply = wallet_visible_supply + object_locked_supply
 ```
 
-Correctly tracked native operations finish with `untracked_supply = 0`. Mint, burn, transfer, split, merge, gas, escrow lock/release, and recovery paths are covered by state/supply tests and must fail closed on invalid arithmetic or metadata.
+Both sides are derived from canonical `Coin<T>`/`Balance<T>` objects and `TreasuryCap<T>` objects. Any remainder is lost tokens: `validate_no_lost_tokens()` rejects it at startup, after apply, and at checkpoint boundaries. Mint, burn, transfer, split, merge, gas, escrow lock/release, and recovery paths are covered by state/supply tests and must fail closed on invalid arithmetic or metadata.
 
 ## Persistence and recovery
 

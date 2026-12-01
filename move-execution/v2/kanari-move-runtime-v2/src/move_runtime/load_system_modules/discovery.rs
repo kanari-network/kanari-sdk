@@ -1,4 +1,5 @@
 use anyhow::{Result, anyhow};
+use kanari_types::genesis::GenesisModule;
 use log::warn;
 use move_binary_format::file_format::CompiledModule;
 use move_bytecode_verifier::verifier::verify_module_unmetered;
@@ -10,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn mv_filename(name: &str) -> String {
-    if name.ends_with(".mv") { name.to_owned() } else { format!("{name}.mv") }
+    GenesisModule::module_file_name(name)
 }
 
 pub(crate) fn is_test_module_artifact(file_name: &str, module_name: &str) -> bool {
