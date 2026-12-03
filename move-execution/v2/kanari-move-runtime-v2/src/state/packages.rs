@@ -26,8 +26,4 @@ impl StateManager {
         }
         Ok(modules.into_iter().collect())
     }
-
-    pub(crate) fn package_index_ids(&self) -> Result<Vec<String>> {
-        self.load_index_list(PACKAGE_INDEX_KEY)
-    }
 }

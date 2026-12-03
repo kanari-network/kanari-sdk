@@ -1,7 +1,9 @@
 #[test_only]
 module kanari_escrow::escrow_tests {
+
     use kanari_escrow::escrow::{Self};
     use kanari_system::coin::{Self, Coin};
+    use kanari_system::transfer;
     use kanari_system::tx_context::{Self, TxContext};
     use std::string;
     use std::option;
@@ -16,24 +18,24 @@ module kanari_escrow::escrow_tests {
     public fun create_test_usdc_coin(amount: u64, ctx: &mut TxContext): Coin<TestUSDC> {
         // Create a temporary TreasuryCap for testing
         let witness = TestUSDC {};
-        let ( treasury_cap, _metadata) = coin::create_currency<TestUSDC>(
+        let (treasury_cap, metadata) = coin::create_currency<TestUSDC>(
             witness,
             6,
             b"TestUSDC",
             b"Test USDC",
             b"Test USDC for escrow testing",
             option::none(),
-            ctx,
+            ctx
         );
-
         // Mint coins using the treasury cap
-        coin::mint(&mut treasury_cap, amount, ctx)
+        let test_coin = coin::mint(&mut treasury_cap, amount, ctx);
+        transfer::public_transfer(treasury_cap, @0x2);
+        transfer::public_transfer(metadata, @0x2);
+        test_coin
     }
 
     // ═══════════════════════════════════════════════════════════════
     // Test 1: Create Deal with USDC - Basic Flow
-    // Note: In test environment, we pass Coin object directly because
-    // borrow_global_mut requires runtime storage which is not available in tests
     // ═══════════════════════════════════════════════════════════════
     #[test]
     fun test_create_deal_with_usdc_basic() {
@@ -53,7 +55,7 @@ module kanari_escrow::escrow_tests {
             &mut ctx
         );
 
-        // If no panic, test passes
+        transfer::public_transfer(buyer_coin, @0x2);
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -85,7 +87,6 @@ module kanari_escrow::escrow_tests {
             &mut buyer_coin,
             &mut ctx
         );
-
         // Create third deal
         escrow::create_deal_from_coin<TestUSDC>(
             string::utf8(b"deal_003"),
@@ -95,6 +96,7 @@ module kanari_escrow::escrow_tests {
             &mut buyer_coin,
             &mut ctx
         );
+        transfer::public_transfer(buyer_coin, @0x2);
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -116,6 +118,7 @@ module kanari_escrow::escrow_tests {
             &mut buyer_coin,
             &mut ctx
         );
+        transfer::public_transfer(buyer_coin, @0x2);
     }
 
     // ══════════════════════════════════════════════════════════════
@@ -133,10 +136,13 @@ module kanari_escrow::escrow_tests {
             string::utf8(b"long_desc_deal"),
             seller_addr,
             999999,
-            string::utf8(b"This is a longer description to test how the escrow system handles text that exceeds typical lengths"),
+            string::utf8(
+                b"This is a longer description to test how the escrow system handles text that exceeds typical lengths"
+            ),
             &mut buyer_coin,
             &mut ctx
         );
+        transfer::public_transfer(buyer_coin, @0x2);
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -167,6 +173,7 @@ module kanari_escrow::escrow_tests {
 
         // Verify timestamp advanced
         assert!(final_ts >= initial_ts, 0);
+        transfer::public_transfer(buyer_coin, @0x2);
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -187,6 +194,7 @@ module kanari_escrow::escrow_tests {
             &mut coin1,
             &mut ctx1
         );
+        transfer::public_transfer(coin1, @0x2);
 
         // Test with amount = 1000
         let ctx2 = tx_context::dummy();
@@ -199,6 +207,7 @@ module kanari_escrow::escrow_tests {
             &mut coin2,
             &mut ctx2
         );
+        transfer::public_transfer(coin2, @0x2);
 
         // Test with large amount
         let ctx3 = tx_context::dummy();
@@ -211,6 +220,7 @@ module kanari_escrow::escrow_tests {
             &mut coin3,
             &mut ctx3
         );
+        transfer::public_transfer(coin3, @0x2);
     }
 
     // ══════════════════════════════════════════════════════════════
@@ -234,6 +244,7 @@ module kanari_escrow::escrow_tests {
             &mut coin1,
             &mut ctx
         );
+        transfer::public_transfer(coin1, @0x2);
 
         let coin2 = create_test_usdc_coin(200, &mut ctx);
         escrow::create_deal_from_coin<TestUSDC>(
@@ -244,6 +255,7 @@ module kanari_escrow::escrow_tests {
             &mut coin2,
             &mut ctx
         );
+        transfer::public_transfer(coin2, @0x2);
 
         let coin3 = create_test_usdc_coin(300, &mut ctx);
         escrow::create_deal_from_coin<TestUSDC>(
@@ -254,6 +266,7 @@ module kanari_escrow::escrow_tests {
             &mut coin3,
             &mut ctx
         );
+        transfer::public_transfer(coin3, @0x2);
     }
 
     // ══════════════════════════════════════════════════════════════
@@ -275,6 +288,7 @@ module kanari_escrow::escrow_tests {
             &mut buyer_coin,
             &mut ctx
         );
+        transfer::public_transfer(buyer_coin, @0x2);
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -296,5 +310,7 @@ module kanari_escrow::escrow_tests {
             &mut buyer_coin,
             &mut ctx
         );
+        transfer::public_transfer(buyer_coin, @0x2);
     }
+
 }

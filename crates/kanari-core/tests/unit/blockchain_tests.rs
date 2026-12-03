@@ -8,7 +8,7 @@ use kanari_types::transaction::{ObjectRef, Transaction};
 fn test_tx(coin_object_id: &str) -> SignedTransaction {
     SignedTransaction::new(Transaction::new_transfer_with_object_ref(
         "0x1".to_string(),
-        ObjectRef::new(coin_object_id, Some(1), Some("0xtestdigest".to_string())),
+        ObjectRef::new(coin_object_id, 1, "0xtestdigest".to_string()),
         "0x2".to_string(),
         1,
     ))

@@ -113,26 +113,17 @@ module kanari_system::collection {
         c.max_supply
     }
 
-    /// Updates collection display metadata. Only the original collection creator
-    /// may perform this mutation; supply and ownership are intentionally unchanged.
-    ///
-    /// The write goes through `borrow_global_mut` on the collection's own
-    /// address. A `&mut Collection` reference cannot persist anything here:
-    /// the caller holds the value, so mutating through the reference would
-    /// only change the caller's copy and the mutation would silently vanish.
-    /// Taking the shared object by address is what makes it durable.
-    public fun update_metadata(
-        c: &Collection,
+    /// Updates collection display metadata through an explicit mutable object
+    /// input. Only the original collection creator may mutate it.
+    public entry fun update_metadata(
+        c: &mut Collection,
         banner_url: vector<u8>,
         website_url: vector<u8>,
         ctx: &TxContext
     ) {
         assert!(tx_context::sender(ctx) == c.creator, E_NOT_COLLECTION_CREATOR);
-        let addr = object::uid_address(&c.id);
-        let c_mut = object::borrow_global_mut<Collection>(addr);
-        c_mut.banner_url = kanari_system::url::new_unsafe_from_bytes(banner_url);
-        c_mut.website_url = kanari_system::url::new_unsafe_from_bytes(website_url);
-        object::save_object(c_mut);
+        c.banner_url = kanari_system::url::new_unsafe_from_bytes(banner_url);
+        c.website_url = kanari_system::url::new_unsafe_from_bytes(website_url);
     }
 
     /// Returns the number of remaining (unminted) NFTs.
@@ -165,7 +156,6 @@ module kanari_system::collection {
         assert!(cap.remaining > 0, E_NO_SUPPLY);
         cap.issued_counter = cap.issued_counter + 1;
         cap.remaining = cap.remaining - 1;
-        object::save_object(cap);
     }
 
     /// Return one supply unit to cap (used on burn). Bound to the cap's own
@@ -181,7 +171,6 @@ module kanari_system::collection {
         cap.remaining = cap.remaining + 1;
         // Note: issued_counter is intentionally not decremented; it records how many
         // items have been minted historically.
-        object::save_object(cap);
     }
 
     /// Get the creator of a collection.

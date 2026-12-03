@@ -44,7 +44,7 @@ pub async fn handle_view_function(state: &RpcServerState, request: &RpcRequest) 
             }
         }
     };
-    if let Err(response) = validate_object_inputs_and_gas(request.id, &object_inputs, None) {
+    if let Err(response) = validate_view_object_inputs(request.id, &object_inputs) {
         return *response;
     }
     if let Err(response) = validate_object_inputs_match_state(state, request.id, &object_inputs) {

@@ -195,7 +195,7 @@ fn move_files_contain_expected_logic() {
             "const E_BAD_CLOCK: u64 = 401;",
             "const E_BAD_TIME: u64 = 402;",
             "assert!(record.owner == tx_context::sender(ctx), E_NOT_OWNER);",
-            "clock::timestamp_ms_by_address(clock_address())",
+            "clock::timestamp_ms(clock)",
             // Freshness is inclusive of `threshold_ms` and rejects clocks
             // earlier than the last update.
             "now_ms >= record.last_updated && now_ms - record.last_updated <= threshold_ms",

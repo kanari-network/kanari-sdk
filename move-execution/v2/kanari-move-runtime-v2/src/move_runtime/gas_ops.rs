@@ -77,25 +77,6 @@ impl super::MoveRuntime {
                     }
                 }
             }
-            for (tag, op) in changes.resources() {
-                match op {
-                    move_core_types::effects::Op::New(bytes)
-                    | move_core_types::effects::Op::Modify(bytes) => {
-                        written += bytes.len() as u64;
-                    }
-                    move_core_types::effects::Op::Delete => {
-                        if let Some(bytes) =
-                            overlay_state.try_get_resource(addr, tag).map_err(|error| {
-                                anyhow::anyhow!(
-                                    "Failed to read deleted resource {addr}::{tag} for gas accounting: {error:?}"
-                                )
-                            })?
-                        {
-                            deleted += bytes.len() as u64;
-                        }
-                    }
-                }
-            }
         }
 
         // 2. Kanari Objects (Created/Modified)

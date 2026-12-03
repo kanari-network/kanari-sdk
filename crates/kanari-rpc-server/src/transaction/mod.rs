@@ -92,7 +92,7 @@ pub(crate) use transfers::{
 };
 pub(crate) use validation::{
     validate_object_inputs_and_gas, validate_object_inputs_match_state,
-    validate_object_ref_completeness,
+    validate_object_ref_completeness, validate_view_object_inputs,
 };
 pub use view::handle_view_function;
 

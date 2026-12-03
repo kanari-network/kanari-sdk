@@ -25,7 +25,7 @@ use kanari_move_runtime_v2::move_runtime::{EntryFunctionObjectContext, MoveRunti
 use kanari_move_runtime_v2::state::StateManager;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use kanari_types::address::Address as KanariAddress;
-use kanari_types::transaction::{ObjectInput, ObjectOwnerKind, ObjectRef};
+use kanari_types::transaction::{ObjectInput, ObjectOwnerKind};
 use move_core_types::account_address::AccountAddress;
 use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::ModuleId;
@@ -84,6 +84,22 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
         .publish_module(module_bytes, *module_id.address(), None, None)
         .context("publish governance_e2e module")?;
 
+    let move_admin_cap = call_entry(
+        &runtime,
+        &module_id,
+        "transfer_governance_cap",
+        vec![
+            object_arg(&admin_cap_id)?,
+            bcs::to_bytes(&AccountAddress::from_hex_literal(TREASURY_CAP_OWNER)?)?,
+        ],
+        vec![owned_object_input(&state, &admin_cap_id, true)?],
+        PROPOSAL_TS,
+        &cap_owner,
+    )
+    .context("transfer governance cap to treasury owner")?;
+    state.apply_changeset(&move_admin_cap)?;
+    state.commit()?;
+
     // --- use the genesis Kanari treasury cap (owned by the system address) ---
     let treasury_cap_entry = all_objects
         .iter()
@@ -130,7 +146,7 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
         ],
         vec![
             owned_object_input(&state, &deposit_coin_1, true)?,
-            shared_object_input(&state_id, true),
+            shared_object_input(&state, &state_id, true)?,
         ],
         PROPOSAL_TS,
         VOTER_A,
@@ -172,11 +188,32 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
     // Tallies must read back through a fresh runtime boot.
     let rt_read =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
-    assert_view(&rt_read, "yes_votes", &proposal_1, JsonValue::from(600u64), "yes tally")?;
-    assert_view(&rt_read, "no_votes", &proposal_1, JsonValue::from(300u64), "no tally")?;
-    assert_view(&rt_read, "total_staked", &proposal_1, JsonValue::from(900u64), "stake sum")?;
-    assert_view(&rt_read, "deposit_of", &proposal_1, JsonValue::from(DEPOSIT), "escrowed deposit")?;
-    assert_view(&rt_read, "is_executed", &proposal_1, JsonValue::from(0u64), "not executed yet")?;
+    assert_view(&rt_read, &state, "yes_votes", &proposal_1, JsonValue::from(600u64), "yes tally")?;
+    assert_view(&rt_read, &state, "no_votes", &proposal_1, JsonValue::from(300u64), "no tally")?;
+    assert_view(
+        &rt_read,
+        &state,
+        "total_staked",
+        &proposal_1,
+        JsonValue::from(900u64),
+        "stake sum",
+    )?;
+    assert_view(
+        &rt_read,
+        &state,
+        "deposit_of",
+        &proposal_1,
+        JsonValue::from(DEPOSIT),
+        "escrowed deposit",
+    )?;
+    assert_view(
+        &rt_read,
+        &state,
+        "is_executed",
+        &proposal_1,
+        JsonValue::from(0u64),
+        "not executed yet",
+    )?;
 
     // Execution before the window closes must abort (E_VOTING_NOT_ENDED).
     let early = call_entry(
@@ -184,7 +221,10 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
         &module_id,
         "execute",
         vec![object_arg(&state_id)?, object_arg(&proposal_1)?],
-        vec![shared_object_input(&state_id, false), shared_object_input(&proposal_1, true)],
+        vec![
+            shared_object_input(&state, &state_id, false)?,
+            shared_object_input(&state, &proposal_1, true)?,
+        ],
         PROPOSAL_TS + 100,
         VOTER_A,
     );
@@ -196,7 +236,10 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
         &module_id,
         "execute",
         vec![object_arg(&state_id)?, object_arg(&proposal_1)?],
-        vec![shared_object_input(&state_id, false), shared_object_input(&proposal_1, true)],
+        vec![
+            shared_object_input(&state, &state_id, false)?,
+            shared_object_input(&state, &proposal_1, true)?,
+        ],
         AFTER_VOTE_TS,
         VOTER_A,
     )
@@ -206,9 +249,10 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
 
     let rt_done =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
-    assert_view(&rt_done, "is_executed", &proposal_1, JsonValue::from(1u64), "executed")?;
+    assert_view(&rt_done, &state, "is_executed", &proposal_1, JsonValue::from(1u64), "executed")?;
     assert_view(
         &rt_done,
+        &state,
         "execution_result",
         &proposal_1,
         JsonValue::from(1u64),
@@ -221,7 +265,7 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
         &module_id,
         "withdraw_stake",
         vec![object_arg(&proposal_1)?],
-        vec![shared_object_input(&proposal_1, true)],
+        vec![shared_object_input(&state, &proposal_1, true)?],
         AFTER_VOTE_TS,
         VOTER_A,
     )
@@ -236,7 +280,7 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
         &module_id,
         "withdraw_stake",
         vec![object_arg(&proposal_1)?],
-        vec![shared_object_input(&proposal_1, true)],
+        vec![shared_object_input(&state, &proposal_1, true)?],
         AFTER_VOTE_TS,
         VOTER_B,
     )
@@ -248,6 +292,7 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
     assert_view(
         &rt_withdrawn,
+        &state,
         "total_staked",
         &proposal_1,
         JsonValue::from(0u64),
@@ -259,7 +304,7 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
         &module_id,
         "withdraw_deposit",
         vec![object_arg(&proposal_1)?],
-        vec![shared_object_input(&proposal_1, true)],
+        vec![shared_object_input(&state, &proposal_1, true)?],
         AFTER_VOTE_TS,
         VOTER_A,
     )
@@ -277,11 +322,11 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
         vec![object_arg(&admin_cap_id)?, object_arg(&state_id)?, object_arg(&treasury_cap_id)?],
         vec![
             owned_object_input(&state, &admin_cap_id, false)?,
-            shared_object_input(&state_id, true),
+            shared_object_input(&state, &state_id, true)?,
             owned_object_input(&state, &treasury_cap_id, false)?,
         ],
         AFTER_VOTE_TS,
-        &cap_owner,
+        TREASURY_CAP_OWNER,
     )
     .context("set_total_supply")?;
     state.apply_changeset(&changes)?;
@@ -291,6 +336,7 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
     assert_state_view(
         &rt_supply,
+        &state,
         "state_total_supply",
         &state_id,
         JsonValue::from(11000000000010900u64),
@@ -332,7 +378,7 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
         ],
         vec![
             owned_object_input(&state, &deposit_coin_2, true)?,
-            shared_object_input(&state_id, true),
+            shared_object_input(&state, &state_id, true)?,
         ],
         PROPOSAL_TS,
         VOTER_A,
@@ -360,18 +406,29 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
     assert_state_view(
         &rt_final,
+        &state,
         "state_total_supply",
         &state_id,
         JsonValue::from(11000000000010900u64),
         "total_supply synced from treasury cap (supply oracle) before p2",
     )?;
-    assert_view(&rt_final, "total_staked", &proposal_2, JsonValue::from(100u64), "p2 stake sum")?;
+    assert_view(
+        &rt_final,
+        &state,
+        "total_staked",
+        &proposal_2,
+        JsonValue::from(100u64),
+        "p2 stake sum",
+    )?;
     let changes = call_entry(
         &rt_final,
         &module_id,
         "execute",
         vec![object_arg(&state_id)?, object_arg(&proposal_2)?],
-        vec![shared_object_input(&state_id, false), shared_object_input(&proposal_2, true)],
+        vec![
+            shared_object_input(&state, &state_id, false)?,
+            shared_object_input(&state, &proposal_2, true)?,
+        ],
         AFTER_VOTE_TS,
         VOTER_A,
     )
@@ -381,9 +438,10 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
 
     let rt_check =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
-    assert_view(&rt_check, "is_executed", &proposal_2, JsonValue::from(1u64), "executed")?;
+    assert_view(&rt_check, &state, "is_executed", &proposal_2, JsonValue::from(1u64), "executed")?;
     assert_view(
         &rt_check,
+        &state,
         "execution_result",
         &proposal_2,
         JsonValue::from(0u64),
@@ -444,8 +502,8 @@ fn vote_with_coin(
         ],
         vec![
             owned_object_input(state, &coin_id, true)?,
-            shared_object_input(state_id, true),
-            shared_object_input(proposal_id, true),
+            shared_object_input(state, state_id, true)?,
+            shared_object_input(state, proposal_id, true)?,
         ],
         PROPOSAL_TS,
         voter,
@@ -478,7 +536,9 @@ fn call_entry(
             tx_hash: Some({
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static C: AtomicU64 = AtomicU64::new(1);
-                C.fetch_add(1, Ordering::Relaxed).to_le_bytes().to_vec()
+                let mut digest = vec![0; 32];
+                digest[..8].copy_from_slice(&C.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+                digest
             }),
             // The test applies each returned changeset through StateManager;
             // runtime-side persistence would mutate the same object indexes twice.
@@ -499,6 +559,7 @@ fn view(
 
 fn assert_view(
     runtime: &MoveRuntime,
+    state: &StateManager,
     function: &str,
     proposal_id: &str,
     expected: JsonValue,
@@ -508,7 +569,7 @@ fn assert_view(
         runtime,
         function,
         vec![object_arg(proposal_id)?],
-        vec![shared_object_input(proposal_id, false)],
+        vec![shared_object_input(state, proposal_id, false)?],
     )
     .with_context(|| format!("view {function} ({label})"))?;
     assert_eq!(actual, expected, "{label}");
@@ -517,6 +578,7 @@ fn assert_view(
 
 fn assert_state_view(
     runtime: &MoveRuntime,
+    state: &StateManager,
     function: &str,
     state_id: &str,
     expected: JsonValue,
@@ -526,7 +588,7 @@ fn assert_state_view(
         runtime,
         function,
         vec![object_arg(state_id)?],
-        vec![shared_object_input(state_id, false)],
+        vec![shared_object_input(state, state_id, false)?],
     )
     .with_context(|| format!("view {function} ({label})"))?;
     assert_eq!(actual, expected, "{label}");
@@ -573,12 +635,19 @@ fn owned_object_input(state: &StateManager, object_id: &str, mutable: bool) -> R
     })
 }
 
-fn shared_object_input(object_id: &str, mutable: bool) -> ObjectInput {
-    ObjectInput {
-        object_ref: ObjectRef::new(object_id.to_string(), None, None),
-        owner: Some(ObjectOwnerKind::Shared),
+fn shared_object_input(
+    state: &StateManager,
+    object_id: &str,
+    mutable: bool,
+) -> Result<ObjectInput> {
+    let object = state
+        .get_object(object_id)?
+        .with_context(|| format!("shared object {object_id} missing from state"))?;
+    Ok(ObjectInput {
+        object_ref: object.object_ref(object_id),
+        owner: Some(object.owner_kind),
         mutable,
-    }
+    })
 }
 
 fn object_arg(object_id: &str) -> Result<Vec<u8>> {

@@ -118,7 +118,9 @@ fn call_entry(runtime: &MoveRuntime, module_id: &ModuleId, function: &str) -> Re
             tx_hash: Some({
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static C: AtomicU64 = AtomicU64::new(1);
-                C.fetch_add(1, Ordering::Relaxed).to_le_bytes().to_vec()
+                let mut digest = vec![0; 32];
+                digest[..8].copy_from_slice(&C.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+                digest
             }),
             persist_runtime_state: true,
             state_overlay: None,

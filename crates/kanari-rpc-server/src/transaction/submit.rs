@@ -343,12 +343,6 @@ pub async fn handle_submit_object_transfer(
     {
         return *response;
     }
-    if !(coin_object_ref.version.is_some() && coin_object_ref.digest.is_some()) {
-        return invalid_params_response(
-            request.id,
-            "coin_object_ref must include (object_id, version, digest)",
-        );
-    }
     if let Err(response) =
         validate_object_inputs_and_gas(request.id, &[], tx_data.gas_payment.as_ref())
     {

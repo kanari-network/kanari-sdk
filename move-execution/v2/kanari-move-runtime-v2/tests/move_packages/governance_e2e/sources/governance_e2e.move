@@ -87,6 +87,10 @@ module tester::governance_e2e {
         governance::set_total_supply(cap, state, treasury_cap)
     }
 
+    public entry fun transfer_governance_cap(cap: GovernanceCap, recipient: address) {
+        transfer::public_transfer(cap, recipient);
+    }
+
     // ---- views ------------------------------------------------------------
 
     public fun yes_votes(p: &Proposal): u64 {

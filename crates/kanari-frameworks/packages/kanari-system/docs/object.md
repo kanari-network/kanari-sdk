@@ -16,9 +16,6 @@
 -  [Function `uid_to_u64`](#0x2_object_uid_to_u64)
 -  [Function `uid_to_bytes`](#0x2_object_uid_to_bytes)
 -  [Function `id_bytes`](#0x2_object_id_bytes)
--  [Function `save_object`](#0x2_object_save_object)
--  [Function `borrow_global_mut`](#0x2_object_borrow_global_mut)
--  [Function `borrow_global`](#0x2_object_borrow_global)
 -  [Function `delete`](#0x2_object_delete)
 -  [Function `delete_impl`](#0x2_object_delete_impl)
 
@@ -36,9 +33,14 @@
 Simple UID wrapper used for resource IDs in this package.
 The UID contains an object-style address generated from the
 transaction context, ensuring it is unique per creation.
+<code><a href="object.md#0x2_object_UID">UID</a></code> is linear: it has <code>store</code> but deliberately **no** <code>drop</code> ability.
+
+Dropping a <code><a href="object.md#0x2_object_UID">UID</a></code> would let a <code>key</code> struct disappear without going through
+[<code>delete</code>], bypassing object deletion and its cascade. Every live <code><a href="object.md#0x2_object_UID">UID</a></code>
+must be consumed by <code>delete</code> (or wrapped into another object).
 
 
-<pre><code><b>struct</b> <a href="object.md#0x2_object_UID">UID</a> <b>has</b> drop, store
+<pre><code><b>struct</b> <a href="object.md#0x2_object_UID">UID</a> <b>has</b> store
 </code></pre>
 
 
@@ -318,79 +320,6 @@ This is useful for serialization, hashing, and interoperability across modules.
 <pre><code><b>public</b> <b>fun</b> <a href="object.md#0x2_object_id_bytes">id_bytes</a>(u: &<a href="object.md#0x2_object_UID">UID</a>): <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt; {
     <a href="dependencies/move-stdlib/signer.md#0x1_signer_address_to_bytes">signer::address_to_bytes</a>(u.addr)
 }
-</code></pre>
-
-
-
-</details>
-
-<a name="0x2_object_save_object"></a>
-
-## Function `save_object`
-
-
-
-<pre><code><b>public</b> <b>fun</b> <a href="object.md#0x2_object_save_object">save_object</a>&lt;T: key&gt;(obj: &T)
-</code></pre>
-
-
-
-<details>
-<summary>Implementation</summary>
-
-
-<pre><code><b>public</b> <b>native</b> <b>fun</b> <a href="object.md#0x2_object_save_object">save_object</a>&lt;T: key&gt;(obj: &T);
-</code></pre>
-
-
-
-</details>
-
-<a name="0x2_object_borrow_global_mut"></a>
-
-## Function `borrow_global_mut`
-
-Load a mutable object reference from storage.
-
-The runtime authenticates ownership / shared-object authorization
-before resolving the reference (borrowed objects are tracked for
-writeback), so this stays public like <code>borrow_global</code>.
-
-
-<pre><code><b>public</b> <b>fun</b> <a href="object.md#0x2_object_borrow_global_mut">borrow_global_mut</a>&lt;T: key&gt;(addr: <b>address</b>): &<b>mut</b> T
-</code></pre>
-
-
-
-<details>
-<summary>Implementation</summary>
-
-
-<pre><code><b>public</b> <b>native</b> <b>fun</b> <a href="object.md#0x2_object_borrow_global_mut">borrow_global_mut</a>&lt;T: key&gt;(addr: <b>address</b>): &<b>mut</b> T;
-</code></pre>
-
-
-
-</details>
-
-<a name="0x2_object_borrow_global"></a>
-
-## Function `borrow_global`
-
-Load an object from storage by its address and return an immutable reference.
-Read access does not grant mutation or persistence authority.
-
-
-<pre><code><b>public</b> <b>fun</b> <a href="object.md#0x2_object_borrow_global">borrow_global</a>&lt;T: key&gt;(addr: <b>address</b>): &T
-</code></pre>
-
-
-
-<details>
-<summary>Implementation</summary>
-
-
-<pre><code><b>public</b> <b>native</b> <b>fun</b> <a href="object.md#0x2_object_borrow_global">borrow_global</a>&lt;T: key&gt;(addr: <b>address</b>): &T;
 </code></pre>
 
 

@@ -29,13 +29,8 @@ impl MoveRuntime {
         extensions
             .add(self.dynamic_field_storage_ext(state_overlay.clone(), dynamic_field_read_trace));
         extensions.add(EventsExt::default());
-        extensions.add(SavedObjectsExt::default());
         extensions.add(DeletedObjectsExt::default());
         extensions.add(TransferredObjectsExt::default());
-
-        // Track objects loaded and mutated through object native functions.
-        extensions.add(LoadedObjectsExt::default());
-        extensions.add(BorrowedObjectsExt::default());
 
         // Type-convention and dynamic-object-field metadata registries.
         extensions.add(self.claim_witness_ext(state_overlay.clone()));

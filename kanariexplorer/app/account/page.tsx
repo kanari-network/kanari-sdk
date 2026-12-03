@@ -187,6 +187,7 @@ function readOwnerKindLabel(value: unknown) {
     if ("AddressOwner" in record) return "address owner";
     if ("Shared" in record) return "shared";
     if ("Immutable" in record) return "immutable";
+    if ("ObjectOwner" in record) return "object owner";
   }
   return "address owner";
 }

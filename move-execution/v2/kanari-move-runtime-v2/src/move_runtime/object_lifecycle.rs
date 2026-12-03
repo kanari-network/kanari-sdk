@@ -46,97 +46,6 @@ impl MoveRuntime {
         Self::address_from_object_id(object_id).map(kanari_types::object::IDRecord::new)
     }
 
-    /// Resolve ownership for one `save`/`borrow_global_mut` record and upsert it.
-    fn upsert_native_written_object(
-        &self,
-        cs: &mut ChangeSet,
-        loaded_mutable_objects: &[LoadedMutableObject],
-        object_id: &str,
-        object_type: &str,
-        data: Vec<u8>,
-        source: &str,
-    ) -> Result<()> {
-        let (owner, owner_kind, version) =
-            self.resolve_saved_owner_metadata(loaded_mutable_objects, object_id)?;
-        self.upsert_created_object(
-            cs,
-            owner,
-            owner_kind,
-            object_id,
-            object_type,
-            data,
-            version,
-            source,
-        );
-        Ok(())
-    }
-
-    /// Upsert every object recorded by `save` and `borrow_global_mut`.
-    ///
-    /// Both extensions carry the same shape (id, type, data) and need the same
-    /// ownership/version resolution, so the two loops live side by side here.
-    /// `processed_ids` is threaded through so a caller can skip objects already
-    /// accounted for by a mutable-reference writeback, and so the ids handled
-    /// here are excluded from later passes; pass an empty set to keep all.
-    pub(super) fn upsert_saved_and_borrowed_objects(
-        &self,
-        cs: &mut ChangeSet,
-        loaded_mutable_objects: &[LoadedMutableObject],
-        saved: Vec<SavedObject>,
-        borrowed: Vec<BorrowedObject>,
-        saved_source: &str,
-        borrowed_source: &str,
-        processed_ids: &mut HashSet<String>,
-    ) -> Result<()> {
-        for saved in saved {
-            if !processed_ids.insert(saved.object_id.clone()) {
-                continue;
-            }
-            self.upsert_native_written_object(
-                cs,
-                loaded_mutable_objects,
-                &saved.object_id,
-                &saved.object_type,
-                saved.data,
-                saved_source,
-            )?;
-        }
-        for borrowed in borrowed {
-            if !processed_ids.insert(borrowed.object_id.clone()) {
-                continue;
-            }
-            self.upsert_native_written_object(
-                cs,
-                loaded_mutable_objects,
-                &borrowed.object_id,
-                &borrowed.object_type,
-                borrowed.data,
-                borrowed_source,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn resolve_saved_owner_metadata(
-        &self,
-        loaded_mutable_objects: &[LoadedMutableObject],
-        object_id: &str,
-    ) -> anyhow::Result<(AccountAddress, kanari_types::transaction::ObjectOwnerKind, u64)> {
-        if let Some((_, _, owner, owner_kind, _, version)) =
-            loaded_mutable_objects.iter().find(|(_, id, _, _, _, _)| id == object_id)
-        {
-            return Ok((*owner, owner_kind.clone(), *version + 1));
-        }
-        if let Some(stored) = self.object_storage.get_object(object_id)? {
-            return Ok((stored.owner, stored.owner_kind, stored.version + 1));
-        }
-        Ok((
-            AccountAddress::ZERO,
-            kanari_types::transaction::ObjectOwnerKind::address_owner(&AccountAddress::ZERO),
-            INITIAL_OBJECT_VERSION,
-        ))
-    }
-
     pub(super) fn build_created_object(
         owner: AccountAddress,
         owner_kind: kanari_types::transaction::ObjectOwnerKind,
@@ -284,7 +193,9 @@ impl MoveRuntime {
             crate::common::ids::object_id_for_address(&addr),
             crate::changeset::CreatedObject {
                 owner: AccountAddress::ZERO,
-                owner_kind: kanari_types::transaction::ObjectOwnerKind::Shared,
+                owner_kind: kanari_types::transaction::ObjectOwnerKind::Shared {
+                    initial_shared_version: 1,
+                },
                 uid: Some(clock.id.clone()),
                 id: None,
                 type_: clock_type,
@@ -337,7 +248,7 @@ impl MoveRuntime {
             deny_id_hex,
             crate::changeset::CreatedObject {
                 owner: AccountAddress::ZERO,
-                owner_kind: ObjectOwnerKind::Shared,
+                owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
                 uid: Some(UIDRecord::new(deny_addr)),
                 id: None,
                 type_: deny_type,
@@ -368,7 +279,7 @@ impl MoveRuntime {
         let stored = StoredObject {
             id: deny_id_hex.clone(),
             owner: AccountAddress::ZERO,
-            owner_kind: ObjectOwnerKind::Shared,
+            owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
             type_name: deny_type,
             data,
             version: INITIAL_OBJECT_VERSION,

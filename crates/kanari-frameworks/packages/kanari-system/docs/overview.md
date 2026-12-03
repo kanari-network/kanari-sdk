@@ -36,7 +36,6 @@ The Kanari System is built on top of the Move programming language, providing a 
 -  [`0x2::balance`](balance.md#0x2_balance)
 -  [`0x2::base64`](base64.md#0x2_base64)
 -  [`0x2::bcs`](bcs.md#0x2_bcs)
--  [`0x2::borrow`](borrow.md#0x2_borrow)
 -  [`0x2::clock`](clock.md#0x2_clock)
 -  [`0x2::coin`](coin.md#0x2_coin)
 -  [`0x2::collection`](collection.md#0x2_collection)

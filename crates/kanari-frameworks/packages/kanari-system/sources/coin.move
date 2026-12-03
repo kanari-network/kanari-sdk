@@ -236,23 +236,20 @@ module kanari_system::coin {
         )
     }
 
-    /// Singleton-based deny read: like `deny_list_contains`, but resolves
-    /// the shared list itself, so entry functions need no `&DenyList`
-    /// parameter. Aborts when the genesis singleton is absent.
-    public fun is_denied<T>(addr: address): bool {
+    /// Read the deny list through an explicit shared-object input.
+    public fun is_denied<T>(deny_list: &DenyList, addr: address): bool {
         deny_list::v1_contains(
-            deny_list::borrow_singleton(),
+            deny_list,
             deny_list::coin_index(),
             deny_type_key<T>(),
             addr
         )
     }
 
-    /// Singleton-based pause read: like `deny_list_paused`, but resolves
-    /// the shared list itself.
-    public fun is_paused<T>(): bool {
+    /// Read the pause flag through an explicit shared-object input.
+    public fun is_paused<T>(deny_list: &DenyList): bool {
         deny_list::v2_is_global_pause_enabled(
-            deny_list::borrow_singleton(),
+            deny_list,
             deny_list::coin_index(),
             deny_type_key<T>()
         )
@@ -407,7 +404,6 @@ module kanari_system::coin {
         let new_total = cap.total_supply + amount;
         assert!(new_total >= cap.total_supply, EOVERFLOW);
         cap.total_supply = new_total;
-        object::save_object(cap);
         Coin {
             id: object::new(ctx),
             balance: kanari_system::balance::create<T>(amount)
@@ -432,7 +428,6 @@ module kanari_system::coin {
         assert!(value > 0, EZERO_AMOUNT);
         assert!(cap.total_supply >= value, EUNDERFLOW);
         cap.total_supply = cap.total_supply - value;
-        object::save_object(cap);
         object::delete(id);
         value
     }
@@ -476,7 +471,6 @@ module kanari_system::coin {
         assert!(value(coin) >= amount, ENotEnough);
 
         let new_balance = kanari_system::balance::split(&mut coin.balance, amount);
-        object::save_object(coin);
         Coin {
             id: object::new(ctx),
             balance: new_balance
@@ -487,7 +481,6 @@ module kanari_system::coin {
     public fun join<T>(coin: &mut Coin<T>, other: Coin<T>) {
         let Coin { id, balance } = other;
         kanari_system::balance::merge(&mut coin.balance, balance);
-        object::save_object(coin);
         object::delete(id);
     }
 

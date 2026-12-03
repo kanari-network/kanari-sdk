@@ -7,7 +7,7 @@ use super::{
     enrich_transfer_from_effect, lookup_token_decimals, parse_call_sender, push_transfer_entry,
     select_krc1155_balances, select_native_transfer_and_gas_payment, transaction_error_with_reason,
     transfers_from_effect, tx_matches_owner, validate_object_inputs_and_gas,
-    validate_object_inputs_match_state,
+    validate_object_inputs_match_state, validate_view_object_inputs,
 };
 use crate::RpcServerState;
 use crate::transaction::gas_selection::{
@@ -40,11 +40,7 @@ fn test_object_input(
     mutable: bool,
 ) -> kanari_types::transaction::ObjectInput {
     kanari_types::transaction::ObjectInput {
-        object_ref: kanari_types::transaction::ObjectRef::new(
-            object_id,
-            Some(1),
-            Some("digest".to_string()),
-        ),
+        object_ref: kanari_types::transaction::ObjectRef::new(object_id, 1, "digest".to_string()),
         owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner("0xa".to_string())),
         mutable,
     }
@@ -57,8 +53,8 @@ fn overlap_gas_payment(
     kanari_types::transaction::GasPayment {
         payment_objects: vec![kanari_types::transaction::ObjectRef::new(
             object_id,
-            Some(1),
-            Some("digest".to_string()),
+            1,
+            "digest".to_string(),
         )],
         owner: "0xa".to_string(),
         budget: 1,
@@ -167,7 +163,7 @@ fn structured_transaction_error_attaches_native_transfer_policy() {
 #[test]
 fn object_input_ref_metadata_must_be_complete() {
     let input = kanari_types::transaction::ObjectInput {
-        object_ref: kanari_types::transaction::ObjectRef::new("0x1", Some(1), None),
+        object_ref: kanari_types::transaction::ObjectRef::new("0x1", 1, "".to_string()),
         owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner("0xa".to_string())),
         mutable: true,
     };
@@ -188,11 +184,7 @@ fn object_input_ref_metadata_must_be_complete() {
 #[test]
 fn gas_payment_ref_metadata_must_be_complete() {
     let gas_payment = kanari_types::transaction::GasPayment {
-        payment_objects: vec![kanari_types::transaction::ObjectRef::new(
-            "0x1",
-            None,
-            Some("digest".to_string()),
-        )],
+        payment_objects: vec![kanari_types::transaction::ObjectRef::new("0x1", 1, "".to_string())],
         owner: "0xa".to_string(),
         budget: 1,
         price: 1,
@@ -214,15 +206,87 @@ fn gas_payment_ref_metadata_must_be_complete() {
 }
 
 #[test]
+fn object_ref_without_metadata_is_rejected_at_rpc_boundary() {
+    let input = kanari_types::transaction::ObjectInput {
+        object_ref: kanari_types::transaction::ObjectRef::new("0x1", 1, "".to_string()),
+        owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner("0xa".to_string())),
+        mutable: true,
+    };
+
+    let err = validate_object_inputs_and_gas(44, &[input], None)
+        .expect_err("object refs without version and digest must fail");
+
+    assert_eq!(err.error.as_ref().expect("rpc error").code, -32602);
+    assert!(
+        err.error
+            .as_ref()
+            .expect("rpc error")
+            .message
+            .contains("must include both version and digest")
+    );
+}
+
+#[test]
+fn shared_transaction_input_uses_initial_version_without_digest() {
+    let input = kanari_types::transaction::ObjectInput {
+        object_ref: kanari_types::transaction::ObjectRef::new("0x1", 7, "0xdigest".to_string()),
+        owner: Some(kanari_types::transaction::ObjectOwnerKind::Shared {
+            initial_shared_version: 7,
+        }),
+        mutable: true,
+    };
+
+    assert!(validate_object_inputs_and_gas(44, &[input], None).is_ok());
+}
+
+#[test]
+fn shared_transaction_input_rejects_non_initial_version() {
+    let input = kanari_types::transaction::ObjectInput {
+        object_ref: kanari_types::transaction::ObjectRef::new("0x1", 8, "".to_string()),
+        owner: Some(kanari_types::transaction::ObjectOwnerKind::Shared {
+            initial_shared_version: 7,
+        }),
+        mutable: true,
+    };
+
+    let err = validate_object_inputs_and_gas(44, &[input], None)
+        .expect_err("shared transaction refs must use the initial shared version");
+    assert!(
+        err.error
+            .as_ref()
+            .expect("rpc error")
+            .message
+            .contains("must use shared initial version 7")
+    );
+}
+
+#[test]
+fn shared_view_input_requires_a_full_current_ref() {
+    let input = kanari_types::transaction::ObjectInput {
+        object_ref: kanari_types::transaction::ObjectRef::new("0x1", 8, "".to_string()),
+        owner: Some(kanari_types::transaction::ObjectOwnerKind::Shared {
+            initial_shared_version: 7,
+        }),
+        mutable: false,
+    };
+
+    let err = validate_view_object_inputs(44, &[input])
+        .expect_err("view calls must use complete current object refs");
+    assert!(
+        err.error
+            .as_ref()
+            .expect("rpc error")
+            .message
+            .contains("must include both version and digest")
+    );
+}
+
+#[test]
 fn object_input_must_match_current_state_ref() {
     let engine = kanari_core::BlockchainEngine::new_in_memory().expect("in-memory engine");
     let state = RpcServerState::new(std::sync::Arc::new(engine));
     let input = kanari_types::transaction::ObjectInput {
-        object_ref: kanari_types::transaction::ObjectRef::new(
-            "0xdead",
-            Some(1),
-            Some("missing".to_string()),
-        ),
+        object_ref: kanari_types::transaction::ObjectRef::new("0xdead", 1, "missing".to_string()),
         owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner("0xa".to_string())),
         mutable: true,
     };
@@ -239,11 +303,7 @@ fn object_input_must_match_current_state_ref() {
 #[test]
 fn duplicate_mutable_object_inputs_are_rejected_at_rpc_boundary() {
     let input = kanari_types::transaction::ObjectInput {
-        object_ref: kanari_types::transaction::ObjectRef::new(
-            "0x1",
-            Some(1),
-            Some("digest".to_string()),
-        ),
+        object_ref: kanari_types::transaction::ObjectRef::new("0x1", 1, "digest".to_string()),
         owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner("0xa".to_string())),
         mutable: true,
     };
@@ -261,19 +321,15 @@ fn duplicate_mutable_object_inputs_are_rejected_at_rpc_boundary() {
 fn equivalent_hex_mutable_object_inputs_are_rejected_at_rpc_boundary() {
     let owner = Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner("0xa".to_string()));
     let short = kanari_types::transaction::ObjectInput {
-        object_ref: kanari_types::transaction::ObjectRef::new(
-            "0x1",
-            Some(1),
-            Some("digest".to_string()),
-        ),
+        object_ref: kanari_types::transaction::ObjectRef::new("0x1", 1, "digest".to_string()),
         owner: owner.clone(),
         mutable: true,
     };
     let padded = kanari_types::transaction::ObjectInput {
         object_ref: kanari_types::transaction::ObjectRef::new(
             "0x0000000000000000000000000000000000000000000000000000000000000001",
-            Some(1),
-            Some("digest".to_string()),
+            1,
+            "digest".to_string(),
         ),
         owner,
         mutable: true,
@@ -337,8 +393,7 @@ fn equivalent_hex_unsupported_gas_overlap_is_rejected_at_rpc_boundary() {
 
 #[test]
 fn duplicate_gas_payment_objects_are_rejected_at_rpc_boundary() {
-    let gas_ref =
-        kanari_types::transaction::ObjectRef::new("0x1", Some(1), Some("digest".to_string()));
+    let gas_ref = kanari_types::transaction::ObjectRef::new("0x1", 1, "digest".to_string());
     let gas_payment = kanari_types::transaction::GasPayment {
         payment_objects: vec![gas_ref.clone(), gas_ref],
         owner: "0xa".to_string(),
@@ -361,16 +416,8 @@ fn duplicate_gas_payment_objects_are_rejected_at_rpc_boundary() {
 fn multiple_gas_payment_objects_are_rejected_at_rpc_boundary() {
     let gas_payment = kanari_types::transaction::GasPayment {
         payment_objects: vec![
-            kanari_types::transaction::ObjectRef::new(
-                "0x1",
-                Some(1),
-                Some("digest-one".to_string()),
-            ),
-            kanari_types::transaction::ObjectRef::new(
-                "0x2",
-                Some(1),
-                Some("digest-two".to_string()),
-            ),
+            kanari_types::transaction::ObjectRef::new("0x1", 1, "digest-one".to_string()),
+            kanari_types::transaction::ObjectRef::new("0x2", 1, "digest-two".to_string()),
         ],
         owner: "0xa".to_string(),
         budget: 1,
@@ -390,8 +437,8 @@ fn invalid_object_input_id_is_rejected_at_rpc_boundary() {
     let input = kanari_types::transaction::ObjectInput {
         object_ref: kanari_types::transaction::ObjectRef::new(
             "not-an-object-id",
-            Some(1),
-            Some("digest".to_string()),
+            1,
+            "digest".to_string(),
         ),
         owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner("0xa".to_string())),
         mutable: true,
@@ -482,14 +529,14 @@ proptest! {
     ) {
         let owner = match owner_kind {
             0 => kanari_types::transaction::ObjectOwnerKind::AddressOwner(owner),
-            1 => kanari_types::transaction::ObjectOwnerKind::Shared,
+            1 => kanari_types::transaction::ObjectOwnerKind::Shared { initial_shared_version: 1 },
             _ => kanari_types::transaction::ObjectOwnerKind::Immutable,
         };
         let input = kanari_types::transaction::ObjectInput {
             object_ref: kanari_types::transaction::ObjectRef::new(
                 object_id,
-                Some(version),
-                Some(digest),
+                version,
+                digest,
             ),
             owner: Some(owner),
             mutable,
@@ -779,8 +826,8 @@ fn coin_change(
         change_type: kanari_types::transaction::ObjectChangeKind::Transferred,
         object_ref: kanari_types::transaction::ObjectRef::new(
             object_id.to_string(),
-            Some(2),
-            Some("0xdigest".to_string()),
+            2,
+            "0xdigest".to_string(),
         ),
         previous_object_ref: None,
         type_: Some(format!("0x2::coin::Coin<{token_type}>")),
@@ -1457,11 +1504,7 @@ fn transfer_hash_agrees_across_id_spellings_once_canonicalized() {
     let make = |id: &str| {
         Transaction::new_transfer_with_object_ref_and_gas(
             "0x1".to_string(),
-            kanari_types::transaction::ObjectRef::new(
-                id.to_string(),
-                Some(1),
-                Some("0xaa".to_string()),
-            ),
+            kanari_types::transaction::ObjectRef::new(id.to_string(), 1, "0xaa".to_string()),
             "0x2".to_string(),
             10_000_000_000,
             100_000,

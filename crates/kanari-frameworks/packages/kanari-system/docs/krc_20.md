@@ -15,7 +15,6 @@ one-currency-per-witness check, overflow checks, and object ownership.
 -  [Struct `Minted`](#0x2_krc_20_Minted)
 -  [Struct `Burned`](#0x2_krc_20_Burned)
 -  [Struct `Transferred`](#0x2_krc_20_Transferred)
--  [Constants](#@Constants_0)
 -  [Function `create`](#0x2_krc_20_create)
 -  [Function `create_regulated`](#0x2_krc_20_create_regulated)
 -  [Function `mint`](#0x2_krc_20_mint)
@@ -43,6 +42,7 @@ one-currency-per-witness check, overflow checks, and object ownership.
 
 ## Struct `Minted`
 
+Sender, recipient, or token type is blocked by its deny-list policy.
 Emitted when tokens are minted.
 
 
@@ -140,21 +140,6 @@ Emitted when tokens are transferred.
 
 
 </details>
-
-<a name="@Constants_0"></a>
-
-## Constants
-
-
-<a name="0x2_krc_20_E_DENIED_OR_PAUSED"></a>
-
-Sender, recipient, or token type is blocked by its deny-list policy.
-
-
-<pre><code><b>const</b> <a href="krc_20.md#0x2_krc_20_E_DENIED_OR_PAUSED">E_DENIED_OR_PAUSED</a>: u64 = 0;
-</code></pre>
-
-
 
 <a name="0x2_krc_20_create"></a>
 
@@ -353,12 +338,11 @@ Burn a complete coin object and reduce total supply.
 
 Send an amount by splitting the sender-owned coin object.
 
-The canonical KRC-20 path always consults the singleton deny list. For
-ordinary tokens the lookup is empty and has no effect; regulated tokens
-reject a denied sender, a denied recipient, or a global pause.
+The caller supplies the shared deny-list object explicitly. Regulated
+tokens reject denied senders/recipients and globally paused types.
 
 
-<pre><code><b>public</b> entry <b>fun</b> <a href="transfer.md#0x2_transfer">transfer</a>&lt;T&gt;(token: &<b>mut</b> <a href="coin.md#0x2_coin_Coin">coin::Coin</a>&lt;T&gt;, amount: u64, recipient: <b>address</b>, ctx: &<b>mut</b> <a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
+<pre><code><b>public</b> entry <b>fun</b> <a href="transfer.md#0x2_transfer">transfer</a>&lt;T&gt;(token: &<b>mut</b> <a href="coin.md#0x2_coin_Coin">coin::Coin</a>&lt;T&gt;, amount: u64, recipient: <b>address</b>, deny: &<a href="deny_list.md#0x2_deny_list_DenyList">deny_list::DenyList</a>, ctx: &<b>mut</b> <a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
 </code></pre>
 
 
@@ -371,13 +355,11 @@ reject a denied sender, a denied recipient, or a global pause.
     token: &<b>mut</b> Coin&lt;T&gt;,
     amount: u64,
     recipient: <b>address</b>,
+    deny: &DenyList,
     ctx: &<b>mut</b> TxContext
 ) {
     <b>let</b> sender = <a href="tx_context.md#0x2_tx_context_sender">tx_context::sender</a>(ctx);
-    <b>assert</b>!(!<a href="coin.md#0x2_coin_is_denied">coin::is_denied</a>&lt;T&gt;(sender), <a href="krc_20.md#0x2_krc_20_E_DENIED_OR_PAUSED">E_DENIED_OR_PAUSED</a>);
-    <b>assert</b>!(!<a href="coin.md#0x2_coin_is_denied">coin::is_denied</a>&lt;T&gt;(recipient), <a href="krc_20.md#0x2_krc_20_E_DENIED_OR_PAUSED">E_DENIED_OR_PAUSED</a>);
-    <b>assert</b>!(!<a href="coin.md#0x2_coin_is_paused">coin::is_paused</a>&lt;T&gt;(), <a href="krc_20.md#0x2_krc_20_E_DENIED_OR_PAUSED">E_DENIED_OR_PAUSED</a>);
-    <a href="pay.md#0x2_pay_split_and_transfer">pay::split_and_transfer</a>(token, amount, recipient, ctx);
+    <a href="pay.md#0x2_pay_split_and_transfer_checked">pay::split_and_transfer_checked</a>(token, amount, recipient, deny, ctx);
     <a href="event.md#0x2_event_emit">event::emit</a>(
         <a href="krc_20.md#0x2_krc_20_Transferred">Transferred</a> {
             sender,

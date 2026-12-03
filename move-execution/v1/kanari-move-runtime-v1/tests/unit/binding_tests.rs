@@ -37,8 +37,8 @@ fn declared_object_inputs_must_match_reference_param_count() {
         &[ObjectInput {
             object_ref: kanari_types::transaction::ObjectRef::new(
                 "0x1",
-                Some(1),
-                Some("d".to_string()),
+                1,
+                "d".to_string(),
             ),
             owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner(
                 "0x1".to_string(),
@@ -58,8 +58,8 @@ fn declared_object_inputs_must_match_reference_param_mutability() {
         &[ObjectInput {
             object_ref: kanari_types::transaction::ObjectRef::new(
                 "0x1",
-                Some(1),
-                Some("d".to_string()),
+                1,
+                "d".to_string(),
             ),
             owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner(
                 "0x1".to_string(),
@@ -79,8 +79,8 @@ fn mutable_object_input_can_bind_immutable_reference_param() {
         &[ObjectInput {
             object_ref: kanari_types::transaction::ObjectRef::new(
                 "0x1",
-                Some(1),
-                Some("d".to_string()),
+                1,
+                "d".to_string(),
             ),
             owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner(
                 "0x1".to_string(),
@@ -98,8 +98,8 @@ fn immutable_object_cannot_bind_mutable_reference_param() {
         &[ObjectInput {
             object_ref: kanari_types::transaction::ObjectRef::new(
                 "0x1",
-                Some(1),
-                Some("d".to_string()),
+                1,
+                "d".to_string(),
             ),
             owner: Some(kanari_types::transaction::ObjectOwnerKind::Immutable),
             mutable: true,
@@ -126,10 +126,10 @@ fn multiple_object_inputs_validate_in_parameter_order() {
         .map(|index| ObjectInput {
             object_ref: kanari_types::transaction::ObjectRef::new(
                 format!("0x{}", index + 1),
-                Some(1),
-                Some(format!("digest-{index}")),
+                1,
+                format!("digest-{index}"),
             ),
-            owner: Some(kanari_types::transaction::ObjectOwnerKind::Shared),
+            owner: Some(kanari_types::transaction::ObjectOwnerKind::Shared { initial_shared_version: 1 }),
             mutable: true,
         })
         .collect::<Vec<_>>();
@@ -148,8 +148,8 @@ fn object_input_requires_owner_semantics() {
         &[ObjectInput {
             object_ref: kanari_types::transaction::ObjectRef::new(
                 "0x1",
-                Some(1),
-                Some("d".to_string()),
+                1,
+                "d".to_string(),
             ),
             owner: None,
             mutable: true,
@@ -165,8 +165,8 @@ fn policy_object_input(index: usize, mutable: bool, owner: Option<ObjectOwnerKin
     ObjectInput {
         object_ref: kanari_types::transaction::ObjectRef::new(
             format!("0x{:x}", index + 1),
-            Some(index as u64 + 1),
-            Some(format!("digest-{index}")),
+            index as u64 + 1,
+            format!("digest-{index}"),
         ),
         owner,
         mutable,
@@ -233,7 +233,7 @@ proptest! {
         let owner_kind = if use_immutable {
             ObjectOwnerKind::Immutable
         } else if use_shared {
-            ObjectOwnerKind::Shared
+            ObjectOwnerKind::Shared { initial_shared_version: 1 }
         } else {
             ObjectOwnerKind::AddressOwner(owner.to_hex_literal())
         };
@@ -271,7 +271,7 @@ proptest! {
             .map(|(index, mutable)| {
                 let owner = match owner_selector.get(index).copied().unwrap_or(0) {
                     0 => Some(ObjectOwnerKind::AddressOwner(format!("0x{:x}", index + 0x100))),
-                    1 => Some(ObjectOwnerKind::Shared),
+                    1 => Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }),
                     2 => Some(ObjectOwnerKind::Immutable),
                     _ => None,
                 };

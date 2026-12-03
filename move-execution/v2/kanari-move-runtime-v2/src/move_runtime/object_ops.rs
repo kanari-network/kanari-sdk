@@ -67,7 +67,11 @@ impl super::MoveRuntime {
             let owner_kind = if obj.is_frozen {
                 kanari_types::transaction::ObjectOwnerKind::Immutable
             } else if obj.is_shared {
-                kanari_types::transaction::ObjectOwnerKind::Shared
+                let initial_shared_version = existing
+                    .as_ref()
+                    .and_then(|stored| stored.owner_kind.initial_shared_version())
+                    .unwrap_or(next_version);
+                kanari_types::transaction::ObjectOwnerKind::Shared { initial_shared_version }
             } else {
                 kanari_types::transaction::ObjectOwnerKind::address_owner(&owner)
             };
@@ -95,7 +99,7 @@ impl super::MoveRuntime {
             cs.created_objects.retain(|(existing_id, _)| existing_id != &canonical_id);
 
             if let Ok(struct_tag) = StructTag::from_str(&obj_type)
-                && self.is_treasury_resource(&struct_tag)
+                && self.is_treasury_cap_object(&struct_tag)
                 && let Some(total) = self.extract_treasury_total_from_bytes(&data)
             {
                 debug!("Detected canonical TreasuryCap object: supply={}", total);

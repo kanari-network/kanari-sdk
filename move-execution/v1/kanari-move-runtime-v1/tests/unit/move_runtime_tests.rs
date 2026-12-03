@@ -322,8 +322,8 @@ fn kanari_transfer_keeps_distinct_sender_gas_coin_objects() -> Result<()> {
             object_inputs: vec![ObjectInput {
                 object_ref: ObjectRef::new(
                     transfer_coin.id.clone(),
-                    Some(transfer_coin.version),
-                    None,
+                    transfer_coin.version,
+                    "0xdigest".to_string(),
                 ),
                 owner: Some(ObjectOwnerKind::AddressOwner(sender.to_hex_literal())),
                 mutable: true,
@@ -567,7 +567,7 @@ fn explicit_object_input_can_mutably_borrow_non_coin_defi_object_from_other_owne
         vec![bcs::to_bytes(&AccountAddress::from_hex_literal(marker_id)?)?],
         EntryFunctionObjectContext {
             object_inputs: vec![ObjectInput {
-                object_ref: ObjectRef::new(marker_id.to_string(), Some(1), None),
+                object_ref: ObjectRef::new(marker_id.to_string(), 1, "0xdigest".to_string()),
                 owner: Some(ObjectOwnerKind::AddressOwner(other_owner.to_hex_literal())),
                 mutable: true,
             }],

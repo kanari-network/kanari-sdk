@@ -1,4 +1,5 @@
 module kanari_e2e_tests::move_e2e_pool {
+
     use kanari_system::balance::{Self, Balance};
     use kanari_system::coin::{Self, Coin};
     use kanari_system::object::{Self, UID};
@@ -35,7 +36,9 @@ module kanari_e2e_tests::move_e2e_pool {
 
     /// Seed a shared pool from the provided liquidity and return its address.
     public fun create_pool<A, B>(
-        coin_a: Coin<A>, coin_b: Coin<B>, ctx: &mut TxContext
+        coin_a: Coin<A>,
+        coin_b: Coin<B>,
+        ctx: &mut TxContext
     ): address {
         let shares = coin::value(&coin_a) + coin::value(&coin_b);
         let pool = Pool<A, B> {
@@ -52,18 +55,24 @@ module kanari_e2e_tests::move_e2e_pool {
 
     /// Add liquidity and return a receipt holding the minted share count.
     public fun add_liquidity<A, B>(
-        pool: &mut Pool<A, B>, coin_a: Coin<A>, coin_b: Coin<B>
+        pool: &mut Pool<A, B>,
+        coin_a: Coin<A>,
+        coin_b: Coin<B>
     ): LPReceipt<A, B> {
         let shares = coin::value(&coin_a) + coin::value(&coin_b);
         balance::merge(&mut pool.balance_a, coin::into_balance(coin_a));
         balance::merge(&mut pool.balance_b, coin::into_balance(coin_b));
         pool.total_shares = pool.total_shares + shares;
-        LPReceipt<A, B> { amount: shares }
+        LPReceipt<A, B> {
+            amount: shares
+        }
     }
 
     /// Burn the receipt's shares and return the proportional liquidity.
     public fun remove_liquidity<A, B>(
-        pool: &mut Pool<A, B>, receipt: LPReceipt<A, B>, ctx: &mut TxContext
+        pool: &mut Pool<A, B>,
+        receipt: LPReceipt<A, B>,
+        ctx: &mut TxContext
     ): (Coin<A>, Coin<B>) {
         let amount = receipt.amount;
         assert!(pool.total_shares >= amount, E_INSUFFICIENT_SHARES);
@@ -92,7 +101,9 @@ module kanari_e2e_tests::move_e2e_pool {
 
     /// Create a shared integer-only pool seeded with both reserves.
     public entry fun create_simple_pool(
-        reserve_a: u64, reserve_b: u64, ctx: &mut TxContext
+        reserve_a: u64,
+        reserve_b: u64,
+        ctx: &mut TxContext
     ) {
         assert!(reserve_a > 0 && reserve_b > 0, E_EMPTY_POOL);
         let pool = SimplePool {
@@ -107,14 +118,15 @@ module kanari_e2e_tests::move_e2e_pool {
 
     /// Proportionally add liquidity using the first deposit as the share oracle.
     public entry fun add_simple_liquidity(
-        pool: &mut SimplePool, amount_a: u64, amount_b: u64
+        pool: &mut SimplePool,
+        amount_a: u64,
+        amount_b: u64
     ) {
-        let minted =
-            if (pool.total_shares == 0) {
-                amount_a + amount_b
-            } else {
-                mul_div(amount_a, pool.total_shares, pool.reserve_a)
-            };
+        let minted = if (pool.total_shares == 0) {
+            amount_a + amount_b
+        } else {
+            mul_div(amount_a, pool.total_shares, pool.reserve_a)
+        };
         pool.reserve_a = pool.reserve_a + amount_a;
         pool.reserve_b = pool.reserve_b + amount_b;
         pool.total_shares = pool.total_shares + minted;
@@ -122,7 +134,10 @@ module kanari_e2e_tests::move_e2e_pool {
 
     /// Burn `shares` and return the proportional liquidity as `(out_a, out_b)`.
     public entry fun remove_simple_liquidity(
-        pool: &mut SimplePool, shares: u64, out_a: u64, out_b: u64
+        pool: &mut SimplePool,
+        shares: u64,
+        out_a: u64,
+        out_b: u64
     ) {
         assert!(pool.total_shares >= shares, E_INSUFFICIENT_SHARES);
         assert!(
@@ -136,7 +151,10 @@ module kanari_e2e_tests::move_e2e_pool {
 
     /// Entry wrapper asserting the current reserves and share supply.
     public entry fun e2e_check_simple_pool(
-        pool: &SimplePool, reserve_a: u64, reserve_b: u64, shares: u64
+        pool: &SimplePool,
+        reserve_a: u64,
+        reserve_b: u64,
+        shares: u64
     ) {
         assert!(pool.reserve_a == reserve_a, E_BAD_RESERVE);
         assert!(pool.reserve_b == reserve_b, E_BAD_RESERVE);
@@ -163,5 +181,5 @@ module kanari_e2e_tests::move_e2e_pool {
     fun mul_div(x: u64, y: u64, z: u64): u64 {
         math_mul_div(x, y, z)
     }
-}
 
+}

@@ -3,8 +3,8 @@
 
 //! Cryptographic key utilities.
 
+use kanari_types::transaction::ObjectOwnerKind;
 use move_core_types::account_address::AccountAddress;
-use move_core_types::language_storage::StructTag;
 
 pub(crate) fn collection_members_key(collection_id: &str) -> Vec<u8> {
     let mut key = b"collection_members:".to_vec();
@@ -22,21 +22,50 @@ pub(crate) fn module_key(address: &AccountAddress, module_name: &str) -> String 
     format!("module:{}:{}", address.to_hex_literal(), module_name)
 }
 
-pub(crate) fn resource_key(address: &AccountAddress, tag: &StructTag) -> String {
-    format!("resource:{}:{}", address.to_hex_literal(), tag)
-}
-
+/// Index of objects whose owner is an address account.
+///
+/// Object-owned children deliberately use a different key space so an address
+/// query can never observe a child object that merely happens to have the same
+/// 32-byte parent id.
 pub(crate) fn owned_objects_key(owner: &AccountAddress) -> Vec<u8> {
     let mut key = b"owned_objects:".to_vec();
     key.extend_from_slice(owner.as_ref());
     key
 }
 
-pub(crate) fn dynamic_field_key(object_id: &str, name_bytes: &[u8]) -> Vec<u8> {
-    let hash = kanari_crypto::hash_data_blake3(name_bytes);
-    let mut key = b"df:".to_vec();
-    key.extend_from_slice(object_id.as_bytes());
-    key.extend_from_slice(b":");
-    key.extend_from_slice(hex::encode(&hash[0..16]).as_bytes());
+/// Index of objects owned by another object (`Owner::Object`).
+pub(crate) fn object_owned_objects_key(parent: &AccountAddress) -> Vec<u8> {
+    let mut key = b"owned_by_object:".to_vec();
+    key.extend_from_slice(parent.as_ref());
     key
+}
+
+/// The derived index key for an owned object, or `None` for shared/immutable
+/// objects which are not owned by anyone.
+pub(crate) fn owned_index_key(
+    owner: &AccountAddress,
+    owner_kind: &ObjectOwnerKind,
+) -> Option<Vec<u8>> {
+    match owner_kind {
+        ObjectOwnerKind::AddressOwner(_) => Some(owned_objects_key(owner)),
+        ObjectOwnerKind::ObjectOwner(_) => Some(object_owned_objects_key(owner)),
+        ObjectOwnerKind::Shared { .. } | ObjectOwnerKind::Immutable => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_and_object_indexes_never_share_a_key() {
+        let owner = AccountAddress::new([7; 32]);
+        let address_key =
+            owned_index_key(&owner, &ObjectOwnerKind::AddressOwner(owner.to_hex_literal()))
+                .expect("address owner has an index");
+        let object_key =
+            owned_index_key(&owner, &ObjectOwnerKind::object_owner(owner.to_hex_literal()))
+                .expect("object owner has an index");
+        assert_ne!(address_key, object_key);
+    }
 }

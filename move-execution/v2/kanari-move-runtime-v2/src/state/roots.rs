@@ -204,6 +204,21 @@ impl StateManager {
     }
 
     pub(crate) fn is_canonical_smt_update(&self, key: &[u8], value: &[u8]) -> Result<bool> {
+        if let Some(object_id) = key.strip_prefix(b"object:") {
+            let object_id = std::str::from_utf8(object_id)
+                .context("Canonical object key contains a non-UTF-8 id")?;
+            let canonical_id = canonical_object_id(object_id)
+                .ok_or_else(|| anyhow::anyhow!("Invalid canonical object id {object_id}"))?;
+            ensure!(canonical_id == object_id, "Non-canonical object key {object_id}");
+            let object = bcs::from_bytes::<StoredObject>(value)
+                .with_context(|| format!("Malformed object record {object_id}"))?;
+            ensure!(
+                canonical_object_id(&object.id).as_deref() == Some(object_id),
+                "Object key {object_id} does not match stored object id {}",
+                object.id
+            );
+            return Ok(true);
+        }
         if Self::is_canonical_state_root_key(key) {
             return Ok(true);
         }
@@ -215,28 +230,6 @@ impl StateManager {
                 .iter()
                 .any(|id| id == &format!("module:{module_id}")));
         }
-        if let Some(object_id) = key.strip_prefix(b"object:")
-            && let Ok(object_id) = std::str::from_utf8(object_id)
-        {
-            let object = bcs::from_bytes::<StoredObject>(value)
-                .with_context(|| format!("Malformed object record {object_id}"))?;
-            let canonical_id = canonical_object_id(object_id)
-                .ok_or_else(|| anyhow::anyhow!("Invalid canonical object id {object_id}"))?;
-            if matches!(object.owner_kind, ObjectOwnerKind::AddressOwner(_)) {
-                return Ok(self
-                    .load_index_list(&owned_objects_key(&object.owner))?
-                    .binary_search(&canonical_id)
-                    .is_ok());
-            }
-            if matches!(object.owner_kind, ObjectOwnerKind::Immutable)
-                && kanari_types::package::PackageModule::is_package_type(&object.type_name)
-            {
-                return Ok(self
-                    .package_index_ids()?
-                    .iter()
-                    .any(|id| canonical_object_id(id).as_deref() == Some(canonical_id.as_str())));
-            }
-        }
         Ok(false)
     }
 
@@ -247,32 +240,7 @@ impl StateManager {
         for (key, value_opt) in self.overlay.iter() {
             match value_opt {
                 Some(value) => {
-                    let canonical = if let Some(object_id) = key.strip_prefix(b"object:")
-                        && let Ok(object_id) = std::str::from_utf8(object_id)
-                    {
-                        let object = bcs::from_bytes::<StoredObject>(value)
-                            .with_context(|| format!("Malformed object record {object_id}"))?;
-                        let canonical_id = canonical_object_id(object_id).ok_or_else(|| {
-                            anyhow::anyhow!("Invalid canonical object id {object_id}")
-                        })?;
-                        if canonical_id != object_id {
-                            false
-                        } else if matches!(object.owner_kind, ObjectOwnerKind::AddressOwner(_)) {
-                            true
-                        } else if matches!(object.owner_kind, ObjectOwnerKind::Immutable)
-                            && kanari_types::package::PackageModule::is_package_type(
-                                &object.type_name,
-                            )
-                        {
-                            self.package_index_ids()?
-                                .iter()
-                                .any(|id| canonical_object_id(id).as_deref() == Some(object_id))
-                        } else {
-                            false
-                        }
-                    } else {
-                        self.is_canonical_smt_update(key, value)?
-                    };
+                    let canonical = self.is_canonical_smt_update(key, value)?;
                     if canonical {
                         updates.push((key.clone(), value.clone()));
                     } else if key.starts_with(b"module:") || key.starts_with(b"object:") {
@@ -292,81 +260,6 @@ impl StateManager {
             }
         }
 
-        // Object membership in the canonical root is driven by owned_objects
-        // indexes. An index can drop/add an unchanged object without placing
-        // that object's bytes in the overlay, so derive those leaf deltas too.
-        for (index_key, value_opt) in
-            self.overlay.iter().filter(|(key, _)| key.starts_with(b"owned_objects:"))
-        {
-            let old_ids = self
-                .store
-                .load::<Vec<String>>(index_key)?
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|id| canonical_object_id(&id))
-                .collect::<BTreeSet<_>>();
-            let new_ids = value_opt
-                .as_ref()
-                .map(|bytes| {
-                    bcs::from_bytes::<Vec<String>>(bytes)
-                        .context("Malformed pending owned-object index")
-                })
-                .transpose()?
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|id| canonical_object_id(&id))
-                .collect::<BTreeSet<_>>();
-
-            for removed in old_ids.difference(&new_ids) {
-                deletes.push(object_key(removed));
-            }
-            for added in new_ids.difference(&old_ids) {
-                let key = object_key(added);
-                if let Some(object) = self.load_internal::<StoredObject>(&key)?
-                    && matches!(object.owner_kind, ObjectOwnerKind::AddressOwner(_))
-                {
-                    let value = bcs::to_bytes(&object)?;
-                    updates.push((key, value));
-                }
-            }
-        }
-
-        // Immutable Package objects become canonical SMT leaves through the
-        // package index, so index membership changes must produce leaf deltas
-        // even when the object bytes are not themselves in the overlay.
-        if let Some(value_opt) = self.overlay.get(PACKAGE_INDEX_KEY) {
-            let old_ids = self
-                .store
-                .load::<Vec<String>>(PACKAGE_INDEX_KEY)?
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|id| canonical_object_id(&id))
-                .collect::<BTreeSet<_>>();
-            let new_ids = value_opt
-                .as_ref()
-                .map(|bytes| {
-                    bcs::from_bytes::<Vec<String>>(bytes).context("Malformed pending package index")
-                })
-                .transpose()?
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|id| canonical_object_id(&id))
-                .collect::<BTreeSet<_>>();
-
-            for removed in old_ids.difference(&new_ids) {
-                deletes.push(object_key(removed));
-            }
-            for added in new_ids.difference(&old_ids) {
-                let key = object_key(added);
-                if let Some(object) = self.load_internal::<StoredObject>(&key)?
-                    && matches!(object.owner_kind, ObjectOwnerKind::Immutable)
-                    && kanari_types::package::PackageModule::is_package_type(&object.type_name)
-                {
-                    updates.push((key, bcs::to_bytes(&object)?));
-                }
-            }
-        }
-
         updates.sort_by(|left, right| left.0.cmp(&right.0));
         updates.dedup_by(|left, right| left.0 == right.0);
         let updated_keys = updates.iter().map(|(key, _)| key.as_slice()).collect::<HashSet<_>>();
@@ -379,10 +272,7 @@ impl StateManager {
 
     pub(crate) fn canonical_membership_changed(&self) -> Result<bool> {
         for (key, value_opt) in self.overlay.iter() {
-            if key != b"module_index"
-                && key != PACKAGE_INDEX_KEY
-                && !key.starts_with(b"owned_objects:")
-            {
+            if key != b"module_index" {
                 continue;
             }
             let old = self.store.load::<Vec<String>>(key)?;

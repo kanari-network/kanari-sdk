@@ -3,10 +3,10 @@
 
 //! Object storage backend with persistent and in-memory implementations.
 
-use crate::common::keys::owned_objects_key;
+use crate::common::keys::owned_index_key;
 use crate::storage::persistent_store::{PersistentStore, PersistentStoreError};
 use anyhow::Result;
-use kanari_types::transaction::ObjectOwnerKind;
+use kanari_types::transaction::{ObjectOwnerKind, object_digest_v1};
 use move_core_types::account_address::AccountAddress;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -51,7 +51,7 @@ pub trait ObjectStore: Send + Sync {
     fn get_object(&self, id: &str) -> Result<Option<StoredObject>, ObjectStorageError>;
     fn delete_object(&self, id: &str) -> Result<(), ObjectStorageError>;
     /// Replaces the cached copy of `obj` after its persistent record was
-    /// rewritten out-of-band (a mutated resource re-synced by the runtime).
+    /// rewritten out-of-band.
     /// Backends without a local cache can no-op.
     fn refresh_cached_object(&self, _obj: StoredObject) {}
     #[cfg(test)]
@@ -70,14 +70,33 @@ pub struct StoredObject {
 }
 
 impl StoredObject {
+    /// Canonical digest over this stored object's full mutable state.
+    ///
+    /// Must stay byte-identical to [`CreatedObject::digest`] so input
+    /// validation, effects and replay all commit to the same value.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        object_digest_v1(&self.id, self.version, &self.owner_kind, &self.type_name, &self.data)
+    }
+
     /// Returns the current address owner recorded by `owner_kind`.
+    ///
+    /// Object owners are deliberately excluded: only real address accounts may
+    /// pass sender/authorization checks. Use [`Self::current_owner_address`]
+    /// when maintaining the owner index.
     pub fn current_address_owner(&self) -> Option<AccountAddress> {
         self.owner_kind.address_account_strict()
     }
 
+    /// Returns the owning address for address- and object-owned objects. The
+    /// `owner` field is the parent object id's address for object owners.
+    pub fn current_owner_address(&self) -> Option<AccountAddress> {
+        self.owner_kind.owner_address()
+    }
+
     /// Keeps the owner field aligned with the canonical ownership tag.
     pub fn normalize_owner(&mut self) {
-        if let Some(owner) = self.current_address_owner() {
+        if let Some(owner) = self.current_owner_address() {
             self.owner = owner;
         }
     }
@@ -119,11 +138,12 @@ impl ObjectStorage {
         Ok((key, bytes))
     }
 
+    #[cfg(test)]
     fn load_owned_object_ids(
         store: &PersistentStore,
         owner: &AccountAddress,
     ) -> Result<Vec<String>, ObjectStorageError> {
-        Self::load_id_index(store, &owned_objects_key(owner))
+        Self::load_id_index(store, &crate::common::keys::owned_objects_key(owner))
     }
 
     fn add_index_id(ids: &mut Vec<String>, id: &str) -> bool {
@@ -226,30 +246,19 @@ impl ObjectStorage {
             let mut updates =
                 vec![Self::encode_update(crate::common::keys::object_key(&id), &obj)?];
 
-            let new_is_owned = matches!(obj.owner_kind, ObjectOwnerKind::AddressOwner(_));
-            if let Some(old) = old_owner {
-                let old_is_owned = matches!(old_owner_kind, Some(ObjectOwnerKind::AddressOwner(_)));
-                if old != owner || old_is_owned != new_is_owned {
-                    if old_is_owned {
-                        let old_key = owned_objects_key(&old);
-                        let mut old_ids = Self::load_id_index(store, &old_key)?;
-                        if Self::remove_index_id(&mut old_ids, &id) {
-                            updates.push(Self::encode_update(old_key, &old_ids)?);
-                        }
-                    }
-
-                    if new_is_owned {
-                        let new_key = owned_objects_key(&owner);
-                        let mut new_ids = Self::load_owned_object_ids(store, &owner)?;
-                        if Self::add_index_id(&mut new_ids, &id) {
-                            updates.push(Self::encode_update(new_key, &new_ids)?);
-                        }
+            let new_key = owned_index_key(&owner, &obj.owner_kind);
+            let old_key = old_owner
+                .zip(old_owner_kind.as_ref())
+                .and_then(|(old, kind)| owned_index_key(&old, kind));
+            if old_key != new_key {
+                if let Some(old_key) = old_key {
+                    let mut old_ids = Self::load_id_index(store, &old_key)?;
+                    if Self::remove_index_id(&mut old_ids, &id) {
+                        updates.push(Self::encode_update(old_key, &old_ids)?);
                     }
                 }
-            } else {
-                if new_is_owned {
-                    let new_key = owned_objects_key(&owner);
-                    let mut new_ids = Self::load_owned_object_ids(store, &owner)?;
+                if let Some(new_key) = new_key {
+                    let mut new_ids = Self::load_id_index(store, &new_key)?;
                     if Self::add_index_id(&mut new_ids, &id) {
                         updates.push(Self::encode_update(new_key, &new_ids)?);
                     }
@@ -325,7 +334,10 @@ impl ObjectStorage {
         let mut results: Vec<_> = state
             .objects
             .values()
-            .filter(|obj| obj.owner_address() == Some(*owner))
+            .filter(|obj| {
+                matches!(obj.owner_kind, ObjectOwnerKind::AddressOwner(_))
+                    && obj.owner_address() == Some(*owner)
+            })
             .cloned()
             .collect();
         results.sort_by(|a, b| a.id.cmp(&b.id));
@@ -351,9 +363,8 @@ impl ObjectStorage {
             let deletes = vec![crate::common::keys::object_key(id)];
 
             if let Some(object) = &old_object
-                && matches!(object.owner_kind, ObjectOwnerKind::AddressOwner(_))
+                && let Some(owner_key) = owned_index_key(&object.owner, &object.owner_kind)
             {
-                let owner_key = owned_objects_key(&object.owner);
                 let mut ids = Self::load_id_index(store, &owner_key)?;
                 if Self::remove_index_id(&mut ids, id) {
                     updates.push(Self::encode_update(owner_key, &ids)?);

@@ -27,6 +27,7 @@ impl DynamicFieldResolver for RuntimeDynamicFieldResolver {
     fn get_dynamic_field(
         &self,
         object_id: &str,
+        _name_type: &str,
         name_bytes: &[u8],
     ) -> Result<Option<Vec<u8>>, String> {
         let key = Self::dynamic_field_key(object_id, name_bytes);
@@ -208,7 +209,7 @@ impl super::MoveRuntime {
         if !requested_mutable || matches!(owner_kind, ObjectOwnerKind::Immutable) {
             return false;
         }
-        if matches!(owner_kind, ObjectOwnerKind::Shared) {
+        if matches!(owner_kind, ObjectOwnerKind::Shared { .. }) {
             return true;
         }
         if sender == Some(owner) {

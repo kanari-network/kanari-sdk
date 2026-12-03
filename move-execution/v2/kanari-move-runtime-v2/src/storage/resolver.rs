@@ -12,8 +12,8 @@ use move_core_types::resolver::{LinkageResolver, ModuleResolver, ResourceResolve
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
-/// A resolver that fetches modules and resources directly from persistent storage.
-/// This enables "Stateless" execution (Sui-like) without pre-loading everything into memory.
+/// A resolver that fetches modules and objects from canonical storage without
+/// pre-loading everything into memory.
 #[derive(Clone)]
 pub struct KanariMoveResolver {
     pub(crate) state: MoveVMState,
@@ -86,22 +86,13 @@ impl ResourceResolver for KanariMoveResolver {
 
     fn get_resource(
         &self,
-        address: &AccountAddress,
-        tag: &StructTag,
+        _address: &AccountAddress,
+        _tag: &StructTag,
     ) -> Result<Option<Vec<u8>>, Self::Error> {
-        self.record_read(crate::common::keys::resource_key(address, tag).into_bytes());
-        if let Some(data) = self.state.try_get_resource(address, tag)? {
-            return Ok(Some(data));
-        }
-
-        self.record_read(
-            format!("object:{}", crate::common::ids::object_id_for_address(address)).into_bytes(),
-        );
-        if let Some(data) = self.state.try_get_object(address)? {
-            log::debug!("[RESOLVER] Loaded Sui-style object at {}", address);
-            return Ok(Some(data));
-        }
-
+        // Object-only state: there is no address-account global storage to
+        // resolve. Move code reads and mutates objects through object
+        // parameters or the `kanari_system::object` natives, never through
+        // legacy global resource operations.
         Ok(None)
     }
 }

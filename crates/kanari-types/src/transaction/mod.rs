@@ -19,8 +19,9 @@ mod signed;
 pub use kind::Transaction;
 pub use native::NativeCall;
 pub use objects::{
-    GasPayment, ObjectChange, ObjectChangeKind, ObjectGraphEdge, ObjectGraphEdgeKind, ObjectInput,
-    ObjectOwnerKind, ObjectRef, PublishedModule, TransactionEffects,
+    GasPayment, OBJECT_DIGEST_DOMAIN_V1, ObjectChange, ObjectChangeKind, ObjectGraphEdge,
+    ObjectGraphEdgeKind, ObjectInput, ObjectOwnerKind, ObjectRef, PublishedModule,
+    TransactionEffects, object_digest_v1,
 };
 pub use signed::{SignedTransaction, VerifiedSignedTransaction};
 

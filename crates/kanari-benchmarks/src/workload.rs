@@ -223,11 +223,11 @@ fn coin_data(object_id: &str, balance: u64) -> Vec<u8> {
 fn native_coin_object_ref(object_id: &str, balance: u64) -> ObjectRef {
     ObjectRef::new(
         object_id.to_string(),
-        Some(1),
-        Some(format!(
+        1,
+        format!(
             "0x{}",
             hex::encode(kanari_crypto::hash_data_blake3(&coin_data(object_id, balance)))
-        )),
+        ),
     )
 }
 

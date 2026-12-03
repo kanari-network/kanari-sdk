@@ -43,6 +43,7 @@ log = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+blake2 = { workspace = true }
 kanari-frameworks = { workspace = true }
 tempfile = { workspace = true }
 kanari-types = { workspace = true }

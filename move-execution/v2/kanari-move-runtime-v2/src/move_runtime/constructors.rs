@@ -268,9 +268,17 @@ impl MoveRuntime {
             .collect::<std::collections::BTreeSet<_>>();
         let mut published_module_updates = Vec::new();
         let mut published_module_deletes = Vec::new();
-        let mut refreshed_objects = Vec::<StoredObject>::new();
 
         for (addr, account_changes) in move_cs.accounts() {
+            // Object-only state: address-account global storage has no place in
+            // the ledger, so refuse to persist a resource write here as well as
+            // in the effects parser. This is the last line of defence before
+            // bytes reach the persistent store.
+            if let Some((struct_tag, _)) = account_changes.resources().iter().next() {
+                anyhow::bail!(
+                    "Move global storage is not supported: refusing to persist {struct_tag}"
+                );
+            }
             for (module_name, op) in account_changes.modules() {
                 let module_id = ModuleId::new(*addr, Identifier::new(module_name.as_str())?);
                 let key =
@@ -289,32 +297,6 @@ impl MoveRuntime {
                     }
                 }
             }
-            for (struct_tag, op) in account_changes.resources() {
-                let key = crate::common::keys::resource_key(addr, struct_tag);
-                match op {
-                    move_core_types::effects::Op::New(bytes)
-                    | move_core_types::effects::Op::Modify(bytes) => {
-                        updates.push((key.as_bytes().to_vec(), bcs::to_bytes(bytes)?));
-
-                        // Objects live under their own id, so a resource write is
-                        // also an object-data write. Keep `object:{id}` in step for
-                        // every type (not just `coin::Coin`) or mutated objects read
-                        // stale bytes on the next call.
-                        let object_key = crate::common::keys::object_key(
-                            &crate::common::ids::object_id_for_address(addr),
-                        );
-                        let stored = store.load::<StoredObject>(&object_key)?;
-                        if let Some(mut object) = stored {
-                            object.data = bytes.to_vec();
-                            updates.push((object_key, bcs::to_bytes(&object)?));
-                            refreshed_objects.push(object);
-                        }
-                    }
-                    move_core_types::effects::Op::Delete => {
-                        deletes.push(key.into_bytes());
-                    }
-                }
-            }
         }
 
         updates.push((
@@ -330,11 +312,6 @@ impl MoveRuntime {
         }
         drop(transaction_guard);
 
-        // `object_storage` caches what `store` now holds; refresh only the
-        // records rewritten above so later lookups see the mutated bytes.
-        for object in refreshed_objects {
-            self.object_storage.refresh_cached_object(object);
-        }
         Ok(())
     }
 

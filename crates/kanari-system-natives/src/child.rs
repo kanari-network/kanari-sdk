@@ -1,17 +1,10 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Child-object link index backing `kanari_system::dynamic_object_field`.
+//! Dynamic-object-field child enumeration over canonical object ownership.
 //!
-//! Unlike Sui (where child objects stay live in storage), this runtime
-//! stores dynamic-field values as bytes. This module keeps the difference
-//! observable instead of silent: every dynamic-object-field add/remove
-//! records a `(parent, name) -> child` link, and `list_children` enumerates
-//! a parent's children for external tools.
-//!
-//! Reads merge this transaction's pending ops over the injected resolver
-//! (overlay + durable state). The index is metadata only; object contents
-//! still flow through the regular dynamic-field path.
+//! The extension only tracks pending field-object IDs within one VM session.
+//! Persisted children are derived from live `ObjectOwner` objects.
 
 use better_any::{Tid, TidAble};
 use move_core_types::account_address::AccountAddress;
@@ -28,22 +21,11 @@ use smallvec::smallvec;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use crate::dynamic_field::dynamic_field_object_id;
 use crate::helpers::{expect_native_signature, make_module_natives};
 
-/// Pending link op that the host could not record.
+/// A live-child resolver failed while enumerating object-owned children.
 pub const E_CHILD_INDEX_FAILED: u64 = 1;
-
-/// Key prefix for per-parent link lists (`children:{parent_hex}` holding
-/// BCS `Vec<(name_bytes, child_addr)>`).
-pub const CHILDREN_KEY_PREFIX: &[u8] = b"children:";
-
-/// Storage key for one parent's link list. The runtime must use this exact
-/// construction so reads and writes agree.
-pub fn children_key(parent_hex: &str) -> Vec<u8> {
-    let mut key = CHILDREN_KEY_PREFIX.to_vec();
-    key.extend_from_slice(parent_hex.as_bytes());
-    key
-}
 
 #[derive(Debug, Clone)]
 pub struct GasParameters {
@@ -69,33 +51,16 @@ impl GasParameters {
     }
 }
 
-/// One child link: a serialized dynamic-field name paired with the child
-/// object's UID address bytes.
-pub type ChildLink = (Vec<u8>, Vec<u8>);
-
-/// A parent's ordered child links, as persisted under its children key.
-pub type ChildLinks = Vec<ChildLink>;
-
-/// Transaction-local child-link mutations for one parent, in call order:
-/// `(serialized name, Some(child bytes))` records a link and
-/// `(name, None)` removes one.
-pub type ChildLinkOps = Vec<(Vec<u8>, Option<Vec<u8>>)>;
-
-/// Read-only view of the persisted child index, provided by the host.
+/// Read-only view of the live object-owned child set, provided by the host.
 pub trait ChildIndexResolver: Send + Sync {
-    /// Decoded `(name_bytes, child_addr)` pairs for `parent_hex`
-    /// (empty when the parent has no index entry).
-    fn child_links(&self, parent_hex: &str) -> Result<ChildLinks, String>;
+    fn child_ids(&self, parent_id: &str) -> Result<Vec<String>, String>;
 }
 
-/// Transaction-local record of child-link mutations plus read access to
-/// the persisted index. Flushed to durable state by the host after a
-/// successful transaction.
+/// Transaction-local field-object mutations plus read access to live children.
 #[derive(Tid, Clone, Default)]
 pub struct ChildIndexExt {
     resolver: Option<Arc<dyn ChildIndexResolver>>,
-    /// `(parent_hex, name_bytes, child_bytes|None)` in call order.
-    pending: Vec<(String, Vec<u8>, Option<Vec<u8>>)>,
+    pending: Vec<(String, String, bool)>,
 }
 
 impl ChildIndexExt {
@@ -103,41 +68,38 @@ impl ChildIndexExt {
         Self { resolver: Some(resolver), pending: Vec::new() }
     }
 
-    pub fn record(&mut self, parent_hex: String, name_bytes: Vec<u8>, child_bytes: Vec<u8>) {
-        self.pending.push((parent_hex, name_bytes, Some(child_bytes)));
+    pub fn record(&mut self, parent_id: String, child_id: String) {
+        self.pending.push((parent_id, child_id, true));
     }
 
-    pub fn unrecord(&mut self, parent_hex: String, name_bytes: Vec<u8>) {
-        self.pending.push((parent_hex, name_bytes, None));
+    pub fn unrecord(&mut self, parent_id: String, child_id: String) {
+        self.pending.push((parent_id, child_id, false));
     }
 
-    /// Drain accumulated mutations for the host to persist.
-    pub fn take_pending(&mut self) -> Vec<(String, Vec<u8>, Option<Vec<u8>>)> {
-        std::mem::take(&mut self.pending)
-    }
-
-    /// Children of `parent_hex` in insertion order: durable base (via the
-    /// injected resolver, if any) with this transaction's pending ops
-    /// applied on top. With no resolver (bare unit runner) only pending
-    /// ops are visible.
-    pub fn read_children(&self, parent_hex: &str) -> Result<Vec<AccountAddress>, String> {
-        let mut pairs: ChildLinks = Vec::new();
+    /// Children sorted by canonical ID, with this session's pending field
+    /// objects applied over the live object-owner set.
+    pub fn read_children(&self, parent_id: &str) -> Result<Vec<AccountAddress>, String> {
+        let mut children = std::collections::BTreeSet::new();
         if let Some(resolver) = &self.resolver {
-            pairs = resolver.child_links(parent_hex)?;
+            children.extend(resolver.child_ids(parent_id)?);
         }
-        for (parent, name, child) in &self.pending {
-            if parent != parent_hex {
+        for (parent, child_id, add) in &self.pending {
+            if parent != parent_id {
                 continue;
             }
-            pairs.retain(|(existing, _)| existing != name);
-            if let Some(child) = child {
-                pairs.push((name.clone(), child.clone()));
+            if *add {
+                children.insert(child_id.clone());
+            } else {
+                children.remove(child_id);
             }
         }
-        let mut out = Vec::with_capacity(pairs.len());
-        for (_, child) in pairs {
-            let addr = AccountAddress::from_bytes(&child)
-                .map_err(|_| "child index holds a malformed address".to_string())?;
+        let mut out = Vec::with_capacity(children.len());
+        for child in children {
+            let raw = child.strip_prefix("0x").unwrap_or(&child);
+            let bytes =
+                hex::decode(raw).map_err(|_| "child object id is not hexadecimal".to_string())?;
+            let addr = AccountAddress::from_bytes(&bytes)
+                .map_err(|_| "child object id is not a 32-byte address".to_string())?;
             out.push(addr);
         }
         Ok(out)
@@ -171,13 +133,12 @@ fn serialize_with_layout(
     })
 }
 
-fn canonical_type_string(context: &mut NativeContext, ty: &Type) -> PartialVMResult<String> {
+fn type_string(context: &mut NativeContext, ty: &Type) -> PartialVMResult<String> {
     Ok(format!("{}", context.type_to_type_tag(ty)?))
 }
 
 /// `dynamic_object_field::record_child(parent, name, child_obj)`.
-/// Records the `(parent, name) -> child` link; the value itself is stored
-/// by the regular dynamic-field path.
+/// Makes this session's dynamic-field object visible in pending enumeration.
 fn native_record_child(
     gas_params: &GasParameters,
     context: &mut NativeContext,
@@ -188,7 +149,7 @@ fn native_record_child(
 
     expect_native_signature(arguments.len(), 3, ty_args.len(), 2)?;
 
-    let child_ref = pop_arg!(arguments, Reference);
+    let _child_ref = pop_arg!(arguments, Reference);
     let name_val = arguments.pop_back().ok_or_else(|| {
         PartialVMError::new(StatusCode::INTERNAL_TYPE_ERROR)
             .with_message("Missing name argument".to_string())
@@ -197,26 +158,17 @@ fn native_record_child(
 
     let parent_hex = object_id_from_uid_ref(uid_ref)?;
     let name_bytes = serialize_with_layout(context, &ty_args[0], &name_val)?;
-    let child_val = child_ref.read_ref()?;
-    let child_layout = serialize_with_layout(context, &ty_args[1], &child_val)?;
-    // Object identity is the leading UID address (first 32 bytes), the
-    // same convention transfer tracking relies on.
-    if child_layout.len() < AccountAddress::LENGTH {
-        return Err(PartialVMError::new(StatusCode::INTERNAL_TYPE_ERROR)
-            .with_message("Child object has no UID".to_string()));
-    }
-    let child_bytes = child_layout[..AccountAddress::LENGTH].to_vec();
-    // Touch the type so malformed instantiations fail loudly here.
-    let _ = canonical_type_string(context, &ty_args[1])?;
+    let name_type = type_string(context, &ty_args[0])?;
+    let field_id = dynamic_field_object_id(&parent_hex, &name_type, &name_bytes);
 
     native_charge_gas_early_exit!(context, gas_params.record);
     native_charge_gas_early_exit!(
         context,
-        gas_params.per_byte * NumBytes::new((name_bytes.len() + child_bytes.len()) as u64)
+        gas_params.per_byte * NumBytes::new((name_bytes.len() + AccountAddress::LENGTH) as u64)
     );
 
     crate::native_ext::with_ext_mut_or_default::<ChildIndexExt, _>(context, |ext| {
-        ext.record(parent_hex, name_bytes, child_bytes);
+        ext.record(parent_hex, field_id);
     });
     // Absent extension (bare unit runner): record is a no-op there.
     Ok(NR::ok(context.gas_used(), smallvec![]))
@@ -241,6 +193,8 @@ fn native_unrecord_child(
 
     let parent_hex = object_id_from_uid_ref(uid_ref)?;
     let name_bytes = serialize_with_layout(context, &ty_args[0], &name_val)?;
+    let name_type = type_string(context, &ty_args[0])?;
+    let field_id = dynamic_field_object_id(&parent_hex, &name_type, &name_bytes);
 
     native_charge_gas_early_exit!(context, gas_params.unrecord);
     native_charge_gas_early_exit!(
@@ -249,7 +203,7 @@ fn native_unrecord_child(
     );
 
     crate::native_ext::with_ext_mut_or_default::<ChildIndexExt, _>(context, |ext| {
-        ext.unrecord(parent_hex, name_bytes);
+        ext.unrecord(parent_hex, field_id);
     });
     Ok(NR::ok(context.gas_used(), smallvec![]))
 }
@@ -270,9 +224,8 @@ fn native_list_children(
 
     native_charge_gas_early_exit!(context, gas_params.list);
 
-    // Reads merge pending ops over the injected resolver (overlay +
-    // durable state). With no resolver (bare unit runner) only pending
-    // ops are visible — documented fail-open for tests.
+    // Reads merge pending field objects over live canonical children. With no
+    // resolver (bare unit runner) only pending operations are visible.
     let mut outcome: Option<Result<Vec<AccountAddress>, String>> = None;
     crate::native_ext::with_ext_mut_or_default::<ChildIndexExt, _>(context, |ext| {
         outcome = Some(ext.read_children(&parent_hex));

@@ -19,7 +19,7 @@ pub mod verify;
 use kanari_system_natives::child::ChildIndexExt;
 use kanari_system_natives::dynamic_field::DynamicFieldsExt;
 use kanari_system_natives::event::EventsExt;
-use kanari_system_natives::object::{DeletedObjectsExt, SavedObjectsExt};
+use kanari_system_natives::object::DeletedObjectsExt;
 use kanari_system_natives::transfer_natives::TransferredObjectsExt;
 use kanari_system_natives::types::ClaimedWitnessesExt;
 use kanari_types::address::Address as KanariAddress;
@@ -109,13 +109,10 @@ impl MoveCommand {
                     exts.add(EventsExt::default());
                     exts.add(TransferredObjectsExt::default());
                     exts.add(DeletedObjectsExt::default());
-                    exts.add(SavedObjectsExt::default());
                     exts.add(DynamicFieldsExt::default());
                     exts.add(
                         kanari_system_natives::dynamic_field::DynamicFieldStorageExt::default(),
                     );
-                    exts.add(kanari_system_natives::object::LoadedObjectsExt::default());
-                    exts.add(kanari_system_natives::object::BorrowedObjectsExt::default());
                     exts.add(ChildIndexExt::default());
                     exts.add(ClaimedWitnessesExt::default());
                 }));

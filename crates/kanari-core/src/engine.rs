@@ -21,12 +21,11 @@ use kanari_types::env::{
 };
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::gas_coin::GAS_COIN;
-use kanari_types::hash::blake3_hex_0x;
 use kanari_types::object::object_id_for_address;
 
 use kanari_types::transaction::{
-    ObjectChange, ObjectChangeKind, ObjectOwnerKind, ObjectRef, SignedTransaction, Transaction,
-    TransactionEffects,
+    ObjectChange, ObjectChangeKind, ObjectInput, ObjectOwnerKind, ObjectRef, SignedTransaction,
+    Transaction, TransactionEffects,
 };
 use kanari_types::{GasMeter, GasOperation, effective_gas_price, gas_price_is_valid};
 use log::{error, info};
@@ -1884,7 +1883,10 @@ impl BlockchainEngine {
 
     fn transaction_lane_rank(tx: &SignedTransaction) -> u8 {
         let object_inputs = tx.transaction.object_inputs();
-        if object_inputs.iter().any(|input| matches!(input.owner, Some(ObjectOwnerKind::Shared))) {
+        if object_inputs
+            .iter()
+            .any(|input| matches!(input.owner, Some(ObjectOwnerKind::Shared { .. })))
+        {
             return 2;
         }
         if object_inputs.is_empty() {
@@ -3336,7 +3338,6 @@ impl BlockchainEngine {
         let unit_price = Self::gas_unit_price_for_coin(tx.gas_price(), &gas_coin);
         let mut gas_meter = GasMeter::new(tx.gas_limit(), unit_price);
         let mut changeset = ChangeSet::new();
-        changeset.set_transaction_context(tx.object_inputs(), tx.gas_payment());
         let mut execution_overlay = state_overlay.clone();
         let mut reserved_gas: Option<(String, u64)> = None;
 
@@ -3375,6 +3376,10 @@ impl BlockchainEngine {
             }
         };
         Self::validate_transaction_object_access(&state, tx, sender_addr)?;
+        changeset.set_transaction_context(
+            Self::resolve_shared_inputs_at_execution(&state, tx)?,
+            tx.gas_payment(),
+        );
 
         // Generic Move calls may use one supported `Coin<T>` as both gas and a
         // mutable input (Sui's gas coin). Reserve the maximum charge in an
@@ -3669,13 +3674,10 @@ impl BlockchainEngine {
         for (object_id, created) in &changeset.created_objects {
             let next_ref = created.object_ref(object_id);
             if let Some(existing) = state.read_stored_object(object_id)? {
-                let previous_owner = existing.owner_kind;
+                let previous_owner = existing.owner_kind.clone();
                 let next_owner = created.owner_kind();
-                let previous_ref = ObjectRef::new(
-                    object_id.clone(),
-                    Some(existing.version),
-                    Some(blake3_hex_0x(&existing.data)),
-                );
+                let previous_ref =
+                    ObjectRef::new(object_id.clone(), existing.version, existing.digest());
                 let moved = existing.owner != created.owner;
                 let change_type =
                     if moved { ObjectChangeKind::Transferred } else { ObjectChangeKind::Mutated };
@@ -3713,26 +3715,17 @@ impl BlockchainEngine {
         }
 
         for object_id in &changeset.deleted_objects {
-            let (previous_owner, previous_version, previous_object_ref) =
-                if let Some(existing) = state.read_stored_object(object_id)? {
-                    (
-                        Some(existing.owner_kind),
-                        Some(existing.version),
-                        Some(ObjectRef::new(
-                            object_id.clone(),
-                            Some(existing.version),
-                            Some(blake3_hex_0x(&existing.data)),
-                        )),
-                    )
-                } else {
-                    (None, None, None)
-                };
+            let existing = state
+                .read_stored_object(object_id)?
+                .with_context(|| format!("Deleted object {object_id} was missing from state"))?;
+            let previous_owner = Some(existing.owner_kind.clone());
+            let previous_version = Some(existing.version);
+            let previous_object_ref =
+                ObjectRef::new(object_id.clone(), existing.version, existing.digest());
             object_changes.push(ObjectChange {
                 change_type: ObjectChangeKind::Deleted,
-                object_ref: previous_object_ref
-                    .clone()
-                    .unwrap_or_else(|| ObjectRef::new(object_id.clone(), previous_version, None)),
-                previous_object_ref,
+                object_ref: previous_object_ref.clone(),
+                previous_object_ref: Some(previous_object_ref),
                 type_: None,
                 owner: None,
                 previous_owner,
@@ -3761,12 +3754,17 @@ impl BlockchainEngine {
             .collect::<HashSet<_>>();
 
         for input in tx.object_inputs() {
+            let shared_initial_version =
+                input.owner.as_ref().and_then(ObjectOwnerKind::initial_shared_version);
             if strict_metadata {
-                ensure!(
-                    input.object_ref.version.is_some() && input.object_ref.digest.is_some(),
-                    "ExecuteFunction object input {} must include (object_id, version, digest)",
-                    input.object_ref.object_id
-                );
+                if let Some(initial_shared_version) = shared_initial_version {
+                    ensure!(
+                        input.object_ref.version == initial_shared_version,
+                        "Shared object input {} must use its initial shared version {}",
+                        input.object_ref.object_id,
+                        initial_shared_version
+                    );
+                }
                 ensure!(
                     input.owner.is_some(),
                     "ExecuteFunction object input {} must declare owner semantics",
@@ -3784,27 +3782,62 @@ impl BlockchainEngine {
                 anyhow::anyhow!("Referenced object {} does not exist", input.object_ref.object_id)
             })?;
 
-            if let Some(version) = input.object_ref.version
-                && stored.version != version
-            {
-                return Err(ObjectRaceError {
-                    object_id: input.object_ref.object_id.clone(),
-                    detail: format!(
-                        "version mismatch: expected {version}, found {}",
-                        stored.version
-                    ),
+            if let Some(initial_shared_version) = shared_initial_version {
+                let stored_initial_version =
+                    stored.owner_kind.initial_shared_version().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Object {} is not canonically shared",
+                            input.object_ref.object_id
+                        )
+                    })?;
+                ensure!(
+                    stored_initial_version == initial_shared_version,
+                    "Shared object {} initial version mismatch: expected {}, found {}",
+                    input.object_ref.object_id,
+                    initial_shared_version,
+                    stored_initial_version
+                );
+                if stored.version == initial_shared_version
+                    && stored.digest(&input.object_ref.object_id) != input.object_ref.digest
+                {
+                    return Err(ObjectRaceError {
+                        object_id: input.object_ref.object_id.clone(),
+                        detail: "digest mismatch".to_string(),
+                    }
+                    .into());
                 }
-                .into());
+            } else {
+                if stored.version != input.object_ref.version {
+                    return Err(ObjectRaceError {
+                        object_id: input.object_ref.object_id.clone(),
+                        detail: format!(
+                            "version mismatch: expected {}, found {}",
+                            input.object_ref.version, stored.version
+                        ),
+                    }
+                    .into());
+                }
+
+                if stored.digest(&input.object_ref.object_id) != input.object_ref.digest {
+                    return Err(ObjectRaceError {
+                        object_id: input.object_ref.object_id.clone(),
+                        detail: "digest mismatch".to_string(),
+                    }
+                    .into());
+                }
             }
 
-            if let Some(digest) = &input.object_ref.digest
-                && stored.digest() != *digest
-            {
-                return Err(ObjectRaceError {
-                    object_id: input.object_ref.object_id.clone(),
-                    detail: "digest mismatch".to_string(),
-                }
-                .into());
+            // Closed ownership: an object-owned child is never a top-level
+            // transaction input. The only legitimate access path is through
+            // its parent object, whose mutation authorizes the child. Allowing
+            // a child input (even next to its parent) would make ownership
+            // depend on an unverified co-declaration instead of the object
+            // graph itself.
+            if let ObjectOwnerKind::ObjectOwner(parent) = &stored.owner_kind {
+                anyhow::bail!(
+                    "Object {} is owned by object {parent} and cannot be a top-level transaction input; access it through its parent",
+                    input.object_ref.object_id
+                );
             }
 
             if let Some(owner) = input.owner {
@@ -3837,11 +3870,24 @@ impl BlockchainEngine {
                             );
                         }
                     }
-                    ObjectOwnerKind::Shared => {
+                    ObjectOwnerKind::ObjectOwner(expected_object) => {
                         ensure!(
-                            matches!(stored.owner_kind, ObjectOwnerKind::Shared),
-                            "Object {} is not canonically shared",
-                            input.object_ref.object_id
+                            matches!(
+                                &stored.owner_kind,
+                                ObjectOwnerKind::ObjectOwner(actual) if actual == &expected_object
+                            ),
+                            "Object {} is not canonically owned by object {}",
+                            input.object_ref.object_id,
+                            expected_object
+                        );
+                    }
+                    ObjectOwnerKind::Shared { initial_shared_version } => {
+                        ensure!(
+                            stored.owner_kind.initial_shared_version()
+                                == Some(initial_shared_version),
+                            "Object {} does not have the declared initial shared version {}",
+                            input.object_ref.object_id,
+                            initial_shared_version
                         );
                     }
                     ObjectOwnerKind::Immutable => {
@@ -3884,13 +3930,6 @@ impl BlockchainEngine {
             }
 
             for payment in gas_payment.payment_objects {
-                if strict_metadata {
-                    ensure!(
-                        payment.version.is_some() && payment.digest.is_some(),
-                        "ExecuteFunction gas payment {} must include (object_id, version, digest)",
-                        payment.object_id
-                    );
-                }
                 let stored = state.get_object(&payment.object_id)?.ok_or_else(|| {
                     anyhow::anyhow!("Gas payment object {} does not exist", payment.object_id)
                 })?;
@@ -3907,21 +3946,17 @@ impl BlockchainEngine {
                         payment.object_id
                     );
                 }
-                if let Some(version) = payment.version
-                    && stored.version != version
-                {
+                if stored.version != payment.version {
                     return Err(ObjectRaceError {
                         object_id: payment.object_id.clone(),
                         detail: format!(
-                            "gas payment version mismatch: expected {version}, found {}",
-                            stored.version
+                            "gas payment version mismatch: expected {}, found {}",
+                            payment.version, stored.version
                         ),
                     }
                     .into());
                 }
-                if let Some(digest) = &payment.digest
-                    && stored.digest() != *digest
-                {
+                if stored.digest(&payment.object_id) != payment.digest {
                     return Err(ObjectRaceError {
                         object_id: payment.object_id.clone(),
                         detail: "gas payment digest mismatch".to_string(),
@@ -3953,6 +3988,24 @@ impl BlockchainEngine {
         }
 
         Ok(())
+    }
+
+    fn resolve_shared_inputs_at_execution(
+        state: &StateManager,
+        tx: &Transaction,
+    ) -> Result<Vec<ObjectInput>> {
+        let mut object_inputs = tx.object_inputs();
+        for input in &mut object_inputs {
+            if !input.owner.as_ref().is_some_and(ObjectOwnerKind::is_shared) {
+                continue;
+            }
+            let stored = state.get_object(&input.object_ref.object_id)?.with_context(|| {
+                format!("Shared object {} does not exist", input.object_ref.object_id)
+            })?;
+            input.object_ref.version = stored.version;
+            input.object_ref.digest = stored.digest(&input.object_ref.object_id);
+        }
+        Ok(object_inputs)
     }
 
     /// Executes transactions and collects their effects for testing.

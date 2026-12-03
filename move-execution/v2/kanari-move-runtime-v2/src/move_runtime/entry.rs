@@ -180,13 +180,8 @@ impl MoveRuntime {
             )
             .into_bytes()]);
 
-        // Preload object arguments so native object borrows can resolve them from extensions.
-        let input_policy_snapshots = self.preload_objects_for_execution(
-            &mut session,
-            &object_inputs,
-            sender,
-            state_overlay.as_deref(),
-        )?;
+        let input_policy_snapshots =
+            self.preload_objects_for_execution(&object_inputs, state_overlay.as_deref())?;
 
         let explicit_object_ids: HashSet<String> = object_inputs
             .iter()
@@ -214,9 +209,8 @@ impl MoveRuntime {
             .collect::<Vec<_>>();
         deterministic_reads
             .extend(arg_object_ids.iter().map(|id| format!("object:{id}").into_bytes()));
-        // Well-known singletons (deny list) resolve without being declared.
         let singleton_policy_snapshot =
-            self.preload_well_known_singletons(&mut session, state_overlay.as_deref())?;
+            self.preload_well_known_singletons(state_overlay.as_deref())?;
         let tx_context_bytes = self.build_tx_context_bytes(sender, timestamp, Some(&tx_hash))?;
 
         let mut loaded_mutable_objects: Vec<LoadedMutableObject> = Vec::new();
@@ -246,10 +240,8 @@ impl MoveRuntime {
                     .collect::<Vec<_>>()
             };
             let arg_policy_snapshots = self.preload_object_ids_from_args(
-                &mut session,
                 &final_args,
                 &scalar_primitive_args,
-                sender,
                 state_overlay.as_deref(),
             )?;
 
@@ -418,27 +410,32 @@ impl MoveRuntime {
                             );
                         }
 
-                        // Raw address args (not declared in object_inputs) may
-                        // only touch sender-owned / system / zero-address
-                        // objects. Objects declared explicitly in object_inputs
-                        // opted into dependency tracking, so cross-owner reads
-                        // (e.g. a co-owner approving a multisig proposal) are
-                        // allowed here — Move-level authorization (is_owner,
-                        // capability checks) still applies inside the called
-                        // function.
-                        let declared_explicitly = bound_from_explicit_input
-                            || explicit_object_ids.contains(
-                                &crate::common::ids::canonical_object_id_invariant(&object_id),
-                            );
-                        if !declared_explicitly && let Some(s_addr) = sender {
+                        if let Some(s_addr) = sender {
                             let sys_addr = KanariAddress::kanari_system_account_address();
                             let std_addr = KanariAddress::std_account_address();
-                            if stored_obj.owner != s_addr
-                                && stored_obj.owner != AccountAddress::ZERO
-                                && stored_obj.owner != sys_addr
-                                && stored_obj.owner != std_addr
-                            {
-                                return Err(anyhow::anyhow!("Ownership verification failed"));
+                            match &stored_obj.owner_kind {
+                                ObjectOwnerKind::Shared { .. } | ObjectOwnerKind::Immutable => {}
+                                ObjectOwnerKind::AddressOwner(_) => {
+                                    if stored_obj.owner != s_addr
+                                        && stored_obj.owner != AccountAddress::ZERO
+                                        && stored_obj.owner != sys_addr
+                                        && stored_obj.owner != std_addr
+                                    {
+                                        anyhow::bail!(
+                                            "Object input {object_id} is owned by {}, not transaction sender {s_addr}",
+                                            stored_obj.owner
+                                        );
+                                    }
+                                }
+                                ObjectOwnerKind::ObjectOwner(parent_id) => {
+                                    let canonical_parent =
+                                        crate::common::ids::canonical_object_id_invariant(
+                                            parent_id,
+                                        );
+                                    anyhow::bail!(
+                                        "Object input {object_id} is object-owned by {canonical_parent}; child objects are not top-level inputs in the closed-ownership model"
+                                    );
+                                }
                             }
                         }
 
@@ -535,26 +532,17 @@ impl MoveRuntime {
                 let SessionNativeOutputs {
                     transferred,
                     events: native_events,
-                    saved,
                     deleted: native_deleted,
                     dynamic_fields: native_dynamic_fields,
-                    borrowed,
                     claimed_witnesses,
-                    child_links,
                 } = SessionNativeOutputs::drain(session.get_native_extensions());
 
                 let (res, _) = session.finish();
                 let (move_changeset, events) = res.require("exec error")?;
 
-                for (addr, account_changes) in move_changeset.accounts() {
-                    for op in account_changes.resources().values() {
-                        if let move_core_types::effects::Op::Delete = op {
-                            cs.add_deleted_object(addr.to_hex_literal());
-                        }
-                    }
-                }
-
-                self.parse_move_changeset(&move_changeset, &mut cs);
+                // Global-storage effects are rejected by the parser; object
+                // deletion flows through `object::delete` instead.
+                self.parse_move_changeset(&move_changeset, &mut cs)?;
                 self.parse_move_events(&events, &mut cs);
 
                 let mut processed_ids = HashSet::new();
@@ -576,16 +564,6 @@ impl MoveRuntime {
                         processed_ids.insert(id.clone());
                     }
                 }
-
-                self.upsert_saved_and_borrowed_objects(
-                    &mut cs,
-                    &loaded_mutable_objects,
-                    saved,
-                    borrowed,
-                    "saved",
-                    "borrowed_mut",
-                    &mut processed_ids,
-                )?;
 
                 if !bypass_entry_check {
                     self.enforce_coin_output_policy(
@@ -621,7 +599,6 @@ impl MoveRuntime {
                 self.record_session_metadata_writes(
                     &mut cs,
                     claimed_witnesses,
-                    child_links,
                     state_overlay.as_deref(),
                 )?;
 
@@ -649,7 +626,7 @@ impl MoveRuntime {
                 cs.record_resolver_reads(deterministic_reads);
                 // Every dynamic-field read in this transaction (including the
                 // consensus policy gates) used the shared trace above, so the
-                // access manifest can drop the blanket `df:*` fence.
+                // access manifest can drop the blanket dynamic-field fence.
                 cs.dynamic_field_reads_traced = true;
                 Ok((cs, pure_return_values))
             }

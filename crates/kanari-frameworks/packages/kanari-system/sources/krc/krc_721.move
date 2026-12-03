@@ -528,31 +528,6 @@ module kanari_system::krc_721 {
         );
     }
 
-    /// Canonical production transfer. The runtime-created deny-list singleton
-    /// is read automatically, so callers do not need to supply it as input.
-    public fun transfer_with_global_deny(
-        nft: Nft,
-        recipient: address,
-        ctx: &TxContext
-    ) {
-        let collection_id = nft.collection;
-        let sender = tx_context::sender(ctx);
-        let deny = deny_list::borrow_singleton();
-        assert!(!is_denied(deny, collection_id, sender), E_SENDER_DENIED);
-        assert!(!is_denied(deny, collection_id, recipient), E_RECIPIENT_DENIED);
-        assert!(!is_paused(deny, collection_id), E_COLLECTION_PAUSED);
-        let token_id = nft_address(&nft);
-        transfer::public_transfer(nft, recipient);
-        event::emit(
-            TransferEvent {
-                from: sender,
-                to: recipient,
-                token_id,
-                collection_id
-            }
-        );
-    }
-
     /// Update the mutable descriptive fields.
     ///
     /// Deliberately does **not** touch `attributes`. They are a separate
@@ -1262,7 +1237,7 @@ module kanari_system::krc_721 {
     }
 
     #[test]
-    fun test_transfer_with_global_deny_allows_when_not_denied() {
+    fun test_transfer_without_deny_list_allows_when_not_denied() {
         let ctx = tx_context::dummy();
         let collection_id = @0x1;
         let nft = create_with_collection(collection_id, &mut ctx);

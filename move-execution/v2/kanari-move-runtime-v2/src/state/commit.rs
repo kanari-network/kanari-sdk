@@ -19,8 +19,6 @@ impl StateManager {
                 || key == PACKAGE_INDEX_KEY
                 || key.starts_with(b"object:")
                 || key.starts_with(b"module:")
-                || key.starts_with(b"resource:")
-                || key.starts_with(b"df:")
                 || key.starts_with(b"system:")
         }
         updates.iter().any(|(key, _)| supply_key(key)) || deletes.iter().any(|key| supply_key(key))

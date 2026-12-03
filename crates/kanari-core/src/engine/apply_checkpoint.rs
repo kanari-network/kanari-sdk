@@ -102,7 +102,16 @@ impl BlockchainEngine {
         &self,
         checkpoint: &Checkpoint,
     ) -> Result<PreparedCheckpointState> {
-        self.prepare_checkpoint_state_inner(checkpoint, false, None)
+        self.prepare_checkpoint_state_inner(checkpoint, false, None, false)
+    }
+
+    /// Prepares transactions from a Mysticeti-committed sub-DAG. This is the
+    /// only checkpoint path allowed to execute shared-object inputs.
+    pub(crate) fn prepare_consensus_checkpoint_state(
+        &self,
+        checkpoint: &Checkpoint,
+    ) -> Result<PreparedCheckpointState> {
+        self.prepare_checkpoint_state_inner(checkpoint, false, None, true)
     }
 
     /// Owned-fastpath variant that consumes the already-selected transactions
@@ -112,7 +121,7 @@ impl BlockchainEngine {
         checkpoint: &Checkpoint,
         transactions: Vec<SignedTransaction>,
     ) -> Result<PreparedCheckpointState> {
-        self.prepare_checkpoint_state_inner(checkpoint, true, Some(transactions))
+        self.prepare_checkpoint_state_inner(checkpoint, true, Some(transactions), false)
     }
 
     fn prepare_checkpoint_state_inner(
@@ -120,6 +129,7 @@ impl BlockchainEngine {
         checkpoint: &Checkpoint,
         assume_conflict_free: bool,
         owned_transactions: Option<Vec<SignedTransaction>>,
+        consensus_ordered: bool,
     ) -> Result<PreparedCheckpointState> {
         let profile = Self::env_flag_enabled("KANARI_CHECKPOINT_PREPARE_PROFILE");
         let started_at = std::time::Instant::now();
@@ -142,6 +152,12 @@ impl BlockchainEngine {
             .zip(committed)
             .filter_map(|(tx, is_committed)| (!is_committed).then_some(tx))
             .collect::<Vec<_>>();
+
+        if !consensus_ordered
+            && to_execute.iter().any(|signed_tx| signed_tx.transaction.has_shared_object_input())
+        {
+            bail!("Shared-object transactions require a committed Mysticeti ordering");
+        }
 
         if has_transactions {
             self.apply_system_prologue_to_state(&state_arc, checkpoint.timestamp, false)?;
