@@ -86,8 +86,8 @@ suspend fun WalletViewModel.getEscrowDealState(
 ): Int = withContext(Dispatchers.IO) {
     try {
         // Reference-based view call (kanari_pay parity): the address-based
-        // `get_state` aborts in this runtime, so resolve the object first
-        // and call `get_state_ref` through object_inputs.
+        // Resolve the shared object first and call `get_state` through
+        // object_inputs.
         val obj = client.getObject(dealObjectId)
         val effectiveCoin = extractCoinType(obj.getEffectiveType()) ?: coinType
         val objectInput = client.buildObjectInput(
@@ -96,7 +96,7 @@ suspend fun WalletViewModel.getEscrowDealState(
             includeEmptyDigest = true
         )
         client.callViewFunction(
-            environment.value.escrow.packageId, ESCROW_MODULE, "get_state_ref",
+            environment.value.escrow.packageId, ESCROW_MODULE, "get_state",
             listOf(effectiveCoin),
             emptyList(),
             listOf(objectInput)
@@ -294,7 +294,7 @@ private suspend fun WalletViewModel.getEscrowDealDetails(
     val result = client.callViewFunction(
         environment.value.escrow.packageId,
         ESCROW_MODULE,
-        "get_deal_details_ref",
+        "get_deal_details",
         listOf(coinType),
         objectInputs = listOf(objectInput)
     ) as? kotlinx.serialization.json.JsonArray ?: return null

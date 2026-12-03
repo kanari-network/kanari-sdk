@@ -81,11 +81,15 @@ sealed class ObjectOwnerKind {
 
     @Serializable
     @SerialName("Shared")
-    object Shared : ObjectOwnerKind()
+    data class Shared(val initialSharedVersion: ULong = 0u) : ObjectOwnerKind()
 
     @Serializable
     @SerialName("Immutable")
     object Immutable : ObjectOwnerKind()
+
+    @Serializable
+    @SerialName("ObjectOwner")
+    data class ObjectOwner(val objectId: String) : ObjectOwnerKind()
 }
 
 object ObjectOwnerKindSerializer : KSerializer<ObjectOwnerKind> {
@@ -97,10 +101,13 @@ object ObjectOwnerKindSerializer : KSerializer<ObjectOwnerKind> {
         data class AddressOwner(val address: String) : Surrogate()
         @Serializable
         @SerialName("Shared")
-        object Shared : Surrogate()
+        data class Shared(val initial_shared_version: ULong = 0u) : Surrogate()
         @Serializable
         @SerialName("Immutable")
         object Immutable : Surrogate()
+        @Serializable
+        @SerialName("ObjectOwner")
+        data class ObjectOwner(val object_id: String) : Surrogate()
     }
 
     override val descriptor: SerialDescriptor = Surrogate.serializer().descriptor
@@ -110,7 +117,8 @@ object ObjectOwnerKindSerializer : KSerializer<ObjectOwnerKind> {
             val element = decoder.decodeJsonElement()
             if (element is JsonPrimitive) {
                 when (element.content) {
-                    "Shared" -> ObjectOwnerKind.Shared
+                    // Legacy nodes encode unit variants as bare strings.
+                    "Shared" -> ObjectOwnerKind.Shared()
                     "Immutable" -> ObjectOwnerKind.Immutable
                     else -> throw SerializationException("Unknown ObjectOwnerKind variant: ${element.content}")
                 }
@@ -118,33 +126,47 @@ object ObjectOwnerKindSerializer : KSerializer<ObjectOwnerKind> {
                 val obj = element.jsonObject
                 when {
                     "AddressOwner" in obj -> ObjectOwnerKind.AddressOwner(obj["AddressOwner"]!!.jsonPrimitive.content)
-                    "Shared" in obj -> ObjectOwnerKind.Shared
+                    "Shared" in obj -> ObjectOwnerKind.Shared(sharedVersion(obj["Shared"]!!))
                     "Immutable" in obj -> ObjectOwnerKind.Immutable
+                    "ObjectOwner" in obj -> ObjectOwnerKind.ObjectOwner(obj["ObjectOwner"]!!.jsonPrimitive.content)
                     else -> throw SerializationException("Unknown ObjectOwnerKind object: $obj")
                 }
             }
         } else {
             when (val surrogate = decoder.decodeSerializableValue(Surrogate.serializer())) {
                 is Surrogate.AddressOwner -> ObjectOwnerKind.AddressOwner(surrogate.address)
-                Surrogate.Shared -> ObjectOwnerKind.Shared
+                is Surrogate.Shared -> ObjectOwnerKind.Shared(surrogate.initial_shared_version)
                 Surrogate.Immutable -> ObjectOwnerKind.Immutable
+                is Surrogate.ObjectOwner -> ObjectOwnerKind.ObjectOwner(surrogate.object_id)
             }
         }
+    }
+
+    private fun sharedVersion(element: JsonElement): ULong = when (element) {
+        is JsonObject -> element["initial_shared_version"]?.jsonPrimitive?.content?.toULongOrNull() ?: 0u
+        is JsonNull -> 0u
+        else -> 0u
     }
 
     override fun serialize(encoder: Encoder, value: ObjectOwnerKind) {
         if (encoder is JsonEncoder) {
             val element = when (value) {
                 is ObjectOwnerKind.AddressOwner -> buildJsonObject { put("AddressOwner", value.address) }
-                ObjectOwnerKind.Shared -> JsonPrimitive("Shared")
+                is ObjectOwnerKind.Shared -> buildJsonObject {
+                    put("Shared", buildJsonObject {
+                        put("initial_shared_version", JsonPrimitive(value.initialSharedVersion.toLong()))
+                    })
+                }
                 ObjectOwnerKind.Immutable -> JsonPrimitive("Immutable")
+                is ObjectOwnerKind.ObjectOwner -> buildJsonObject { put("ObjectOwner", value.objectId) }
             }
             encoder.encodeJsonElement(element)
         } else {
             val surrogate = when (value) {
                 is ObjectOwnerKind.AddressOwner -> Surrogate.AddressOwner(value.address)
-                ObjectOwnerKind.Shared -> Surrogate.Shared
+                is ObjectOwnerKind.Shared -> Surrogate.Shared(value.initialSharedVersion)
                 ObjectOwnerKind.Immutable -> Surrogate.Immutable
+                is ObjectOwnerKind.ObjectOwner -> Surrogate.ObjectOwner(value.objectId)
             }
             encoder.encodeSerializableValue(Surrogate.serializer(), surrogate)
         }
