@@ -70,8 +70,9 @@ private fun objectLabel(type: String): String {
 
 private fun ownerLabel(obj: ObjectInfo): String = when (obj.ownerKind) {
     is ObjectOwnerKind.AddressOwner -> "Owned"
-    ObjectOwnerKind.Shared -> "Shared"
+    is ObjectOwnerKind.Shared -> "Shared"
     ObjectOwnerKind.Immutable -> "Immutable"
+    is ObjectOwnerKind.ObjectOwner -> "Owned"
     null -> "Owned"
 }
 

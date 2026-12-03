@@ -49,7 +49,7 @@ suspend fun KanariClient.buildEscrowCreateDeal(
         sender = sender,
         packageId = deployment.packageId,
         module = ESCROW_MODULE,
-        function = "create_deal_ref",
+        function = "create_deal",
         typeArgs = listOf(tokenType),
         args = buildJsonArray {
             add(buildJsonArray { addAll(bcsEncodeString(dealId)) })
@@ -60,7 +60,7 @@ suspend fun KanariClient.buildEscrowCreateDeal(
         },
         gas = gas,
         objectInputs = buildJsonArray {
-            add(buildObjectInput(coinObjectId, mutable = true))
+            add(buildObjectInput(coinObjectId, mutable = true, useInitialSharedVersion = true))
         }
     )
 }
@@ -85,8 +85,8 @@ suspend fun KanariClient.buildEscrowConfirmDelivery(
         },
         gas = gas,
         objectInputs = buildJsonArray {
-            add(buildObjectInput(dealObjectId, mutable = true))
-            add(buildObjectInput(proofObjectId, mutable = true))
+            add(buildObjectInput(dealObjectId, mutable = true, useInitialSharedVersion = true))
+            add(buildObjectInput(proofObjectId, mutable = true, useInitialSharedVersion = true))
         }
     )
 }
@@ -111,8 +111,8 @@ suspend fun KanariClient.buildEscrowReleaseFunds(
         },
         gas = gas,
         objectInputs = buildJsonArray {
-            add(buildObjectInput(dealObjectId, mutable = true))
-            add(buildObjectInput(proofObjectId, mutable = true))
+            add(buildObjectInput(dealObjectId, mutable = true, useInitialSharedVersion = true))
+            add(buildObjectInput(proofObjectId, mutable = true, useInitialSharedVersion = true))
         }
     )
 }
@@ -139,8 +139,8 @@ suspend fun KanariClient.buildEscrowRaiseDispute(
         },
         gas = gas,
         objectInputs = buildJsonArray {
-            add(buildObjectInput(dealObjectId, mutable = true))
-            add(buildObjectInput(proofObjectId, mutable = true))
+            add(buildObjectInput(dealObjectId, mutable = true, useInitialSharedVersion = true))
+            add(buildObjectInput(proofObjectId, mutable = true, useInitialSharedVersion = true))
         }
     )
 }
