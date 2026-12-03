@@ -13,7 +13,7 @@
 // ---------------------------------------------------------------------------
 
 pub const GENESIS_MANIFEST_FORMAT_VERSION: u32 = 1;
-pub const STATE_SCHEMA_VERSION: &str = "canonical-state-root-v1";
+pub const STATE_SCHEMA_VERSION: &str = "canonical-state-root-v4";
 pub const STATE_SNAPSHOT_FORMAT_VERSION: u32 = 2;
 
 // ---------------------------------------------------------------------------

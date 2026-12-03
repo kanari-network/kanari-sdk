@@ -6,7 +6,6 @@ module kanari_system::pay {
     use kanari_system::tx_context::{Self, TxContext};
     use kanari_system::coin::{Self, Coin};
     use kanari_system::deny_list::DenyList;
-    use kanari_system::object;
     use kanari_system::transfer;
 
     /// For when empty vector is supplied into join function.
@@ -172,7 +171,6 @@ module kanari_system::pay {
         let primary = vector::pop_back(&mut coins);
         join_vec(&mut primary, coins, ctx);
         let payment = coin::split(&mut primary, amount, ctx);
-        object::save_object(&primary);
         keep(primary, ctx);
         transfer::public_transfer(payment, receiver)
     }

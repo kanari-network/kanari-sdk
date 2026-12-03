@@ -1,4 +1,5 @@
 module kanari_e2e_tests::move_e2e_nft {
+
     use std::string::{Self, String};
     use kanari_system::object::{Self, UID};
     use kanari_system::transfer;
@@ -27,7 +28,9 @@ module kanari_e2e_tests::move_e2e_nft {
 
     /// Create a shared collection and return its address.
     public fun create_collection(
-        name: vector<u8>, description: vector<u8>, ctx: &mut TxContext
+        name: vector<u8>,
+        description: vector<u8>,
+        ctx: &mut TxContext
     ): address {
         let collection = e2e_new_collection(name, description, ctx);
         let addr = object::uid_address(&collection.id);
@@ -93,7 +96,9 @@ module kanari_e2e_tests::move_e2e_nft {
 
     /// Builds an unshared collection owned by the sender.
     fun e2e_new_collection(
-        name: vector<u8>, description: vector<u8>, ctx: &mut TxContext
+        name: vector<u8>,
+        description: vector<u8>,
+        ctx: &mut TxContext
     ): NFTCollection {
         NFTCollection {
             id: object::new(ctx),
@@ -106,7 +111,9 @@ module kanari_e2e_tests::move_e2e_nft {
 
     /// Entry wrapper for `create_collection`.
     public entry fun e2e_create_collection(
-        name: vector<u8>, description: vector<u8>, ctx: &mut TxContext
+        name: vector<u8>,
+        description: vector<u8>,
+        ctx: &mut TxContext
     ) {
         create_collection(name, description, ctx);
     }
@@ -129,7 +136,8 @@ module kanari_e2e_tests::move_e2e_nft {
 
     /// Entry wrapper asserting the collection size.
     public entry fun e2e_check_collection_size(
-        collection: &NFTCollection, expected: u64
+        collection: &NFTCollection,
+        expected: u64
     ) {
         assert!(collection_size(collection) == expected, E_BAD_SIZE);
     }
@@ -141,7 +149,8 @@ module kanari_e2e_tests::move_e2e_nft {
 
     /// Entry wrapper asserting the collection name.
     public entry fun e2e_check_collection_name(
-        collection: &NFTCollection, expected: vector<u8>
+        collection: &NFTCollection,
+        expected: vector<u8>
     ) {
         assert!(*collection_name(collection) == string::utf8(expected), E_BAD_SIZE);
     }
@@ -149,7 +158,9 @@ module kanari_e2e_tests::move_e2e_nft {
     /// Mints two NFTs into a shared collection, asserted in-transaction.
     public entry fun e2e_nft_roundtrip(ctx: &mut TxContext) {
         let mut collection = e2e_new_collection(
-            b"E2E Collection", b"collection for e2e tests", ctx
+            b"E2E Collection",
+            b"collection for e2e tests",
+            ctx
         );
         assert!(collection_size(&collection) == 0, E_BAD_SIZE);
 
@@ -176,9 +187,12 @@ module kanari_e2e_tests::move_e2e_nft {
 
     /// Creates a shared collection owned by the sender so foreign mints abort.
     public entry fun e2e_create_owned_collection(
-        name: vector<u8>, description: vector<u8>, ctx: &mut TxContext
+        name: vector<u8>,
+        description: vector<u8>,
+        ctx: &mut TxContext
     ) {
         let collection = e2e_new_collection(name, description, ctx);
         transfer::share_object(collection);
     }
+
 }

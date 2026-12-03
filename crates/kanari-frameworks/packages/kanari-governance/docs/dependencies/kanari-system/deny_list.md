@@ -23,7 +23,6 @@ consult this list via <code><a href="../../dependencies/kanari-system/coin.md#0x
 -  [Resource `DenyCap`](#0x2_deny_list_DenyCap)
 -  [Constants](#@Constants_0)
 -  [Function `deny_list_object_id`](#0x2_deny_list_deny_list_object_id)
--  [Function `borrow_singleton`](#0x2_deny_list_borrow_singleton)
 -  [Function `coin_index`](#0x2_deny_list_coin_index)
 -  [Function `is_reserved`](#0x2_deny_list_is_reserved)
 -  [Function `create`](#0x2_deny_list_create)
@@ -210,7 +209,7 @@ Capability minted by <code><a href="../../dependencies/kanari-system/coin.md#0x2
 <code>&<a href="../../dependencies/kanari-system/deny_list.md#0x2_deny_list_DenyCap">DenyCap</a>&lt;T&gt;</code> authorizes writes to <code>T</code>'s deny entries.
 
 
-<pre><code><b>struct</b> <a href="../../dependencies/kanari-system/deny_list.md#0x2_deny_list_DenyCap">DenyCap</a>&lt;T&gt; <b>has</b> drop, store, key
+<pre><code><b>struct</b> <a href="../../dependencies/kanari-system/deny_list.md#0x2_deny_list_DenyCap">DenyCap</a>&lt;T&gt; <b>has</b> store, key
 </code></pre>
 
 
@@ -296,36 +295,6 @@ Transfer-time enforcement consults the list at this address.
 
 <pre><code><b>public</b> <b>fun</b> <a href="../../dependencies/kanari-system/deny_list.md#0x2_deny_list_deny_list_object_id">deny_list_object_id</a>(): <b>address</b> {
     @0x403
-}
-</code></pre>
-
-
-
-</details>
-
-<a name="0x2_deny_list_borrow_singleton"></a>
-
-## Function `borrow_singleton`
-
-Borrow the shared singleton without receiving it as a transaction
-argument. The runtime preloads <code>@0x403</code> for every execution, so entry
-functions stay free of deny-list parameters. Aborts when the
-singleton is absent (e.g. the bare Move unit runner, which has no
-genesis state): unit tests should build a local list with
-<code>new_for_testing</code> and pass it explicitly instead.
-
-
-<pre><code><b>public</b> <b>fun</b> <a href="../../dependencies/kanari-system/deny_list.md#0x2_deny_list_borrow_singleton">borrow_singleton</a>(): &<a href="../../dependencies/kanari-system/deny_list.md#0x2_deny_list_DenyList">deny_list::DenyList</a>
-</code></pre>
-
-
-
-<details>
-<summary>Implementation</summary>
-
-
-<pre><code><b>public</b> <b>fun</b> <a href="../../dependencies/kanari-system/deny_list.md#0x2_deny_list_borrow_singleton">borrow_singleton</a>(): &<a href="../../dependencies/kanari-system/deny_list.md#0x2_deny_list_DenyList">DenyList</a> {
-    <a href="../../dependencies/kanari-system/object.md#0x2_object_borrow_global">object::borrow_global</a>&lt;<a href="../../dependencies/kanari-system/deny_list.md#0x2_deny_list_DenyList">DenyList</a>&gt;(<a href="../../dependencies/kanari-system/deny_list.md#0x2_deny_list_deny_list_object_id">deny_list_object_id</a>())
 }
 </code></pre>
 

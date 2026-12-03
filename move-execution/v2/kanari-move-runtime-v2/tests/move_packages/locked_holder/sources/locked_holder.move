@@ -1,21 +1,21 @@
-#[allow(missing_phantom, unused_field, unused_type_parameter)]
+#[allow(unused_field, unused_type_parameter)]
 module tester::locked_holder {
 
     use std::option::Option;
     use kanari_system::coin::Coin;
     use kanari_system::object::UID;
 
-    struct Vault<CoinType> has key, store {
+    struct Vault<phantom CoinType> has key, store {
         id: UID,
         funds: Option<Coin<CoinType>>
     }
 
-    struct Scalar<CoinType> has key, store {
+    struct Scalar<phantom CoinType> has key, store {
         id: UID,
         amount: u64
     }
 
-    struct Mixed<CoinType> has key, store {
+    struct Mixed<phantom CoinType> has key, store {
         id: UID,
         flag: bool,
         small: u8,

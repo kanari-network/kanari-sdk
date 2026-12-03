@@ -4,10 +4,6 @@
 //! Move VM state adapter bridging the VM resolver to Kanari storage.
 
 use anyhow::Result;
-#[cfg(test)]
-use kanari_types::coin::CoinModule;
-#[cfg(test)]
-use kanari_types::error::KanariUnwrapExt;
 use move_core_types::account_address::AccountAddress;
 use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::ModuleId;
@@ -17,7 +13,7 @@ use std::sync::Arc;
 use crate::storage::object_storage::StoredObject;
 use crate::storage::persistent_store::PersistentStore;
 
-/// Persistent storage wrapper for Move modules, resources, and framework metadata.
+/// Persistent storage wrapper for Move modules and framework metadata.
 #[derive(Clone)]
 #[allow(clippy::upper_case_acronyms)]
 pub(crate) struct MoveVMState {
@@ -34,7 +30,7 @@ impl MoveVMState {
     }
 
     /// Return the shared backing store so callers can create isolated runtime caches
-    /// over the same canonical module/resource database.
+    /// over the same canonical module database.
     pub(crate) fn store(&self) -> Arc<PersistentStore> {
         self.store.clone()
     }
@@ -71,13 +67,6 @@ impl MoveVMState {
 
     fn module_key(module_id: &ModuleId) -> String {
         crate::common::keys::module_key(module_id.address(), module_id.name().as_str())
-    }
-
-    fn resource_key(
-        address: &AccountAddress,
-        tag: &move_core_types::language_storage::StructTag,
-    ) -> String {
-        crate::common::keys::resource_key(address, tag)
     }
 
     fn framework_manifest_key(name: &str) -> String {
@@ -180,57 +169,8 @@ impl MoveVMState {
         self.load_with_overlay(key.as_bytes())
     }
 
-    /// Save a resource blob keyed by address and struct tag.
-    /// Coin resources also update the mirrored object payload stored under the same address.
-    #[cfg(test)]
-    pub(crate) fn save_resource(
-        &self,
-        address: &AccountAddress,
-        tag: &move_core_types::language_storage::StructTag,
-        blob: &[u8],
-    ) -> Result<()> {
-        let key = Self::resource_key(address, tag);
-
-        // Persist the resource blob in Move VM storage.
-        self.store.save(key.as_bytes(), blob).require("Failed to persist Move VM resource")?;
-
-        // Keep coin objects in sync with the latest resource bytes.
-        if tag.module.as_str() == CoinModule::COIN_MODULE
-            && tag.name.as_str() == CoinModule::COIN_STRUCT
-        {
-            let obj_key = Self::object_key(address);
-
-            if let Some(mut stored_object) = self.store.load::<StoredObject>(obj_key.as_bytes())? {
-                // Keep the mirrored payload current for VM resource reads, but leave
-                // object versioning to StateManager so authorities stay deterministic.
-                stored_object.data = blob.to_vec();
-                self.store.save(obj_key.as_bytes(), &stored_object)?;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Get resource blob from persistent storage
-    #[cfg(test)]
-    pub(crate) fn get_resource(
-        &self,
-        address: &AccountAddress,
-        tag: &move_core_types::language_storage::StructTag,
-    ) -> Option<Vec<u8>> {
-        self.try_get_resource(address, tag).ok().flatten()
-    }
-
-    pub(crate) fn try_get_resource(
-        &self,
-        address: &AccountAddress,
-        tag: &move_core_types::language_storage::StructTag,
-    ) -> Result<Option<Vec<u8>>> {
-        let key = Self::resource_key(address, tag);
-        self.load_with_overlay(key.as_bytes())
-    }
-
     /// Load object payload bytes from the stored `CreatedObject` wrapper.
+    #[cfg(test)]
     pub(crate) fn try_get_object(&self, object_id: &AccountAddress) -> Result<Option<Vec<u8>>> {
         Ok(self.try_get_stored_object(object_id)?.map(|object| object.data))
     }
@@ -242,17 +182,6 @@ impl MoveVMState {
     ) -> Result<Option<StoredObject>> {
         let obj_key = Self::object_key(object_id);
         self.load_with_overlay::<StoredObject>(obj_key.as_bytes())
-    }
-
-    /// Delete a resource blob keyed by address and struct tag.
-    #[cfg(test)]
-    pub(crate) fn delete_resource(
-        &self,
-        address: &AccountAddress,
-        tag: &move_core_types::language_storage::StructTag,
-    ) -> Result<()> {
-        let key = Self::resource_key(address, tag);
-        self.store.delete(key.as_bytes()).require("Failed to delete Move VM resource")
     }
 }
 

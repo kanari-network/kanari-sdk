@@ -35,11 +35,7 @@ fn non_struct_references_are_not_object_input_candidates() {
 fn declared_object_inputs_must_match_reference_param_count() {
     let err = MoveRuntime::validate_declared_object_input_bindings(
         &[ObjectInput {
-            object_ref: kanari_types::transaction::ObjectRef::new(
-                "0x1",
-                Some(1),
-                Some("d".to_string()),
-            ),
+            object_ref: kanari_types::transaction::ObjectRef::new("0x1", 1, "d".to_string()),
             owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner(
                 "0x1".to_string(),
             )),
@@ -56,11 +52,7 @@ fn declared_object_inputs_must_match_reference_param_count() {
 fn declared_object_inputs_must_match_reference_param_mutability() {
     let err = MoveRuntime::validate_declared_object_input_bindings(
         &[ObjectInput {
-            object_ref: kanari_types::transaction::ObjectRef::new(
-                "0x1",
-                Some(1),
-                Some("d".to_string()),
-            ),
+            object_ref: kanari_types::transaction::ObjectRef::new("0x1", 1, "d".to_string()),
             owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner(
                 "0x1".to_string(),
             )),
@@ -77,11 +69,7 @@ fn declared_object_inputs_must_match_reference_param_mutability() {
 fn mutable_object_input_can_bind_immutable_reference_param() {
     MoveRuntime::validate_declared_object_input_bindings(
         &[ObjectInput {
-            object_ref: kanari_types::transaction::ObjectRef::new(
-                "0x1",
-                Some(1),
-                Some("d".to_string()),
-            ),
+            object_ref: kanari_types::transaction::ObjectRef::new("0x1", 1, "d".to_string()),
             owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner(
                 "0x1".to_string(),
             )),
@@ -96,11 +84,7 @@ fn mutable_object_input_can_bind_immutable_reference_param() {
 fn immutable_object_cannot_bind_mutable_reference_param() {
     let err = MoveRuntime::validate_declared_object_input_bindings(
         &[ObjectInput {
-            object_ref: kanari_types::transaction::ObjectRef::new(
-                "0x1",
-                Some(1),
-                Some("d".to_string()),
-            ),
+            object_ref: kanari_types::transaction::ObjectRef::new("0x1", 1, "d".to_string()),
             owner: Some(kanari_types::transaction::ObjectOwnerKind::Immutable),
             mutable: true,
         }],
@@ -136,10 +120,12 @@ fn multiple_object_inputs_validate_in_parameter_order() {
         .map(|index| ObjectInput {
             object_ref: kanari_types::transaction::ObjectRef::new(
                 format!("0x{}", index + 1),
-                Some(1),
-                Some(format!("digest-{index}")),
+                1,
+                format!("digest-{index}"),
             ),
-            owner: Some(kanari_types::transaction::ObjectOwnerKind::Shared),
+            owner: Some(kanari_types::transaction::ObjectOwnerKind::Shared {
+                initial_shared_version: 1,
+            }),
             mutable: true,
         })
         .collect::<Vec<_>>();
@@ -156,11 +142,7 @@ fn multiple_object_inputs_validate_in_parameter_order() {
 fn object_input_requires_owner_semantics() {
     let err = MoveRuntime::validate_declared_object_input_bindings(
         &[ObjectInput {
-            object_ref: kanari_types::transaction::ObjectRef::new(
-                "0x1",
-                Some(1),
-                Some("d".to_string()),
-            ),
+            object_ref: kanari_types::transaction::ObjectRef::new("0x1", 1, "d".to_string()),
             owner: None,
             mutable: true,
         }],
@@ -175,8 +157,8 @@ fn policy_object_input(index: usize, mutable: bool, owner: Option<ObjectOwnerKin
     ObjectInput {
         object_ref: kanari_types::transaction::ObjectRef::new(
             format!("0x{:x}", index + 1),
-            Some(index as u64 + 1),
-            Some(format!("digest-{index}")),
+            index as u64 + 1,
+            format!("digest-{index}"),
         ),
         owner,
         mutable,
@@ -185,72 +167,6 @@ fn policy_object_input(index: usize, mutable: bool, owner: Option<ObjectOwnerKin
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(1024))]
-    #[test]
-    fn raw_address_mutability_policy_never_allows_cross_owner_owned_objects(
-        requested_mutable in any::<bool>(),
-        is_coin in any::<bool>(),
-    ) {
-        let owner = AccountAddress::from_hex_literal("0x1111").unwrap();
-        let sender = AccountAddress::from_hex_literal("0x2222").unwrap();
-        let object_type = if is_coin {
-            format!("0x2::coin::Coin<{}>", kanari_types::gas_coin::GAS_COIN)
-        } else {
-            "0x48::escrow_like::Marker".to_string()
-        };
-
-        prop_assert!(!MoveRuntime::can_mutably_borrow_preloaded_object(
-            requested_mutable,
-            &object_type,
-            &ObjectOwnerKind::address_owner(&owner),
-            owner,
-            Some(sender),
-        ));
-    }
-
-    #[test]
-    fn address_owned_cross_owner_policy_always_rejects_mutation(
-        requested_mutable in any::<bool>(),
-    ) {
-        let owner = AccountAddress::from_hex_literal("0x1111").unwrap();
-        let sender = AccountAddress::from_hex_literal("0x2222").unwrap();
-
-        let allowed = MoveRuntime::can_mutably_borrow_preloaded_object(
-            requested_mutable,
-            "0x48::escrow_like::Marker",
-            &ObjectOwnerKind::address_owner(&owner),
-            owner,
-            Some(sender),
-        );
-
-        prop_assert!(!allowed);
-    }
-
-    #[test]
-    fn owner_and_shared_policy_respects_mutable_and_immutable_flags(
-        requested_mutable in any::<bool>(),
-        use_shared in any::<bool>(),
-        use_immutable in any::<bool>(),
-    ) {
-        let owner = AccountAddress::from_hex_literal("0x1111").unwrap();
-        let owner_kind = if use_immutable {
-            ObjectOwnerKind::Immutable
-        } else if use_shared {
-            ObjectOwnerKind::Shared
-        } else {
-            ObjectOwnerKind::address_owner(&owner)
-        };
-
-        let allowed = MoveRuntime::can_mutably_borrow_preloaded_object(
-            requested_mutable,
-            "0x48::escrow_like::Marker",
-            &owner_kind,
-            owner,
-            Some(owner),
-        );
-
-        prop_assert_eq!(allowed, requested_mutable && !use_immutable);
-    }
-
     #[test]
     fn object_input_binding_policy_matrix_is_strict(
         requirement_mutability in prop::collection::vec(any::<bool>(), 0..8),
@@ -272,7 +188,7 @@ proptest! {
             .map(|(index, mutable)| {
                 let owner = match owner_selector.get(index).copied().unwrap_or(0) {
                     0 => Some(ObjectOwnerKind::AddressOwner(format!("0x{:x}", index + 0x100))),
-                    1 => Some(ObjectOwnerKind::Shared),
+                    1 => Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }),
                     2 => Some(ObjectOwnerKind::Immutable),
                     _ => None,
                 };

@@ -45,7 +45,6 @@ module dex_v1::dex_v1 {
             lp_supply,
             fee_percent
         };
-        object::save_object(&pool);
         transfer::public_transfer(pool, tx_context::sender(ctx));
     }
 
@@ -66,23 +65,16 @@ module dex_v1::dex_v1 {
     }
 
     // =================================================================
-    // 2. Add Liquidity (Entry Function with Object ID and Amounts)
+    // 2. Add Liquidity with explicit pool and coin objects.
     // =================================================================
     public entry fun add_liquidity<CoinTypeA, CoinTypeB>(
-        pool_id: address,
-        coin_a_id: address,
-        coin_b_id: address,
+        pool: &mut Pool<CoinTypeA, CoinTypeB>,
+        coin_a: &mut Coin<CoinTypeA>,
+        coin_b: &mut Coin<CoinTypeB>,
         amount_a: u64,
         amount_b: u64,
         ctx: &mut TxContext
     ) {
-        // Load Pool object from storage
-        let pool: &mut Pool<CoinTypeA, CoinTypeB> = object::borrow_global_mut<Pool<CoinTypeA, CoinTypeB>>(
-            pool_id
-        );
-        // Load Coin objects from storage
-        let coin_a: &mut Coin<CoinTypeA> = object::borrow_global_mut<Coin<CoinTypeA>>(coin_a_id);
-        let coin_b: &mut Coin<CoinTypeB> = object::borrow_global_mut<Coin<CoinTypeB>>(coin_b_id);
         // Split specific amounts from coins
         let coin_a_obj = coin::split(coin_a, amount_a, ctx);
         let coin_b_obj = coin::split(coin_b, amount_b, ctx);
@@ -124,21 +116,13 @@ module dex_v1::dex_v1 {
     }
 
     // =================================================================
-    // 3. Remove Liquidity (Entry Function with Object ID)
+    // 3. Remove Liquidity with explicit pool and LP coin objects.
     // =================================================================
     public entry fun remove_liquidity<CoinTypeA, CoinTypeB>(
-        pool_id: address,
-        lp_coin_id: address,
+        pool: &mut Pool<CoinTypeA, CoinTypeB>,
+        lp_coin: &mut Coin<LP_TOKEN<CoinTypeA, CoinTypeB>>,
         ctx: &mut TxContext
     ) {
-        // Load Pool object from storage
-        let pool: &mut Pool<CoinTypeA, CoinTypeB> = object::borrow_global_mut<Pool<CoinTypeA, CoinTypeB>>(
-            pool_id
-        );
-        // Load LP Coin object from storage
-        let lp_coin: &mut Coin<LP_TOKEN<CoinTypeA, CoinTypeB>> = object::borrow_global_mut<Coin<LP_TOKEN<CoinTypeA, CoinTypeB>>>(
-            lp_coin_id
-        );
         // Get amount first before splitting
         let lp_amount = coin::value(lp_coin);
         // Split LP coin to get the full amount
@@ -179,20 +163,14 @@ module dex_v1::dex_v1 {
     }
 
     // =================================================================
-    // 4. Swap A for B (Entry Function with Object ID and Amount)
+    // 4. Swap A for B with explicit pool and input coin objects.
     // =================================================================
     public entry fun swap_a_for_b<CoinTypeA, CoinTypeB>(
-        pool_id: address,
-        coin_in_id: address,
+        pool: &mut Pool<CoinTypeA, CoinTypeB>,
+        coin_in: &mut Coin<CoinTypeA>,
         amount_in: u64,
         ctx: &mut TxContext
     ) {
-        // Load Pool object from storage
-        let pool: &mut Pool<CoinTypeA, CoinTypeB> = object::borrow_global_mut<Pool<CoinTypeA, CoinTypeB>>(
-            pool_id
-        );
-        // Load input Coin object from storage
-        let coin_in: &mut Coin<CoinTypeA> = object::borrow_global_mut<Coin<CoinTypeA>>(coin_in_id);
         // Split specific amount from coin
         let coin_in_obj = coin::split(coin_in, amount_in, ctx);
         // Call internal function
@@ -225,20 +203,14 @@ module dex_v1::dex_v1 {
     }
 
     // =================================================================
-    // 5. Swap B for A (Entry Function with Object ID and Amount)
+    // 5. Swap B for A with explicit pool and input coin objects.
     // =================================================================
     public entry fun swap_b_for_a<CoinTypeA, CoinTypeB>(
-        pool_id: address,
-        coin_in_id: address,
+        pool: &mut Pool<CoinTypeA, CoinTypeB>,
+        coin_in: &mut Coin<CoinTypeB>,
         amount_in: u64,
         ctx: &mut TxContext
     ) {
-        // Load Pool object from storage
-        let pool: &mut Pool<CoinTypeA, CoinTypeB> = object::borrow_global_mut<Pool<CoinTypeA, CoinTypeB>>(
-            pool_id
-        );
-        // Load input Coin object from storage
-        let coin_in: &mut Coin<CoinTypeB> = object::borrow_global_mut<Coin<CoinTypeB>>(coin_in_id);
         // Split specific amount from coin
         let coin_in_obj = coin::split(coin_in, amount_in, ctx);
         // Call internal function

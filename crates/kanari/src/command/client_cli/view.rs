@@ -211,8 +211,8 @@ impl View {
         Ok(ObjectInput {
             object_ref: ObjectRef::new(
                 parts[1].to_string(),
-                Some(parts[2].parse().context("Invalid owned input version")?),
-                Some(parts[3].to_string()),
+                parts[2].parse().context("Invalid owned input version")?,
+                parts[3].to_string(),
             ),
             owner: Some(ObjectOwnerKind::AddressOwner(parts[0].to_string())),
             mutable: false,
@@ -228,8 +228,8 @@ impl View {
         Ok(ObjectInput {
             object_ref: ObjectRef::new(
                 parts[0].to_string(),
-                Some(parts[1].parse().context("Invalid object input version")?),
-                Some(parts[2].to_string()),
+                parts[1].parse().context("Invalid object input version")?,
+                parts[2].to_string(),
             ),
             owner: Some(owner),
             mutable: false,
@@ -242,7 +242,10 @@ impl View {
             inputs.push(self.parse_owned_input(input)?);
         }
         for input in &self.shared_inputs {
-            inputs.push(self.parse_unowned_input(input, ObjectOwnerKind::Shared)?);
+            inputs.push(self.parse_unowned_input(
+                input,
+                ObjectOwnerKind::Shared { initial_shared_version: 1 },
+            )?);
         }
         for input in &self.immutable_inputs {
             inputs.push(self.parse_unowned_input(input, ObjectOwnerKind::Immutable)?);

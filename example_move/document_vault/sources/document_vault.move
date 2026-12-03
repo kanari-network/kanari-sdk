@@ -119,7 +119,7 @@ module document_vault::document_vault {
     }
 
     /// API-first update path. The runtime authenticates the mutable object input.
-    public entry fun update_document_ref(
+    public entry fun update_document(
         doc: &mut Document,
         title: String,
         uri: String,
@@ -146,8 +146,6 @@ module document_vault::document_vault {
         doc.public_read = public_read;
         doc.updated_at_ms = now;
 
-        object::save_object(doc);
-
         event::emit(
             DocumentUpdated {
                 document_id,
@@ -160,23 +158,8 @@ module document_vault::document_vault {
         );
     }
 
-    /// CLI-compatible update path for clients that pass an object id.
-    public entry fun update_document(
-        document_id: address,
-        title: String,
-        uri: String,
-        content_hash: vector<u8>,
-        mime_type: String,
-        size_bytes: u64,
-        public_read: bool,
-        ctx: &mut TxContext
-    ) {
-        let doc: &mut Document = object::borrow_global_mut<Document>(document_id);
-        update_document_ref(doc, title, uri, content_hash, mime_type, size_bytes, public_read, ctx);
-    }
-
     /// Grants `reader` access to `doc`. Requires the owner capability.
-    public entry fun grant_access_ref(
+    public entry fun grant_access(
         doc: &mut Document,
         reader: address,
         ctx: &mut TxContext
@@ -192,8 +175,6 @@ module document_vault::document_vault {
                 granted_at_ms: now
             }
         );
-        object::save_object(doc);
-
         event::emit(
             DocumentAccessChanged {
                 document_id: object::uid_address(&doc.id),
@@ -205,18 +186,8 @@ module document_vault::document_vault {
         );
     }
 
-    /// Grants `reader` access to `document_id`. Requires the owner capability.
-    public entry fun grant_access(
-        document_id: address,
-        reader: address,
-        ctx: &mut TxContext
-    ) {
-        let doc: &mut Document = object::borrow_global_mut<Document>(document_id);
-        grant_access_ref(doc, reader, ctx);
-    }
-
     /// Revokes `reader` access from `doc`. Requires the owner capability.
-    public entry fun revoke_access_ref(
+    public entry fun revoke_access(
         doc: &mut Document,
         reader: address,
         ctx: &mut TxContext
@@ -228,8 +199,6 @@ module document_vault::document_vault {
 
         vector::swap_remove(&mut doc.grants, i);
         let now = tx_context::epoch_timestamp_ms(ctx);
-        object::save_object(doc);
-
         event::emit(
             DocumentAccessChanged {
                 document_id: object::uid_address(&doc.id),
@@ -239,16 +208,6 @@ module document_vault::document_vault {
                 timestamp_ms: now
             }
         );
-    }
-
-    /// Revokes `reader` access from `document_id`. Requires the owner capability.
-    public entry fun revoke_access(
-        document_id: address,
-        reader: address,
-        ctx: &mut TxContext
-    ) {
-        let doc: &mut Document = object::borrow_global_mut<Document>(document_id);
-        revoke_access_ref(doc, reader, ctx);
     }
 
     /// Returns true if `reader` can read `doc` (owner, public_read, or granted access).

@@ -23,12 +23,31 @@ fn create_dummy_tx(sender: &str, module: &str, object: Option<&str>) -> SignedTr
         object_inputs: object
             .map(|obj| {
                 vec![ObjectInput {
-                    object_ref: ObjectRef::new(obj.to_string(), None, None),
+                    object_ref: ObjectRef::new(obj.to_string(), 1, "0xdigest".to_string()),
                     owner: Some(ObjectOwnerKind::AddressOwner(sender.to_string())),
                     mutable: true,
                 }]
             })
             .unwrap_or_default(),
+        gas_payment: None,
+        gas_limit: 1000,
+        gas_price: 1,
+    };
+    SignedTransaction::new(tx)
+}
+
+fn create_dummy_shared_tx(sender: &str, module: &str, object: &str) -> SignedTransaction {
+    let tx = Transaction::ExecuteFunction {
+        sender: sender.to_string(),
+        module: module.to_string(),
+        function: "test".to_string(),
+        type_args: vec![],
+        args: vec![],
+        object_inputs: vec![ObjectInput {
+            object_ref: ObjectRef::new(object.to_string(), 1, "0xdigest".to_string()),
+            owner: Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }),
+            mutable: true,
+        }],
         gas_payment: None,
         gas_limit: 1000,
         gas_price: 1,
@@ -105,6 +124,27 @@ fn test_later_independent_transaction_is_not_moved_before_earlier_conflict() {
     assert_eq!(waves[0].len(), 2);
     assert_eq!(waves[1].len(), 2);
 
+    let actual_hashes = waves
+        .iter()
+        .flat_map(|wave| wave.iter().map(|tx| tx.transaction_hash().to_vec()))
+        .collect::<Vec<_>>();
+    assert_eq!(actual_hashes, expected_hashes);
+}
+
+#[test]
+fn shared_object_transactions_keep_consensus_order_across_waves() {
+    let txs = vec![
+        create_dummy_shared_tx("A", "M1", "Shared"),
+        create_dummy_tx("B", "M2", Some("Independent")),
+        create_dummy_shared_tx("C", "M3", "Shared"),
+    ];
+    let expected_hashes = txs.iter().map(|tx| tx.transaction_hash().to_vec()).collect::<Vec<_>>();
+
+    let waves = TransactionScheduler::schedule(txs);
+
+    assert_eq!(waves.len(), 2);
+    assert_eq!(waves[0].len(), 2);
+    assert_eq!(waves[1].len(), 1);
     let actual_hashes = waves
         .iter()
         .flat_map(|wave| wave.iter().map(|tx| tx.transaction_hash().to_vec()))

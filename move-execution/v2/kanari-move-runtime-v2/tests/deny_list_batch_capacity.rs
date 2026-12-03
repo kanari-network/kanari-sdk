@@ -32,7 +32,7 @@ use kanari_move_runtime_v2::move_runtime::EntryFunctionObjectContext;
 use kanari_move_runtime_v2::move_runtime::MoveRuntime;
 use kanari_move_runtime_v2::state::StateManager;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
-use kanari_types::transaction::{ObjectInput, ObjectOwnerKind, ObjectRef};
+use kanari_types::transaction::{ObjectInput, ObjectRef};
 use move_core_types::account_address::AccountAddress;
 use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::ModuleId;
@@ -97,7 +97,7 @@ fn deny_policy_reads_stay_within_the_fixed_budget_at_scale() -> Result<()> {
         &module_id,
         "mint",
         vec![object_arg(&treasury_id)?, bcs::to_bytes(&10_000u64)?],
-        vec![owned_input(&treasury_id, &sender_hex)],
+        vec![object_input(&state, &treasury_id, true)?],
         None,
     )
     .context("mint initial supply")?;
@@ -135,7 +135,10 @@ fn deny_policy_reads_stay_within_the_fixed_budget_at_scale() -> Result<()> {
                 object_arg(&deny_cap_id)?,
                 bcs::to_bytes(&chunk_addrs)?,
             ],
-            vec![shared_input(DENY_LIST_ID, true), owned_input(&deny_cap_id, &sender_hex)],
+            vec![
+                object_input(&state, DENY_LIST_ID, true)?,
+                object_input(&state, &deny_cap_id, true)?,
+            ],
             None,
         )
         .with_context(|| format!("batch add chunk {start} failed"))?;
@@ -153,6 +156,7 @@ fn deny_policy_reads_stay_within_the_fixed_budget_at_scale() -> Result<()> {
     // Denied recipient: the full-list scan must still complete and answer.
     let error = attempt_transfer(
         &rt_enforced,
+        &state,
         &module_id,
         "split_then_transfer",
         &coin_id,
@@ -179,6 +183,7 @@ fn deny_policy_reads_stay_within_the_fixed_budget_at_scale() -> Result<()> {
     // transfer — the regression this test exists to catch.
     let ok_transfer = attempt_transfer(
         &rt_enforced,
+        &state,
         &module_id,
         "split_then_transfer",
         &coin_id,
@@ -211,6 +216,7 @@ fn deny_policy_reads_stay_within_the_fixed_budget_at_scale() -> Result<()> {
 /// plain, unchecked path (`coin::split` + `public_transfer`).
 fn attempt_transfer(
     runtime: &MoveRuntime,
+    state: &StateManager,
     module_id: &ModuleId,
     function: &str,
     coin_id: &str,
@@ -223,7 +229,7 @@ fn attempt_transfer(
         module_id,
         function,
         vec![object_arg(coin_id)?, bcs::to_bytes(&amount)?, bcs::to_bytes(recipient)?],
-        vec![owned_input(coin_id, &module_id.address().to_hex_literal())],
+        vec![object_input(state, coin_id, true)?],
         gas_info,
     )
 }
@@ -269,7 +275,9 @@ fn execute(
             tx_hash: Some({
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static C: AtomicU64 = AtomicU64::new(1);
-                C.fetch_add(1, Ordering::Relaxed).to_le_bytes().to_vec()
+                let mut digest = vec![0; 32];
+                digest[..8].copy_from_slice(&C.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+                digest
             }),
             persist_runtime_state: true,
             state_overlay: None,
@@ -277,20 +285,13 @@ fn execute(
     )
 }
 
-fn owned_input(object_id: &str, owner_hex: &str) -> ObjectInput {
-    ObjectInput {
-        object_ref: ObjectRef::new(object_id.to_string(), None, None),
-        owner: Some(ObjectOwnerKind::AddressOwner(owner_hex.to_string())),
-        mutable: true,
-    }
-}
-
-fn shared_input(object_id: &str, mutable: bool) -> ObjectInput {
-    ObjectInput {
-        object_ref: ObjectRef::new(object_id.to_string(), None, None),
-        owner: Some(ObjectOwnerKind::Shared),
+fn object_input(state: &StateManager, object_id: &str, mutable: bool) -> Result<ObjectInput> {
+    let object = state.get_object(object_id)?.context("object input must exist")?;
+    Ok(ObjectInput {
+        object_ref: ObjectRef::new(object_id.to_string(), object.version, object.digest(object_id)),
+        owner: Some(object.owner_kind),
         mutable,
-    }
+    })
 }
 
 fn create_test_package() -> Result<PathBuf> {

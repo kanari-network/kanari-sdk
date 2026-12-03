@@ -41,6 +41,16 @@ function readOwnerLabel(value: unknown) {
   if (typeof ownerKind === "string" && ownerKind) {
     return ownerKind.replace(/_/g, " ");
   }
+  // Current nodes serialize owner_kind as an externally tagged enum object,
+  // e.g. {"Shared":{"initial_shared_version":7}} or {"ObjectOwner":"0x..."}.
+  if (ownerKind && typeof ownerKind === "object" && !Array.isArray(ownerKind)) {
+    const ownerRecord = asRecord(ownerKind);
+    if ("AddressOwner" in ownerRecord) return "address owner";
+    if ("Shared" in ownerRecord) return "shared";
+    if ("Immutable" in ownerRecord) return "immutable";
+    const objectOwner = ownerRecord.ObjectOwner;
+    if (typeof objectOwner === "string") return `owned by object ${shortHash(objectOwner, 10, 6)}`;
+  }
 
   if (directOwner && typeof directOwner === "object" && !Array.isArray(directOwner)) {
     const ownerRecord = asRecord(directOwner);
@@ -48,6 +58,8 @@ function readOwnerLabel(value: unknown) {
     if (typeof addressOwner === "string") return `owned by ${shortHash(addressOwner, 10, 6)}`;
     if ("Shared" in ownerRecord) return "shared";
     if ("Immutable" in ownerRecord) return "immutable";
+    const objectOwner = ownerRecord.ObjectOwner;
+    if (typeof objectOwner === "string") return `owned by object ${shortHash(objectOwner, 10, 6)}`;
   }
 
   return "";

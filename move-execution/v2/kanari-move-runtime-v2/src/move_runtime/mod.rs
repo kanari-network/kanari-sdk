@@ -5,7 +5,7 @@
 //!
 //! Responsibilities, kept deliberately narrow:
 //! - execute entry functions and module publish/upgrade through the Move VM;
-//! - resolve modules, resources and objects from canonical state;
+//! - resolve modules and objects from canonical state;
 //! - translate VM write-sets into [`crate::changeset::ChangeSet`] object effects;
 //! - enforce object input ownership and object id canonicalization.
 //!
@@ -14,18 +14,14 @@
 use crate::state::default_owner_kind_for_type;
 use crate::storage::resolver::KanariMoveResolver;
 use anyhow::{Context, Result, ensure};
-use kanari_system_natives::child::ChildIndexExt;
 use kanari_system_natives::dynamic_field::{DynamicFieldOp, DynamicFieldsExt};
 use kanari_system_natives::event::CapturedEvent;
 use kanari_system_natives::event::EventsExt;
-use kanari_system_natives::object::{
-    BorrowedObject, BorrowedObjectsExt, DeletedObject, DeletedObjectsExt, LoadedObjectsExt,
-    SavedObject, SavedObjectsExt,
-};
+use kanari_system_natives::object::{DeletedObject, DeletedObjectsExt};
 use kanari_system_natives::transfer_natives::{TransferredObject, TransferredObjectsExt};
 use kanari_system_natives::types::ClaimedWitnessesExt;
 use kanari_types::clock::{Clock, ClockModule};
-use kanari_types::hash::{blake3, blake3_hex_0x};
+use kanari_types::hash::blake3;
 
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::event::Event;
@@ -122,12 +118,9 @@ struct ObjectParamBindingRequirement {
 struct SessionNativeOutputs {
     transferred: Vec<TransferredObject>,
     events: Vec<CapturedEvent>,
-    saved: Vec<SavedObject>,
     deleted: Vec<DeletedObject>,
     dynamic_fields: Vec<DynamicFieldOp>,
-    borrowed: Vec<BorrowedObject>,
     claimed_witnesses: std::collections::BTreeSet<String>,
-    child_links: Vec<(String, Vec<u8>, Option<Vec<u8>>)>,
 }
 
 impl SessionNativeOutputs {
@@ -135,12 +128,9 @@ impl SessionNativeOutputs {
         Self {
             transferred: exts.get_mut::<TransferredObjectsExt>().take_all(),
             events: exts.get_mut::<EventsExt>().take_all(),
-            saved: exts.get_mut::<SavedObjectsExt>().take_all(),
             deleted: exts.get_mut::<DeletedObjectsExt>().take_all(),
             dynamic_fields: exts.get_mut::<DynamicFieldsExt>().take_all(),
-            borrowed: exts.get_mut::<BorrowedObjectsExt>().take_all(),
             claimed_witnesses: exts.get_mut::<ClaimedWitnessesExt>().take_pending(),
-            child_links: exts.get_mut::<ChildIndexExt>().take_pending(),
         }
     }
 
@@ -167,11 +157,27 @@ impl SessionNativeOutputs {
         }
         for op in dynamic_fields {
             match op {
-                DynamicFieldOp::Add { object_id, name_bytes, value_bytes } => {
-                    cs.added_dynamic_fields.push((object_id, name_bytes, value_bytes));
+                DynamicFieldOp::Add {
+                    object_id,
+                    name_bytes,
+                    name_type,
+                    value_type,
+                    value_bytes,
+                } => {
+                    cs.added_dynamic_fields.push(crate::changeset::DynamicFieldWrite {
+                        parent_id: object_id,
+                        name_bytes,
+                        name_type,
+                        value_type,
+                        value_bytes,
+                    });
                 }
-                DynamicFieldOp::Remove { object_id, name_bytes } => {
-                    cs.removed_dynamic_fields.push((object_id, name_bytes));
+                DynamicFieldOp::Remove { object_id, name_bytes, name_type } => {
+                    cs.removed_dynamic_fields.push(crate::changeset::DynamicFieldRemoval {
+                        parent_id: object_id,
+                        name_bytes,
+                        name_type,
+                    });
                 }
             }
         }
@@ -364,8 +370,8 @@ impl MoveRuntime {
         }
     }
 
-    fn object_digest(data: &[u8]) -> String {
-        blake3_hex_0x(data)
+    fn object_digest(stored: &StoredObject) -> String {
+        stored.digest()
     }
 
     fn load_object_by_ref_checked(&self, object_ref: &ObjectRef) -> Result<StoredObject> {
@@ -373,25 +379,21 @@ impl MoveRuntime {
             .object_storage
             .get_object(&object_ref.object_id)?
             .with_context(|| format!("Object input {} was not found", object_ref.object_id))?;
-        if let Some(version) = object_ref.version {
-            ensure!(
-                stored_obj.version == version,
-                "Object input {} version mismatch: expected {}, found {}",
-                object_ref.object_id,
-                version,
-                stored_obj.version
-            );
-        }
-        if let Some(expected_digest) = &object_ref.digest {
-            let actual_digest = Self::object_digest(&stored_obj.data);
-            ensure!(
-                actual_digest == *expected_digest,
-                "Object input {} digest mismatch: expected {}, found {}",
-                object_ref.object_id,
-                expected_digest,
-                actual_digest
-            );
-        }
+        ensure!(
+            stored_obj.version == object_ref.version,
+            "Object input {} version mismatch: expected {}, found {}",
+            object_ref.object_id,
+            object_ref.version,
+            stored_obj.version
+        );
+        let actual_digest = Self::object_digest(&stored_obj);
+        ensure!(
+            actual_digest == object_ref.digest,
+            "Object input {} digest mismatch: expected {}, found {}",
+            object_ref.object_id,
+            object_ref.digest,
+            actual_digest
+        );
         Ok(stored_obj)
     }
 

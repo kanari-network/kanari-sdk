@@ -391,11 +391,9 @@ impl Multisig {
                     vec![
                         bcs_address_vec(&parsed_owners)?,
                         bcs_u64(*threshold)?,
-                        bcs_addr(&coin_id)?,
                         bcs_u64(amount_mist)?,
                     ],
-                    // Coin stays owned: split off `amount`, remainder saved
-                    // back. Declare mutable so the runtime binds &mut Coin.
+                    // The source coin is an explicit mutable object input.
                     vec![EntryObject { id: coin_id, mutable: true, owner_check: false }],
                 )
                 .await
@@ -432,14 +430,12 @@ impl Multisig {
                         .propose_transfer_entry,
                     vec![resolved_coin_type],
                     vec![
-                        bcs_addr(&normalize_addr(wallet)?)?,
                         bcs_addr(&normalize_addr(to)?)?,
                         bcs_u64(amount_mist)?,
                         bcs_string(description)?,
                         bcs_u64(*ttl_ms)?,
                     ],
-                    // propose takes &wallet (read-only): immutable so
-                    // co-owners can propose without owning the wallet.
+                    // Propose reads the wallet through an immutable object input.
                     vec![EntryObject { id: wallet.clone(), mutable: false, owner_check: false }],
                 )
                 .await
@@ -468,11 +464,9 @@ impl Multisig {
                     &client,
                     kanari_types::multisig::MultisigModule::entry_functions().approve_entry,
                     vec![resolved_coin_type],
-                    vec![
-                        bcs_addr(&normalize_addr(wallet)?)?,
-                        bcs_addr(&normalize_addr(proposal)?)?,
-                    ],
-                    // approve takes (&wallet, &mut proposal).
+                    vec![bcs_addr(&normalize_addr(proposal)?)?],
+                    // Approve reads the wallet explicitly and updates the
+                    // proposal by its declared mutable object input.
                     vec![
                         EntryObject { id: wallet.clone(), mutable: false, owner_check: false },
                         EntryObject { id: proposal.clone(), mutable: true, owner_check: false },
@@ -504,11 +498,9 @@ impl Multisig {
                     &client,
                     kanari_types::multisig::MultisigModule::entry_functions().execute_entry,
                     vec![resolved_coin_type],
-                    vec![
-                        bcs_addr(&normalize_addr(wallet)?)?,
-                        bcs_addr(&normalize_addr(proposal)?)?,
-                    ],
-                    // execute consumes the proposal and mutates the wallet.
+                    vec![bcs_addr(&normalize_addr(proposal)?)?],
+                    // Execute mutates the wallet explicitly and updates the
+                    // proposal by its declared mutable object input.
                     vec![
                         EntryObject { id: wallet.clone(), mutable: true, owner_check: false },
                         EntryObject { id: proposal.clone(), mutable: true, owner_check: false },
@@ -540,11 +532,9 @@ impl Multisig {
                     &client,
                     kanari_types::multisig::MultisigModule::entry_functions().cancel_entry,
                     vec![resolved_coin_type],
-                    vec![
-                        bcs_addr(&normalize_addr(wallet)?)?,
-                        bcs_addr(&normalize_addr(proposal)?)?,
-                    ],
-                    // cancel reads the wallet, consumes the proposal.
+                    vec![bcs_addr(&normalize_addr(proposal)?)?],
+                    // Cancel reads the wallet explicitly and updates the
+                    // proposal by its declared mutable object input.
                     vec![
                         EntryObject { id: wallet.clone(), mutable: false, owner_check: false },
                         EntryObject { id: proposal.clone(), mutable: true, owner_check: false },
@@ -586,11 +576,7 @@ impl Multisig {
                     &client,
                     kanari_types::multisig::MultisigModule::entry_functions().deposit_entry,
                     vec![resolved_coin_type],
-                    vec![
-                        bcs_addr(&normalize_addr(wallet)?)?,
-                        bcs_addr(&coin_id)?,
-                        bcs_u64(amount_mist)?,
-                    ],
+                    vec![bcs_u64(amount_mist)?],
                     // deposit mutates both wallet and source coin.
                     vec![
                         EntryObject { id: wallet.clone(), mutable: true, owner_check: false },

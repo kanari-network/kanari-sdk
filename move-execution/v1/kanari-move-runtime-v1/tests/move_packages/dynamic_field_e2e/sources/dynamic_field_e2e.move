@@ -15,17 +15,14 @@ module tester::dynamic_field_e2e {
 
     public entry fun add_value(host: &mut Host, key: u64, value: u64) {
         dynamic_field::add<u64, u64>(&mut host.id, key, value);
-        object::save_object(host);
     }
 
     public entry fun write_value(host: &mut Host, key: u64, value: u64) {
         *dynamic_field::borrow_mut<u64, u64>(&mut host.id, key) = value;
-        object::save_object(host);
     }
 
     public entry fun remove_value(host: &mut Host, key: u64) {
         let _ = dynamic_field::remove<u64, u64>(&mut host.id, key);
-        object::save_object(host);
     }
 
     public fun read_value(host: &Host, key: u64): u64 {

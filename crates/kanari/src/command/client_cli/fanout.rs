@@ -101,8 +101,8 @@ impl Fanout {
         let source_input = ObjectInput {
             object_ref: ObjectRef::new(
                 source.id.clone(),
-                Some(source.version),
-                source.digest.clone(),
+                source.version,
+                source.digest.clone().context("source coin object is missing its digest")?,
             ),
             owner: Some(source.owner_kind.clone()),
             mutable: true,

@@ -24,7 +24,7 @@
 //!     // Create and sign a transaction
 //!     let tx = Transaction::new_transfer_with_object_ref(
 //!         session.wallet_address.clone(),
-//!         ObjectRef::new("0x2", Some(1), Some("0xdigest".to_string())),
+//!         ObjectRef::new("0x2", 1, "0xdigest".to_string()),
 //!         "0x3".to_string(),
 //!         1_000,
 //!         0,

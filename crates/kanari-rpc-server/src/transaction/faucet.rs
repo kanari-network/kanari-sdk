@@ -477,8 +477,8 @@ mod tests {
         use kanari_types::transaction::{ObjectOwnerKind, ObjectRef};
 
         let cap_input = ObjectInput {
-            object_ref: ObjectRef::new("0x1234".to_string(), Some(7), Some("0xabcd".to_string())),
-            owner: Some(ObjectOwnerKind::Shared),
+            object_ref: ObjectRef::new("0x1234".to_string(), 1, "0xdigest".to_string()),
+            owner: Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }),
             mutable: true,
         };
         let request = faucet_build_request(

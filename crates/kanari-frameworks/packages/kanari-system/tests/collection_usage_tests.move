@@ -9,11 +9,11 @@ module kanari_system::collection_usage_tests {
     use kanari_system::table;
     use kanari_system::tx_context;
 
-    struct Host has key, store, drop {
+    struct Host has key, store {
         id: UID
     }
 
-    struct Child has key, store, drop {
+    struct Child has key, store {
         id: UID,
         value: u64
     }
@@ -137,6 +137,10 @@ module kanari_system::collection_usage_tests {
 
         dynamic_field::add<u64, u64>(&mut host.id, 1, 10);
         dynamic_field::add<u64, u64>(&mut host.id, 1, 20);
+        // Unreachable at runtime (the duplicate add aborts), but it keeps the
+        // linear `UID` consumed on the compiler-visible path.
+        let Host { id } = host;
+        object::delete(id);
     }
 
     #[test]
@@ -182,6 +186,7 @@ module kanari_system::collection_usage_tests {
         assert!(!kanari_system::coin::deny_list_contains<u64>(&denylist, @0x100), 42);
         assert!(kanari_system::coin::deny_list_contains<u64>(&denylist, @0x200), 43);
         kanari_system::transfer::public_freeze_object(denylist);
+        kanari_system::transfer::public_freeze_object(cap);
     }
 
 }

@@ -56,19 +56,16 @@ fuzz_target!(|data: &[u8]| {
         }
 
         // Digest and object_ref must match the stored payload.
-        let digest = created.digest();
+        const OBJECT_ID: &str =
+            "0x000000000000000000000000000000000000000000000000000000000000007e";
+        let digest = created.digest(OBJECT_ID);
         assert!(!digest.is_empty(), "digest must never be empty");
-        let object_ref = created.object_ref(
-            "0x000000000000000000000000000000000000000000000000000000000000007e",
-        );
-        assert_eq!(
-            object_ref.object_id,
-            "0x000000000000000000000000000000000000000000000000000000000000007e"
-        );
-        assert_eq!(object_ref.version, Some(created.version));
+        let object_ref = created.object_ref(OBJECT_ID);
+        assert_eq!(object_ref.object_id, OBJECT_ID);
+        assert_eq!(object_ref.version, created.version);
         assert_eq!(object_ref.digest.as_ref(), Some(&digest));
 
-        // The same payload without UID/ID must produce the same digest.
+        // The same object state without UID/ID must produce the same digest.
         let created_no_uid = CreatedObject {
             owner,
             owner_kind,
@@ -78,10 +75,7 @@ fuzz_target!(|data: &[u8]| {
             data: payload,
             version,
         };
-        assert_eq!(created_no_uid.digest(), digest);
-        let _ = created_no_uid.object_ref(
-            "0x000000000000000000000000000000000000000000000000000000000000007f",
-        );
+        assert_eq!(created_no_uid.digest(OBJECT_ID), digest);
     }
 
     // Immutable Package objects carry published module names.
@@ -116,7 +110,7 @@ fuzz_target!(|data: &[u8]| {
     let owner_hex = kanari_types::object::object_id_for_address(&sample_owner_address());
     for kind in [
         ObjectOwnerKind::AddressOwner(owner_hex.clone()),
-        ObjectOwnerKind::Shared,
+        ObjectOwnerKind::Shared { initial_shared_version: 1 },
         ObjectOwnerKind::Immutable,
     ] {
         if let Ok(json) = serde_json::to_string(&kind) {

@@ -80,10 +80,15 @@ pub(crate) fn build_object_input(
                 );
             }
         }
-        ObjectOwnerKind::Shared | ObjectOwnerKind::Immutable => (),
+        // Object-owned inputs are reachable only through their parent object's
+        // input, not through the sender's address; shared/immutable inputs are
+        // likewise not address-owned.
+        ObjectOwnerKind::ObjectOwner(_)
+        | ObjectOwnerKind::Shared { .. }
+        | ObjectOwnerKind::Immutable => (),
     }
 
-    Ok(object_input_from_info(object))
+    transaction_object_input_from_info(object)
 }
 
 /// Convert a resolved object record into the canonical transaction input.
@@ -91,12 +96,27 @@ pub(crate) fn build_object_input(
 /// View calls do not have a transaction sender, so they preserve the
 /// authoritative owner-kind from storage without the submitted-transaction
 /// ownership check performed by [`build_object_input`].
-fn object_input_from_info(object: &kanari_rpc_api::ObjectInfo) -> ObjectInput {
-    ObjectInput {
-        object_ref: ObjectRef::new(object.id.clone(), Some(object.version), object.digest.clone()),
+fn object_input_from_info(object: &kanari_rpc_api::ObjectInfo) -> anyhow::Result<ObjectInput> {
+    let digest = object
+        .digest
+        .clone()
+        .filter(|digest| !digest.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Object input {} is missing its digest", object.id))?;
+    Ok(ObjectInput {
+        object_ref: ObjectRef::new(object.id.clone(), object.version, digest),
         owner: Some(object.owner_kind.clone()),
         mutable: !matches!(object.owner_kind, ObjectOwnerKind::Immutable),
+    })
+}
+
+fn transaction_object_input_from_info(
+    object: &kanari_rpc_api::ObjectInfo,
+) -> anyhow::Result<ObjectInput> {
+    let mut input = object_input_from_info(object)?;
+    if let ObjectOwnerKind::Shared { initial_shared_version } = &object.owner_kind {
+        input.object_ref.version = *initial_shared_version;
     }
+    Ok(input)
 }
 
 pub(crate) fn infer_object_inputs(
@@ -127,7 +147,7 @@ pub(crate) fn infer_object_inputs(
         let Some(stored) = state_guard.get_object(&object_id)? else {
             continue;
         };
-        let digest = stored.digest();
+        let digest = stored.digest(&object_id);
         let object = kanari_rpc_api::ObjectInfo {
             id: object_id,
             owner: format!("{:#x}", stored.owner),
@@ -181,7 +201,7 @@ pub(crate) fn infer_view_object_inputs(
         let stored = state_guard.get_object(&object_id)?.ok_or_else(|| {
             anyhow::anyhow!("object parameter {index} references unknown object {object_id}")
         })?;
-        let digest = stored.digest();
+        let digest = stored.digest(&object_id);
         let object = kanari_rpc_api::ObjectInfo {
             id: object_id,
             owner: format!("{:#x}", stored.owner),
@@ -191,7 +211,7 @@ pub(crate) fn infer_view_object_inputs(
             version: stored.version,
             digest: Some(digest),
         };
-        inputs.push(object_input_from_info(&object));
+        inputs.push(transaction_object_input_from_info(&object)?);
     }
     Ok(inputs)
 }

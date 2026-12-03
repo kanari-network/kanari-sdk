@@ -12,7 +12,7 @@ use kanari_types::layout::{MOVE_U64_BYTES, MOVE_UID_BYTES};
 use kanari_types::object::{IDRecord, INITIAL_OBJECT_VERSION, UIDRecord, object_id_for_address};
 use kanari_types::transaction::{
     GasPayment, ObjectChange, ObjectChangeKind, ObjectGraphEdge, ObjectGraphEdgeKind, ObjectInput,
-    ObjectOwnerKind, ObjectRef, TransactionEffects,
+    ObjectOwnerKind, TransactionEffects,
 };
 use move_core_types::account_address::AccountAddress;
 
@@ -212,11 +212,7 @@ impl ChangeSet {
                 object_ref: created.object_ref(object_id),
                 previous_object_ref: match change_type {
                     ObjectChangeKind::Created => None,
-                    _ => Some(ObjectRef::new(
-                        object_id.clone(),
-                        created.version.checked_sub(1),
-                        None,
-                    )),
+                    _ => self.previous_object_refs.get(object_id).cloned(),
                 },
                 type_: Some(created.type_.clone()),
                 owner: Some(created.owner_kind()),
@@ -230,10 +226,14 @@ impl ChangeSet {
         }
 
         for object_id in &self.deleted_objects {
+            let Some(previous_object_ref) = self.previous_object_refs.get(object_id).cloned()
+            else {
+                continue;
+            };
             changes.push(ObjectChange {
                 change_type: ObjectChangeKind::Deleted,
-                object_ref: ObjectRef::new(object_id.clone(), None, None),
-                previous_object_ref: None,
+                object_ref: previous_object_ref.clone(),
+                previous_object_ref: Some(previous_object_ref),
                 type_: None,
                 owner: None,
                 previous_owner: None,
@@ -392,7 +392,7 @@ impl ChangeSet {
         self.input_objects = object_inputs.clone();
         self.shared_inputs = object_inputs
             .iter()
-            .filter(|input| matches!(input.owner, Some(ObjectOwnerKind::Shared)))
+            .filter(|input| matches!(input.owner, Some(ObjectOwnerKind::Shared { .. })))
             .map(|input| input.object_ref.clone())
             .collect();
         self.immutable_inputs = object_inputs

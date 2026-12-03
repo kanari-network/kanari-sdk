@@ -6,13 +6,10 @@
 ///
 /// Custody model:
 /// - The Clock is owned by the system address `@0x0` (see `create`).
-/// - Reads are public: any transaction holding the object, or any contract
-///   via `timestamp_ms_by_address` (which loads it with `borrow_global`),
-///   can call `timestamp_ms`.
+/// - Reads are public, but transactions must pass the Clock as an object input.
 /// - Writes go only through `consensus_commit_prologue`, which requires
 ///   `sender == @0x0` as defense in depth: the runtime routes validator
-///   system transactions from `@0x0`, and grants `borrow_global_mut`
-///   authorization only to those transactions.
+///   system transactions from `@0x0`.
 module kanari_system::clock {
 
     use kanari_system::object::{Self, UID};
@@ -37,18 +34,9 @@ module kanari_system::clock {
         clock.timestamp_ms
     }
 
-    /// Read the Clock at a known address without holding the object.
-    /// Aborts with the object layer's `E_OBJECT_NOT_FOUND` when no Clock
-    /// exists at `clock_addr` in the current execution context.
-    public fun timestamp_ms_by_address(clock_addr: address): u64 {
-        timestamp_ms(object::borrow_global<Clock>(clock_addr))
-    }
-
-    /// Create and share the singleton Clock -- this function is
-    /// called exactly once, during genesis.
+    /// Create the system-owned singleton Clock during genesis.
     /// The Clock is transferred to the system address `@0x0`, which is the
-    /// only sender the runtime will ever authorize to mutate it (see
-    /// `consensus_commit_prologue`). Reads stay public via `borrow_global`.
+    /// only sender allowed to mutate it (see `consensus_commit_prologue`).
     public fun create(ctx: &mut TxContext) {
         assert!(tx_context::sender(ctx) == @0x0, E_NOT_SYSTEM_ADDRESS);
 
@@ -56,8 +44,6 @@ module kanari_system::clock {
             id: object::new(ctx),
             timestamp_ms: 0
         };
-
-        object::save_object(&clock);
 
         // Custody passes to the system address; Move linearity guarantees
         // this function cannot retain a copy.

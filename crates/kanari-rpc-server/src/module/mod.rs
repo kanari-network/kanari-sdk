@@ -311,13 +311,6 @@ pub async fn handle_get_object_by_ref(state: &RpcServerState, request: &RpcReque
         Err(response) => return *response,
     };
 
-    if req.object_ref.version.is_none() || req.object_ref.digest.is_none() {
-        return invalid_params_response(
-            request.id,
-            "object_ref must include (object_id, version, digest)",
-        );
-    }
-
     match state.engine.get_object_by_ref(&req.object_ref) {
         Ok(Some(object)) => respond_with_serialize(request.id, object),
         Ok(None) => internal_error_response(request.id, "Object ref not found"),

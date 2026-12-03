@@ -237,7 +237,8 @@ Hidden for now, but may expose later
 ## Function `derive_id`
 
 Derive an object id.
-Hashes <code>tx_hash || ids_created</code> to produce a unique object address.
+Uses Sui's regular object ID derivation over the transaction digest and
+transaction-local creation counter.
 
 
 <pre><code><b>public</b> <b>fun</b> <a href="../../dependencies/kanari-system/tx_context.md#0x2_tx_context_derive_id">derive_id</a>(tx_hash: <a href="../../dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, ids_created: u64): <b>address</b>

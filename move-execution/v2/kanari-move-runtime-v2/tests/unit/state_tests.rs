@@ -125,6 +125,17 @@ fn new_state_persists_runtime_schema_version() -> Result<()> {
 }
 
 #[test]
+fn move_resource_writes_are_rejected_before_state_mutation() {
+    let mut state = StateManager::new_in_memory();
+    let mut changeset = ChangeSet::new();
+    changeset.record_move_write(b"resource:0x1:0x1::audit::Resource".to_vec(), Some(vec![1, 2, 3]));
+
+    let error = state.apply_changeset_without_supply_validation(&changeset).unwrap_err();
+    assert!(error.to_string().contains("object-only state"));
+    assert_eq!(state.store.load::<Vec<u8>>(b"resource:0x1:0x1::audit::Resource").unwrap(), None);
+}
+
+#[test]
 fn concurrent_rocksdb_state_initialization_runs_genesis_once() -> Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let db_path = temp_dir.path().join("state");
@@ -173,7 +184,7 @@ fn concurrent_rocksdb_state_initialization_runs_genesis_once() -> Result<()> {
 fn access_versions_reject_stale_snapshot_and_survive_commit() -> Result<()> {
     let mut state = StateManager::new_in_memory();
     let mut changeset = ChangeSet::new();
-    let key = b"resource:0x1::test::R".to_vec();
+    let key = b"system:0x1::test::R".to_vec();
     changeset.record_move_write(key.clone(), Some(vec![1, 2, 3]));
     let access = changeset.deterministic_access_set();
     let before = state.access_version_snapshot();
@@ -212,11 +223,11 @@ fn access_versions_only_invalidate_keys_that_changed() -> Result<()> {
     let mut state = StateManager::new_in_memory();
     let snapshot = state.access_version_snapshot();
     let mut write_a = ChangeSet::new();
-    write_a.record_move_write(b"resource:a".to_vec(), Some(vec![1]));
+    write_a.record_move_write(b"system:a".to_vec(), Some(vec![1]));
     let mut read_a = ChangeSet::new();
-    read_a.record_resolver_reads([b"resource:a".to_vec()]);
+    read_a.record_resolver_reads([b"system:a".to_vec()]);
     let mut read_b = ChangeSet::new();
-    read_b.record_resolver_reads([b"resource:b".to_vec()]);
+    read_b.record_resolver_reads([b"system:b".to_vec()]);
 
     state.apply_changeset_without_supply_validation(&write_a)?;
 
@@ -279,7 +290,7 @@ fn speculative_state_clone_shares_overlay_until_first_write() -> Result<()> {
 #[test]
 fn access_version_overflow_rejects_changeset_without_partial_state() -> Result<()> {
     let mut state = StateManager::new_in_memory();
-    let key = b"resource:overflow".to_vec();
+    let key = b"system:overflow".to_vec();
     state.access_versions.insert(key.clone(), u64::MAX);
     let root_before = state.try_compute_state_root()?;
     let overlay_before = state.overlay.clone();
@@ -436,7 +447,7 @@ fn identical_system_clock_replay_does_not_increment_object_version() -> Result<(
         clock_id.to_string(),
         CreatedObject {
             owner: AccountAddress::ZERO,
-            owner_kind: ObjectOwnerKind::Shared,
+            owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
             uid: None,
             id: None,
             type_: "0x3::clock::Clock".to_string(),
@@ -875,7 +886,7 @@ fn native_fanout_with_stale_low_ledger_does_not_lose_supply() -> Result<()> {
     let source_id = format!("0x{}", hex::encode(source_uid));
     let mut fanout = ChangeSet::new();
     fanout.collect_gas(dao, 10);
-    fanout.gas_object_refs.push(ObjectRef::new(source_id.clone(), Some(1), None));
+    fanout.gas_object_refs.push(ObjectRef::new(source_id.clone(), 1, "0xdigest".to_string()));
     // The 20-unit remainder is debited 10 for gas. Twenty 4-unit outputs are
     // added, so the owner's object-backed balance becomes 6,790.
     fanout.created_objects.push((
@@ -1187,7 +1198,12 @@ fn remove_owned_object_index_variants_clears_all_input_spellings() -> Result<()>
     assert_eq!(state.get_owned_objects(&owner)?.len(), 2);
 
     // Removal is keyed by the canonical form regardless of input spelling.
-    state.remove_owned_object_index_variants(owner, short_id, Some(&canonical_id))?;
+    state.remove_owned_object_index_variants(
+        owner,
+        &address_owner(owner),
+        short_id,
+        Some(canonical_id.as_str()),
+    )?;
 
     assert_eq!(state.get_owned_objects(&owner)?, vec!["0x9999".to_string()]);
     Ok(())
@@ -1247,13 +1263,12 @@ fn compute_state_root_ignores_runtime_local_store_keys() -> Result<()> {
     state.store.save(b"framework_manifest:stdlib", &vec!["Local"])?;
     state.store.save(b"object_index", &vec!["0xdead".to_string()])?;
     state.store.save(b"owner_index:\x00", &vec!["0xdead".to_string()])?;
-    state.store.save(b"object:0xdead", &"orphan-runtime-object")?;
-    state.store.save(b"df_0xdead_local", &vec![9u8])?;
+    state.store.save(b"df:0xdead:legacy", &vec![9u8])?;
 
     assert_eq!(
         root_before,
         state.compute_state_root(),
-        "runtime metadata and orphan object-storage keys must not affect canonical state root"
+        "runtime metadata and legacy dynamic-field keys must not affect canonical state root"
     );
 
     Ok(())
@@ -1389,7 +1404,7 @@ fn apply_changeset_rejects_insufficient_debit_without_partial_writes() -> Result
 
     let mut changeset = ChangeSet::new();
     changeset.collect_gas(recipient, 10);
-    changeset.gas_object_refs.push(ObjectRef::new(coin_id, Some(1), None));
+    changeset.gas_object_refs.push(ObjectRef::new(coin_id, 1, "0xdigest".to_string()));
 
     let error = state.apply_changeset(&changeset).unwrap_err();
     assert!(
@@ -1600,7 +1615,7 @@ fn recompute_owner_balances_tracks_coin_objects_after_gas() -> Result<()> {
 
     let mut gas_only = ChangeSet::new();
     gas_only.collect_gas(dao, 210);
-    gas_only.gas_object_refs.push(ObjectRef::new("0xaaaa", Some(1), None));
+    gas_only.gas_object_refs.push(ObjectRef::new("0xaaaa", 1, "0xdigest".to_string()));
     gas_only.created_objects.push((
         "0xaaaa".to_string(),
         address_owned_object(owner, native_coin_type, coin_object_data([0xaa; UID_SIZE], 500), 2),
@@ -1647,7 +1662,7 @@ fn native_coin_object_transfer_applies_gas_delta_without_supply_overcount() -> R
 
     let mut transfer = ChangeSet::new();
     transfer.collect_gas(gas_collector, 10);
-    transfer.gas_object_refs.push(ObjectRef::new("0xaaaa", Some(1), None));
+    transfer.gas_object_refs.push(ObjectRef::new("0xaaaa", 1, "0xdigest".to_string()));
     transfer.created_objects.push((
         "0xaaaa".to_string(),
         address_owned_object(alice, coin_type.clone(), alice_remaining_data, 2),
@@ -1831,7 +1846,7 @@ fn native_coin_object_full_transfer_subtracts_gas_from_moved_coin() -> Result<()
 
     let mut transfer = ChangeSet::new();
     transfer.collect_gas(gas_collector, 10);
-    transfer.gas_object_refs.push(ObjectRef::new("0xaaaa", Some(1), None));
+    transfer.gas_object_refs.push(ObjectRef::new("0xaaaa", 1, "0xdigest".to_string()));
     transfer
         .created_objects
         .push(("0xaaaa".to_string(), address_owned_object(bob, coin_type, moved_coin_data, 2)));
@@ -1871,7 +1886,7 @@ fn object_backed_gas_recompute_tracks_coin_objects() -> Result<()> {
     // layer materializes the DAO fee coin.
     let mut first_call = ChangeSet::new();
     first_call.collect_gas(gas_collector, 7);
-    first_call.gas_object_refs.push(ObjectRef::new("0xaaaa", Some(1), None));
+    first_call.gas_object_refs.push(ObjectRef::new("0xaaaa", 1, "0xdigest".to_string()));
     first_call.created_objects.push((
         "0xaaaa".to_string(),
         address_owned_object(alice, coin_type.clone(), coin_object_data([0u8; UID_SIZE], 1_000), 2),
@@ -1883,7 +1898,7 @@ fn object_backed_gas_recompute_tracks_coin_objects() -> Result<()> {
     // A later object-backed call must derive from the current coin object.
     let mut second_call = ChangeSet::new();
     second_call.collect_gas(gas_collector, 3);
-    second_call.gas_object_refs.push(ObjectRef::new("0xaaaa", Some(2), None));
+    second_call.gas_object_refs.push(ObjectRef::new("0xaaaa", 2, "0xdigest".to_string()));
     second_call.created_objects.push((
         "0xaaaa".to_string(),
         address_owned_object(alice, coin_type, coin_object_data([0u8; UID_SIZE], 993), 3),
@@ -1926,7 +1941,7 @@ fn declared_gas_object_debits_only_its_owner_when_other_coins_are_mutated() -> R
     let bob_touched = coin_object_data_with_leading_byte(0xbb, 1_000u64);
     let mut changeset = ChangeSet::new();
     changeset.collect_gas(gas_collector, 7);
-    changeset.gas_object_refs.push(ObjectRef::new("0xaaaa", Some(1), None));
+    changeset.gas_object_refs.push(ObjectRef::new("0xaaaa", 1, "0xdigest".to_string()));
     changeset.created_objects.push((
         "0xaaaa".to_string(),
         address_owned_object(alice, coin_type.clone(), alice_touched, 2),
@@ -1974,7 +1989,7 @@ fn explicit_gas_object_debits_only_the_declared_gas_owner() -> Result<()> {
     let bob_touched = coin_object_data_with_leading_byte(0xbb, 1_000u64);
     let mut changeset = ChangeSet::new();
     changeset.collect_gas(gas_collector, 7);
-    changeset.gas_object_refs.push(ObjectRef::new("0xaaaa".to_string(), Some(1), None));
+    changeset.gas_object_refs.push(ObjectRef::new("0xaaaa".to_string(), 1, "0xdigest".to_string()));
     changeset
         .created_objects
         .push(("0xbbbb".to_string(), address_owned_object(bob, coin_type, bob_touched, 2)));
@@ -2015,7 +2030,7 @@ fn custom_token_mint_keeps_native_supply_object_only() -> Result<()> {
 
     let mut mint = ChangeSet::new();
     mint.collect_gas(gas_collector, 210);
-    mint.gas_object_refs.push(ObjectRef::new("0xaaaa", Some(1), None));
+    mint.gas_object_refs.push(ObjectRef::new("0xaaaa", 1, "0xdigest".to_string()));
     mint.created_objects.push((
         "0xaaaa".to_string(),
         address_owned_object(
@@ -2073,8 +2088,8 @@ fn native_transfer_to_dao_accounts_object_balance_and_gas_credit() -> Result<()>
     transfer.collect_gas(gas_collector, 10);
     transfer.gas_object_refs.push(ObjectRef::new(
         "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        Some(1),
-        None,
+        1,
+        "0xdigest".to_string(),
     ));
     transfer.created_objects.push((
         "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
@@ -2106,8 +2121,8 @@ fn native_transfer_to_dao_accounts_object_balance_and_gas_credit() -> Result<()>
     second_transfer.collect_gas(bob, 10);
     second_transfer.gas_object_refs.push(ObjectRef::new(
         "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        Some(2),
-        None,
+        2,
+        "0xdigest".to_string(),
     ));
     second_transfer.created_objects.push((
         "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
@@ -2334,7 +2349,7 @@ fn custom_token_mint_updates_native_supply_from_coin_objects() -> Result<()> {
 
     let mut mint = ChangeSet::new();
     mint.collect_gas(gas_collector, 210);
-    mint.gas_object_refs.push(ObjectRef::new("0xaaaa", Some(1), None));
+    mint.gas_object_refs.push(ObjectRef::new("0xaaaa", 1, "0xdigest".to_string()));
     mint.created_objects.push((
         "0xaaaa".to_string(),
         address_owned_object(
@@ -2679,7 +2694,7 @@ fn genesis_seeds_gas_market_price_table_and_usd_treasury_objects() -> Result<()>
     let tables = state.get_objects_by_type(&price_table_type)?;
     assert_eq!(tables.len(), 1, "genesis must publish exactly one gas market PriceTable");
     let (_, table) = tables.into_iter().next().invariant("PriceTable exists");
-    assert!(matches!(table.owner_kind, ObjectOwnerKind::Shared));
+    assert!(matches!(table.owner_kind, ObjectOwnerKind::Shared { .. }));
 
     let mut deserializer =
         bcs::Deserializer::new(&table.data[UID_SIZE + 2 * U64_SIZE..], bcs::MAX_CONTAINER_DEPTH);

@@ -31,13 +31,6 @@ impl MoveRuntime {
         let vm_guard = self.read_vm();
         let mut session = self.create_session_with_storage_ext(&vm_guard);
 
-        // Preload only object refs explicitly declared by the request.
-        self.preload_objects_for_execution(&mut session, object_inputs, None, None)
-            .require("Failed to preload objects")?;
-        // Well-known singletons (deny list) resolve without being declared.
-        self.preload_well_known_singletons(&mut session, None)
-            .require("Failed to preload singletons")?;
-
         // Parse and load type arguments before invocation.
         let mut ty_args_loaded = Vec::with_capacity(type_args.len());
         for type_arg in type_args {
@@ -112,18 +105,6 @@ impl MoveRuntime {
 
     fn explain_view_vm_error(e: &move_binary_format::errors::VMError) -> &'static str {
         match e.sub_status() {
-            Some(kanari_system_natives::object::E_OBJECT_NOT_FOUND) => {
-                "object not found; the object id may be wrong, deleted, or not indexed yet"
-            }
-            Some(kanari_system_natives::object::E_OBJECT_LAYOUT_UNAVAILABLE) => {
-                "object type layout is unavailable for this view call"
-            }
-            Some(kanari_system_natives::object::E_OBJECT_TYPE_MISMATCH) => {
-                "object type mismatch; this commonly happens after calling a newer package version with an object created by an older package address/type"
-            }
-            Some(kanari_system_natives::object::E_OBJECT_DESERIALIZE_FAILED) => {
-                "object data could not be deserialized with the current struct layout; this commonly happens after an incompatible contract upgrade"
-            }
             Some(1100) => {
                 "object data could not be deserialized or loaded; check object id, type args, and contract version"
             }

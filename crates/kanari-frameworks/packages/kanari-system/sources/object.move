@@ -9,7 +9,12 @@ module kanari_system::object {
     /// Simple UID wrapper used for resource IDs in this package.
     /// The UID contains an object-style address generated from the
     /// transaction context, ensuring it is unique per creation.
-    struct UID has store, drop {
+    /// `UID` is linear: it has `store` but deliberately **no** `drop` ability.
+    ///
+    /// Dropping a `UID` would let a `key` struct disappear without going through
+    /// [`delete`], bypassing object deletion and its cascade. Every live `UID`
+    /// must be consumed by `delete` (or wrapped into another object).
+    struct UID has store {
         addr: address
     }
 
@@ -81,23 +86,6 @@ module kanari_system::object {
         signer::address_to_bytes(u.addr)
     }
 
-    // --- Native Persistence ---
-    // Explicitly request the runtime to persist changes to an object reference.
-    // The runtime must only supply mutable references after ownership/shared-object
-    // authorization has completed.
-    public native fun save_object<T: key>(obj: &T);
-
-    /// Load a mutable object reference from storage.
-    ///
-    /// The runtime authenticates ownership / shared-object authorization
-    /// before resolving the reference (borrowed objects are tracked for
-    /// writeback), so this stays public like `borrow_global`.
-    public native fun borrow_global_mut<T: key>(addr: address): &mut T;
-
-    /// Load an object from storage by its address and return an immutable reference.
-    /// Read access does not grant mutation or persistence authority.
-    public native fun borrow_global<T: key>(addr: address): &T;
-
     /// Delete an object by consuming its UID.
     /// This removes the object from storage and potentially triggers a storage rebate.
     public fun delete(id: UID) {
@@ -129,6 +117,9 @@ module kanari_system::object {
         // 4. Test ID to Address mapping
         let created_id = id_from_address(test_addr);
         assert!(id_to_address(&created_id) == test_addr, 3);
+
+        // `UID` is linear, so the test must consume it.
+        delete(uid);
     }
 
 }

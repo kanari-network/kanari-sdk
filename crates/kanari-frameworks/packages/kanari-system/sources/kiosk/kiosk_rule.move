@@ -88,23 +88,25 @@ module kanari_system::kiosk_rule {
     use kanari_system::transfer;
 
     #[test_only]
-    /// A second item type serving as the one-time publisher witness (it needs
-    /// `drop` for `package::new`, and `key + store` to stand in for the traded
-    /// type bound into the policy).
-    struct KIOSK_RULE has key, store, drop {
-        id: kanari_system::object::UID
+    /// One-time publisher witness. The name must match the module
+    /// (`kiosk_rule` → `KIOSK_RULE`) and it must be zero-sized with `drop`.
+    struct KIOSK_RULE has drop {}
+
+    #[test_only]
+    /// The traded item type bound into the policy. It is a real object
+    /// (`key + store`) and therefore deliberately has no `drop`.
+    struct ITEM has key, store {
+        id: object::UID
     }
 
     #[test]
     fun add_and_remove_rule() {
         let ctx = tx_context::dummy();
         let pub = package::new<KIOSK_RULE>(
-            KIOSK_RULE {
-                id: object::new(&mut ctx)
-            },
+            KIOSK_RULE {},
             &mut ctx
         );
-        let (policy, cap) = transfer_policy::new<KIOSK_RULE, KIOSK_RULE>(&pub, &mut ctx);
+        let (policy, cap) = transfer_policy::new<ITEM, KIOSK_RULE>(&pub, &mut ctx);
         assert!(!is_enabled(&policy), 0);
         add_rule(&mut policy, &cap);
         assert!(is_enabled(&policy), 1);
@@ -123,17 +125,15 @@ module kanari_system::kiosk_rule {
     fun bypassing_the_kiosk_cannot_confirm() {
         let ctx = tx_context::dummy();
         let pub = package::new<KIOSK_RULE>(
-            KIOSK_RULE {
-                id: object::new(&mut ctx)
-            },
+            KIOSK_RULE {},
             &mut ctx
         );
-        let (policy, cap) = transfer_policy::new<KIOSK_RULE, KIOSK_RULE>(&pub, &mut ctx);
+        let (policy, cap) = transfer_policy::new<ITEM, KIOSK_RULE>(&pub, &mut ctx);
         add_rule(&mut policy, &cap);
 
         let item = object::id_from_address(@0x1);
         let from = object::id_from_address(@0x2);
-        let request = transfer_policy::new_request<KIOSK_RULE>(&policy, item, 100, from);
+        let request = transfer_policy::new_request<ITEM>(&policy, item, 100, from);
         let (_i, _p, _f) = transfer_policy::confirm_request(&policy, request);
         transfer::public_freeze_object(policy);
         transfer::public_freeze_object(cap);

@@ -13,7 +13,7 @@ fn coin_data(object_id: &str, balance: u64) -> Result<Vec<u8>> {
 
 fn coin_object_input(object_id: &str, owner: AccountAddress) -> ObjectInput {
     ObjectInput {
-        object_ref: ObjectRef::new(object_id.to_string(), Some(1), None),
+        object_ref: ObjectRef::new(object_id.to_string(), 1, "0xdigest".to_string()),
         owner: Some(ObjectOwnerKind::address_owner(&owner)),
         mutable: true,
     }

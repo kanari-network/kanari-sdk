@@ -3,24 +3,7 @@ use crate::storage::object_storage::StoredObject;
 use anyhow::Result;
 use kanari_types::transaction::ObjectOwnerKind;
 use move_core_types::account_address::AccountAddress;
-use move_core_types::language_storage::StructTag;
-use std::str::FromStr;
 use std::{collections::BTreeMap, sync::Arc};
-
-#[test]
-fn delete_resource_removes_saved_value() -> Result<()> {
-    let state = MoveVMState::new_in_memory()?;
-    let owner = AccountAddress::from_hex_literal("0x1234")?;
-    let tag = StructTag::from_str("0x2::coin::Coin<0x2::kanari::KANARI>")?;
-    let bytes = vec![1u8, 2, 3, 4];
-
-    state.save_resource(&owner, &tag, &bytes)?;
-    assert_eq!(state.get_resource(&owner, &tag), Some(bytes));
-
-    state.delete_resource(&owner, &tag)?;
-    assert_eq!(state.get_resource(&owner, &tag), None);
-    Ok(())
-}
 
 #[test]
 fn canonical_stored_object_is_visible_to_move_vm() -> Result<()> {
@@ -39,10 +22,6 @@ fn canonical_stored_object_is_visible_to_move_vm() -> Result<()> {
     state.store.save(key.as_bytes(), &object)?;
 
     assert_eq!(state.try_get_object(&owner)?, Some(vec![1, 2, 3]));
-
-    let tag = StructTag::from_str("0x2::coin::Coin<0x2::kanari::KANARI>")?;
-    state.save_resource(&owner, &tag, &[9, 8, 7])?;
-    assert_eq!(state.try_get_object(&owner)?, Some(vec![9, 8, 7]));
     Ok(())
 }
 

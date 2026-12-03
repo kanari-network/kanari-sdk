@@ -343,7 +343,7 @@ impl BlockchainEngine {
 
     /// Converts a CreatedObject into an ObjectInfo for RPC responses.
     pub(crate) fn object_info_from_created_object(id: String, obj: CreatedObject) -> ObjectInfo {
-        let digest = obj.digest();
+        let digest = obj.digest(&id);
         ObjectInfo {
             id,
             owner: format!("{:#x}", obj.owner),
@@ -368,7 +368,9 @@ impl BlockchainEngine {
         let owner_addr = owner.map(KanariAddress::parse_to_account_address).transpose()?;
         let owner_kind_filter = owner_kind.as_ref().map(|kind| match kind {
             RpcObjectOwnerKindFilter::Address => ObjectOwnerKind::AddressOwner("".to_string()),
-            RpcObjectOwnerKindFilter::Shared => ObjectOwnerKind::Shared,
+            RpcObjectOwnerKindFilter::Shared => {
+                ObjectOwnerKind::Shared { initial_shared_version: 1 }
+            }
             RpcObjectOwnerKindFilter::Immutable => ObjectOwnerKind::Immutable,
         });
         Ok(state
@@ -390,14 +392,10 @@ impl BlockchainEngine {
         let Some(obj) = state.get_object(&object_ref.object_id)? else {
             return Ok(None);
         };
-        if let Some(version) = object_ref.version
-            && obj.version != version
-        {
+        if obj.version != object_ref.version {
             return Ok(None);
         }
-        if let Some(digest) = &object_ref.digest
-            && obj.digest() != *digest
-        {
+        if obj.digest(&object_ref.object_id) != object_ref.digest {
             return Ok(None);
         }
         let Some(canonical_id) = kanari_types::object::canonical_object_id(&object_ref.object_id)

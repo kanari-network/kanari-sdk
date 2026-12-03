@@ -8,14 +8,8 @@ module tester::gas_meter_save_object_e2e {
         data: vector<u8>
     }
 
-    public entry fun save_blob(data: vector<u8>, ctx: &mut TxContext) {
-        let blob = Blob {
-            id: object::new(ctx),
-            data
-        };
-        object::save_object(&blob);
-        let Blob { id, data: _ } = blob;
-        object::delete(id);
+    public entry fun mutate_blob(blob: &mut Blob, data: vector<u8>) {
+        blob.data = data;
     }
 
 }

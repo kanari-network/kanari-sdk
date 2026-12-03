@@ -10,10 +10,12 @@ pub(crate) fn validate_object_ref_completeness(
     field: &str,
     object_ref: &ObjectRef,
 ) -> Result<(), Box<RpcResponse>> {
-    if object_ref.version.is_some() ^ object_ref.digest.is_some() {
+    let version_present = object_ref.version != 0;
+    let digest_present = !object_ref.digest.is_empty();
+    if version_present != digest_present {
         return Err(Box::new(invalid_params_response(
             id,
-            format!("{field} must include both version and digest when either is provided"),
+            format!("{field} must include both version and digest"),
         )));
     }
     Ok(())
@@ -39,13 +41,48 @@ pub(crate) fn validate_object_inputs_and_gas(
     object_inputs: &[kanari_types::transaction::ObjectInput],
     gas_payment: Option<&kanari_types::transaction::GasPayment>,
 ) -> Result<(), Box<RpcResponse>> {
+    validate_object_inputs_and_gas_mode(id, object_inputs, gas_payment, false)
+}
+
+pub(crate) fn validate_view_object_inputs(
+    id: u64,
+    object_inputs: &[kanari_types::transaction::ObjectInput],
+) -> Result<(), Box<RpcResponse>> {
+    validate_object_inputs_and_gas_mode(id, object_inputs, None, true)
+}
+
+fn validate_object_inputs_and_gas_mode(
+    id: u64,
+    object_inputs: &[kanari_types::transaction::ObjectInput],
+    gas_payment: Option<&kanari_types::transaction::GasPayment>,
+    is_view: bool,
+) -> Result<(), Box<RpcResponse>> {
     let mut mutable_object_ids = HashSet::new();
     for (index, input) in object_inputs.iter().enumerate() {
-        validate_object_ref_completeness(
-            id,
-            &format!("object_inputs[{index}].object_ref"),
-            &input.object_ref,
-        )?;
+        if is_view {
+            validate_object_ref_completeness(
+                id,
+                &format!("object_inputs[{index}].object_ref"),
+                &input.object_ref,
+            )?;
+        } else if let Some(ObjectOwnerKind::Shared { initial_shared_version }) =
+            input.owner.as_ref()
+        {
+            if input.object_ref.version != *initial_shared_version {
+                return Err(Box::new(invalid_params_response(
+                    id,
+                    format!(
+                        "object_inputs[{index}] must use shared initial version {initial_shared_version}"
+                    ),
+                )));
+            }
+        } else {
+            validate_object_ref_completeness(
+                id,
+                &format!("object_inputs[{index}].object_ref"),
+                &input.object_ref,
+            )?;
+        }
         let canonical_object_id = canonical_rpc_object_id(
             id,
             &format!("object_inputs[{index}].object_ref.object_id"),
@@ -114,6 +151,44 @@ pub(crate) fn validate_object_inputs_match_state(
     object_inputs: &[kanari_types::transaction::ObjectInput],
 ) -> Result<(), Box<RpcResponse>> {
     for input in object_inputs {
+        if let Some(ObjectOwnerKind::Shared { initial_shared_version }) = input.owner.as_ref()
+            && input.object_ref.version == *initial_shared_version
+        {
+            let object_id = &input.object_ref.object_id;
+            let stored = match state.engine.state_read().get_object(object_id) {
+                Ok(Some(object)) => object,
+                Ok(None) => {
+                    return Err(Box::new(invalid_params_response(
+                        id,
+                        format!("Shared object input {object_id} does not exist"),
+                    )));
+                }
+                Err(err) => {
+                    return Err(Box::new(internal_error_response(
+                        id,
+                        format!("Failed to validate shared object input {object_id}: {err}"),
+                    )));
+                }
+            };
+            if stored.owner_kind.initial_shared_version() != Some(*initial_shared_version) {
+                return Err(Box::new(invalid_params_response(
+                    id,
+                    format!(
+                        "Shared object input {object_id} has a different initial shared version"
+                    ),
+                )));
+            }
+            if stored.version == *initial_shared_version
+                && stored.digest(object_id) != input.object_ref.digest
+            {
+                return Err(Box::new(invalid_params_response(
+                    id,
+                    format!("Shared object input {object_id} digest does not match state"),
+                )));
+            }
+            continue;
+        }
+
         match state.engine.get_object_by_ref(&input.object_ref) {
             Ok(Some(_)) => {}
             Ok(None) => {

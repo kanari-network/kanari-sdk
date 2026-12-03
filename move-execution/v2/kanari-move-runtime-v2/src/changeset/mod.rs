@@ -4,15 +4,14 @@
 //! Transaction effects expressed as object mutations.
 //!
 //! A changeset carries created/updated/deleted `StoredObject` data, dynamic
-//! fields, Move resources and access keys. Supply, metadata and caps are
+//! fields and access keys. Supply, metadata and caps are
 //! represented only as objects; no parallel value store is produced.
 
 use kanari_types::event::Event;
-use kanari_types::hash::blake3_hex_0x;
 use kanari_types::object::IDRecord;
 use kanari_types::object::UIDRecord;
 use kanari_types::transaction::{
-    GasPayment, ObjectChange, ObjectInput, ObjectOwnerKind, ObjectRef,
+    GasPayment, ObjectChange, ObjectInput, ObjectOwnerKind, ObjectRef, object_digest_v1,
 };
 use move_core_types::account_address::AccountAddress;
 use serde::{Deserialize, Serialize};
@@ -49,15 +48,36 @@ impl CreatedObject {
         self.owner_kind.clone()
     }
 
-    /// Returns the hex-encoded Blake3 digest of the object data.
-    pub fn digest(&self) -> String {
-        blake3_hex_0x(&self.data)
+    /// Canonical object digest over the full mutable object state.
+    ///
+    /// Commits to version + owner + type + data (see
+    /// [`kanari_types::transaction::object_digest_v1`]). This intentionally
+    /// differs from a payload-only hash: a transfer changes the digest even
+    /// when the payload bytes are unchanged.
+    pub fn digest(&self, object_id: &str) -> String {
+        object_digest_v1(object_id, self.version, &self.owner_kind, &self.type_, &self.data)
     }
 
     /// Constructs an ObjectRef for this object with the given id, version, and digest.
     pub fn object_ref(&self, object_id: &str) -> ObjectRef {
-        ObjectRef::new(object_id.to_string(), Some(self.version), Some(self.digest()))
+        ObjectRef::new(object_id.to_string(), self.version, self.digest(object_id))
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DynamicFieldWrite {
+    pub parent_id: String,
+    pub name_bytes: Vec<u8>,
+    pub name_type: String,
+    pub value_type: String,
+    pub value_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DynamicFieldRemoval {
+    pub parent_id: String,
+    pub name_bytes: Vec<u8>,
+    pub name_type: String,
 }
 
 /// Canonical state keys observed or modified by one transaction execution.
@@ -128,12 +148,15 @@ pub struct ChangeSet {
     pub created_objects: Vec<(String, CreatedObject)>,
     /// Objects deleted during execution. Each entry is object_id
     pub deleted_objects: Vec<String>,
+    /// Full refs observed before these objects were mutated or deleted.
+    /// Execution-only metadata; it is not part of the serialized changeset.
+    #[serde(skip)]
+    pub previous_object_refs: BTreeMap<String, ObjectRef>,
     pub explicit_object_changes: Vec<ObjectChange>,
-    /// (object_id, name_bytes, value_bytes)
-    pub added_dynamic_fields: Vec<(String, Vec<u8>, Vec<u8>)>,
-    /// (object_id, name_bytes)
-    pub removed_dynamic_fields: Vec<(String, Vec<u8>)>,
-    /// Canonical Move module/resource operations keyed exactly as the shared store.
+    /// Dynamic fields represented as object-owned `Field<Name, Value>` objects.
+    pub added_dynamic_fields: Vec<DynamicFieldWrite>,
+    pub removed_dynamic_fields: Vec<DynamicFieldRemoval>,
+    /// Canonical Move module and system-metadata operations keyed as the shared store.
     /// Some(bytes) is create/modify and None is delete.
     pub move_writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     /// Canonical storage keys read by the Move resolver during this execution.
@@ -143,7 +166,7 @@ pub struct ChangeSet {
     /// True when dynamic-field native reads were traced into `resolver_reads`.
     /// Execution metadata only: `serde(skip)` keeps the BCS layout unchanged, and
     /// deserialized changesets default to `false` so they retain the conservative
-    /// `df:*` conflict fence.
+    /// `dynamic_field:*` conflict fence.
     #[serde(skip)]
     pub dynamic_field_reads_traced: bool,
     pub gas_used: u64,
@@ -170,6 +193,7 @@ impl ChangeSet {
             gas_object_refs: Vec::new(),
             created_objects: Vec::new(),
             deleted_objects: Vec::new(),
+            previous_object_refs: BTreeMap::new(),
             explicit_object_changes: Vec::new(),
             added_dynamic_fields: Vec::new(),
             removed_dynamic_fields: Vec::new(),

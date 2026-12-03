@@ -10,6 +10,7 @@
 //! enter committed state.
 
 use super::*;
+use kanari_system_natives::types::CLAIMED_WITNESSES_KEY;
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::clock::ClockModule;
 use kanari_types::coin::CoinModule;
@@ -17,7 +18,7 @@ use kanari_types::collection::CollectionModule;
 use kanari_types::env::env_flag;
 use kanari_types::layout::MOVE_UID_BYTES;
 use kanari_types::object::{INITIAL_OBJECT_VERSION, NEW_OBJECT_VERSION_PLACEHOLDER};
-use kanari_types::transaction::ObjectOwnerKind;
+use kanari_types::transaction::{ObjectOwnerKind, ObjectRef};
 
 mod apply_clock;
 mod apply_phases;
@@ -203,6 +204,16 @@ impl StateManager {
         profile_apply: bool,
         apply_started_at: std::time::Instant,
     ) -> Result<()> {
+        for key in changeset.move_writes.keys() {
+            ensure!(
+                key.starts_with(b"module:")
+                    || key.starts_with(b"system:")
+                    || key.as_slice() == CLAIMED_WITNESSES_KEY,
+                "Unsupported Move write key in object-only state: {}",
+                String::from_utf8_lossy(key)
+            );
+        }
+
         // Resolve gas context from gas objects and DAO fee coin objects.
         // Fee coin objects are materialized by the engine; there is no fee ledger.
         let gas_debit_total = changeset.gas_fee_total();
@@ -236,9 +247,19 @@ impl StateManager {
         let mut object_index_additions = Vec::with_capacity(
             changeset.created_objects.len().saturating_add(changeset.gas_object_refs.len()),
         );
-        let mut owned_object_index_additions: BTreeMap<AccountAddress, Vec<String>> =
-            BTreeMap::new();
+        let mut owned_object_index_additions: BTreeMap<Vec<u8>, Vec<String>> = BTreeMap::new();
         let bookkeeping_at = std::time::Instant::now();
+
+        for (object_id, _) in &changeset.created_objects {
+            if !changeset.previous_object_refs.contains_key(object_id)
+                && let Some((stored_id, existing)) = self.load_stored_object_by_any_id(object_id)?
+            {
+                changeset.previous_object_refs.insert(
+                    object_id.clone(),
+                    ObjectRef::new(stored_id, existing.version, existing.digest()),
+                );
+            }
+        }
 
         // Delete objects and refresh the collection membership index.
         self.apply_deleted_objects(changeset)?;
@@ -270,8 +291,8 @@ impl StateManager {
         let gas_objects_at = std::time::Instant::now();
 
         // Refresh the derived owner/object indexes.
-        for (owner, object_ids) in owned_object_index_additions {
-            self.add_many_owned_object_index(owner, object_ids)?;
+        for (index_key, object_ids) in owned_object_index_additions {
+            self.add_many_to_index_list(&index_key, object_ids)?;
         }
         self.add_many_to_index_list(b"object_index", object_index_additions)?;
         owner_index_additions.extend(object_owner_index_additions);
@@ -357,13 +378,15 @@ impl StateManager {
         gas_debit_ctx: GasDebitContext,
         object_index_additions: &mut Vec<String>,
         object_owner_index_additions: &mut Vec<String>,
-        owned_object_index_additions: &mut BTreeMap<AccountAddress, Vec<String>>,
+        owned_object_index_additions: &mut BTreeMap<Vec<u8>, Vec<String>>,
     ) -> Result<()> {
         for (obj_id, created) in &changeset.created_objects {
             let mut new_obj = created.clone();
             let existing_obj = self.load_stored_object_by_any_id(obj_id)?;
             let existing_stored_id = existing_obj.as_ref().map(|(stored_id, _)| stored_id.clone());
             let existing_owner = existing_obj.as_ref().map(|(_, existing)| existing.owner);
+            let existing_owner_kind =
+                existing_obj.as_ref().map(|(_, existing)| existing.owner_kind.clone());
             let canonical_obj_id = Self::canonical_owned_object_id(obj_id);
             let obj_key = object_key(&canonical_obj_id);
 
@@ -436,11 +459,12 @@ impl StateManager {
                     }
                 }
 
-                if existing.owner != new_obj.owner
-                    && matches!(existing.owner_kind, ObjectOwnerKind::AddressOwner(_))
+                if (existing.owner != new_obj.owner || existing.owner_kind != new_obj.owner_kind)
+                    && existing.owner_kind.is_owned()
                 {
                     self.remove_owned_object_index_variants(
                         existing.owner,
+                        &existing.owner_kind,
                         obj_id,
                         Some(&stored_id),
                     )?;
@@ -470,18 +494,22 @@ impl StateManager {
                 self.add_to_index_list(PACKAGE_INDEX_KEY, canonical_obj_id.clone())?;
             }
 
-            if matches!(new_obj.owner_kind, ObjectOwnerKind::AddressOwner(_)) {
+            if let Some(index_key) = owned_index_key(&new_obj.owner, &new_obj.owner_kind) {
                 object_owner_index_additions.push(new_obj.owner.to_hex_literal());
                 if existing_stored_id.is_none() {
                     owned_object_index_additions
-                        .entry(new_obj.owner)
+                        .entry(index_key)
                         .or_default()
                         .push(canonical_obj_id.clone());
                 } else if existing_stored_id.as_deref() != Some(canonical_obj_id.as_str())
                     || existing_owner.is_some_and(|owner| owner != new_obj.owner)
+                    || existing_owner_kind.as_ref() != Some(&new_obj.owner_kind)
                 {
                     self.refresh_owned_object_index(
                         new_obj.owner,
+                        existing_owner,
+                        existing_owner_kind.as_ref(),
+                        &new_obj.owner_kind,
                         obj_id,
                         existing_stored_id.as_deref(),
                     )?;
@@ -579,6 +607,9 @@ impl StateManager {
                 object_owner_index_additions.push(next_object.owner.to_hex_literal());
                 self.refresh_owned_object_index(
                     next_object.owner,
+                    Some(existing.owner),
+                    Some(&existing.owner_kind),
+                    &next_object.owner_kind,
                     &gas_ref.object_id,
                     Some(&stored_id),
                 )?;

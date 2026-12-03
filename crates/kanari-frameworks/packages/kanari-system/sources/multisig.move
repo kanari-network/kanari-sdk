@@ -21,7 +21,6 @@ module kanari_system::multisig {
     use std::vector;
     use std::string;
     use kanari_system::bcs;
-    use kanari_system::borrow;
     use kanari_system::coin::{Self, Coin};
     use kanari_system::deny_list::DenyList;
     use kanari_system::event;
@@ -550,27 +549,18 @@ module kanari_system::multisig {
         execute_transaction(wallet, proposal, ctx);
     }
 
-    // --- Entry wrappers (callable via CLI/RPC `call`) ---
-    //
-    // The `public fun` API above moves objects by value, which the generic
-    // `call` path cannot always wire up. These entry points take object IDs
-    // (resolved to refs by the runtime) so every step of the wallet flow is
-    // drivable from `kanari multisig ...` / `kanari call ...`.
+    // --- Entry wrappers using explicit object inputs ---
 
-    /// Create a wallet funded with `amount` drawn from a coin object you
-    /// own. The coin stays in your wallet: `amount` is split off into the
-    /// new multisig wallet, the remainder is saved back. Pass the coin's
-    /// 32-byte object ID as `funds_id` (declared in `object_inputs`).
+    /// Create a wallet funded with `amount` drawn from a coin object you own.
+    /// The unspent remainder stays in the source coin.
     public entry fun create_wallet_entry<T>(
         owners: vector<address>,
         threshold: u64,
-        funds_id: address,
+        source: &mut Coin<T>,
         amount: u64,
         ctx: &mut TxContext
     ) {
-        let source = object::borrow_global_mut<Coin<T>>(funds_id);
         let initial_funds = coin::split(source, amount, ctx);
-        object::save_object(source);
         let wallet = create_wallet(owners, threshold, initial_funds, ctx);
         transfer::public_transfer(wallet, tx_context::sender(ctx));
     }
@@ -578,30 +568,23 @@ module kanari_system::multisig {
     /// Top up the wallet by splitting `amount` off a coin you own.
     public entry fun deposit_entry<T>(
         wallet: &mut MultisigWallet<T>,
-        funds_id: address,
+        source: &mut Coin<T>,
         amount: u64,
         ctx: &mut TxContext
     ) {
-        let source = object::borrow_global_mut<Coin<T>>(funds_id);
         let funds = coin::split(source, amount, ctx);
-        object::save_object(source);
         deposit(wallet, funds, ctx);
     }
 
-    /// Propose a transfer. The proposal object goes to the proposer.
-    ///
-    /// Objects arrive by ID and are borrowed inside (the runtime's escrow
-    /// pattern): entry params that are object refs cannot be bound from raw
-    /// address args, so every entry below takes IDs and borrows.
+    /// Proposals are shared so any wallet owner can submit an approval.
     public entry fun propose_transfer_entry<T>(
-        wallet_id: address,
+        wallet: &MultisigWallet<T>,
         target_address: address,
         amount: u64,
         description: vector<u8>,
         ttl_ms: u64,
         ctx: &mut TxContext
     ) {
-        let wallet = object::borrow_global<MultisigWallet<T>>(wallet_id);
         let proposal = propose_transfer(
             wallet,
             target_address,
@@ -610,56 +593,41 @@ module kanari_system::multisig {
             ttl_ms,
             ctx
         );
-        transfer::public_transfer(proposal, tx_context::sender(ctx));
+        transfer::share_object(proposal);
     }
 
     /// Approve someone else's proposal (proposer auto-approved at creation).
     public entry fun approve_entry<T>(
-        wallet_id: address,
-        proposal_id: address,
+        wallet: &MultisigWallet<T>,
+        proposal: &mut TransactionProposal,
         ctx: &mut TxContext
     ) {
-        let wallet = borrow::borrow<MultisigWallet<T>>(wallet_id);
-        let proposal = object::borrow_global_mut<TransactionProposal>(proposal_id);
         approve_transaction(wallet, proposal, ctx);
-        // Persist the new approval: without this the borrowed mutation only
-        // lives in the VM writeback set for tracked borrows and the second
-        // approval is lost on commit.
-        borrow::save(proposal);
     }
 
     /// Execute a proposal whose threshold is met. Marks the proposal executed
     /// (tombstone) instead of deleting it: entry functions cannot move a
     /// stored object by value, and the flag blocks any re-execution.
     public entry fun execute_entry<T>(
-        wallet_id: address,
-        proposal_id: address,
+        wallet: &mut MultisigWallet<T>,
+        proposal: &mut TransactionProposal,
         ctx: &mut TxContext
     ) {
-        borrow::assert_distinct(wallet_id, proposal_id);
-        let wallet = object::borrow_global_mut<MultisigWallet<T>>(wallet_id);
-        let proposal = object::borrow_global_mut<TransactionProposal>(proposal_id);
-        execute_borrowed(wallet, proposal, ctx);
-        borrow::save(wallet);
-        borrow::save(proposal);
+        execute_with_refs(wallet, proposal, ctx);
     }
 
     /// Regulated `execute_entry`: like `execute_entry`, but transfer
     /// proposals additionally abort `E_DENIED` when the recipient is on the
     /// shared deny list for the wallet's coin type, when the executing
     /// sender is himself on the list, or when the type is paused. Pass the
-    /// deny-list object ID as `deny_id`. Non-transfer proposals ignore the
+    /// deny list as an immutable object input. Non-transfer proposals ignore the
     /// list.
     public entry fun execute_checked_entry<T>(
-        wallet_id: address,
-        proposal_id: address,
-        deny_id: address,
+        wallet: &mut MultisigWallet<T>,
+        proposal: &mut TransactionProposal,
+        deny: &DenyList,
         ctx: &mut TxContext
     ) {
-        borrow::assert_distinct(wallet_id, proposal_id);
-        let wallet = object::borrow_global_mut<MultisigWallet<T>>(wallet_id);
-        let proposal = object::borrow_global_mut<TransactionProposal>(proposal_id);
-        let deny = object::borrow_global<DenyList>(deny_id);
         if (proposal.tx_type == TX_TYPE_TRANSFER) {
             assert!(
                 !coin::deny_list_contains<T>(deny, tx_context::sender(ctx)),
@@ -671,26 +639,21 @@ module kanari_system::multisig {
             );
             assert!(!coin::deny_list_paused<T>(deny), E_DENIED);
         };
-        execute_borrowed(wallet, proposal, ctx);
-        borrow::save(wallet);
-        borrow::save(proposal);
+        execute_with_refs(wallet, proposal, ctx);
     }
 
     /// Cancel your own live proposal. Tombstones like `execute_entry`.
     public entry fun cancel_entry<T>(
-        wallet_id: address,
-        proposal_id: address,
+        wallet: &MultisigWallet<T>,
+        proposal: &mut TransactionProposal,
         ctx: &TxContext
     ) {
-        let wallet = borrow::borrow<MultisigWallet<T>>(wallet_id);
-        let proposal = object::borrow_global_mut<TransactionProposal>(proposal_id);
-        cancel_borrowed(wallet, proposal, ctx);
-        borrow::save(proposal);
+        cancel_with_refs(wallet, proposal, ctx);
     }
 
-    /// Borrowed-ref variant of `execute_transaction` for entry calls.
+    /// Mutable-reference variant of `execute_transaction` for entry calls.
     /// Same checks and effects; tombstones instead of deleting.
-    fun execute_borrowed<T>(
+    fun execute_with_refs<T>(
         wallet: &mut MultisigWallet<T>,
         proposal: &mut TransactionProposal,
         ctx: &mut TxContext
@@ -763,8 +726,8 @@ module kanari_system::multisig {
         );
     }
 
-    /// Borrowed-ref variant of `cancel_proposal` for entry calls.
-    fun cancel_borrowed<T>(
+    /// Mutable-reference variant of `cancel_proposal` for entry calls.
+    fun cancel_with_refs<T>(
         wallet: &MultisigWallet<T>,
         proposal: &mut TransactionProposal,
         ctx: &TxContext

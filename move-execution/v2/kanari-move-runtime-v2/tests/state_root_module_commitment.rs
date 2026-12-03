@@ -1,5 +1,10 @@
 use anyhow::Result;
 use kanari_move_runtime_v2::state::StateManager;
+use kanari_move_runtime_v2::storage::object_storage::StoredObject;
+use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
+use kanari_types::transaction::ObjectOwnerKind;
+use move_core_types::account_address::AccountAddress;
+use std::sync::Arc;
 
 #[test]
 fn indexed_module_bytecode_changes_canonical_state_root() -> Result<()> {
@@ -36,19 +41,46 @@ fn orphan_module_key_does_not_enter_canonical_state_root() -> Result<()> {
 }
 
 #[test]
-fn move_resource_bytes_change_canonical_state_root() -> Result<()> {
+fn move_resource_bytes_are_not_canonical_state() -> Result<()> {
     let state = StateManager::new_in_memory();
-    let resource_key = b"resource:0x1:0x1::audit::Resource";
+    let before = state.compute_state_root();
 
-    state.store.save(resource_key, &vec![7u8, 8, 9])?;
-    let first_root = state.compute_state_root();
+    state.store.save(b"resource:0x1:0x1::audit::Resource", &vec![7u8, 8, 9])?;
 
-    state.store.save(resource_key, &vec![7u8, 8, 10])?;
-    let second_root = state.compute_state_root();
-
-    assert_ne!(
-        first_root, second_root,
-        "Move resource bytes must be committed by the canonical state root"
+    assert_eq!(
+        before,
+        state.compute_state_root(),
+        "object-only state must ignore legacy global-storage resource keys"
     );
+    Ok(())
+}
+
+#[test]
+fn shared_objects_are_canonical_and_reconstruct_without_indexes() -> Result<()> {
+    let source_store = Arc::new(PersistentStore::open_in_memory()?);
+    let source = StateManager::new(source_store);
+    let address = AccountAddress::from_hex_literal("0xabc")?;
+    let object_id = kanari_types::object::object_id_for_address(&address);
+    let object = StoredObject {
+        id: object_id.clone(),
+        owner: AccountAddress::from_hex_literal("0x0")?,
+        owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
+        type_name: "0x2::example::SharedObject".to_string(),
+        data: vec![1, 2, 3],
+        version: 1,
+    };
+    source.store.save(format!("object:{object_id}").as_bytes(), &object)?;
+    source.store.save(b"df:legacy", &vec![4u8, 5])?;
+    source.store.save(b"resource:0x2:legacy", &vec![6u8, 7])?;
+
+    let snapshot = source.try_canonical_state_snapshot()?;
+    assert!(snapshot.contains_key(format!("object:{object_id}").as_bytes()));
+    assert!(!snapshot.contains_key(b"df:legacy".as_slice()));
+    assert!(!snapshot.contains_key(b"resource:0x2:legacy".as_slice()));
+
+    let reconstructed_store = Arc::new(PersistentStore::open_in_memory()?);
+    let reconstructed = StateManager::new(reconstructed_store);
+    reconstructed.store.save(format!("object:{object_id}").as_bytes(), &object)?;
+    assert_eq!(source.try_compute_state_root()?, reconstructed.try_compute_state_root()?);
     Ok(())
 }

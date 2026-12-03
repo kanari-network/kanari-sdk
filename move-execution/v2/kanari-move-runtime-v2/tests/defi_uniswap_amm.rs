@@ -73,7 +73,7 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
         &mut nonce,
     )?;
     let pool = find_created(&create, |t| t.contains("::uniswap_amm::Pool"))?;
-    let pool_id = pool.id;
+    let pool_id = pool.id.clone();
 
     // Seed liquidity: both faucet coins are drained to zero via writeback,
     // and an LP receipt appears.
@@ -82,12 +82,8 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
         &module_id,
         "add_liquidity",
         type_tags(&[USD_TYPE, KAN_TYPE])?,
-        vec![object_arg(&pool_id)?, object_arg(&usd_coin)?, object_arg(&kan_coin)?],
-        vec![
-            owned_input(&pool_id, sender, true),
-            owned_input(&usd_coin, sender, true),
-            owned_input(&kan_coin, sender, true),
-        ],
+        vec![object_arg(&pool_id)?, object_arg(&usd_coin.id)?, object_arg(&kan_coin.id)?],
+        vec![owned_input(&pool, true), owned_input(&usd_coin, true), owned_input(&kan_coin, true)],
         &mut nonce,
     )?;
     let usd_drained = find_created(&add, |t| t.contains("coin::Coin") && t.contains("USD_MOCK"))?;
@@ -96,6 +92,7 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
     assert_eq!(coin_balance(&kan_drained.data), 0, "add_liquidity must drain the KAN coin");
     let receipt = find_created(&add, |t| t.contains("::uniswap_amm::Receipt"))?;
     assert_eq!(receipt.owner, sender, "LP receipt must be owned by the sender");
+    let pool = find_created_by_id(&add, &pool_id)?;
     let initial_shares = initial_lp_shares();
     let add_data = find_event_data(&add, "::AddLiquidityEvent")?;
     assert_eq!(add_data.len(), 40, "AddLiquidityEvent is address + u64");
@@ -109,13 +106,13 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
     // A fresh runtime instance reads the persisted pool.
     let reader =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
-    let reserves = reserves_view(&reader, &pool_id)?;
+    let reserves = reserves_view(&reader, &pool)?;
     assert_eq!(reserves, json!([USD_INITIAL, KAN_INITIAL]));
-    let lp = lp_view(&reader, &pool_id)?;
+    let lp = lp_view(&reader, &pool)?;
     assert_eq!(lp, JsonValue::from(initial_shares));
 
     let expected_out = expected_swap_out(SWAP_IN, USD_INITIAL, KAN_INITIAL);
-    let quoted = quote_view(&reader, &pool_id, SWAP_IN)?;
+    let quoted = quote_view(&reader, &pool, SWAP_IN)?;
     assert_eq!(quoted, expected_out, "quote view must match the Rust-side formula");
 
     // Exact-in swap at the quoted rate.
@@ -125,8 +122,8 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
         &module_id,
         "swap_exact_x_for_y",
         type_tags(&[USD_TYPE, KAN_TYPE])?,
-        vec![object_arg(&pool_id)?, object_arg(&swap_in_coin)?, bcs::to_bytes(&expected_out)?],
-        vec![owned_input(&pool_id, sender, true), owned_input(&swap_in_coin, sender, true)],
+        vec![object_arg(&pool_id)?, object_arg(&swap_in_coin.id)?, bcs::to_bytes(&expected_out)?],
+        vec![owned_input(&pool, true), owned_input(&swap_in_coin, true)],
         &mut nonce,
     )?;
     let swap_drained = find_created(&swap, |t| t.contains("coin::Coin") && t.contains("USD_MOCK"))?;
@@ -143,6 +140,7 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
     assert_eq!(event_address(swap_data), sender.to_vec());
     assert_eq!(event_u64(swap_data, 32), SWAP_IN);
     assert_eq!(event_u64(swap_data, 40), expected_out, "SwapEvent must report the executed output");
+    let pool = find_created_by_id(&swap, &pool_id)?;
 
     let usd_after = USD_INITIAL + SWAP_IN;
     let kan_after = KAN_INITIAL - expected_out;
@@ -153,7 +151,7 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
     let reader2 =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
     assert_eq!(
-        reserves_view(&reader2, &pool_id)?,
+        reserves_view(&reader2, &pool)?,
         json!([usd_after, kan_after]),
         "a fresh instance must observe the post-swap reserves"
     );
@@ -166,8 +164,8 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
         &module_id,
         "swap_exact_x_for_y",
         type_tags(&[USD_TYPE, KAN_TYPE])?,
-        vec![object_arg(&pool_id)?, object_arg(&fail_coin)?, bcs::to_bytes(&too_much)?],
-        vec![owned_input(&pool_id, sender, true), owned_input(&fail_coin, sender, true)],
+        vec![object_arg(&pool_id)?, object_arg(&fail_coin.id)?, bcs::to_bytes(&too_much)?],
+        vec![owned_input(&pool, true), owned_input(&fail_coin, true)],
         &mut nonce,
     )
     .expect_err("swap below min_out must abort");
@@ -177,7 +175,7 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
         "slippage failure must surface as a VM abort, got: {err_debug}"
     );
     assert_eq!(
-        reserves_view(&reader2, &pool_id)?,
+        reserves_view(&reader2, &pool)?,
         json!([usd_after, kan_after]),
         "an aborted swap must not mutate the pool"
     );
@@ -189,7 +187,7 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
         "remove_liquidity",
         type_tags(&[USD_TYPE, KAN_TYPE])?,
         vec![object_arg(&receipt.id)?, object_arg(&pool_id)?],
-        vec![owned_input(&receipt.id, sender, true), owned_input(&pool_id, sender, true)],
+        vec![owned_input(&receipt, true), owned_input(&pool, true)],
         &mut nonce,
     )?;
     assert!(
@@ -198,6 +196,7 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
     );
     let usd_back = find_created(&remove, |t| t.contains("coin::Coin") && t.contains("USD_MOCK"))?;
     let kan_back = find_created(&remove, |t| t.contains("coin::Coin") && t.contains("KAN_MOCK"))?;
+    let pool = find_created_by_id(&remove, &pool_id)?;
     assert_ne!(usd_back.id, kan_back.id, "distinct output coins");
     assert_eq!(
         coin_balance(&usd_back.data),
@@ -218,8 +217,8 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
     // Final fresh instance observes the drained pool.
     let final_reader =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store)?;
-    assert_eq!(reserves_view(&final_reader, &pool_id)?, json!([0, 0]));
-    assert_eq!(lp_view(&final_reader, &pool_id)?, JsonValue::from(0u64));
+    assert_eq!(reserves_view(&final_reader, &pool)?, json!([0, 0]));
+    assert_eq!(lp_view(&final_reader, &pool)?, JsonValue::from(0u64));
 
     Ok(())
 }
@@ -236,7 +235,9 @@ struct Nonce(u64);
 impl Nonce {
     fn next_bytes(&mut self) -> Vec<u8> {
         self.0 += 1;
-        self.0.to_le_bytes().to_vec()
+        let mut digest = vec![0; 32];
+        digest[..8].copy_from_slice(&self.0.to_le_bytes());
+        digest
     }
 }
 
@@ -244,6 +245,8 @@ struct Created {
     id: String,
     owner: AccountAddress,
     data: Vec<u8>,
+    version: u64,
+    digest: String,
 }
 
 /// Execute an entry function, self-persisting on success (`persist_runtime_state`).
@@ -286,7 +289,7 @@ fn mint(
     token: &str,
     amount: u64,
     nonce: &mut Nonce,
-) -> Result<String> {
+) -> Result<Created> {
     // The witness is a 1-byte pad struct (`USD_MOCK { pad: u8 }`), so its
     // BCS encoding is a single zero byte.
     let faucet_create = entry(
@@ -308,42 +311,42 @@ fn mint(
         "mint_test_coin",
         type_tags(&[token])?,
         vec![object_arg(&faucet.id)?, bcs::to_bytes(&amount)?],
-        vec![owned_input(&faucet.id, *module_id.address(), true)],
+        vec![owned_input(&faucet, true)],
         nonce,
     )?;
     let coin = find_created(&changes, |t| t.contains("coin::Coin") && t.contains(token))?;
     assert_eq!(coin_balance(&coin.data), amount, "faucet must mint the requested amount");
     assert_eq!(coin.owner, *module_id.address(), "faucet must pay the sender");
-    Ok(coin.id)
+    Ok(coin)
 }
 
-fn reserves_view(runtime: &MoveRuntime, pool_id: &str) -> Result<JsonValue> {
+fn reserves_view(runtime: &MoveRuntime, pool: &Created) -> Result<JsonValue> {
     view(
         runtime,
         "get_reserves",
         &[USD_TYPE, KAN_TYPE],
-        &[object_arg(pool_id)?],
-        &[immutable_pool_input(pool_id)?],
+        &[object_arg(&pool.id)?],
+        &[immutable_pool_input(pool)?],
     )
 }
 
-fn lp_view(runtime: &MoveRuntime, pool_id: &str) -> Result<JsonValue> {
+fn lp_view(runtime: &MoveRuntime, pool: &Created) -> Result<JsonValue> {
     view(
         runtime,
         "lp_total",
         &[USD_TYPE, KAN_TYPE],
-        &[object_arg(pool_id)?],
-        &[immutable_pool_input(pool_id)?],
+        &[object_arg(&pool.id)?],
+        &[immutable_pool_input(pool)?],
     )
 }
 
-fn quote_view(runtime: &MoveRuntime, pool_id: &str, amount_in: u64) -> Result<u64> {
+fn quote_view(runtime: &MoveRuntime, pool: &Created, amount_in: u64) -> Result<u64> {
     let value = view(
         runtime,
         "quote_swap",
         &[USD_TYPE, KAN_TYPE],
-        &[object_arg(pool_id)?, bcs::to_bytes(&amount_in)?],
-        &[immutable_pool_input(pool_id)?],
+        &[object_arg(&pool.id)?, bcs::to_bytes(&amount_in)?],
+        &[immutable_pool_input(pool)?],
     )?;
     value.as_u64().context("quote_swap must return a number")
 }
@@ -378,8 +381,24 @@ fn find_created(cs: &ChangeSet, pred: impl Fn(&str) -> bool) -> Result<Created> 
             id: id.clone(),
             owner: created.owner,
             data: created.data.clone(),
+            version: created.version,
+            digest: created.digest(id),
         })
         .context("expected created object not found")
+}
+
+fn find_created_by_id(cs: &ChangeSet, id: &str) -> Result<Created> {
+    cs.created_objects
+        .iter()
+        .find(|(created_id, _)| created_id == id)
+        .map(|(created_id, created)| Created {
+            id: created_id.clone(),
+            owner: created.owner,
+            data: created.data.clone(),
+            version: created.version,
+            digest: created.digest(created_id),
+        })
+        .with_context(|| format!("expected object {id} in transaction effects"))
 }
 
 fn find_event_data<'a>(cs: &'a ChangeSet, type_suffix: &str) -> Result<&'a [u8]> {
@@ -416,16 +435,16 @@ fn object_arg(object_id: &str) -> Result<Vec<u8>> {
     Ok(AccountAddress::from_hex_literal(object_id)?.to_vec())
 }
 
-fn owned_input(id: &str, owner: AccountAddress, mutable: bool) -> ObjectInput {
+fn owned_input(object: &Created, mutable: bool) -> ObjectInput {
     ObjectInput {
-        object_ref: ObjectRef::new(id.to_string(), None, None),
-        owner: Some(ObjectOwnerKind::address_owner(&owner)),
+        object_ref: ObjectRef::new(object.id.clone(), object.version, object.digest.clone()),
+        owner: Some(ObjectOwnerKind::address_owner(&object.owner)),
         mutable,
     }
 }
 
-fn immutable_pool_input(pool_id: &str) -> Result<ObjectInput> {
-    Ok(owned_input(pool_id, AccountAddress::from_hex_literal(TESTER_ADDR)?, false))
+fn immutable_pool_input(pool: &Created) -> Result<ObjectInput> {
+    Ok(owned_input(pool, false))
 }
 
 // ---------------------------------------------------------------------------

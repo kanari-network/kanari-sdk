@@ -21,7 +21,6 @@
 
 <pre><code><b>use</b> <a href="coin.md#0x2_coin">0x2::coin</a>;
 <b>use</b> <a href="deny_list.md#0x2_deny_list">0x2::deny_list</a>;
-<b>use</b> <a href="object.md#0x2_object">0x2::object</a>;
 <b>use</b> <a href="transfer.md#0x2_transfer">0x2::transfer</a>;
 <b>use</b> <a href="tx_context.md#0x2_tx_context">0x2::tx_context</a>;
 </code></pre>
@@ -431,7 +430,6 @@ is saved once after all joins so its remaining balance is authoritative.
     <b>let</b> primary = <a href="dependencies/move-stdlib/vector.md#0x1_vector_pop_back">vector::pop_back</a>(&<b>mut</b> coins);
     <a href="pay.md#0x2_pay_join_vec">join_vec</a>(&<b>mut</b> primary, coins, ctx);
     <b>let</b> payment = <a href="coin.md#0x2_coin_split">coin::split</a>(&<b>mut</b> primary, amount, ctx);
-    <a href="object.md#0x2_object_save_object">object::save_object</a>(&primary);
     <a href="pay.md#0x2_pay_keep">keep</a>(primary, ctx);
     <a href="transfer.md#0x2_transfer_public_transfer">transfer::public_transfer</a>(payment, receiver)
 }

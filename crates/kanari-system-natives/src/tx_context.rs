@@ -1,6 +1,7 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use blake2::{Blake2b, Digest, digest::consts::U32};
 use move_core_types::account_address::AccountAddress;
 use move_core_types::gas_algebra::{InternalGas, InternalGasPerByte, NumBytes};
 use move_vm_runtime::native_charge_gas_early_exit;
@@ -10,7 +11,6 @@ use move_vm_types::loaded_data::runtime_types::Type;
 use move_vm_types::natives::function::{NativeResult, PartialVMError, PartialVMResult};
 use move_vm_types::pop_arg;
 use move_vm_types::values::Value;
-use sha3::{Digest, Sha3_256};
 use smallvec::smallvec;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -34,7 +34,7 @@ impl GasParameters {
     }
 
     pub fn production() -> Self {
-        // One Sha3-256 over (tx_hash || ids_created). per_byte charges the
+        // One Blake2b-256 over (intent || tx_hash || ids_created). per_byte charges the
         // hashed tx_hash bytes; base covers digest setup + address build.
         Self { derive_id: DeriveIdGasParameters { base: 2_000.into(), per_byte: 50.into() } }
     }
@@ -67,29 +67,52 @@ fn native_derive_id(
         gas_params.per_byte * NumBytes::new(tx_hash.len() as u64)
     );
 
-    // Hash(tx_hash || ids_created)
-    let mut hasher = Sha3_256::new();
-    hasher.update(&tx_hash);
-    hasher.update(ids_created.to_le_bytes());
-    let hash = hasher.finalize();
+    let addr = derive_object_address(&tx_hash, ids_created)?;
 
-    // Convert hash to address (take first 32 bytes)
-    // AccountAddress::LENGTH is 32 (typically).
-    // We safeguard against length mismatch if AccountAddress length changes.
-    let addr_bytes = if hash.len() >= AccountAddress::LENGTH {
-        &hash[..AccountAddress::LENGTH]
-    } else {
-        // Should not happen with Sha3_256 (32 bytes) and AccountAddress (32 bytes or less)
+    Ok(NR::ok(context.gas_used(), smallvec![Value::address(addr)]))
+}
+
+fn derive_object_address(tx_hash: &[u8], ids_created: u64) -> PartialVMResult<AccountAddress> {
+    if tx_hash.len() != 32 {
         return Err(PartialVMError::new(
             move_core_types::vm_status::StatusCode::INTERNAL_TYPE_ERROR,
         )
-        .with_message("Hash length insufficient for address".to_string()));
-    };
+        .with_message(format!("Transaction digest must be 32 bytes, got {}", tx_hash.len())));
+    }
 
-    let addr = AccountAddress::from_bytes(addr_bytes).map_err(|e| {
+    let mut hasher = Blake2b::<U32>::new();
+    hasher.update([0xf1]);
+    hasher.update(tx_hash);
+    hasher.update(ids_created.to_le_bytes());
+    let digest = hasher.finalize();
+
+    AccountAddress::from_bytes(digest.as_slice()).map_err(|error| {
         PartialVMError::new(move_core_types::vm_status::StatusCode::INTERNAL_TYPE_ERROR)
-            .with_message(format!("Failed to create address from hash: {}", e))
-    })?;
+            .with_message(format!("Failed to create object address from digest: {error}"))
+    })
+}
 
-    Ok(NR::ok(context.gas_used(), smallvec![Value::address(addr)]))
+#[cfg(test)]
+mod tests {
+    use super::derive_object_address;
+    use move_core_types::account_address::AccountAddress;
+
+    #[test]
+    fn derive_object_address_matches_sui_regular_object_id_vector() {
+        let tx_digest: Vec<u8> = (0..32).collect();
+        let object_id = derive_object_address(&tx_digest, 7).expect("valid Sui transaction digest");
+
+        assert_eq!(
+            object_id,
+            AccountAddress::from_hex_literal(
+                "0x8ed0605189df8c9a7532bdf2ca8d5287d20c5b569e30219263b04bccab9b23bd"
+            )
+            .expect("valid object id")
+        );
+    }
+
+    #[test]
+    fn derive_object_address_rejects_non_digest_length() {
+        assert!(derive_object_address(&[0; 31], 0).is_err());
+    }
 }

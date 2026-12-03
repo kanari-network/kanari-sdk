@@ -13,7 +13,8 @@ use crate::common::balance::{
 };
 use crate::common::ids::canonical_object_id;
 use crate::common::keys::{
-    collection_members_key, dynamic_field_key, object_key, owned_objects_key,
+    collection_members_key, object_key, object_owned_objects_key, owned_index_key,
+    owned_objects_key,
 };
 use crate::storage::object_storage::StoredObject;
 use crate::storage::persistent_store::PersistentStore;
@@ -234,7 +235,6 @@ impl StateManager {
             .any(|(key, _)| {
                 key == b"module_index"
                     || key.starts_with(b"module:")
-                    || key.starts_with(b"resource:")
                     || key.starts_with(b"object:")
                     || key.starts_with(b"system:")
             });
@@ -320,7 +320,7 @@ pub(crate) fn default_owner_kind_for_type(
     owner: AccountAddress,
 ) -> ObjectOwnerKind {
     if ClockModule::is_clock_type(type_name) {
-        ObjectOwnerKind::Shared
+        ObjectOwnerKind::Shared { initial_shared_version: 1 }
     } else if CoinModule::is_coin_metadata_type(type_name) {
         ObjectOwnerKind::Immutable
     } else {

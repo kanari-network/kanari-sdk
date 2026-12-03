@@ -40,13 +40,13 @@ fuzz_target!(|data: &[u8]| {
         let owner_kind = match unstructured.int_in_range::<u32>(0..=3).unwrap_or(0) {
             0 => ObjectOwnerKind::AddressOwner(kanari_types::object::object_id_for_address(&sender)),
             1 => ObjectOwnerKind::AddressOwner(object_id.clone()),
-            2 => ObjectOwnerKind::Shared,
+            2 => ObjectOwnerKind::Shared { initial_shared_version: 1 },
             _ => ObjectOwnerKind::Immutable,
         };
         let mutable = unstructured.int_in_range::<u32>(0..=1).unwrap_or(0) == 1;
 
         object_inputs.push(ObjectInput {
-            object_ref: ObjectRef::new(object_id, Some(version), Some(digest)),
+            object_ref: ObjectRef::new(object_id, version, digest),
             owner: Some(owner_kind),
             mutable,
         });
@@ -110,7 +110,7 @@ fuzz_target!(|data: &[u8]| {
 
         let object_inputs = if unstructured.int_in_range::<u32>(0..=1).unwrap_or(0) == 1 {
             vec![ObjectInput {
-                object_ref: ObjectRef::new(object_id, None, None),
+                object_ref: ObjectRef::new(object_id, 1, "0xdigest".to_string()),
                 owner: Some(ObjectOwnerKind::AddressOwner(kanari_types::object::object_id_for_address(&sender))),
                 mutable: true,
             }]

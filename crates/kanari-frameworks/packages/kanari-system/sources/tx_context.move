@@ -74,7 +74,8 @@ module kanari_system::tx_context {
     }
 
     /// Derive an object id.
-    /// Hashes `tx_hash || ids_created` to produce a unique object address.
+    /// Uses Sui's regular object ID derivation over the transaction digest and
+    /// transaction-local creation counter.
     public native fun derive_id(tx_hash: vector<u8>, ids_created: u64): address;
 
     // ==== test-only functions ====

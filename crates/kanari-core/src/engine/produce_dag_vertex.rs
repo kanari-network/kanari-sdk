@@ -831,7 +831,7 @@ impl DagEngine {
             timestamp_ms,
             prev_hash,
         );
-        let prepared = self.engine.prepare_checkpoint_state(&checkpoint)?;
+        let prepared = self.engine.prepare_consensus_checkpoint_state(&checkpoint)?;
         checkpoint.state_root = prepared.state_root;
         checkpoint.transaction_effects = prepared.effects.into();
         let requires_runtime_side_effect_persistence =
