@@ -85,12 +85,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install PowerShell if on Ubuntu
+      - name: Install PowerShell on Ubuntu
         if: runner.os == 'Linux'
-        uses: microsoft/setup-powershell@v2
-        with:
-          pwsh: true
-          instanceName: pwsh
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y powershell
 
       - name: Install cargo-audit
         if: ${{ inputs.install_cargo_audit }}
