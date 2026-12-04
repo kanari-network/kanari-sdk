@@ -1012,7 +1012,7 @@ dependencies = [
  "ed25519-dalek",
  "ripemd",
  "sha2 0.11.3",
- "sha3 0.12.0",
+ "sha3",
 ]
 
 [[package]]
@@ -3533,7 +3533,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "sha3 0.12.0",
+ "sha3",
  "shake",
  "slh-dsa",
  "subtle",
@@ -3721,7 +3721,7 @@ dependencies = [
  "rocksdb",
  "serde",
  "serde_json",
- "sha3 0.12.0",
+ "sha3",
  "smt",
  "tempfile",
  "tracing",
@@ -3759,7 +3759,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "sha3 0.12.0",
+ "sha3",
  "tempfile",
  "tokio",
  "tracing",
@@ -3889,7 +3889,7 @@ dependencies = [
  "rand 0.10.4",
  "serde_json",
  "sha2 0.11.3",
- "sha3 0.12.0",
+ "sha3",
  "smallvec",
 ]
 
@@ -3905,7 +3905,7 @@ dependencies = [
  "move-core-types",
  "serde",
  "serde_json",
- "sha3 0.12.0",
+ "sha3",
  "smt",
  "thiserror 2.0.21",
  "tracing",
@@ -4973,7 +4973,7 @@ dependencies = [
  "move-vm-runtime",
  "move-vm-types",
  "sha2 0.11.3",
- "sha3 0.12.0",
+ "sha3",
  "smallvec",
  "walkdir",
 ]
@@ -4991,7 +4991,7 @@ dependencies = [
  "move-vm-types",
  "ripemd",
  "sha2 0.11.3",
- "sha3 0.12.0",
+ "sha3",
  "smallvec",
 ]
 
@@ -5068,7 +5068,7 @@ dependencies = [
  "move-vm-types",
  "once_cell",
  "parking_lot 0.13.0",
- "sha3 0.12.0",
+ "sha3",
  "smallvec",
  "tracing",
 ]
@@ -5750,16 +5750,16 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "polling"
-version = "3.11.0"
+version = "3.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d0e4f59085d47d8241c88ead0f274e8a0cb551f3625263c05eb8dd897c34218"
+checksum = "7ef68681b8567f8908e84dbaf3e0ca8d6200671d9c4b6b791b6ced20341465bb"
 dependencies = [
  "cfg-if",
  "concurrent-queue",
  "hermit-abi",
  "pin-project-lite",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -6576,9 +6576,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.47"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ac0e747c10d93d873fd4c50b26ef47ad92d1bfb48f6922003bb514070f6e88c"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
@@ -7028,16 +7028,6 @@ dependencies = [
 
 [[package]]
 name = "sha3"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be176f1a57ce4e3d31c1a166222d9768de5954f811601fb7ca06fc8203905ce1"
-dependencies = [
- "digest 0.11.3",
- "keccak 0.2.2",
-]
-
-[[package]]
-name = "sha3"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
@@ -7187,9 +7177,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slh-dsa"
-version = "0.2.0-rc.5"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "371c02fe34044d8866ddf7cb0e8204a87ef31a39f0408bed41c4253ea9dd61ed"
+checksum = "0dd7976c8380341ee0de5d3f492465e8dd7d4f8a8d77819676346de9143313a8"
 dependencies = [
  "const-oid",
  "digest 0.11.3",
@@ -7198,7 +7188,7 @@ dependencies = [
  "pkcs8",
  "rand_core 0.10.1",
  "sha2 0.11.3",
- "sha3 0.11.0",
+ "shake",
  "signature",
  "typenum",
  "zerocopy",

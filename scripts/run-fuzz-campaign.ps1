@@ -1,16 +1,42 @@
-param(
-    [ValidateRange(1, 168)]
-    [int]$Hours = 8,
-
-    [ValidateRange(1, 256)]
-    [int]$Workers = 1,
-
-    [switch]$IncludeIgnoredLongRuns,
-
-    [switch]$SkipClippy
-)
-
 $ErrorActionPreference = 'Stop'
+
+# Support both named splatting (hashtable) and positional token arrays, plus the
+# JSON payload the CI wrapper exposes through the environment.
+$Hours = 8
+$Workers = 1
+$IncludeIgnoredLongRuns = $false
+$SkipClippy = $false
+
+if ($env:KANARI_SCRIPT_ARGS_JSON) {
+    try {
+        $json = $env:KANARI_SCRIPT_ARGS_JSON | ConvertFrom-Json
+        if ($null -ne $json.Hours) { $Hours = [int]$json.Hours }
+        if ($null -ne $json.Workers) { $Workers = [int]$json.Workers }
+        if ($null -ne $json.IncludeIgnoredLongRuns) { $IncludeIgnoredLongRuns = [bool]$json.IncludeIgnoredLongRuns }
+        if ($null -ne $json.SkipClippy) { $SkipClippy = [bool]$json.SkipClippy }
+    }
+    catch {
+        # Fall through to argv parsing.
+    }
+}
+
+$i = 0
+while ($i -lt $args.Count) {
+    $token = [string]$args[$i]
+    switch ($token) {
+        '-Hours' { $i++; if ($i -lt $args.Count) { $Hours = [int]$args[$i] } }
+        '-Workers' { $i++; if ($i -lt $args.Count) { $Workers = [int]$args[$i] } }
+        '-IncludeIgnoredLongRuns' { $IncludeIgnoredLongRuns = $true }
+        '-SkipClippy' { $SkipClippy = $true }
+        default {
+            # Ignore unknown tokens.
+        }
+    }
+    $i++
+}
+
+if ($Hours -lt 1 -or $Hours -gt 168) { throw "Hours must be between 1 and 168" }
+if ($Workers -lt 1 -or $Workers -gt 256) { throw "Workers must be between 1 and 256" }
 
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
 $deadline = (Get-Date).AddHours($Hours)
