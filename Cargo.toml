@@ -157,7 +157,7 @@ ethnum = { version = "1.5.3", default-features = true }                         
 # Cryptography - Post-Quantum (PQC)
 # ============================================================================
 ml-dsa = { version = "0.1.2", features = ["zeroize"] }                              # Pure Rust FIPS 204 ML-DSA signatures
-slh-dsa = { version = "0.2.0-rc.5", features = ["zeroize"] }                        # Pure Rust FIPS 205 SLH-DSA signatures
+slh-dsa = { version = "0.2.0", features = ["zeroize"] }                        # Pure Rust FIPS 205 SLH-DSA signatures
 ## Classical crypto via AWS-LC (KEM / key-agreement support). Uses prebuilt NASM.
 falcon = { package = "falcon-rs", version = "0.4.0", features = ["std"] }           # Pure Rust FIPS 206 FN-DSA/Falcon signatures
 aws-lc-rs = { version = "1.19.0", features = ["prebuilt-nasm"] }

@@ -4,8 +4,7 @@ on:
   pull_request:
   push:
     branches:
-      - "move-lang-2027"
-      - "kanari-sdk"
+      - "**"
   workflow_dispatch:
     inputs:
       run_chaos:
