@@ -85,6 +85,13 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install PowerShell if on Ubuntu
+        if: runner.os == 'Linux'
+        uses: microsoft/setup-powershell@v2
+        with:
+          pwsh: true
+          instanceName: pwsh
+
       - name: Install cargo-audit
         if: ${{ inputs.install_cargo_audit }}
         uses: taiki-e/install-action@cargo-audit
@@ -233,7 +240,8 @@ jobs:
             }
           }
           Write-Host "Running $env:KANARI_SCRIPT_RESOLVED with args: $($scriptArgs | ConvertTo-Json)"
-          & $env:KANARI_SCRIPT_RESOLVED @scriptArgs
+          # Pass as positional args array to avoid PowerShell named-parameter type conversion
+          & $env:KANARI_SCRIPT_RESOLVED $scriptArgs
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }
