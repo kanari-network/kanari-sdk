@@ -59,6 +59,15 @@ impl StateManager {
                 self.remove_from_index_list(&owner_key, &stored_canonical)?;
             }
         }
+        // An address is an owner only while it owns at least one address-owned
+        // object. Dropping the last membership must also drop the owner entry,
+        // otherwise incremental state diverges from a rebuild and
+        // `owner_addresses()` reports an address that owns nothing.
+        if matches!(owner_kind, ObjectOwnerKind::AddressOwner(_))
+            && self.load_index_set_cached(&owner_key)?.is_empty()
+        {
+            self.remove_from_index_list(OWNER_INDEX_KEY, &owner.to_hex_literal())?;
+        }
         Ok(())
     }
 

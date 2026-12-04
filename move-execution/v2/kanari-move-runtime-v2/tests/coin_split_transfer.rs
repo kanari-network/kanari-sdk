@@ -118,7 +118,7 @@ fn split_and_transfer_separates_objects() -> Result<()> {
     id_hasher.update([0xf1]);
     id_hasher.update(&tx_hash);
     id_hasher.update(0u64.to_le_bytes());
-    let expected_id = AccountAddress::from_bytes(&id_hasher.finalize())?;
+    let expected_id = AccountAddress::from_bytes(id_hasher.finalize())?;
     assert_eq!(
         sent.0,
         kanari_types::object::object_id_for_address(&expected_id),

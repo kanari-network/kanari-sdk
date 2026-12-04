@@ -1,3 +1,4 @@
+#![allow(clippy::collapsible_if, clippy::print_stdout)]
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 

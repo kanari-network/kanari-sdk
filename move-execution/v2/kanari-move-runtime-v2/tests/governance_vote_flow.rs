@@ -1,3 +1,4 @@
+#![allow(clippy::needless_borrow)]
 //! End-to-end staked-voting governance flow on the genesis-loaded `0x3`
 //! package.
 //!

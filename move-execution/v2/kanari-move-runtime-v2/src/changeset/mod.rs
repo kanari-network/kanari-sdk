@@ -73,11 +73,80 @@ pub struct DynamicFieldWrite {
     pub value_bytes: Vec<u8>,
 }
 
+impl DynamicFieldWrite {
+    /// True for dynamic-object-field entries (`Wrapper<Name>` key), where the
+    /// stored value is itself a first-class object that must be materialized.
+    pub fn is_dynamic_object_field(&self) -> bool {
+        crate::dynamic_object::is_dynamic_object_field_name_type(&self.name_type)
+    }
+
+    /// Child object address embedded in a DOF value (the value's UID).
+    pub fn child_object_id(&self) -> Option<String> {
+        if !self.is_dynamic_object_field() {
+            return None;
+        }
+        crate::dynamic_object::child_object_id_from_value_bytes(&self.value_bytes)
+    }
+
+    /// Canonical id of the `Field<Name, Value>` object that backs this write.
+    pub fn field_object_id(&self) -> Option<String> {
+        let parent_id = crate::common::ids::canonical_object_id(&self.parent_id)?;
+        Some(kanari_system_natives::dynamic_field::dynamic_field_object_id(
+            &parent_id,
+            &self.name_type,
+            &self.name_bytes,
+        ))
+    }
+
+    /// Complete `Field<Name, Value>` object this write produces at `version`.
+    ///
+    /// The payload mirrors `StateManager::apply_dynamic_fields`: the field's own
+    /// 32-byte UID, the serialized name, then the serialized value. Keeping the
+    /// construction here means effects and state apply cannot drift.
+    pub fn field_object(&self, version: u64) -> Option<(String, CreatedObject)> {
+        let parent_id = crate::common::ids::canonical_object_id(&self.parent_id)?;
+        let parent = AccountAddress::from_hex_literal(&parent_id).ok()?;
+        let field_id = self.field_object_id()?;
+        let field_address = AccountAddress::from_hex_literal(&field_id).ok()?;
+        let type_name = kanari_system_natives::dynamic_field::dynamic_field_type_name(
+            &self.name_type,
+            &self.value_type,
+        );
+        let mut data = field_address.as_ref().to_vec();
+        data.extend_from_slice(&self.name_bytes);
+        data.extend_from_slice(&self.value_bytes);
+        Some((
+            field_id,
+            CreatedObject {
+                owner: parent,
+                owner_kind: ObjectOwnerKind::object_owner(parent_id),
+                uid: Some(UIDRecord::new(field_address)),
+                id: None,
+                type_: type_name,
+                data,
+                version,
+            },
+        ))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DynamicFieldRemoval {
     pub parent_id: String,
     pub name_bytes: Vec<u8>,
     pub name_type: String,
+}
+
+impl DynamicFieldRemoval {
+    /// Canonical id of the `Field<Name, Value>` object removed by this write.
+    pub fn field_object_id(&self) -> Option<String> {
+        let parent_id = crate::common::ids::canonical_object_id(&self.parent_id)?;
+        Some(kanari_system_natives::dynamic_field::dynamic_field_object_id(
+            &parent_id,
+            &self.name_type,
+            &self.name_bytes,
+        ))
+    }
 }
 
 /// Canonical state keys observed or modified by one transaction execution.

@@ -18,6 +18,7 @@ pub use scheduler::TransactionScheduler;
 
 pub mod changeset;
 mod common;
+mod dynamic_object;
 mod genesis;
 mod kanari_gas_meter;
 pub mod move_runtime;

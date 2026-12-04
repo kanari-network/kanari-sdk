@@ -58,12 +58,19 @@ ObjectOwner(String)                   // child owned by a parent object id
 Laws:
 
 - **Address-owned** objects are indexed under `owned_objects:<address>`.
-- **Object-owned** objects are indexed under
-  `object_owned_objects:<parent-id>` and are **never** mixed into the address
-  index. A child's parent id is address-shaped but is not an account.
+- **Object-owned** objects are indexed under `owned_by_object:<parent-id>` and
+  are **never** mixed into the address index. A child's parent id is
+  address-shaped but is not an account.
+- `owner_index` contains account owners only. An object-owned child adds its
+  parent id to the object-owned index, never to `owner_index`.
 - `Shared` records the version at which the object became shared; input
   validation requires that exact `initial_shared_version`.
-- `Immutable` objects cannot be declared mutable inputs.
+- `Immutable` objects cannot be declared mutable inputs, and Move cannot mutate
+  them. The one system-level exception is the canonical published `Package`
+  object: a module upgrade rewrites that same immutable object to add modules
+  (it is never a transaction input).
+- **Mutation overflow is rejected.** Versioning uses `checked_add`, so an object
+  at `u64::MAX` cannot wrap back to a lower version.
 - `ObjectOwner` is the last enum variant so existing BCS checkpoints keep their
   discriminants.
 
@@ -107,9 +114,14 @@ Laws:
   appended to `deleted_objects` so effects report the full subtree.
 - Deleting a child does not touch its parent or siblings.
 - Transferring a parent leaves the owned subtree attached.
+- Deletion is final. Every delete writes a durable tombstone
+  (`system:deleted_object:<id>` → last committed version/digest) inside the
+  canonical state root. Any later create that tries to reuse the id is rejected
+  with `Object <id> was deleted at version <n> and cannot be recreated`, even
+  across restarts and for hand-crafted changesets.
 
 Enforced by `state/apply/apply_phases.rs`, `state/apply/mod.rs`; tested by
-`tests/object_ownership_cascade.rs`.
+`tests/object_ownership_cascade.rs` (`deleted_object_id_cannot_be_recreated`).
 
 ## 6. Dynamic fields
 
@@ -125,10 +137,25 @@ A dynamic field is backed by a real `Field<Name, Value>` object.
   the object-owned index of the parent.
 - Field removals require the same `(name_type, name_bytes)` pair used to add
   them; the resolver and changeset both thread the name type through.
+- Field objects are surfaced as first-class `ObjectChange`s: a new field is
+  `Created`, a rewritten field is `Mutated`, a removal is `Deleted`. Effects do
+  not silently omit field objects.
+- Field ids are deterministic slots (`parent + name type + name`), not
+  independent identities: removing and re-adding the same field may reuse its
+  id. The delete-finality tombstone in §5 applies to independently created
+  objects, not to derived field slots.
+- A parent id is a `UID`, not necessarily a top-level object. Framework
+  `Bag`/`Table`/`PerTypeList` embed a `UID` inside another object and Move
+  authorizes it with `&mut UID`. The runtime therefore does not require the
+  parent id to resolve to a stored object; the VM already prevents forging a
+  `&mut UID` the caller does not own.
 
 Enforced by `crates/kanari-system-natives/src/dynamic_field.rs`,
-`state/apply/apply_phases.rs`, `changeset/changeset_access.rs`; tested by
-`dynamic_field` unit tests and `tests/support/dynamic_field_e2e.rs`.
+`state/apply/apply_phases.rs`, `changeset/changeset_effects.rs`,
+`changeset/changeset_access.rs`; tested by `dynamic_field` unit tests,
+`tests/support/dynamic_field_e2e.rs`, and
+`tests/object_ownership_cascade.rs`
+(`dynamic_field_objects_are_reported_as_object_changes`).
 
 ## 7. Indexes
 
@@ -136,13 +163,29 @@ Derived indexes are part of the model, not a cache:
 
 | Index                            | Membership                             |
 | -------------------------------- | -------------------------------------- |
-| `owned_objects:<address>`        | address-owned objects only             |
-| `object_owned_objects:<address>` | objects whose `ObjectOwner` is that id |
+| `owned_objects:<address bytes>`  | address-owned objects only             |
+| `owned_by_object:<parent bytes>` | objects whose `ObjectOwner` is that id |
 | `object_index`                   | every live object                      |
 | `owner_index`                    | address owners (for RPC queries)       |
+| `package_index`                  | objects whose type is a package        |
+
+An address is only in `owner_index` while it owns at least one address-owned
+object: transferring or deleting the last one removes the owner entry, so
+`owner_addresses()` never reports an address that owns nothing.
 
 Indexes are maintained on create, mutate (owner change), transfer, and delete.
 A rebuilt index set must be identical to the incrementally maintained one.
+
+- `StateManager::rebuild_indexes_from_objects()` recomputes every
+  object-derived index from the live object set (store plus overlay), dropping
+  stale memberships first. This is the operator repair path.
+- `StateManager::verify_indexes()` compares the live indexes against the
+  object-derived expectation and names the first missing/unexpected membership.
+- Collection indexes (`nft_collection_index`, `collection_members:*`) are
+  event-derived and are intentionally outside this rebuild.
+
+Enforced by `state/apply/mod.rs`, `state/indexes.rs`, `common/keys.rs`; tested
+by `tests/object_ownership_cascade.rs` (`incremental_indexes_match_a_rebuild`).
 
 ## 8. Cross-cutting laws
 
@@ -151,7 +194,7 @@ A rebuilt index set must be identical to the incrementally maintained one.
 3. The digest always reflects the current mutable state.
 4. Ownership can only change through a valid lifecycle transition.
 5. `Shared` keeps its initial version forever.
-6. `Immutable` never changes again.
+6. `Immutable` never changes again (system `Package` upgrades aside).
 7. An object-owned child is not independently addressable as top-level input.
 8. A child is only reachable through its parent.
 9. Deleting a parent deletes the whole owned subtree.
@@ -160,6 +203,8 @@ A rebuilt index set must be identical to the incrementally maintained one.
 12. A field id commits to parent, name type, and name bytes.
 13. `UID` cannot be dropped without an explicit delete/wrap.
 14. Object references are validated by the full-state digest.
+15. A deleted id is final and cannot be recreated.
+16. Derived indexes are always reproducible from live objects.
 
 ## 9. Known gaps / deliberate non-goals
 
@@ -168,28 +213,24 @@ These are tracked here so the model is not mistaken for something it is not.
 - **Sui-only features are absent**: `Receiving`, `party_transfer`,
   `derived_object`, `ConsensusAddressOwner`, `Party`, `ConsensusV2` owner
   variants.
-- **Dynamic object field values are not first-class objects yet.** A value with
-  a `UID` is stored inside the `Field` object; `getObject(value_id)` does not
-  find it and it has no separate version/owner record.
-- **Embedded-UID dynamic field parents.** The apply-time check requires a
-  dynamic field's parent id to resolve to a stored object. Framework
-  `Bag`/`Table` carry an embedded `UID` that is not a top-level object, so
-  building lists on those primitives currently fails with
-  `Dynamic-field parent object ... does not exist` (pre-existing, reproduced on
-  the parent commit). Fixing it means allowing embedded UIDs as field parents
-  or registering them as objects.
-- **Delete finality relies on id derivation + replay protection.** The runtime
-  does not persist a tombstone for deleted ids; a crafted changeset could
-  recreate a deleted id. In normal execution the id is a function of the unique
-  transaction digest, and replayed transactions are rejected, so this is a
-  defense-in-depth gap rather than an execution-path gap.
+- **Dynamic object field values are materialized as real objects.** A
+  `Field<Wrapper<Name>, Value>` is a first-class object owned by the parent, and
+  the bound `Value` (whose UID is the child id) is also materialized as a
+  first-class object owned by that field (`ObjectOwner(field_id)`). This makes
+  `getObject(child_id)` work, keeps ownership/index invariants uniform, and lets
+  `children`/remove operate on a real object record. The field's bytes still
+  carry the value payload; the child object is the canonical runtime record.
+
+Delete finality and embedded-UID parents are no longer gaps: tombstones and
+per-field object effects are enforced (see §5 and §6).
 
 ## 10. Test map
 
 | Area                                | Test                                                                                    |
 | ----------------------------------- | --------------------------------------------------------------------------------------- |
 | Digest laws                         | `cargo test -p kanari-types object_digest`                                              |
-| Ownership index / cascade           | `cargo test -p kanari-move-runtime-v2 --test object_ownership_cascade`                  |
+| Ownership index / cascade / delete  | `cargo test -p kanari-move-runtime-v2 --test object_ownership_cascade`                  |
+| Delete tombstone across restart     | `cargo test -p kanari-move-runtime-v2 --test state_persistence delete_tombstone`        |
 | Closed ownership input policy       | `cargo test -p kanari-core object_owned_input`                                          |
 | Dynamic field id / resolver         | `cargo test -p kanari-system-natives dynamic_field`                                     |
 | Framework Move laws (`UID`, delete) | `cargo run -p kanari -- move test` in `crates/kanari-frameworks/packages/kanari-system` |

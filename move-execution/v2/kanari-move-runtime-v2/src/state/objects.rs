@@ -48,6 +48,15 @@ impl StateManager {
         Ok(None)
     }
 
+    /// Read durable tombstone for a deleted object id.
+    pub fn deleted_object_record(
+        &self,
+        object_id: &str,
+    ) -> Result<Option<crate::state::DeletedObjectRecord>> {
+        let canonical = Self::canonical_owned_object_id(object_id);
+        self.load_internal(&crate::state::deleted_object_key(&canonical))
+    }
+
     /// Read a canonical object without rebuilding the RPC-facing `CreatedObject`
     /// view (UID/ID parsing, owner normalization). Hot execution paths that only
     /// need the stored type and payload use this to avoid per-object parsing.
@@ -210,6 +219,7 @@ impl StateManager {
     }
 
     /// Query objects by owner, type, and version range.
+    /// Query objects with optional filters
     pub fn query_objects(
         &self,
         owner: Option<AccountAddress>,

@@ -242,6 +242,56 @@ impl ChangeSet {
             });
         }
 
+        // Dynamic-field writes are real object-owned `Field<Name, Value>`
+        // objects. Surface them here so transaction effects report the complete
+        // object set even when the engine did not pre-annotate explicit
+        // changes.
+        for field in &self.added_dynamic_fields {
+            let Some((field_id, mut object)) = field.field_object(INITIAL_OBJECT_VERSION) else {
+                continue;
+            };
+            if self.created_objects.iter().any(|(id, _)| id == &field_id) {
+                continue;
+            }
+            let previous = self.previous_object_refs.get(&field_id).cloned();
+            let change_type = if previous.is_some() {
+                ObjectChangeKind::Mutated
+            } else {
+                ObjectChangeKind::Created
+            };
+            if let Some(previous) = &previous {
+                object.version = previous.version.saturating_add(1);
+            }
+            changes.push(ObjectChange {
+                change_type,
+                object_ref: object.object_ref(&field_id),
+                previous_object_ref: previous.clone(),
+                type_: Some(object.type_.clone()),
+                owner: Some(object.owner_kind.clone()),
+                previous_owner: None,
+                previous_version: previous.as_ref().map(|reference| reference.version),
+                amount: None,
+            });
+        }
+
+        for field in &self.removed_dynamic_fields {
+            let Some(field_id) = field.field_object_id() else {
+                continue;
+            };
+            if let Some(previous_object_ref) = self.previous_object_refs.get(&field_id).cloned() {
+                changes.push(ObjectChange {
+                    change_type: ObjectChangeKind::Deleted,
+                    object_ref: previous_object_ref.clone(),
+                    previous_object_ref: Some(previous_object_ref),
+                    type_: None,
+                    owner: None,
+                    previous_owner: None,
+                    previous_version: None,
+                    amount: None,
+                });
+            }
+        }
+
         changes
     }
 

@@ -95,10 +95,10 @@ fn test_changeset_module_publish_uses_canonical_writes() {
     cs.record_move_write(b"module:0x2:kanari".to_vec(), Some(vec![1, 2, 3]));
 
     let access = cs.deterministic_access_set();
-    assert!(access.writes.contains(&b"module:0x2:kanari".to_vec()));
+    assert!(access.writes.contains(b"module:0x2:kanari".as_slice()));
     // Two publishes by the same publisher still conflict, but the fence is
     // derived from the canonical module write, not an account metadata row.
-    assert!(access.writes.contains(&b"owner:0x2".to_vec()));
+    assert!(access.writes.contains(b"owner:0x2".as_slice()));
 }
 
 #[test]
