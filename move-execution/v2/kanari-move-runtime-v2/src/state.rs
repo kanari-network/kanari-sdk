@@ -59,6 +59,22 @@ const RUNTIME_STATE_SCHEMA_KEY: &[u8] = b"runtime:state_schema_version";
 const RUNTIME_STATE_SCHEMA_VERSION: u32 = 1;
 const ACCESS_VERSION_BATCH_PREFIX: &[u8] = b"runtime:state_access_version_batch:";
 const ACCESS_EPOCH_KEY: &[u8] = b"runtime:state_access_epoch";
+/// Durable delete tombstone prefix.
+const DELETED_OBJECT_KEY_PREFIX: &[u8] = b"system:deleted_object:";
+
+/// Last committed ref of a deleted object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletedObjectRecord {
+    pub object_id: String,
+    pub version: u64,
+    pub digest: String,
+}
+
+pub(crate) fn deleted_object_key(object_id: &str) -> Vec<u8> {
+    let mut key = DELETED_OBJECT_KEY_PREFIX.to_vec();
+    key.extend_from_slice(object_id.as_bytes());
+    key
+}
 
 type RawStateKey = Vec<u8>;
 type RawStateValue = Vec<u8>;

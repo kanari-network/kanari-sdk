@@ -164,6 +164,20 @@ impl SessionNativeOutputs {
                     value_type,
                     value_bytes,
                 } => {
+                    if crate::dynamic_object::is_dynamic_object_field_name_type(&name_type)
+                        && let Ok((child_id, child)) =
+                            crate::dynamic_object::child_object_for_dof_add(
+                                &object_id,
+                                &name_type,
+                                &name_bytes,
+                                &value_type,
+                                &value_bytes,
+                            )
+                    {
+                        cs.created_objects.retain(|(id, _)| id != &child_id);
+                        cs.created_objects.push((child_id.clone(), child));
+                        cs.deleted_objects.retain(|d| d != &child_id);
+                    }
                     cs.added_dynamic_fields.push(crate::changeset::DynamicFieldWrite {
                         parent_id: object_id,
                         name_bytes,

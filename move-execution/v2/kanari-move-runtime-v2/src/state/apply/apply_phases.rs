@@ -24,6 +24,16 @@ impl StateManager {
             }
         }
 
+        // Sui-style: an object that is (re)created in the same changeset is
+        // not treated as deleted (e.g. a dynamic-field child moved or returned
+        // then recreated). Keep the retain before expanding owned descendants.
+        canonical_deleted.retain(|id| {
+            !changeset
+                .created_objects
+                .iter()
+                .any(|(cid, _)| Self::canonical_owned_object_id(cid) == *id)
+        });
+
         // Transitively expand object-owned descendants. `object_descendants`
         // already walks the whole subtree, so one pass per explicit delete is
         // enough; `seen` keeps the final list deterministic and duplicate-free.
@@ -62,6 +72,15 @@ impl StateManager {
                             Some(&stored_id),
                         )?;
                     }
+                    // Durable tombstone: a deleted object id can never be reused.
+                    self.save_internal(
+                        &crate::state::deleted_object_key(obj_id),
+                        &crate::state::DeletedObjectRecord {
+                            object_id: obj_id.clone(),
+                            version: existing.version,
+                            digest: existing.digest(),
+                        },
+                    )?;
                     (obj_key, Some(stored_id))
                 } else {
                     (object_key(obj_id), None)
@@ -138,8 +157,12 @@ impl StateManager {
     }
 
     /// Apply dynamic-field additions and removals to the overlay.
-    pub(crate) fn apply_dynamic_fields(&mut self, changeset: &ChangeSet) -> Result<()> {
-        for field in &changeset.added_dynamic_fields {
+    pub(crate) fn apply_dynamic_fields(&mut self, changeset: &mut ChangeSet) -> Result<()> {
+        // Clone the field lists so `previous_object_refs` can be updated while
+        // recording effects; the applied fields themselves are unchanged.
+        let added_dynamic_fields = changeset.added_dynamic_fields.clone();
+        let removed_dynamic_fields = changeset.removed_dynamic_fields.clone();
+        for field in &added_dynamic_fields {
             let parent_id =
                 crate::common::ids::canonical_object_id(&field.parent_id).ok_or_else(|| {
                     anyhow::anyhow!("Invalid dynamic-field parent id {}", field.parent_id)
@@ -165,13 +188,14 @@ impl StateManager {
             data.extend_from_slice(&field.value_bytes);
 
             let existing = self.load_stored_object_by_any_id(&field_id)?;
-            let version = if let Some((_, existing)) = &existing {
+            let version = if let Some((stored_id, existing)) = &existing {
                 ensure!(
                     existing.owner_kind == ObjectOwnerKind::object_owner(parent_id.clone()),
                     "Dynamic-field object {field_id} is owned by a different parent"
                 );
                 ensure!(
-                    existing.type_name.starts_with("0x2::dynamic_field::Field<")
+                    // A field's value type is part of its identity.
+                    existing.type_name == type_name
                         && existing.data.get(..field_address.as_ref().len())
                             == Some(field_address.as_ref())
                         && existing.data.get(
@@ -179,6 +203,10 @@ impl StateManager {
                         ) == Some(field.name_bytes.as_slice()),
                     "Dynamic-field object {field_id} has inconsistent type or contents"
                 );
+                // Record the previous ref so effects classify this as Mutated.
+                changeset.previous_object_refs.entry(field_id.clone()).or_insert_with(|| {
+                    ObjectRef::new(stored_id.clone(), existing.version, existing.digest())
+                });
                 existing.version.checked_add(1).context("Dynamic-field object version overflow")?
             } else {
                 1
@@ -199,7 +227,7 @@ impl StateManager {
             self.invalidate_supply_inventory_cache();
         }
 
-        for field in &changeset.removed_dynamic_fields {
+        for field in &removed_dynamic_fields {
             let parent_id =
                 crate::common::ids::canonical_object_id(&field.parent_id).ok_or_else(|| {
                     anyhow::anyhow!("Invalid dynamic-field parent id {}", field.parent_id)
@@ -214,6 +242,10 @@ impl StateManager {
                     existing.owner_kind == ObjectOwnerKind::object_owner(parent_id),
                     "Dynamic-field object {field_id} is owned by a different parent"
                 );
+                // Record the previous ref so effects classify this as Deleted.
+                changeset.previous_object_refs.entry(field_id.clone()).or_insert_with(|| {
+                    ObjectRef::new(stored_id.clone(), existing.version, existing.digest())
+                });
                 let expected_uid = AccountAddress::from_hex_literal(&field_id)
                     .context("Derived dynamic-field object id is invalid")?;
                 ensure!(

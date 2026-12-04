@@ -1,3 +1,4 @@
+#![allow(clippy::needless_borrow)]
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 

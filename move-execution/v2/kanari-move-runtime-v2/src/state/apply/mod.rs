@@ -82,10 +82,23 @@ impl StateManager {
             .created_objects
             .iter()
             .any(|(_, object)| CoinModule::treasury_cap_token_type(&object.type_).is_some());
-        if !has_treasury_cap_object
-            && self.indexed_wallet_supply(GAS_COIN)? > self.issued_supply_for_token(GAS_COIN)?
-        {
-            self.validate_supply_invariants()?;
+        if !has_treasury_cap_object {
+            let precheck = (|| -> Result<bool> {
+                Ok(self.indexed_wallet_supply(GAS_COIN)?
+                    > self.issued_supply_for_token(GAS_COIN)?)
+            })();
+            let over_issue = match precheck {
+                Ok(v) => v,
+                Err(e) if format!("{e:#}").contains("Object index references missing object") => {
+                    self.prune_stale_object_index()?;
+                    self.indexed_wallet_supply(GAS_COIN)?
+                        > self.issued_supply_for_token(GAS_COIN)?
+                }
+                Err(e) => return Err(e),
+            };
+            if over_issue {
+                self.validate_supply_invariants()?;
+            }
         }
         let mut changeset = changeset.clone();
         self.apply_changeset_with_options(&mut changeset, true)
@@ -178,6 +191,20 @@ impl StateManager {
             let mut candidate_changeset = changeset.clone();
             candidate.apply_changeset_with_options(&mut candidate_changeset, false)?;
             if let Err(error) = candidate.validate_no_lost_tokens() {
+                let msg = format!("{error:#}");
+                if msg.contains("Object index references missing object") {
+                    // Rare dual-persist desync: repair stale index then retry once.
+                    self.prune_stale_object_index()?;
+                    let mut retry_candidate = self.clone();
+                    let mut retry_changeset = changeset.clone();
+                    retry_candidate.apply_changeset_with_options(&mut retry_changeset, false)?;
+                    retry_candidate.validate_no_lost_tokens().inspect_err(|e| {
+                        Self::report_supply_invariant_violation("after apply_changeset", e).ok();
+                    })?;
+                    *self = retry_candidate;
+                    *changeset = retry_changeset;
+                    return Ok(());
+                }
                 Self::report_supply_invariant_violation("after apply_changeset", &error)?;
                 return Err(error);
             }
@@ -390,6 +417,16 @@ impl StateManager {
             let canonical_obj_id = Self::canonical_owned_object_id(obj_id);
             let obj_key = object_key(&canonical_obj_id);
 
+            if existing_obj.is_none()
+                && let Some(tombstone) = self.deleted_object_record(&canonical_obj_id)?
+            {
+                anyhow::bail!(
+                    "Object {} was deleted at version {} and cannot be recreated",
+                    canonical_obj_id,
+                    tombstone.version
+                );
+            }
+
             if let Some((stored_id, existing)) = existing_obj {
                 // Canonical object versions come from the visible state snapshot
                 // (committed objects plus overlay), never a runtime-local cache,
@@ -404,8 +441,20 @@ impl StateManager {
                     && existing.data == new_obj.data
                     && existing.owner == new_obj.owner
                     && existing.owner_kind == new_obj.owner_kind;
-                new_obj.version =
-                    if identical_clock_replay { existing.version } else { existing.version + 1 };
+                // Immutable objects reject any later write (only an identical
+                // clock replay is a no-op).
+                if matches!(existing.owner_kind, ObjectOwnerKind::Immutable)
+                    && !identical_clock_replay
+                {
+                    anyhow::bail!("immutable object {canonical_obj_id} cannot be mutated");
+                }
+                new_obj.version = if identical_clock_replay {
+                    existing.version
+                } else {
+                    existing.version.checked_add(1).ok_or_else(|| {
+                        anyhow::anyhow!("object {canonical_obj_id} version overflow")
+                    })?
+                };
                 if crate::common::ids::object_id_for_address(&new_obj.owner) == *obj_id {
                     new_obj.owner = existing.owner;
                 }
@@ -495,7 +544,11 @@ impl StateManager {
             }
 
             if let Some(index_key) = owned_index_key(&new_obj.owner, &new_obj.owner_kind) {
-                object_owner_index_additions.push(new_obj.owner.to_hex_literal());
+                // owner_index lists addresses owning at least one address-owned
+                // object; object-owned children are tracked in owned_* indexes.
+                if matches!(new_obj.owner_kind, ObjectOwnerKind::AddressOwner(_)) {
+                    object_owner_index_additions.push(new_obj.owner.to_hex_literal());
+                }
                 if existing_stored_id.is_none() {
                     owned_object_index_additions
                         .entry(index_key)

@@ -5,9 +5,9 @@
 //! transfers leaving the subtree intact, and recursive cascade deletion.
 
 use anyhow::Result;
-use kanari_move_runtime_v2::changeset::CreatedObject;
+use kanari_move_runtime_v2::changeset::{CreatedObject, DynamicFieldRemoval, DynamicFieldWrite};
 use kanari_move_runtime_v2::{ChangeSet, state::StateManager};
-use kanari_types::transaction::ObjectOwnerKind;
+use kanari_types::transaction::{ObjectChangeKind, ObjectOwnerKind};
 use move_core_types::account_address::AccountAddress;
 
 const PARENT_ID: &str = "0x00000000000000000000000000000000000000000000000000000000000000a1";
@@ -79,6 +79,11 @@ fn transferring_parent_object_leaves_owned_subtree_attached() -> Result<()> {
 
     assert!(state.get_owned_objects(&alice)?.is_empty());
     assert_eq!(state.get_owned_objects(&bob)?, vec![PARENT_ID.to_string()]);
+    // `owner_index` is derived from live objects: alice owns nothing now.
+    let owners = state.owner_addresses()?;
+    assert!(!owners.contains(&alice));
+    assert!(owners.contains(&bob));
+    state.verify_indexes()?;
 
     // The child is owned by the parent object, not by alice, so the transfer
     // must not move or orphan it.
@@ -117,6 +122,8 @@ fn deleting_parent_cascades_to_all_owned_descendants() -> Result<()> {
 
     // Indexes: no dangling ownership entries remain.
     assert!(state.get_owned_objects(&alice)?.is_empty());
+    state.verify_indexes()?;
+    assert!(!state.owner_addresses()?.contains(&alice));
     let parent_address = AccountAddress::from_hex_literal(PARENT_ID)?;
     let child_address = AccountAddress::from_hex_literal(CHILD_ID)?;
     assert!(state.get_owned_objects_by_object(&parent_address)?.is_empty());
@@ -142,6 +149,192 @@ fn deleting_child_does_not_touch_parent_or_siblings() -> Result<()> {
     let parent_address = AccountAddress::from_hex_literal(PARENT_ID)?;
     assert!(state.get_owned_objects_by_object(&parent_address)?.is_empty());
     assert_eq!(state.get_owned_objects(&alice)?, vec![PARENT_ID.to_string()]);
+
+    Ok(())
+}
+
+#[test]
+fn deleted_object_id_cannot_be_recreated() -> Result<()> {
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    seed_tree(&mut state, alice)?;
+
+    let mut delete = ChangeSet::new();
+    delete.deleted_objects.push(CHILD_ID.to_string());
+    state.apply_changeset_without_supply_validation(&delete)?;
+
+    let tombstone = state
+        .deleted_object_record(CHILD_ID)?
+        .expect("deleting an object must leave a durable tombstone");
+    assert_eq!(tombstone.object_id, CHILD_ID);
+
+    let mut recreate = ChangeSet::new();
+    recreate.created_objects.push((CHILD_ID.to_string(), object_owned(PARENT_ID)));
+    let error = state
+        .apply_changeset_without_supply_validation(&recreate)
+        .expect_err("recreating a deleted id must be rejected");
+    assert!(error.to_string().contains("cannot be recreated"), "unexpected error: {error}");
+    assert!(state.get_object(CHILD_ID)?.is_none());
+
+    Ok(())
+}
+
+#[test]
+fn incremental_indexes_match_a_rebuild() -> Result<()> {
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    seed_tree(&mut state, alice)?;
+    state.verify_indexes()?;
+
+    let parent_address = AccountAddress::from_hex_literal(PARENT_ID)?;
+    let alice_owned = state.get_owned_objects(&alice)?;
+    let parent_owned = state.get_owned_objects_by_object(&parent_address)?;
+
+    state.rebuild_indexes_from_objects()?;
+    state.verify_indexes()?;
+
+    assert_eq!(state.get_owned_objects(&alice)?, alice_owned);
+    assert_eq!(state.get_owned_objects_by_object(&parent_address)?, parent_owned);
+
+    // Incremental maintenance must match a rebuild after lifecycle changes too,
+    // including removing an owner whose last address-owned object is gone.
+    let mut delete = ChangeSet::new();
+    delete.deleted_objects.push(PARENT_ID.to_string());
+    state.apply_changeset_without_supply_validation(&delete)?;
+    state.verify_indexes()?;
+    assert!(!state.owner_addresses()?.contains(&alice));
+    assert!(state.get_owned_objects_by_object(&parent_address)?.is_empty());
+
+    state.rebuild_indexes_from_objects()?;
+    state.verify_indexes()?;
+    Ok(())
+}
+
+#[test]
+fn object_version_overflow_is_rejected() -> Result<()> {
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+
+    let mut create = ChangeSet::new();
+    let mut object = address_owned(alice);
+    object.version = u64::MAX;
+    create.created_objects.push((PARENT_ID.to_string(), object));
+    state.apply_changeset_without_supply_validation(&create)?;
+
+    // Any further write would need `u64::MAX + 1`; reject instead of wrapping.
+    let mut mutate = ChangeSet::new();
+    mutate.created_objects.push((PARENT_ID.to_string(), address_owned(alice)));
+    let error = state
+        .apply_changeset_without_supply_validation(&mutate)
+        .expect_err("version overflow must not wrap or panic");
+    assert!(error.to_string().contains("overflow"), "unexpected error: {error}");
+    assert_eq!(state.get_object(PARENT_ID)?.expect("object").version, u64::MAX);
+    Ok(())
+}
+
+#[test]
+fn immutable_object_cannot_be_changed() -> Result<()> {
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    seed_tree(&mut state, alice)?;
+
+    // Freeze the parent: ownership transitions to `Immutable`.
+    let mut freeze = ChangeSet::new();
+    let mut frozen = address_owned(alice);
+    frozen.owner_kind = ObjectOwnerKind::Immutable;
+    freeze.created_objects.push((PARENT_ID.to_string(), frozen));
+    state.apply_changeset_without_supply_validation(&freeze)?;
+    assert_eq!(
+        state.get_object(PARENT_ID)?.expect("frozen object").owner_kind,
+        ObjectOwnerKind::Immutable
+    );
+
+    // Any later write is rejected instead of silently un-freezing the object.
+    let mut thaw = ChangeSet::new();
+    thaw.created_objects.push((PARENT_ID.to_string(), address_owned(alice)));
+    let error = state
+        .apply_changeset_without_supply_validation(&thaw)
+        .expect_err("immutable objects must reject later writes");
+    assert!(error.to_string().contains("immutable"), "unexpected error: {error}");
+    assert_eq!(
+        state.get_object(PARENT_ID)?.expect("object still present").owner_kind,
+        ObjectOwnerKind::Immutable
+    );
+    Ok(())
+}
+
+fn dynamic_field(value: u64) -> DynamicFieldWrite {
+    DynamicFieldWrite {
+        parent_id: PARENT_ID.to_string(),
+        name_bytes: 7u64.to_le_bytes().to_vec(),
+        name_type: "u64".to_string(),
+        value_type: "u64".to_string(),
+        value_bytes: value.to_le_bytes().to_vec(),
+    }
+}
+
+#[test]
+fn dynamic_field_objects_are_reported_as_object_changes() -> Result<()> {
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    seed_tree(&mut state, alice)?;
+
+    let add_field = dynamic_field(41);
+    let field_id = add_field.field_object_id().expect("derivable field id");
+
+    let mut add = ChangeSet::new();
+    add.added_dynamic_fields.push(add_field);
+    state.apply_changeset_without_supply_validation_with_audit(&mut add)?;
+
+    let created = add
+        .object_changes()
+        .into_iter()
+        .find(|change| change.object_ref.object_id == field_id)
+        .expect("a new dynamic field must appear in object changes");
+    assert_eq!(created.change_type, ObjectChangeKind::Created);
+    let stored = state.get_object(&field_id)?.expect("field object exists");
+    assert_eq!(stored.owner_kind, ObjectOwnerKind::object_owner(PARENT_ID.to_string()));
+
+    let mut wrong_type = ChangeSet::new();
+    wrong_type.added_dynamic_fields.push(DynamicFieldWrite {
+        parent_id: PARENT_ID.to_string(),
+        name_bytes: 7u64.to_le_bytes().to_vec(),
+        name_type: "u64".to_string(),
+        value_type: "bool".to_string(),
+        value_bytes: vec![1],
+    });
+    let error = state
+        .apply_changeset_without_supply_validation_with_audit(&mut wrong_type)
+        .expect_err("a field's value type is part of its identity");
+    assert!(
+        error.to_string().contains("inconsistent type or contents"),
+        "unexpected error: {error}"
+    );
+
+    let mut update = ChangeSet::new();
+    update.added_dynamic_fields.push(dynamic_field(42));
+    state.apply_changeset_without_supply_validation_with_audit(&mut update)?;
+    let mutated = update
+        .object_changes()
+        .into_iter()
+        .find(|change| change.object_ref.object_id == field_id)
+        .expect("a rewritten dynamic field must appear in object changes");
+    assert_eq!(mutated.change_type, ObjectChangeKind::Mutated);
+
+    let mut remove = ChangeSet::new();
+    remove.removed_dynamic_fields.push(DynamicFieldRemoval {
+        parent_id: PARENT_ID.to_string(),
+        name_bytes: 7u64.to_le_bytes().to_vec(),
+        name_type: "u64".to_string(),
+    });
+    state.apply_changeset_without_supply_validation_with_audit(&mut remove)?;
+    let deleted = remove
+        .object_changes()
+        .into_iter()
+        .find(|change| change.object_ref.object_id == field_id)
+        .expect("a removed dynamic field must appear in object changes");
+    assert_eq!(deleted.change_type, ObjectChangeKind::Deleted);
+    assert!(state.get_object(&field_id)?.is_none());
 
     Ok(())
 }

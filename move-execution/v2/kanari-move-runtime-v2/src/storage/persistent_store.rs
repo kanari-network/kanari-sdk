@@ -656,7 +656,7 @@ mod tests {
             let db = rocksdb::DB::open(&opts, &dir).unwrap();
             db.put(b"object:stale", vec![9, 8, 7]).unwrap();
             db.put(b"n:stale-node", vec![6]).unwrap();
-            db.put(b"meta:node_index_version", b"1".to_vec()).unwrap();
+            db.put(b"meta:node_index_version", b"1").unwrap();
         }
 
         let store = PersistentStore::open_with_path(Some(dir.clone())).unwrap();
