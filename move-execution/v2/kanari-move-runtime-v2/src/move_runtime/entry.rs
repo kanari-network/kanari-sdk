@@ -619,8 +619,8 @@ impl MoveRuntime {
                 }
 
                 let reads = match resolver_trace.lock() {
-                    Ok(reads) => reads.clone(),
-                    Err(poisoned) => poisoned.into_inner().clone(),
+                    Ok(mut reads) => std::mem::take(&mut *reads),
+                    Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
                 };
                 cs.record_resolver_reads(reads);
                 cs.record_resolver_reads(deterministic_reads);

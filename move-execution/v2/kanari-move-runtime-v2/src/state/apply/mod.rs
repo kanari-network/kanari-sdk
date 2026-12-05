@@ -906,7 +906,6 @@ impl StateManager {
             owner_hexes: [String; 4],
             new_owned: [(AccountAddress, String); 2],
         }
-        type ExistingStates = (Option<(StoredObject, StoredObject)>, Vec<bool>);
 
         // Read the pre-state once, before any overlay write. Applying happens
         // only after every changeset has been validated, so all transactions in
@@ -917,14 +916,14 @@ impl StateManager {
         // than serially issuing 5N object lookups on the apply critical path.
         let existing_states = changesets
             .par_iter()
-            .map(|changeset| -> Result<ExistingStates> {
+            .map(|changeset| -> Result<(Option<(StoredObject, StoredObject)>, bool)> {
                 if changeset.input_objects.len() != 1 || changeset.gas_object_refs.len() != 1 {
-                    return Ok((None, Vec::new()));
+                    return Ok((None, false));
                 }
                 let Some(source_id) = crate::common::ids::canonical_object_id(
                     &changeset.input_objects[0].object_ref.object_id,
                 ) else {
-                    return Ok((None, Vec::new()));
+                    return Ok((None, false));
                 };
                 let source = self.load_stored_object_by_any_id(&source_id)?;
                 let gas =
@@ -932,26 +931,28 @@ impl StateManager {
                 // A newly created recipient/fee coin must not overwrite an
                 // existing object: that would invalidate the balance
                 // conservation proof without changing the canonical supply cap.
-                let created_presence = changeset
-                    .created_objects
-                    .iter()
-                    .map(|(object_id, _)| -> Result<bool> {
-                        let Some(canonical_id) = crate::common::ids::canonical_object_id(object_id)
-                        else {
-                            return Ok(true);
-                        };
-                        if canonical_id == source_id {
-                            return Ok(false);
-                        }
-                        Ok(self.load_stored_object_by_any_id(&canonical_id)?.is_some())
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let mut created_conflict = false;
+                for (object_id, _) in &changeset.created_objects {
+                    let Some(canonical_id) = crate::common::ids::canonical_object_id(object_id)
+                    else {
+                        created_conflict = true;
+                        break;
+                    };
+                    if canonical_id == source_id {
+                        // Source is expected to exist and is validated separately.
+                        continue;
+                    }
+                    if self.exists_internal(&crate::common::keys::object_key(&canonical_id))? {
+                        created_conflict = true;
+                        break;
+                    }
+                }
                 Ok((
                     match (source, gas) {
                         (Some((_, source)), Some((_, gas))) => Some((source, gas)),
                         _ => None,
                     },
-                    created_presence,
+                    created_conflict,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -961,13 +962,13 @@ impl StateManager {
         let prepared = changesets
             .par_iter()
             .zip(existing_states.into_par_iter())
-            .map(|(changeset, (existing_states, created_presence))| -> Result<Option<PaySplitUpdate>> {
+            .map(|(changeset, (existing_states, created_conflict))| -> Result<Option<PaySplitUpdate>> {
                 let (Some((source_existing, gas_existing)), true) =
                     (existing_states, changeset.success)
                 else {
                     return Ok(None);
                 };
-                if created_presence.iter().any(|exists| *exists) {
+                if created_conflict {
                     return Ok(None);
                 }
                 if !changeset.events.is_empty()
@@ -1207,7 +1208,7 @@ impl StateManager {
             for (key, bytes) in update.object_keys.into_iter().zip(update.object_bytes) {
                 object_writes.push((key, bytes));
             }
-            object_index_additions.extend(update.object_ids.iter().cloned());
+            object_index_additions.extend(update.object_ids);
             owner_index_additions.extend(update.owner_hexes);
             for (owner, id) in update.new_owned {
                 owned_by_owner.entry(owner).or_default().push(id);

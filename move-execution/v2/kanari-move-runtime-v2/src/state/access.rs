@@ -46,6 +46,14 @@ impl StateManager {
         Ok(self.store.load(key)?)
     }
 
+    /// Existence check without deserializing the stored value.
+    pub(crate) fn exists_internal(&self, key: &[u8]) -> Result<bool> {
+        if let Some(val_opt) = self.overlay.get(key) {
+            return Ok(val_opt.is_some());
+        }
+        self.store.contains(key).map_err(Into::into)
+    }
+
     /// Capture the versions observed by a speculative execution.
     pub fn capture_access_versions(&self, access: &StateAccessSet) -> BTreeMap<Vec<u8>, u64> {
         access

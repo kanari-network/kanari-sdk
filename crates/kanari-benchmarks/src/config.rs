@@ -28,6 +28,28 @@ impl HarnessMode {
     }
 }
 
+/// Benchmark workload shape. All modes use owned objects; this selects the
+/// object operation so the harness can exercise the full object lifecycle
+/// (create/mutate/transfer) instead of a single hardcoded path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkloadKind {
+    /// `0x2::pay::split_and_transfer` on owned `Coin<KANARI>` objects.
+    /// Exercises object mutation + child object creation.
+    Split,
+    /// `0x2::transfer::public_transfer` of an owned `Coin<KANARI>` object.
+    /// Exercises full object ownership transfer + version bump.
+    Transfer,
+}
+
+impl WorkloadKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Split => "split",
+            Self::Transfer => "transfer",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HarnessConfig {
     pub tx_count: usize,
@@ -35,6 +57,7 @@ pub struct HarnessConfig {
     pub runs: usize,
     pub json: bool,
     pub mode: HarnessMode,
+    pub workload: WorkloadKind,
     pub target_tps: Option<f64>,
 }
 
@@ -46,6 +69,7 @@ impl Default for HarnessConfig {
             runs: 1,
             json: false,
             mode: HarnessMode::Production,
+            workload: WorkloadKind::Split,
             target_tps: None,
         }
     }
@@ -103,6 +127,14 @@ where
                     _ => bail!("unknown mode: {value}\n\n{}", usage()),
                 };
             }
+            "--workload" => {
+                let value = args.next().context("missing value after --workload")?;
+                config.workload = match value.as_str() {
+                    "split" => WorkloadKind::Split,
+                    "transfer" => WorkloadKind::Transfer,
+                    _ => bail!("unknown workload: {value}\n\n{}", usage()),
+                };
+            }
             "--help" | "-h" => {
                 eprintln!("{}", usage());
                 std::process::exit(0);
@@ -121,7 +153,7 @@ where
 }
 
 pub fn usage() -> &'static str {
-    "Usage: cargo run --release -p kanari-benchmarks -- [--txs N] [--senders N] [--runs N] [--target-tps N] [--mode admission|owned-fastpath|production|immediate] [--json]\n       cargo run --release -p kanari-benchmarks -- --high-throughput --json\n       cargo run --release -p kanari-benchmarks -- [N]\n\nDefault mode is production: submit_transaction + produce_checkpoint. Admission mode measures verified mempool batch admission only. Owned-fastpath mode commits no-shared-object transactions through the checkpoint pipeline without DAG consensus."
+    "Usage: cargo run --release -p kanari-benchmarks -- [--txs N] [--senders N] [--runs N] [--target-tps N] [--mode admission|owned-fastpath|production|immediate] [--workload split|transfer] [--json]\n       cargo run --release -p kanari-benchmarks -- --high-throughput --json\n       cargo run --release -p kanari-benchmarks -- [N]\n\nDefault mode is production: submit_transaction + produce_checkpoint. Admission mode measures verified mempool batch admission only. Owned-fastpath mode commits no-shared-object transactions through the checkpoint pipeline without DAG consensus. Workload selects the owned-object operation (split=coin split+transfer, transfer=object ownership transfer)."
 }
 
 fn apply_high_throughput_preset(config: &mut HarnessConfig) {
@@ -173,6 +205,7 @@ mod tests {
                 runs: 1,
                 json: false,
                 mode: HarnessMode::Production,
+                workload: WorkloadKind::Split,
                 target_tps: None,
             }
         );
@@ -197,6 +230,7 @@ mod tests {
                 runs: 1,
                 json: true,
                 mode: HarnessMode::Immediate,
+                workload: WorkloadKind::Split,
                 target_tps: None,
             }
         );

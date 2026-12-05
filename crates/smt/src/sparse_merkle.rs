@@ -735,7 +735,7 @@ pub fn compute_sparse_root(entries: &[(Vec<u8>, Vec<u8>)]) -> [u8; 32] {
     // stable sort below sees the same digest/value pairs and the root is unchanged.
     let mut hashed =
         entries.par_iter().map(|(key, value)| (digest(key), value)).collect::<Vec<_>>();
-    hashed.sort_by_key(|entry| entry.0);
+    hashed.par_sort_by_key(|entry| entry.0);
     compute_sparse_subtree_root_parallel(&hashed, 0)
 }
 
