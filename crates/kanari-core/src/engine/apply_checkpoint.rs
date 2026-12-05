@@ -303,25 +303,25 @@ impl BlockchainEngine {
         }
         let validated_at = std::time::Instant::now();
 
+        // Commit the staged state outside the global state lock. The previous
+        // live state stays installed until commit succeeds, so a RocksDB failure
+        // cannot expose a new in-memory state paired with old checkpoint metadata.
+        // Only the final pointer swap needs the write lock.
+        let mut committed_state = new_state;
+        if self.persistent_store.is_some() {
+            committed_state
+                .commit_with_raw_changes_verified_root_and_smt_changes(
+                    raw_updates,
+                    raw_deletes,
+                    &checkpoint.state_root,
+                    precomputed_smt_changes,
+                )
+                .context("Failed to commit state and checkpoint marker to RocksDB")?;
+        } else {
+            committed_state.commit().context("Failed to commit state to RocksDB")?;
+        }
         {
-            // Keep the previous live state installed until the staged state and
-            // durable recovery marker have committed successfully. A RocksDB
-            // failure must not leave RPC/execution observing a new in-memory
-            // state paired with old checkpoint metadata.
             let mut live_state = self.state_write();
-            let mut committed_state = new_state;
-            if self.persistent_store.is_some() {
-                committed_state
-                    .commit_with_raw_changes_verified_root_and_smt_changes(
-                        raw_updates,
-                        raw_deletes,
-                        &checkpoint.state_root,
-                        precomputed_smt_changes,
-                    )
-                    .context("Failed to commit state and checkpoint marker to RocksDB")?;
-            } else {
-                committed_state.commit().context("Failed to commit state to RocksDB")?;
-            }
             *live_state = committed_state;
         }
         let committed_at = std::time::Instant::now();

@@ -6,6 +6,7 @@ use super::*;
 use ahash::AHashSet;
 use kanari_crypto::keys::{CurveType, KeyPair};
 use kanari_crypto::signatures::zk_authenticator::record_zklogin_admission;
+use kanari_crypto::{BatchVerificationItem, verify_batch_with_curve};
 use kanari_types::env::env_flag;
 
 /// Trait for normalizing address strings used across the engine.
@@ -52,6 +53,66 @@ impl BlockchainEngine {
             .checked_add(effects_bytes)
             .and_then(|size| size.checked_add(128))
             .context("Pending transaction memory accounting overflow")
+    }
+
+    /// Verify every transaction signature in an admission batch.
+    ///
+    /// Ed25519 signatures use native batch verification split across parallel
+    /// chunks; other curves use the established single-signature verifier. A
+    /// batch-level failure cannot identify the offending transaction, so the
+    /// canonical per-transaction verifier is re-run to preserve the exact
+    /// failure surface (and the same accepted set on success).
+    fn verify_admission_signatures(
+        signed_txs: &[SignedTransaction],
+        prepared: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<()> {
+        let mut ed25519_indices = Vec::new();
+        let mut other_indices = Vec::new();
+        for (index, signed_tx) in signed_txs.iter().enumerate() {
+            match KeyPair::parse_tagged_address(signed_tx.transaction.sender()) {
+                Some((CurveType::Ed25519, _)) => ed25519_indices.push(index),
+                _ => other_indices.push(index),
+            }
+        }
+
+        let batch_ok = if ed25519_indices.is_empty() {
+            true
+        } else {
+            let workers = rayon::current_num_threads().max(1);
+            let chunk_size = ed25519_indices.len().div_ceil(workers).max(64);
+            ed25519_indices.par_chunks(chunk_size).all(|chunk| {
+                let items = chunk
+                    .iter()
+                    .map(|&index| {
+                        let signed_tx = &signed_txs[index];
+                        BatchVerificationItem::new(
+                            signed_tx.transaction.sender(),
+                            &prepared[index].1,
+                            &signed_tx.signature,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                verify_batch_with_curve(&items, CurveType::Ed25519).unwrap_or(false)
+            })
+        };
+        if batch_ok {
+            other_indices.par_iter().try_for_each(|&index| {
+                ensure!(
+                    signed_txs[index].verify_signature_against_hash(&prepared[index].1)?,
+                    "Invalid transaction signature"
+                );
+                Ok(())
+            })?;
+            return Ok(());
+        }
+
+        signed_txs.par_iter().zip(prepared.par_iter()).try_for_each(|(signed_tx, (_, tx_hash))| {
+            ensure!(
+                signed_tx.verify_signature_against_hash(tx_hash)?,
+                "Invalid transaction signature"
+            );
+            Ok(())
+        })
     }
 
     /// Submits a batch of signed transactions with metadata to the mempool.
@@ -122,22 +183,29 @@ impl BlockchainEngine {
             );
         }
 
-        // Hash, verify, and extract metadata in one parallel pass.
+        // Serialize once per transaction and reuse the bytes for signature
+        // verification, shape validation, hashing and memory accounting.
+        let prepared = signed_txs
+            .par_iter()
+            .map(|signed_tx| -> Result<(Vec<u8>, Vec<u8>)> {
+                let serialized_transaction = bcs::to_bytes(&signed_tx.transaction)?;
+                let tx_hash = kanari_types::transaction::Transaction::hash_from_serialized(
+                    &serialized_transaction,
+                );
+                Ok((serialized_transaction, tx_hash))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Self::verify_admission_signatures(&signed_txs, &prepared)?;
+
         let mut verified_txs: Vec<VerifiedMempoolTx> = signed_txs
             .into_par_iter()
-            .map(|signed_tx| -> Result<VerifiedMempoolTx> {
-                // Serialize once and reuse the bytes for signature verification,
-                // shape validation, and memory accounting. All three previously
-                // re-encoded the same transaction independently.
-                let serialized_transaction = bcs::to_bytes(&signed_tx.transaction)?;
+            .zip(prepared.into_par_iter())
+            .map(|(mut signed_tx, (serialized_transaction, tx_hash))| -> Result<VerifiedMempoolTx> {
                 let serialized_signed_len = serialized_transaction
                     .len()
                     .checked_add(bcs::serialized_size(&signed_tx.signature)?)
                     .context("Signed transaction size overflow")?;
-                let verified =
-                    signed_tx.into_verified_from_serialized_transaction(&serialized_transaction)?;
-                let tx_hash = verified.hash().to_vec();
-                let tx = verified.transaction();
+                let tx = &signed_tx.transaction;
                 let sender = tx.sender_address();
                 let uncached;
                 let cached = match sender_cache.get(sender) {
@@ -172,7 +240,7 @@ impl BlockchainEngine {
                 let congestion_access_key = Self::congestion_access_key(tx);
                 let access_keys = tx.object_access_keys();
                 let conflict_keys = tx.get_conflict_keys_with_object_keys(&access_keys);
-                let signed_tx = verified.into_signed_transaction();
+                signed_tx.cache_transaction_hash(tx_hash.clone());
                 let size_bytes = Self::pending_record_size_from_parts(
                     serialized_signed_len,
                     &metadata,

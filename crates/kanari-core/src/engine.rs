@@ -2193,13 +2193,14 @@ impl BlockchainEngine {
             return false;
         }
 
-        let mut reserved_keys = HashSet::new();
+        let mut reserved_keys =
+            ahash::AHashSet::with_capacity(transactions.len().saturating_mul(4));
         transactions.iter().all(|signed_tx| {
             let mut conflict_keys = signed_tx.transaction.get_conflict_keys();
             conflict_keys.sort();
             conflict_keys.dedup();
             !conflict_keys.is_empty()
-                && conflict_keys.iter().all(|key| reserved_keys.insert(key.clone()))
+                && conflict_keys.into_iter().all(|key| reserved_keys.insert(key))
         })
     }
 
@@ -2507,21 +2508,22 @@ impl BlockchainEngine {
         };
         let access_checked_at = std::time::Instant::now();
 
-        let mut state_write = state_arc.write().unwrap_or_else(|poisoned| {
-            error!("State lock poisoned while applying conflict-free batch; recovering...");
-            poisoned.into_inner()
-        });
-        if state_write.access_epoch() != access_epoch {
-            return self.execute_tx_waves_deterministic_parallel_with_effects(
-                transactions.to_vec(),
-                state_arc,
-                timestamp,
-                persist_objects,
-            );
-        }
-
         let apply_started_at = std::time::Instant::now();
-        let mut candidate = state_write.clone();
+        let mut candidate = {
+            let state_read = state_arc.read().unwrap_or_else(|poisoned| {
+                error!("State lock poisoned while snapshotting conflict-free batch; recovering...");
+                poisoned.into_inner()
+            });
+            if state_read.access_epoch() != access_epoch {
+                return self.execute_tx_waves_deterministic_parallel_with_effects(
+                    transactions.to_vec(),
+                    state_arc,
+                    timestamp,
+                    persist_objects,
+                );
+            }
+            state_read.clone()
+        };
         let candidate_cloned_at = std::time::Instant::now();
         let apply_result = if native_fast_apply {
             match candidate.try_apply_owned_native_burn_batch_without_supply_validation(&changesets)
@@ -2569,6 +2571,18 @@ impl BlockchainEngine {
         };
         let validated_at = std::time::Instant::now();
         if validate_result.is_err() {
+            return self.execute_tx_waves_deterministic_parallel_with_effects(
+                transactions.to_vec(),
+                state_arc,
+                timestamp,
+                persist_objects,
+            );
+        }
+        let mut state_write = state_arc.write().unwrap_or_else(|poisoned| {
+            error!("State lock poisoned while applying conflict-free batch; recovering...");
+            poisoned.into_inner()
+        });
+        if state_write.access_epoch() != access_epoch {
             drop(state_write);
             return self.execute_tx_waves_deterministic_parallel_with_effects(
                 transactions.to_vec(),

@@ -318,6 +318,7 @@ impl StateManager {
             }
             return Ok((root, Some((updates, deletes, node_overlay))));
         }
+
         let logical_started_at = std::time::Instant::now();
         let mut entries: BTreeMap<Vec<u8>, Vec<u8>> =
             self.store.logical_entries()?.into_iter().collect();

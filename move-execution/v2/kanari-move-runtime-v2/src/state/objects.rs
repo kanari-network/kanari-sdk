@@ -72,20 +72,41 @@ impl StateManager {
     pub(crate) fn retain_canonical_state_root_entries(
         entries: &mut BTreeMap<Vec<u8>, Vec<u8>>,
     ) -> Result<()> {
-        let mut canonical_object_keys = ahash::AHashSet::new();
-        let mut canonical_module_keys = ahash::AHashSet::new();
+        use rayon::prelude::*;
+        let items: Vec<(&Vec<u8>, &Vec<u8>)> = entries.iter().collect();
 
-        for (key, value) in entries.iter() {
-            if key == b"module_index" {
-                let module_ids = bcs::from_bytes::<Vec<String>>(value)
-                    .context("Malformed canonical module index")?;
-                canonical_module_keys.extend(
-                    module_ids
+        // Validate in parallel (full BCS decode preserved) to cut retain cost.
+        let mut canonical_module_keys = ahash::AHashSet::new();
+        let mut module_index: Option<Result<ahash::AHashSet<Vec<u8>>>> = None;
+
+        // Split module_index (rare) from object entries for parallel validation.
+        let mut object_items = Vec::with_capacity(items.len());
+        for (key, value) in items {
+            if key.as_slice() == b"module_index" {
+                module_index = Some((|| {
+                    let module_ids = bcs::from_bytes::<Vec<String>>(value)
+                        .context("Malformed canonical module index")?;
+                    Ok(module_ids
                         .into_iter()
                         .filter(|id| id.starts_with("module:"))
-                        .map(String::into_bytes),
-                );
-            } else if let Some(raw_id) = key.strip_prefix(b"object:") {
+                        .map(String::into_bytes)
+                        .collect::<ahash::AHashSet<Vec<u8>>>())
+                })());
+            } else if key.starts_with(b"object:") {
+                object_items.push((key, value));
+            }
+        }
+
+        if let Some(result) = module_index {
+            canonical_module_keys = result?;
+        }
+
+        let object_results: Vec<Result<Option<Vec<u8>>>> = object_items
+            .par_iter()
+            .map(|(key, value)| {
+                let raw_id = key
+                    .strip_prefix(b"object:")
+                    .ok_or_else(|| anyhow::anyhow!("Invalid object key prefix"))?;
                 let id = std::str::from_utf8(raw_id)
                     .context("Canonical object key contains a non-UTF-8 id")?;
                 let canonical_id = canonical_object_id(id)
@@ -98,7 +119,14 @@ impl StateManager {
                     "Object key {id} does not match stored object id {}",
                     object.id
                 );
-                canonical_object_keys.insert(key.clone());
+                Ok(Some((*key).clone()))
+            })
+            .collect();
+
+        let mut canonical_object_keys = ahash::AHashSet::with_capacity(object_results.len());
+        for result in object_results {
+            if let Some(key) = result? {
+                canonical_object_keys.insert(key);
             }
         }
 

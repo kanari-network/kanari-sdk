@@ -1,12 +1,12 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::config::HarnessConfig;
+use crate::config::{HarnessConfig, WorkloadKind};
 use anyhow::{Context, Result, ensure};
 use kanari_core::BlockchainEngine;
 use kanari_core::kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
 use kanari_crypto::hash_data_blake3;
-use kanari_crypto::keys::{CurveType, KeyPair, keypair_from_private_key};
+use kanari_crypto::keys::{CurveType, keypair_from_private_key};
 use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::GAS_COIN;
 use kanari_types::layout::{MOVE_U64_BYTES, MOVE_UID_BYTES};
@@ -14,7 +14,10 @@ use kanari_types::pay::PayModule;
 use kanari_types::transaction::{
     GasPayment, ObjectInput, ObjectOwnerKind, ObjectRef, SignedTransaction, Transaction,
 };
+use kanari_types::transfer::TransferModule;
 use move_core_types::account_address::AccountAddress;
+use rayon::prelude::*;
+use std::sync::Arc;
 use tempfile::TempDir;
 
 pub struct PreparedEngine {
@@ -25,7 +28,7 @@ pub struct PreparedEngine {
 
 pub fn prepare_engine(use_persistent_state: bool) -> Result<PreparedEngine> {
     let temp_dir = if use_persistent_state {
-        Some(tempfile::tempdir().context("failed to create temporary benchmark state dir")?)
+        Some(tempfile::tempdir().context("failed to create benchmark RocksDB temp dir")?)
     } else {
         None
     };
@@ -56,6 +59,12 @@ pub fn prepare_engine(use_persistent_state: bool) -> Result<PreparedEngine> {
     Ok(PreparedEngine { engine, temp_dir })
 }
 
+/// Build a funded owned-object workload.
+///
+/// - `Split`: `pay::split_and_transfer` (mutates source coin, creates split coin)
+/// - `Transfer`: `transfer::transfer` (moves full object ownership, bumps version)
+///
+/// Both use distinct source/gas objects per tx so execution is conflict-free.
 pub fn build_funded_owned_fastpath_workload(
     engine: &BlockchainEngine,
     config: &HarnessConfig,
@@ -73,8 +82,15 @@ pub fn build_funded_owned_fastpath_workload(
     let funded_amount = tx_count
         .checked_mul(source_balance.checked_add(gas_balance).context("benchmark funding overflow")?)
         .context("benchmark funding amount overflow")?;
-    let mut signed_txs = Vec::with_capacity(config.tx_count);
 
+    let recipient = AccountAddress::from_hex_literal("0x2222")
+        .context("invalid benchmark pay recipient address")?;
+    let coin_object_type = CoinModule::coin_type(GAS_COIN);
+    let coin_inner_type = GAS_COIN.to_string();
+
+    // Precompute per-tx object material once (id/data/ref) so we don't rebuild
+    // BCS-shaped bytes repeatedly during parallel signing.
+    let mut plans: Vec<TxPlan> = Vec::with_capacity(config.tx_count);
     for tx_index in 0..config.tx_count {
         let sender_index = tx_index % sender_count;
         let sender = &senders[sender_index];
@@ -82,47 +98,29 @@ pub fn build_funded_owned_fastpath_workload(
             .with_context(|| format!("invalid benchmark sender address {}", sender.address))?;
         let source_id = deterministic_object_id(tx_index);
         let gas_id = deterministic_gas_object_id(tx_index);
+        let source_data = coin_data(&source_id, source_balance);
+        let gas_data = coin_data(&gas_id, gas_balance);
+        let source_ref = native_coin_object_ref_from_parts(
+            &source_id,
+            &sender.address,
+            &coin_object_type,
+            &source_data,
+        );
+        let gas_ref = native_coin_object_ref_from_parts(
+            &gas_id,
+            &sender.address,
+            &coin_object_type,
+            &gas_data,
+        );
         funding.created_objects.push((
             source_id.clone(),
-            new_coin_object(owner, &sender.address, &source_id, source_balance),
+            new_coin_object_with_data(owner, &sender.address, &coin_object_type, source_data),
         ));
-        funding
-            .created_objects
-            .push((gas_id.clone(), new_coin_object(owner, &sender.address, &gas_id, gas_balance)));
-        let source_address = AccountAddress::from_hex_literal(&source_id)
-            .with_context(|| format!("invalid benchmark coin object id {source_id}"))?;
-        let recipient = AccountAddress::from_hex_literal("0x2222")
-            .context("invalid benchmark pay recipient address")?;
-        // Keep the production workload purely object-centric: move value
-        // through `0x2::pay` on canonical `Coin<KANARI>` objects. No native burn
-        // executor and no scalar supply mutation is involved.
-        let tx = Transaction::ExecuteFunction {
-            sender: sender.tagged_address(),
-            module: PayModule::module_path(),
-            function: PayModule::split_and_transfer_name().to_string(),
-            type_args: vec![GAS_COIN.to_string()],
-            args: vec![source_address.to_vec(), 1u64.to_le_bytes().to_vec(), recipient.to_vec()],
-            object_inputs: vec![ObjectInput {
-                object_ref: native_coin_object_ref(&source_id, source_balance),
-                owner: Some(ObjectOwnerKind::AddressOwner(sender.address.clone())),
-                mutable: true,
-            }],
-            gas_payment: Some(GasPayment {
-                payment_objects: vec![native_coin_object_ref(&gas_id, gas_balance)],
-                owner: sender.address.clone(),
-                budget: 100_000,
-                price: 1,
-                coin_type: None,
-                price_version: None,
-            }),
-            gas_limit: 100_000,
-            gas_price: 1,
-        };
-        let mut signed_tx = SignedTransaction::new(tx);
-        signed_tx
-            .sign(&sender.private_key, sender.curve_type)
-            .expect("transaction signing should succeed");
-        signed_txs.push(signed_tx);
+        funding.created_objects.push((
+            gas_id.clone(),
+            new_coin_object_with_data(owner, &sender.address, &coin_object_type, gas_data),
+        ));
+        plans.push(TxPlan { sender_index, source_id, source_ref, gas_ref });
     }
 
     {
@@ -173,7 +171,100 @@ pub fn build_funded_owned_fastpath_workload(
             .context("committed benchmark funding state violates the no-lost-token invariant")?;
     }
 
+    // Sign in parallel: each tx is independent (distinct objects, deterministic keys).
+    let senders = Arc::new(senders);
+    let recipient_bytes = recipient.to_vec();
+    let workload = config.workload.clone();
+    let signed_txs = plans
+        .into_par_iter()
+        .map(|plan| {
+            let sender = &senders[plan.sender_index];
+            let tx = build_workload_tx(
+                &workload,
+                sender,
+                &plan,
+                &recipient_bytes,
+                &coin_inner_type,
+                &coin_object_type,
+            )?;
+            let mut signed_tx = SignedTransaction::new(tx);
+            signed_tx
+                .sign(&sender.private_key, sender.curve_type)
+                .map_err(|e| anyhow::anyhow!("transaction signing failed: {e}"))?;
+            Ok::<SignedTransaction, anyhow::Error>(signed_tx)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
     Ok(signed_txs)
+}
+
+struct TxPlan {
+    sender_index: usize,
+    source_id: String,
+    source_ref: ObjectRef,
+    gas_ref: ObjectRef,
+}
+
+fn build_workload_tx(
+    workload: &WorkloadKind,
+    sender: &kanari_crypto::keys::KeyPair,
+    plan: &TxPlan,
+    recipient_bytes: &[u8],
+    coin_inner_type: &str,
+    coin_object_type: &str,
+) -> Result<Transaction> {
+    let gas_payment = Some(GasPayment {
+        payment_objects: vec![plan.gas_ref.clone()],
+        owner: sender.address.clone(),
+        budget: 100_000,
+        price: 1,
+        coin_type: None,
+        price_version: None,
+    });
+    let object_inputs = vec![ObjectInput {
+        object_ref: plan.source_ref.clone(),
+        owner: Some(ObjectOwnerKind::AddressOwner(sender.address.clone())),
+        mutable: true,
+    }];
+
+    match workload {
+        WorkloadKind::Split => {
+            let source_address = AccountAddress::from_hex_literal(&plan.source_id)
+                .with_context(|| format!("invalid benchmark coin object id {}", plan.source_id))?;
+            Ok(Transaction::ExecuteFunction {
+                sender: sender.tagged_address(),
+                module: PayModule::module_path(),
+                function: PayModule::split_and_transfer_name().to_string(),
+                type_args: vec![coin_inner_type.to_string()],
+                args: vec![
+                    source_address.to_vec(),
+                    1u64.to_le_bytes().to_vec(),
+                    recipient_bytes.to_vec(),
+                ],
+                object_inputs,
+                gas_payment,
+                gas_limit: 100_000,
+                gas_price: 1,
+            })
+        }
+        WorkloadKind::Transfer => {
+            // `transfer::transfer<T>(obj: T, recipient: address, _ctx: &mut TxContext)`
+            // exercises full object ownership transfer + version bump.
+            let source_address = AccountAddress::from_hex_literal(&plan.source_id)
+                .with_context(|| format!("invalid benchmark object id {}", plan.source_id))?;
+            Ok(Transaction::ExecuteFunction {
+                sender: sender.tagged_address(),
+                module: TransferModule::module_path(),
+                function: TransferModule::ENTRY_TRANSFER.to_string(),
+                type_args: vec![coin_object_type.to_string()],
+                args: vec![source_address.to_vec(), recipient_bytes.to_vec()],
+                object_inputs,
+                gas_payment,
+                gas_limit: 100_000,
+                gas_price: 1,
+            })
+        }
+    }
 }
 
 fn deterministic_object_id(tx_index: usize) -> String {
@@ -192,19 +283,19 @@ fn deterministic_id(label: &[u8], tx_index: usize) -> String {
     format!("0x{}", hex::encode(&digest[..32]))
 }
 
-fn new_coin_object(
+fn new_coin_object_with_data(
     owner: AccountAddress,
     owner_address: &str,
-    object_id: &str,
-    balance: u64,
+    coin_type: &str,
+    data: Vec<u8>,
 ) -> CreatedObject {
     CreatedObject {
         owner,
         owner_kind: ObjectOwnerKind::AddressOwner(owner_address.to_string()),
         uid: None,
         id: None,
-        type_: CoinModule::coin_type(GAS_COIN),
-        data: coin_data(object_id, balance),
+        type_: coin_type.to_string(),
+        data,
         version: 1,
     }
 }
@@ -220,18 +311,21 @@ fn coin_data(object_id: &str, balance: u64) -> Vec<u8> {
     data
 }
 
-fn native_coin_object_ref(object_id: &str, balance: u64) -> ObjectRef {
+fn native_coin_object_ref_from_parts(
+    object_id: &str,
+    owner_address: &str,
+    type_name: &str,
+    data: &[u8],
+) -> ObjectRef {
+    let owner_kind = ObjectOwnerKind::AddressOwner(owner_address.to_string());
     ObjectRef::new(
         object_id.to_string(),
         1,
-        format!(
-            "0x{}",
-            hex::encode(kanari_crypto::hash_data_blake3(&coin_data(object_id, balance)))
-        ),
+        kanari_types::transaction::object_digest_v1(object_id, 1, &owner_kind, type_name, data),
     )
 }
 
-fn deterministic_sender_keypair(index: usize) -> Result<KeyPair> {
+fn deterministic_sender_keypair(index: usize) -> Result<kanari_crypto::keys::KeyPair> {
     let mut seed_material = Vec::with_capacity(24);
     seed_material.extend_from_slice(b"kanari-bench-sender");
     seed_material.extend_from_slice(&(index as u64).to_le_bytes());
