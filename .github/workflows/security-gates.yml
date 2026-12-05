@@ -126,7 +126,7 @@ jobs:
     with:
       script: scripts/run-fuzz-campaign.ps1
       args_json: >-
-        ["-Hours","1","-Workers","1","-IncludeIgnoredLongRuns"]
+        {"Hours":1,"Workers":1,"IncludeIgnoredLongRuns":true}
       cache_prefix: fuzz-cargo
       timeout_minutes: 120
 
@@ -137,7 +137,7 @@ jobs:
     with:
       script: scripts/run-crypto-fuzz-campaign.ps1
       args_json: >-
-        ["-Hours","4","-Cases","8192","-Workers","1"]
+        {"Hours":4,"Cases":8192,"Workers":1}
       install_cargo_audit: true
       cache_prefix: crypto-fuzz-cargo
       timeout_minutes: 360
