@@ -238,9 +238,9 @@ jobs:
               }
             }
           }
-          Write-Host "Running $env:KANARI_SCRIPT_RESOLVED with args: $($scriptArgs | ConvertTo-Json)"
-          # Pass as positional args array to avoid PowerShell named-parameter type conversion
-          & $env:KANARI_SCRIPT_RESOLVED $scriptArgs
+          $argJson = $scriptArgs | ConvertTo-Json -Compress
+          Write-Host "Running $env:KANARI_SCRIPT_RESOLVED with args: $argJson"
+          & $env:KANARI_SCRIPT_RESOLVED @scriptArgs
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }
