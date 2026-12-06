@@ -227,3 +227,35 @@ pub(crate) fn validate_object_inputs_match_state(
 
     Ok(())
 }
+
+/// Validate that the gas payment objects match the current state.
+pub(crate) fn validate_gas_payment_match_state(
+    state: &RpcServerState,
+    id: u64,
+    gas_payment: Option<&kanari_types::transaction::GasPayment>,
+) -> Result<(), Box<RpcResponse>> {
+    let Some(gas_payment) = gas_payment else {
+        return Ok(());
+    };
+    for payment in &gas_payment.payment_objects {
+        match state.engine.get_object_by_ref(payment) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(Box::new(invalid_params_response(
+                    id,
+                    format!(
+                        "Gas payment object {} does not match current state ref",
+                        payment.object_id
+                    ),
+                )));
+            }
+            Err(err) => {
+                return Err(Box::new(internal_error_response(
+                    id,
+                    format!("Failed to validate gas payment object {}: {}", payment.object_id, err),
+                )));
+            }
+        }
+    }
+    Ok(())
+}

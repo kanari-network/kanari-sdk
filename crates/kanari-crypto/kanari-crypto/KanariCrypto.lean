@@ -1,3 +1,7 @@
--- This module serves as the root of the `KanariCrypto` library.
--- Import modules here that should be built as part of the library.
-import KanariCrypto.Basic
+-- Root of the KanariCrypto Lean model/spec.
+import KanariCrypto.Curves
+import KanariCrypto.Policy
+import KanariCrypto.TaggedAddress
+import KanariCrypto.Dispatch
+import KanariCrypto.Protocol
+import KanariCrypto.Primitives

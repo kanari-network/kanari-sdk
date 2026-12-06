@@ -844,8 +844,8 @@ mod tests {
             let mut rng = Xor(0xBEEF);
             let sk = rsa::PrivateKey::new(&mut rng, 2048).unwrap();
             let pk = sk.to_public_key();
-            let n = URL_SAFE_NO_PAD.encode(&pk.n().to_be_bytes());
-            let e = URL_SAFE_NO_PAD.encode(&pk.e().to_be_bytes());
+            let n = URL_SAFE_NO_PAD.encode(pk.n().to_be_bytes());
+            let e = URL_SAFE_NO_PAD.encode(pk.e().to_be_bytes());
             let der = sk.to_pkcs1_der().unwrap().as_bytes().to_vec();
             (n, e, der)
         })

@@ -466,10 +466,10 @@ mod tests {
     fn test_parse_krc_1155_event() {
         // Test Minted (action=1): token_type(32) + amount(8) + action(1) + recipient(32) + timestamp(8) = 81 bytes
         let mut minted_data = Vec::new();
-        minted_data.extend(std::iter::repeat(0x11u8).take(32)); // token_type
+        minted_data.extend(std::iter::repeat_n(0x11u8, 32)); // token_type
         minted_data.extend_from_slice(&100u64.to_le_bytes()); // amount
         minted_data.push(1u8); // action = Minted
-        minted_data.extend(std::iter::repeat(0x22u8).take(32)); // recipient
+        minted_data.extend(std::iter::repeat_n(0x22u8, 32)); // recipient
         minted_data.extend_from_slice(&1000u64.to_le_bytes()); // timestamp
         assert_eq!(minted_data.len(), 81);
 
@@ -490,10 +490,10 @@ mod tests {
 
         // Test action = 2 (Burned): token_type(32) + amount(8) + action(1) + owner(32) + timestamp(8) = 81 bytes
         let mut burned_data = Vec::new();
-        burned_data.extend(std::iter::repeat(0x11u8).take(32)); // token_type
+        burned_data.extend(std::iter::repeat_n(0x11u8, 32)); // token_type
         burned_data.extend_from_slice(&50u64.to_le_bytes()); // amount
         burned_data.push(2u8); // action = Burned
-        burned_data.extend(std::iter::repeat(0x33u8).take(32)); // owner
+        burned_data.extend(std::iter::repeat_n(0x33u8, 32)); // owner
         burned_data.extend_from_slice(&2000u64.to_le_bytes()); // timestamp
         assert_eq!(burned_data.len(), 81);
 
@@ -508,11 +508,11 @@ mod tests {
 
         // Test action = 3 (Transferred): token_type(32) + amount(8) + action(1) + sender(32) + recipient(32) + timestamp(8) = 113 bytes
         let mut transferred_data = Vec::new();
-        transferred_data.extend(std::iter::repeat(0x11u8).take(32)); // token_type
+        transferred_data.extend(std::iter::repeat_n(0x11u8, 32)); // token_type
         transferred_data.extend_from_slice(&25u64.to_le_bytes()); // amount
         transferred_data.push(3u8); // action = Transferred
-        transferred_data.extend(std::iter::repeat(0x22u8).take(32)); // sender
-        transferred_data.extend(std::iter::repeat(0x44u8).take(32)); // recipient
+        transferred_data.extend(std::iter::repeat_n(0x22u8, 32)); // sender
+        transferred_data.extend(std::iter::repeat_n(0x44u8, 32)); // recipient
         transferred_data.extend_from_slice(&3000u64.to_le_bytes()); // timestamp
         assert_eq!(transferred_data.len(), 113);
 
