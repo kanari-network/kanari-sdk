@@ -3355,10 +3355,7 @@ fn shared_object_ref_rejects_stale_digest_after_mutation() {
         let stored = state.get_object(&cap_id).unwrap().unwrap();
         (stored.version, stored.digest(&cap_id))
     };
-    assert!(
-        current_version > initial_version,
-        "shared cap version must advance after mutation"
-    );
+    assert!(current_version > initial_version, "shared cap version must advance after mutation");
     assert_ne!(current_digest, stale_digest, "mutation must change the digest");
 
     // Gas payment is mandatory for strict ExecuteFunction metadata; fund a
