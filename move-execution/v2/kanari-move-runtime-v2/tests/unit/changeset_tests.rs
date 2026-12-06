@@ -451,3 +451,117 @@ fn failed_effects_use_canonical_failed_status() {
     assert_eq!(effects.status, "failed");
     assert_eq!(effects.error_message.as_deref(), Some("expected test failure"));
 }
+
+#[test]
+fn effects_causal_edges_have_no_duplicates_for_shared_mutations() {
+    let owner = AccountAddress::from_hex_literal("0x1").unwrap();
+    let shared_a = ObjectRef::new(
+        "0x00000000000000000000000000000000000000000000000000000000000000a1",
+        1,
+        "0xaaa1".to_string(),
+    );
+    let shared_b = ObjectRef::new(
+        "0x00000000000000000000000000000000000000000000000000000000000000b2",
+        1,
+        "0xbbb1".to_string(),
+    );
+    let gas = ObjectRef::new(
+        "0x00000000000000000000000000000000000000000000000000000000000000c3",
+        1,
+        "0xccc1".to_string(),
+    );
+
+    let mut cs = ChangeSet::new();
+    cs.set_transaction_context(
+        vec![
+            ObjectInput {
+                object_ref: shared_a.clone(),
+                owner: Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }),
+                mutable: true,
+            },
+            ObjectInput {
+                object_ref: shared_b.clone(),
+                owner: Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }),
+                mutable: true,
+            },
+        ],
+        Some(GasPayment {
+            payment_objects: vec![gas.clone()],
+            owner: "0x1".to_string(),
+            budget: 100,
+            price: 1,
+            coin_type: None,
+            price_version: None,
+        }),
+    );
+
+    cs.created_objects.push((
+        "0x00000000000000000000000000000000000000000000000000000000000000d4".to_string(),
+        CreatedObject {
+            owner,
+            owner_kind: ObjectOwnerKind::AddressOwner("0x1".to_string()),
+            uid: None,
+            id: None,
+            type_: "0x2::coin::Coin<0x2::kanari::KANARI>".to_string(),
+            data: vec![0u8; 40],
+            version: 1,
+        },
+    ));
+    cs.created_objects.push((
+        "0x00000000000000000000000000000000000000000000000000000000000000a1".to_string(),
+        CreatedObject {
+            owner,
+            owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
+            uid: None,
+            id: None,
+            type_: "0x2::escrow::EscrowDeal<0x2::james::JAMES>".to_string(),
+            data: vec![1u8; 8],
+            version: 2,
+        },
+    ));
+    cs.created_objects.push((
+        "0x00000000000000000000000000000000000000000000000000000000000000b2".to_string(),
+        CreatedObject {
+            owner,
+            owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
+            uid: None,
+            id: None,
+            type_: "0x2::escrow::EscrowProof".to_string(),
+            data: vec![2u8; 8],
+            version: 2,
+        },
+    ));
+    cs.previous_object_refs.insert(
+        "0x00000000000000000000000000000000000000000000000000000000000000a1".to_string(),
+        shared_a.clone(),
+    );
+    cs.previous_object_refs.insert(
+        "0x00000000000000000000000000000000000000000000000000000000000000b2".to_string(),
+        shared_b.clone(),
+    );
+
+    let effects = cs.effects(Some(GasPayment {
+        payment_objects: vec![gas.clone()],
+        owner: "0x1".to_string(),
+        budget: 100,
+        price: 1,
+        coin_type: None,
+        price_version: None,
+    }));
+
+    let mut seen = std::collections::HashSet::new();
+    for edge in &effects.causal_edges {
+        let key = format!(
+            "{:?}|{}:{}:{}|{}:{}:{}",
+            edge.relation,
+            edge.source_object_ref.object_id,
+            edge.source_object_ref.version,
+            edge.source_object_ref.digest,
+            edge.target_object_ref.object_id,
+            edge.target_object_ref.version,
+            edge.target_object_ref.digest,
+        );
+        assert!(seen.insert(key.clone()), "duplicate causal edge: {key}");
+    }
+    assert!(!effects.causal_edges.is_empty());
+}

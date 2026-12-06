@@ -374,21 +374,10 @@ impl ChangeSet {
         }
 
         for gas_ref in &self.gas_object_refs {
+            // `input_refs` already contains every object input (including shared
+            // and immutable). Iterating shared/immutable lists again would emit
+            // duplicate GasMutate edges.
             for input_ref in &input_refs {
-                causal_edges.push(ObjectGraphEdge {
-                    source_object_ref: gas_ref.clone(),
-                    target_object_ref: input_ref.clone(),
-                    relation: ObjectGraphEdgeKind::GasMutate,
-                });
-            }
-            for input_ref in &self.shared_inputs {
-                causal_edges.push(ObjectGraphEdge {
-                    source_object_ref: gas_ref.clone(),
-                    target_object_ref: input_ref.clone(),
-                    relation: ObjectGraphEdgeKind::GasMutate,
-                });
-            }
-            for input_ref in &self.immutable_inputs {
                 causal_edges.push(ObjectGraphEdge {
                     source_object_ref: gas_ref.clone(),
                     target_object_ref: input_ref.clone(),
