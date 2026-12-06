@@ -1,8 +1,7 @@
--- Kanari Core: Lean 4 model of the mempool / admission layer.
+-- Kanari Core: mempool / admission model.
 --
--- Covers: pending transaction set, admission caps (per sender, per primary
--- access lane, per congestion lane), replay detection (exact hash), and
--- byte-budget accounting. Every fact is proved; no axioms.
+-- Models pending transaction admission, replay guard, sender/lane caps,
+-- and byte/size budgets. Theorems are proved (no axioms).
 
 import KanariCore.Model
 
@@ -23,10 +22,10 @@ structure PendingTx where
 structure Mempool where
   txs : List PendingTx
   txHashes : List TxId
-  senderCounts : Sender → Nat
-  primaryCounts : AccessKey → Nat
-  congestionCounts : AccessKey → Nat
-  accessCounts : AccessKey → Nat
+  senderCounts : Sender -> Nat
+  primaryCounts : AccessKey -> Nat
+  congestionCounts : AccessKey -> Nat
+  accessCounts : AccessKey -> Nat
   pendingBytes : Nat
 
 def emptyMempool : Mempool := {
@@ -39,7 +38,7 @@ def emptyMempool : Mempool := {
   pendingBytes := 0
 }
 
--- Constants (mirror Rust MAX_*).
+-- Admission capacity bounds.
 def MAX_MEMPOOL_SIZE : Nat := 100000
 def MAX_MEMPOOL_BYTES : Nat := 256 * 1024 * 1024
 def MAX_PENDING_PER_SENDER : Nat := 256
@@ -65,17 +64,19 @@ def congestionLaneCapOk (m : Mempool) (k : AccessKey) : Prop :=
   congestionDepth m k < MAX_PENDING_PER_LANE
 
 def sizeCapOk (m : Mempool) (batchSize : Nat) : Prop :=
-  mempoolSize m + batchSize ≤ MAX_MEMPOOL_SIZE
+  mempoolSize m + batchSize <= MAX_MEMPOOL_SIZE
 
 def byteCapOk (m : Mempool) (batchBytes : Nat) : Prop :=
-  mempoolBytes m + batchBytes ≤ MAX_MEMPOOL_BYTES
+  mempoolBytes m + batchBytes <= MAX_MEMPOOL_BYTES
 
 -- A transaction is admissible iff all guards hold.
 def Admissible (m : Mempool) (tx : PendingTx) : Prop :=
   ¬ hashAlreadyPending m tx.hash ∧
   senderCapOk m tx.sender ∧
   primaryLaneCapOk m tx.primaryAccess ∧
-  congestionLaneCapOk m tx.congestionAccess
+  congestionLaneCapOk m tx.congestionAccess ∧
+  sizeCapOk m 1 ∧
+  byteCapOk m tx.sizeBytes
 
 -- Apply admission: append tx and update counters.
 def admit (m : Mempool) (tx : PendingTx) : Mempool := {
@@ -110,8 +111,8 @@ def removeByHashes (m : Mempool) (hashes : List TxId) : Mempool :=
 def MempoolInv (m : Mempool) : Prop :=
   mempoolSize m = m.txHashes.length ∧
   m.pendingBytes = m.txs.foldl (fun acc tx => acc + tx.sizeBytes) 0 ∧
-  (∀ s, senderDepth m s ≤ MAX_PENDING_PER_SENDER) ∧
-  (∀ k, primaryDepth m k ≤ MAX_PENDING_PER_LANE) ∧
-  (∀ k, congestionDepth m k ≤ MAX_PENDING_PER_LANE)
+  (∀ s, senderDepth m s <= MAX_PENDING_PER_SENDER) ∧
+  (∀ k, primaryDepth m k <= MAX_PENDING_PER_LANE) ∧
+  (∀ k, congestionDepth m k <= MAX_PENDING_PER_LANE)
 
 end KanariCore.Mempool

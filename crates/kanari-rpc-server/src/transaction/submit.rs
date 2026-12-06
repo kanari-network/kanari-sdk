@@ -22,6 +22,11 @@ pub async fn handle_publish_module(state: &RpcServerState, request: &RpcRequest)
     {
         return *response;
     }
+    if let Err(response) =
+        validate_gas_payment_match_state(state, request.id, module_data.gas_payment.as_ref())
+    {
+        return *response;
+    }
     let immediate = module_data.execute_immediate.unwrap_or(false);
     execute_or_submit_response(
         state,
@@ -59,6 +64,11 @@ pub async fn handle_publish_package(state: &RpcServerState, request: &RpcRequest
     {
         return *response;
     }
+    if let Err(response) =
+        validate_gas_payment_match_state(state, request.id, package_data.gas_payment.as_ref())
+    {
+        return *response;
+    }
     let immediate = package_data.execute_immediate.unwrap_or(false);
     execute_or_submit_response(
         state,
@@ -88,6 +98,11 @@ pub async fn handle_call_function(state: &RpcServerState, request: &RpcRequest) 
         call_data.object_inputs.as_deref().unwrap_or(&[]),
         call_data.gas_payment.as_ref(),
     ) {
+        return *response;
+    }
+    if let Err(response) =
+        validate_gas_payment_match_state(state, request.id, call_data.gas_payment.as_ref())
+    {
         return *response;
     }
     let immediate = call_data.execute_immediate.unwrap_or(false);
@@ -345,6 +360,11 @@ pub async fn handle_submit_object_transfer(
     }
     if let Err(response) =
         validate_object_inputs_and_gas(request.id, &[], tx_data.gas_payment.as_ref())
+    {
+        return *response;
+    }
+    if let Err(response) =
+        validate_gas_payment_match_state(state, request.id, tx_data.gas_payment.as_ref())
     {
         return *response;
     }
