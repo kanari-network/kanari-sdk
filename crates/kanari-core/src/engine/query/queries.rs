@@ -1,6 +1,10 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Consensus types for kanari-core.
+//! DAG block primitives are imported directly from `mysticeti`.
+//! This module only defines kanari-specific types such as [`Checkpoint`].
+//!
 use kanari_rpc_api::ObjectInfo;
 use kanari_rpc_api::{
     BlockData, BlockchainStats, CanonicalStateDiffResponse, CanonicalStateEntry,
@@ -648,5 +652,5 @@ impl BlockchainEngine {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/queries_tests.rs"]
+#[path = "../../../tests/unit/queries_tests.rs"]
 mod tests;

@@ -1,6 +1,10 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Runtime guard configuration and health reporting.
+//! This module defines the configuration for runtime guards that enforce safety and consistency in the blockchain engine.
+//! It also provides functionality for generating health reports that include the status of supply invariants and other runtime checks.
+//! The guards ensure that the engine operates correctly under various network conditions and configurations, while the health reports provide visibility into the current state of the runtime and any potential issues that may arise.
 use super::*;
 
 pub(crate) fn strict_guard_required(network: &str, override_value: Option<&str>) -> bool {

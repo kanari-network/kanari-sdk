@@ -1,6 +1,11 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Blockchain engine bootstrap and initialization logic.
+//! This module contains the logic for bootstrapping the blockchain engine, including loading the blockchain and state from persistent storage, initializing the Move runtime pool, and ensuring that the state root matches the expected checkpoint root. It also handles recovery from checkpoint metadata and ensures that the engine is ready to process transactions and checkpoints.
+//!
+//! The bootstrap process is designed to be robust and fail-safe, ensuring that the engine can recover from crashes or restarts without losing consistency. It verifies the integrity of the state and blockchain metadata, and it can create a fresh genesis state if necessary, while respecting the requirements for recoverable metadata.
+//!
 use super::*;
 
 impl BlockchainEngine {

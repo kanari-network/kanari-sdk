@@ -1,6 +1,10 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Mempool admission and pending transaction management for the blockchain engine.
+//! This module provides functionality for managing the mempool, which is the pool of pending transactions that have been submitted to the blockchain engine but not yet committed.
+//! It includes functions for submitting transactions, verifying their signatures, checking for duplicates, and enforcing limits on the number of pending transactions per sender and per access key.
+//! The module also handles memory accounting for pending transactions and ensures that the mempool does not exceed configured size limits.       
 use super::mempool_metadata::VerifiedMempoolTx;
 use super::*;
 use ahash::AHashSet;

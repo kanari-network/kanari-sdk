@@ -1228,5 +1228,5 @@ fn lock_write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/produce_dag_vertex_tests.rs"]
+#[path = "../../../tests/unit/produce_dag_vertex_tests.rs"]
 mod tests;

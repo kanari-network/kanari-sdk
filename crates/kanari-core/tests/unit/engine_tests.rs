@@ -2327,9 +2327,10 @@ fn deterministic_parallel_execution_matches_strict_serial_root() {
     let parallel_state = Arc::new(RwLock::new(base_state));
     let serial_effects = engine.collect_transaction_effects_strict(&txs, Some(123), true).unwrap();
 
-    let strict_counts = engine
-        .execute_tx_waves_parallel(txs.clone(), &strict_state, Some(123), false, true)
+    let (strict_executed, strict_failed, _) = engine
+        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(123), false, true, true)
         .unwrap();
+    let strict_counts = (strict_executed, strict_failed);
     let (parallel_executed, parallel_failed, parallel_effects) = engine
         .execute_tx_waves_deterministic_parallel_with_effects(
             txs,
@@ -2389,9 +2390,10 @@ fn conflicting_speculative_wave_replays_to_strict_serial_root() {
     let expected_effects =
         engine.collect_transaction_effects_strict(&txs, Some(456), false).unwrap();
 
-    let strict_counts = engine
-        .execute_tx_waves_parallel(txs.clone(), &strict_state, Some(456), false, true)
+    let (strict_executed, strict_failed, _) = engine
+        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(456), false, true, true)
         .unwrap();
+    let strict_counts = (strict_executed, strict_failed);
     let (executed, failed, actual_effects) = engine
         .execute_tx_waves_deterministic_parallel_with_effects(
             txs,
@@ -2463,9 +2465,10 @@ fn mixed_success_and_failure_speculative_wave_matches_strict_serial() {
     let expected_effects =
         engine.collect_transaction_effects_strict(&txs, Some(789), false).unwrap();
 
-    let strict_counts = engine
-        .execute_tx_waves_parallel(txs.clone(), &strict_state, Some(789), false, true)
+    let (strict_executed, strict_failed, _) = engine
+        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(789), false, true, true)
         .unwrap();
+    let strict_counts = (strict_executed, strict_failed);
     let (executed, failed, actual_effects) = engine
         .execute_tx_waves_deterministic_parallel_with_effects(
             txs,
