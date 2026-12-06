@@ -8,7 +8,6 @@ import com.jamesatomc.kanariapp.network.GasSettings
 import com.jamesatomc.kanariapp.network.KanariClient
 import com.jamesatomc.kanariapp.network.bcsEncodeU64
 import com.jamesatomc.kanariapp.network.buildCallFunction
-import com.jamesatomc.kanariapp.network.buildObjectInput
 import com.jamesatomc.kanariapp.network.models.CallFunctionData
 import com.jamesatomc.kanariapp.network.models.EscrowDeployment
 import com.jamesatomc.kanariapp.network.models.KanariEnvironment
@@ -43,8 +42,8 @@ suspend fun KanariClient.buildEscrowCreateDeal(
     tokenType: String,
     gas: GasSettings = DEFAULT_GAS_SETTINGS
 ): CallFunctionData {
-    // Use the reference-based entry point and declare the coin as an explicit
-    // mutable input so its lock mutation is part of the transaction effects.
+    // Pass object IDs as args and let node infer object inputs from bytecode (DeepBook-style).
+    val normalizedCoin = normalizeAddress(coinObjectId)
     return buildCallFunction(
         sender = sender,
         packageId = deployment.packageId,
@@ -56,12 +55,9 @@ suspend fun KanariClient.buildEscrowCreateDeal(
             add(buildJsonArray { addAll(hexToBytes(normalizeAddress(sellerAddress)).map { it.toInt() and 0xFF }) })
             add(buildJsonArray { addAll(bcsEncodeU64(amount)) })
             add(buildJsonArray { addAll(bcsEncodeString(description)) })
-            add(buildJsonArray { addAll(hexToBytes(normalizeAddress(coinObjectId)).map { it.toInt() and 0xFF }) })
+            add(buildJsonArray { addAll(hexToBytes(normalizedCoin).map { it.toInt() and 0xFF }) })
         },
-        gas = gas,
-        objectInputs = buildJsonArray {
-            add(buildObjectInput(coinObjectId, mutable = true, useInitialSharedVersion = true))
-        }
+        gas = gas
     )
 }
 
@@ -73,6 +69,8 @@ suspend fun KanariClient.buildEscrowConfirmDelivery(
     coinType: String,
     gas: GasSettings = DEFAULT_GAS_SETTINGS
 ): CallFunctionData {
+    val normalizedDealId = normalizeAddress(dealObjectId)
+    val normalizedProofId = normalizeAddress(proofObjectId)
     return buildCallFunction(
         sender = sender,
         packageId = deployment.packageId,
@@ -80,14 +78,10 @@ suspend fun KanariClient.buildEscrowConfirmDelivery(
         function = "confirm_delivery",
         typeArgs = listOf(coinType),
         args = buildJsonArray {
-            add(buildJsonArray { addAll(hexToBytes(normalizeAddress(dealObjectId)).map { it.toInt() and 0xFF }) })
-            add(buildJsonArray { addAll(hexToBytes(normalizeAddress(proofObjectId)).map { it.toInt() and 0xFF }) })
+            add(buildJsonArray { addAll(hexToBytes(normalizedDealId).map { it.toInt() and 0xFF }) })
+            add(buildJsonArray { addAll(hexToBytes(normalizedProofId).map { it.toInt() and 0xFF }) })
         },
-        gas = gas,
-        objectInputs = buildJsonArray {
-            add(buildObjectInput(dealObjectId, mutable = true, useInitialSharedVersion = true))
-            add(buildObjectInput(proofObjectId, mutable = true, useInitialSharedVersion = true))
-        }
+        gas = gas
     )
 }
 
@@ -99,6 +93,8 @@ suspend fun KanariClient.buildEscrowReleaseFunds(
     coinType: String,
     gas: GasSettings = DEFAULT_GAS_SETTINGS
 ): CallFunctionData {
+    val normalizedDealId = normalizeAddress(dealObjectId)
+    val normalizedProofId = normalizeAddress(proofObjectId)
     return buildCallFunction(
         sender = sender,
         packageId = deployment.packageId,
@@ -106,14 +102,10 @@ suspend fun KanariClient.buildEscrowReleaseFunds(
         function = "release_funds",
         typeArgs = listOf(coinType),
         args = buildJsonArray {
-            add(buildJsonArray { addAll(hexToBytes(normalizeAddress(dealObjectId)).map { it.toInt() and 0xFF }) })
-            add(buildJsonArray { addAll(hexToBytes(normalizeAddress(proofObjectId)).map { it.toInt() and 0xFF }) })
+            add(buildJsonArray { addAll(hexToBytes(normalizedDealId).map { it.toInt() and 0xFF }) })
+            add(buildJsonArray { addAll(hexToBytes(normalizedProofId).map { it.toInt() and 0xFF }) })
         },
-        gas = gas,
-        objectInputs = buildJsonArray {
-            add(buildObjectInput(dealObjectId, mutable = true, useInitialSharedVersion = true))
-            add(buildObjectInput(proofObjectId, mutable = true, useInitialSharedVersion = true))
-        }
+        gas = gas
     )
 }
 
@@ -126,6 +118,8 @@ suspend fun KanariClient.buildEscrowRaiseDispute(
     coinType: String,
     gas: GasSettings = DEFAULT_GAS_SETTINGS
 ): CallFunctionData {
+    val normalizedDealId = normalizeAddress(dealObjectId)
+    val normalizedProofId = normalizeAddress(proofObjectId)
     return buildCallFunction(
         sender = sender,
         packageId = deployment.packageId,
@@ -133,14 +127,10 @@ suspend fun KanariClient.buildEscrowRaiseDispute(
         function = "raise_dispute",
         typeArgs = listOf(coinType),
         args = buildJsonArray {
-            add(buildJsonArray { addAll(hexToBytes(normalizeAddress(dealObjectId)).map { it.toInt() and 0xFF }) })
-            add(buildJsonArray { addAll(hexToBytes(normalizeAddress(proofObjectId)).map { it.toInt() and 0xFF }) })
+            add(buildJsonArray { addAll(hexToBytes(normalizedDealId).map { it.toInt() and 0xFF }) })
+            add(buildJsonArray { addAll(hexToBytes(normalizedProofId).map { it.toInt() and 0xFF }) })
             add(buildJsonArray { addAll(bcsEncodeString(reason)) })
         },
-        gas = gas,
-        objectInputs = buildJsonArray {
-            add(buildObjectInput(dealObjectId, mutable = true, useInitialSharedVersion = true))
-            add(buildObjectInput(proofObjectId, mutable = true, useInitialSharedVersion = true))
-        }
+        gas = gas
     )
 }

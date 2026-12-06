@@ -381,6 +381,19 @@ pub mod methods {
     )]
     pub const LIST_MODULES: &str = "kanari_listModules";
     #[open_rpc_method(
+        summary = "Get account packages",
+        description = "Returns Move packages/modules related to an account address (published modules and package ids referenced by owned objects).",
+        params = [(
+            "request",
+            "Account package lookup payload.",
+            true,
+            object_schema(&[("address", schema_string())])
+        )],
+        result = ("packages", "Account package summary.", schema_object()),
+        tags = ["module", "account"]
+    )]
+    pub const GET_ACCOUNT_PACKAGES: &str = "kanari_getAccountPackages";
+    #[open_rpc_method(
         summary = "Verify module bytecode",
         description = "Deserializes module bytes and returns basic verification outcome.",
         params = [(

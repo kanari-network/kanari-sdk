@@ -250,7 +250,7 @@ function AssetHoldersPanel({
               <div className="data-row data-row--account" key={`${owner}-${index}`}>
                 <div>
                   <p className="tiny-label">Holder</p>
-                  <span className="copy-row copy-row--wrap">
+                  <span className="copy-row copy-row--inline">
                     <Link className="text-link mono break-anywhere" href={`/account?address=${encodeURIComponent(owner)}`}>
                       {owner}
                     </Link>

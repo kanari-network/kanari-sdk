@@ -319,3 +319,53 @@ pub async fn handle_get_object_by_ref(state: &RpcServerState, request: &RpcReque
         }
     }
 }
+
+/// Handle get account packages (published modules for an address, same shape as list_modules)
+pub async fn handle_get_account_packages(
+    state: &RpcServerState,
+    request: &RpcRequest,
+) -> RpcResponse {
+    #[derive(serde::Deserialize)]
+    struct GetAccountPackagesParams {
+        address: String,
+    }
+
+    let params: GetAccountPackagesParams = match parse_params(request.id, &request.params) {
+        Ok(p) => p,
+        Err(response) => return *response,
+    };
+
+    let owner_addr = match kanari_types::address::Address::parse_to_account_address(&params.address)
+    {
+        Ok(addr) => addr,
+        Err(e) => return invalid_params_response(request.id, format!("Invalid address: {}", e)),
+    };
+    let normalized = format!("{:#x}", owner_addr).to_lowercase();
+
+    let modules_data = state.engine.list_all_modules();
+    let modules: Vec<ModuleInfo> = modules_data
+        .iter()
+        .filter(|(address, _)| address.to_lowercase() == normalized)
+        .map(|(address, name)| {
+            let bytecode_opt = state.engine.get_module_bytecode(address, name);
+            let functions =
+                bytecode_opt.as_deref().map(extract_module_functions).unwrap_or_default();
+            let dependencies =
+                bytecode_opt.as_deref().map(extract_module_dependencies).unwrap_or_default();
+            ModuleInfo {
+                address: address.clone(),
+                name: name.clone(),
+                bytecode_hash: bytecode_opt
+                    .as_ref()
+                    .map(|b| hex::encode(&blake3::hash(b).as_bytes()[..]))
+                    .unwrap_or_else(|| "unknown".to_string()),
+                size: bytecode_opt.as_ref().map(|b| b.len()).unwrap_or(0),
+                dependencies,
+                function_count: functions.len(),
+                functions,
+            }
+        })
+        .collect();
+
+    respond_with_serialize(request.id, modules)
+}

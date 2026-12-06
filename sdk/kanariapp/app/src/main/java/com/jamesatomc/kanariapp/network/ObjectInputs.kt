@@ -8,41 +8,27 @@ import com.jamesatomc.kanariapp.network.models.ObjectOwnerKind
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 
 internal suspend fun KanariClient.buildObjectInput(
     objectId: String,
     mutable: Boolean,
-    includeEmptyDigest: Boolean = false,
-    useInitialSharedVersion: Boolean = false,
-): JsonObject = buildObjectInput(
-    obj = getObject(objectId),
-    mutable = mutable,
-    includeEmptyDigest = includeEmptyDigest,
-    useInitialSharedVersion = useInitialSharedVersion
-)
+): JsonObject = buildObjectInput(obj = getObject(objectId), mutable = mutable)
 
 internal fun KanariClient.buildObjectInput(
     obj: ObjectInfo,
     mutable: Boolean,
-    includeEmptyDigest: Boolean = false,
-    useInitialSharedVersion: Boolean = false,
 ): JsonObject = buildJsonObject {
     val version = when (val owner = obj.ownerKind) {
-        is ObjectOwnerKind.Shared if useInitialSharedVersion ->
-            JsonPrimitive(owner.initialSharedVersion)
-
+        is ObjectOwnerKind.Shared -> JsonPrimitive(owner.initialSharedVersion)
         else -> JsonPrimitive(obj.version)
     }
     put("object_ref", buildJsonObject {
         put("object_id", JsonPrimitive(normalizeAddress(obj.id)))
         put("version", version)
-        if (includeEmptyDigest || !obj.digest.isNullOrBlank()) {
-            put("digest", JsonPrimitive(obj.digest ?: ""))
-        }
+        obj.digest?.takeIf { it.isNotBlank() }?.let { put("digest", JsonPrimitive(it)) }
     })
     when (val owner = obj.ownerKind) {
-        // Rust serde encodes Shared as an externally tagged struct variant:
+        // Rust Serde encodes Shared as an externally tagged struct variant:
         // {"Shared":{"initial_shared_version":N}} — a bare string is rejected.
         is ObjectOwnerKind.Shared -> put("owner", buildJsonObject {
             put("Shared", buildJsonObject {

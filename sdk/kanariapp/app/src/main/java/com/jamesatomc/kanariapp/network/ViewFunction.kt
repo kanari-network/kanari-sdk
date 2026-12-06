@@ -87,8 +87,7 @@ internal fun JsonElement?.toViewAddress(): String? = when (this) {
     is JsonArray -> {
         if (size == 33 && (firstOrNull() as? JsonPrimitive)?.longOrNull == 1L) {
             val hex = drop(1).joinToString("") { byte ->
-                (byte as? JsonPrimitive)?.intOrNull
-                    ?.let { it.toString(16).padStart(2, '0') }
+                (byte as? JsonPrimitive)?.intOrNull?.toString(16)?.padStart(2, '0')
                     ?: error("Bad address byte in view result")
             }
             "0x$hex"

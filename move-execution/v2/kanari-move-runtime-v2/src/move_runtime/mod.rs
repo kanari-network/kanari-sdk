@@ -393,6 +393,27 @@ impl MoveRuntime {
             .object_storage
             .get_object(&object_ref.object_id)?
             .with_context(|| format!("Object input {} was not found", object_ref.object_id))?;
+
+        if let ObjectOwnerKind::Shared { initial_shared_version } = &stored_obj.owner_kind {
+            ensure!(
+                object_ref.version == *initial_shared_version,
+                "Object input {} version mismatch: expected {}, found {}",
+                object_ref.object_id,
+                *initial_shared_version,
+                object_ref.version
+            );
+            // Server-side shared refs carry initial_shared_version but the digest of current object state.
+            let actual_digest = Self::object_digest(&stored_obj);
+            ensure!(
+                actual_digest == object_ref.digest,
+                "Object input {} digest mismatch: expected {}, found {}",
+                object_ref.object_id,
+                object_ref.digest,
+                actual_digest
+            );
+            return Ok(stored_obj);
+        }
+
         ensure!(
             stored_obj.version == object_ref.version,
             "Object input {} version mismatch: expected {}, found {}",
