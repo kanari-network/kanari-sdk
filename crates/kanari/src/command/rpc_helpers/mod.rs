@@ -329,7 +329,10 @@ pub fn object_input_from_info(
         .clone()
         .filter(|digest| !digest.is_empty())
         .ok_or_else(|| anyhow::anyhow!("Object input {} is missing its digest", object.id))?;
-    let object_ref = ObjectRef::new(object.id.clone(), object.version, digest);
+    // Shared refs name the stable initial version while committing to the
+    // current object digest (the RPC boundary and runtime both enforce this).
+    let version = object.owner_kind.ref_version(object.version);
+    let object_ref = ObjectRef::new(object.id.clone(), version, digest);
 
     Ok(ObjectInput {
         object_ref,

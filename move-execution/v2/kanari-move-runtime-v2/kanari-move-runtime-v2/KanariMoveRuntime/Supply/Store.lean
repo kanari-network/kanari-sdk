@@ -8,7 +8,7 @@ open KanariMoveRuntime
 # Kanari Move Runtime v2 — faithful model of `issued_supply_for_token`
 
 `Statement.lean` models the check with an abstract `capOf`. The real Rust
-lookup is more involved:
+lookup scans canonical objects:
 
 ```text
 issued_supply_for_token(T):
@@ -18,33 +18,32 @@ issued_supply_for_token(T):
   none         -> 0
 ```
 
-(`state/supply/supply_store.rs:47`.) `validate_no_lost_tokens()` uses
+(`state/supply/supply_store.rs:48`.) `validate_no_lost_tokens()` uses
 `u64::checked_add` for `wallet_visible + object_locked`, where both sides are
 derived by `compute_object_supply_inventory()` from canonical `Coin<T>` /
 `Balance<T>` objects, including values decoded from holder object bytes
-(`state/supply/supply_balances.rs:144`).
+(`state/supply/supply_balances.rs:147`).
 
-The generic `SupplyStore.issuedSupply` model below keeps a fallback branch for
-the proof library; that branch is not reachable in the v2 runtime, where a
-missing `TreasuryCap<T>` means zero issued supply and never a cached hint.
+The `TreasuryCap<T>` object bytes are the only supply authority.
+`SupplyStore` models the cap scan directly as an optional total per token,
+with `none` meaning zero issued supply (never a cached hint).
 
 * `rustTokenBound` — `checked_add` plus the two `<=` conjuncts;
-* `SupplyStore.issuedSupply` — the lookup precedence above;
-* `rustCachedSupplyCheck` — the loop of `validate_cached_supply_invariants`;
-* `rustCachedSupplyCheck_sound` — acceptance implies the bound for the
+* `SupplyStore.issuedSupply` — the cap total, or zero when no cap exists;
+* `rustSupplyCheck` — the loop of `validate_supply_inventory`;
+* `rustSupplyCheck_sound` — acceptance implies the bound for the
   authoritative total;
 * `reconciled_bound` — if the wallet cache is reconciled with the canonical
   coin scan (which `validate_supply_invariants` enforces), acceptance implies
   the canonical wallet supply fits;
-* `fallback_check_accepts` — documents that the final fallback
-  (`total = wallet cache`) is *not* a supply cap: it accepts any size;
+* `no_cap_check_zero` — a capless token can only pass with zero visible and
+  zero locked supply, matching Rust's `issued.get(...).unwrap_or(0)`;
 * `ofState_check_sound` — the bridge back to `SupplyInvariant` for states
-  whose cap totals agree with the persisted caps.
+  whose cap totals agree with the scanned cap objects.
 
-The remaining modelling assumption is `hcover`: every token type that can be
-looked up through `supply:...` must appear in `tracked` (in Rust that is the
-`treasury_index`; `tracked_fungible_token_types` unions it with the cache,
-the gas coin and all coin records).
+The remaining modelling assumption is `hcover`: every token type with a cap
+object must appear in `tracked` (in Rust the derived tracked set includes
+`inventory.issued.keys()`, the visible keys, the locked keys and `GAS_COIN`).
 -/
 
 @[expose] public section
@@ -105,68 +104,47 @@ theorem rustTokenBound_complete {total wallet locked : Nat}
   rw [hc]
   simp [hwallet, haccounted]
 
-/-- Generic-model value for an old `supply:<token>` key: either a `TreasuryCap`
-object or a legacy `u64` record. The v2 runtime reads cap objects only, so the
-`legacy` arm is not reachable in the current database format. -/
-inductive PersistedSupply where
-  | treasury (cap : TreasuryCap)
-  | legacy (amount : Nat)
-deriving Repr
+/-- Object-derived issued-supply view used by `issued_supply_for_token`.
 
-/-- The storage view used by `issued_supply_for_token`.
-
-`supplyKeyRaw` is the raw-spelling lookup; it is only consulted when the raw
-key differs from the canonical key, so callers model it as `none` for equal
-spellings. `walletCache` is `global_token_supplies`. -/
+`capSupply` is the result of scanning canonical `TreasuryCap<T>` objects:
+`some c` means exactly one cap with total `c`, `none` means no cap (issued
+supply zero). A duplicate cap is a protocol error in Rust and is kept outside
+this total-valued view. `walletCache` is the derived visible index
+(`compute_wallet_supply_index` / `inventory.visible`), never a source of issued
+supply. -/
 structure SupplyStore where
-  /-- Native `state.total_supply`. -/
+  /-- Native `state.total_supply` mirror (equal to the `GAS_COIN` cap total). -/
   nativeTotal : Nat
-  /-- Canonical `supply:<normalized>` record. -/
-  supplyKey : TokenType → Option PersistedSupply
-  /-- Legacy raw-spelling `supply:<raw>` record. -/
-  supplyKeyRaw : TokenType → Option PersistedSupply
-  /-- `global_token_supplies` cache (wallet-visible supply). -/
+  /-- Scanned canonical `TreasuryCap<T>` total; `none` means no cap object. -/
+  capSupply : TokenType → Option Nat
+  /-- Derived wallet-visible supply (`inventory.visible`). -/
   walletCache : TokenType → Nat
 
-/-- The persisted total, following the exact precedence of
-`issued_supply_for_token`: canonical `TreasuryCap`, canonical `u64`, raw
-`TreasuryCap`, raw `u64`, otherwise `none`. -/
-def SupplyStore.lookupPersisted (s : SupplyStore) (T : TokenType) : Option Nat :=
-  match s.supplyKey T with
-  | some (.treasury cap) => some cap.total_supply
-  | some (.legacy amount) => some amount
-  | none =>
-    match s.supplyKeyRaw T with
-    | some (.treasury cap) => some cap.total_supply
-    | some (.legacy amount) => some amount
-    | none => none
-
-/-- `issued_supply_for_token`: the native total for the gas coin, otherwise
-the first persisted record found, otherwise the wallet cache. -/
+/-- `issued_supply_for_token`: the native total for the gas coin, otherwise the
+unique cap total, otherwise zero. -/
 def SupplyStore.issuedSupply (s : SupplyStore) (T : TokenType) : Nat :=
   if T = gasCoin then s.nativeTotal
-  else (s.lookupPersisted T).getD (s.walletCache T)
+  else (s.capSupply T).getD 0
 
 @[simp] theorem SupplyStore.issuedSupply_gas (s : SupplyStore) :
     s.issuedSupply gasCoin = s.nativeTotal := by
   simp [SupplyStore.issuedSupply]
 
-theorem SupplyStore.issuedSupply_of_lookup {s : SupplyStore} {T : TokenType}
-    {v : Nat} (hT : T ≠ gasCoin) (h : s.lookupPersisted T = some v) :
+theorem SupplyStore.issuedSupply_of_cap {s : SupplyStore} {T : TokenType}
+    {v : Nat} (hT : T ≠ gasCoin) (h : s.capSupply T = some v) :
     s.issuedSupply T = v := by
   simp [SupplyStore.issuedSupply, hT, h]
 
-/-- The final fallback: no persisted record, so `issuedSupply` returns the
-wallet cache itself. -/
-theorem SupplyStore.issuedSupply_fallback {s : SupplyStore} {T : TokenType}
-    (hT : T ≠ gasCoin) (h : s.lookupPersisted T = none) :
-    s.issuedSupply T = s.walletCache T := by
+/-- With no cap object the runtime reports zero issued supply. -/
+theorem SupplyStore.issuedSupply_no_cap {s : SupplyStore} {T : TokenType}
+    (hT : T ≠ gasCoin) (h : s.capSupply T = none) :
+    s.issuedSupply T = 0 := by
   simp [SupplyStore.issuedSupply, hT, h]
 
-/-- Mirror of `validate_cached_supply_invariants`: for every tracked token,
-compute the accounted supply with checked addition and compare both bounds
-against `issued_supply_for_token`. -/
-def rustCachedSupplyCheck (s : SupplyStore) (locked : TokenType → Nat)
+/-- Mirror of `validate_supply_inventory`: for every tracked token, compute the
+accounted supply with checked addition and compare both bounds against
+`issued_supply_for_token`. -/
+def rustSupplyCheck (s : SupplyStore) (locked : TokenType → Nat)
     (tracked : List TokenType) : Bool :=
   tracked.all fun T =>
     match checkedAdd (s.walletCache T) (locked T) with
@@ -175,12 +153,12 @@ def rustCachedSupplyCheck (s : SupplyStore) (locked : TokenType → Nat)
       decide (s.walletCache T ≤ s.issuedSupply T) &&
         decide (accounted ≤ s.issuedSupply T)
 
-/-- **Soundness of the faithful checker.** If `rustCachedSupplyCheck` accepts
+/-- **Soundness of the faithful checker.** If `rustSupplyCheck` accepts
 and `T` is tracked, the cached wallet supply and the accounted supply both fit
 inside `issuedSupply T`. -/
-theorem rustCachedSupplyCheck_sound {s : SupplyStore} {locked : TokenType → Nat}
+theorem rustSupplyCheck_sound {s : SupplyStore} {locked : TokenType → Nat}
     {tracked : List TokenType} {T : TokenType}
-    (h : rustCachedSupplyCheck s locked tracked = true) (hT : T ∈ tracked) :
+    (h : rustSupplyCheck s locked tracked = true) (hT : T ∈ tracked) :
     s.walletCache T ≤ s.issuedSupply T ∧
       s.walletCache T + locked T ≤ s.issuedSupply T := by
   have hall := List.all_eq_true.mp h T hT
@@ -199,12 +177,12 @@ theorem rustCachedSupplyCheck_sound {s : SupplyStore} {locked : TokenType → Na
 
 /-- Acceptance also rules out an accounted-supply overflow, because the
 accounted supply is bounded by a `u64` total. -/
-theorem rustCachedSupplyCheck_no_overflow {s : SupplyStore} {locked : TokenType → Nat}
+theorem rustSupplyCheck_no_overflow {s : SupplyStore} {locked : TokenType → Nat}
     {tracked : List TokenType} {T : TokenType}
-    (h : rustCachedSupplyCheck s locked tracked = true) (hT : T ∈ tracked)
+    (h : rustSupplyCheck s locked tracked = true) (hT : T ∈ tracked)
     (hTotal : s.issuedSupply T ≤ u64Max) :
     s.walletCache T + locked T ≤ u64Max := by
-  have hs := rustCachedSupplyCheck_sound h hT
+  have hs := rustSupplyCheck_sound h hT
   omega
 
 /-- **Bridge to canonical balances.** `validate_supply_invariants` reconciles
@@ -213,43 +191,38 @@ the cached wallet supply with the canonical scan of owned coin objects
 fast check bounds the *canonical* wallet supply, not just the cache. -/
 theorem reconciled_bound {s : SupplyStore} {locked : TokenType → Nat}
     {tracked : List TokenType} {coins : List Coin} {T : TokenType}
-    (h : rustCachedSupplyCheck s locked tracked = true) (hT : T ∈ tracked)
+    (h : rustSupplyCheck s locked tracked = true) (hT : T ∈ tracked)
     (hrecon : s.walletCache T = coinSupplyOf coins T) :
     coinSupplyOf coins T ≤ s.issuedSupply T ∧
       coinSupplyOf coins T + locked T ≤ s.issuedSupply T := by
-  have hs := rustCachedSupplyCheck_sound h hT
+  have hs := rustSupplyCheck_sound h hT
   rw [← hrecon]
   exact hs
 
-/-- **The fallback is not a supply cap.** With no persisted total, the
-authoritative value is the wallet cache, so the check accepts any wallet size
-that fits in a `u64`. A token without a treasury cap therefore has no fixed
-maximum supply; the invariant is only an accounting identity in that case. -/
-theorem fallback_check_accepts {s : SupplyStore} {T : TokenType}
-    (hT : T ≠ gasCoin) (h : s.lookupPersisted T = none)
-    (hcache : s.walletCache T ≤ u64Max) :
-    rustTokenBound (s.issuedSupply T) (s.walletCache T) 0 = true := by
-  rw [SupplyStore.issuedSupply_fallback hT h]
-  unfold rustTokenBound
-  have hc : checkedAdd (s.walletCache T) 0 = some (s.walletCache T) := by
-    unfold checkedAdd
-    simp [hcache]
-  rw [hc]
-  simp
+/-- **A missing cap means zero issued supply.** The current runtime reads the
+cap total with `unwrap_or(0)`, so a capless token can only pass the bound when
+both its visible and locked supply are zero. -/
+theorem no_cap_check_zero {s : SupplyStore} {locked : TokenType → Nat}
+    {T : TokenType} (hT : T ≠ gasCoin) (h : s.capSupply T = none)
+    (hcheck : rustTokenBound (s.issuedSupply T) (s.walletCache T) (locked T) = true) :
+    s.walletCache T = 0 ∧ locked T = 0 := by
+  have hbound := rustTokenBound_sound hcheck
+  rw [SupplyStore.issuedSupply_no_cap hT h] at hbound
+  have hsum : s.walletCache T + locked T = 0 := Nat.le_zero.mp hbound.2
+  exact Nat.add_eq_zero_iff.mp hsum
 
 /-! ## Bridge back to the concrete `SupplyInvariant` -/
 
-/-- The concrete state viewed through the faithful store model, where the
-persisted `supply:...` record for `T` is the cap that `capOf` selects and the
-wallet cache is the canonical coin scan. -/
+/-- The concrete state viewed through the faithful store model: the cap scan
+for `T` is the cap that `capOf` selects, and the wallet cache is the canonical
+coin scan. -/
 def SupplyStore.ofState (st : State) (capOf : TokenType → Option TreasuryCap)
     (coins : List Coin) : SupplyStore where
   nativeTotal :=
     match capOf gasCoin with
     | some cap => st.capTotal cap
     | none => 0
-  supplyKey := fun T => (capOf T).map PersistedSupply.treasury
-  supplyKeyRaw := fun _ => none
+  capSupply := fun T => (capOf T).map (fun cap => cap.total_supply)
   walletCache := fun T => coinSupplyOf coins T
 
 theorem SupplyStore.ofState_issuedSupply_gas {st : State}
@@ -263,8 +236,7 @@ theorem SupplyStore.ofState_issuedSupply {st : State}
     {T : TokenType} {cap : TreasuryCap}
     (hc : capOf T = some cap) (hT : T ≠ gasCoin) :
     (SupplyStore.ofState st capOf coins).issuedSupply T = cap.total_supply := by
-  simp [SupplyStore.issuedSupply, SupplyStore.lookupPersisted,
-    SupplyStore.ofState, hT, hc]
+  exact SupplyStore.issuedSupply_of_cap hT (by simp [SupplyStore.ofState, hc])
 
 /-- **Faithful checker soundness for concrete states.** If the real lookup
 returns the persisted treasury cap (and the cap's `total_supply` field agrees
@@ -273,7 +245,7 @@ the gas coin, then acceptance by the faithful checker implies
 `SupplyInvariant`. -/
 theorem ofState_check_sound {st : State} {capOf : TokenType → Option TreasuryCap}
     {coins : List Coin} {locked : TokenType → Nat} {tracked : List TokenType}
-    (hcheck : rustCachedSupplyCheck (SupplyStore.ofState st capOf coins) locked tracked = true)
+    (hcheck : rustSupplyCheck (SupplyStore.ofState st capOf coins) locked tracked = true)
     (hcover : ∀ (T : TokenType) (c : TreasuryCap), capOf T = some c → T ∈ tracked)
     (hgasMem : gasCoin ∈ tracked)
     (hconsistent : ∀ (T : TokenType) (c : TreasuryCap), capOf T = some c →
@@ -284,7 +256,7 @@ theorem ofState_check_sound {st : State} {capOf : TokenType → Option TreasuryC
     by_cases hT : T = gasCoin
     · simpa [hT] using hgasMem
     · exact hcover T c hc
-  have hsound := rustCachedSupplyCheck_sound hcheck hmem
+  have hsound := rustSupplyCheck_sound hcheck hmem
   have hi : (SupplyStore.ofState st capOf coins).issuedSupply T = totalSupply st c := by
     by_cases hT : T = gasCoin
     · subst T

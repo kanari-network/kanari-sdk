@@ -21,17 +21,22 @@ provided here is the strongest honest artifact available inside
 
 Included ranges (all under `move-execution/v2/kanari-move-runtime-v2/src/`):
 
-* `state/apply/mod.rs`: 17-44, 62-85, 87-131, 154-177, 198-256, 258-272,
-  274-451, 454-559, 562-630, 632-642;
-* `state/apply/apply_phases.rs`: 16-282;
-* `state/apply/apply_treasury.rs`: 9-77;
-* `state/apply/apply_clock.rs`: 32-46;
-* `state/supply/supply_balances.rs`: 144-311;
-* `state/supply/supply_validation.rs`: 59-137;
-* `state/supply/supply_store.rs`: 9-77;
-* `state/supply/supply_tracking.rs`: 38-140.
+* `state/apply/mod.rs`: 57-105, 180-217, 228-377, 400-573, 578-673;
+* `state/apply/apply_phases.rs`: 17-274;
+* `state/apply/apply_treasury.rs`: 20-114;
+* `state/apply/apply_clock.rs`: 21-46;
+* `state/supply/supply_balances.rs`: 147-376, 759-807;
+* `state/supply/supply_validation.rs`: 9-48, 129-182;
+* `state/supply/supply_store.rs`: 16-78.
 
-The sibling batch-burn fast path (`mod.rs:667-857`) has its own supply model in
+The current Rust apply path is object-derived: there is no scalar supply record
+and no explicit per-owner i128 delta fold. The Lean `ownerDeltas` / `walletCache`
+/ `caps` fields are therefore an abstraction of balances that Rust derives from
+`Coin<T>` / `Balance<T>` / `TreasuryCap<T>` objects, not a line-by-line mirror
+of a fold that no longer exists. The anchors below point at the functions that
+now realise each supply-relevant step.
+
+The sibling batch-burn fast path (`mod.rs:675-855`) has its own supply model in
 `Runtime.BatchBurnProof` plus four range anchors in `batchBurnAnchors`; only its
 supply arithmetic is mirrored, not its structural eligibility predicates or
 object writes.
@@ -66,146 +71,149 @@ structure RustAnchor where
   label : String
   marker : String
 
-/-- Entry size guards and the conditional full pre-validation. -/
+/-- Entry guards, cheap over-issue precheck, and the validated apply call. -/
 def anchorEntryGuards : RustAnchor :=
-  ⟨"src/state/apply/mod.rs", 17, 44,
-    "entry guards and conditional full validation", "pub fn apply_changeset"⟩
+  ⟨"src/state/apply/mod.rs", 57, 105,
+    "entry guards, cheap over-issue precheck, validated apply",
+    "pub fn apply_changeset"⟩
 
 /-- Candidate clone, unvalidated core, strict validation, and commit-back. -/
 def anchorValidatedWrapper : RustAnchor :=
-  ⟨"src/state/apply/mod.rs", 93, 115,
+  ⟨"src/state/apply/mod.rs", 180, 217,
     "candidate clone / strict validate / commit", "apply_changeset_with_options"⟩
 
-/-- Checked owner-delta fold and single native-total update. -/
-def anchorNativeDelta : RustAnchor :=
-  ⟨"src/state/apply/mod.rs", 87, 131,
-    "checked i128 delta fold and u64 total update", "let supply_delta"⟩
+/-- Core apply flow: deletions, created objects, gas debits, indexes, tail. -/
+def anchorApplyCore : RustAnchor :=
+  ⟨"src/state/apply/mod.rs", 228, 377,
+    "core apply flow and phase ordering", "fn apply_changeset_core"⟩
 
-/-- Gas payer selection and native-balance snapshots. -/
-def anchorGasSelection : RustAnchor :=
-  ⟨"src/state/apply/mod.rs", 132, 177,
-    "gas payer selection and snapshot_native_balances", "snapshot_native_balances"⟩
+/-- Created-object writes, versioning, gas adjustment and index updates. -/
+def anchorCreatedObjects : RustAnchor :=
+  ⟨"src/state/apply/mod.rs", 400, 573,
+    "created-object writes, versioning, gas adjustment, indexes",
+    "fn apply_created_objects"⟩
 
-/-- Owner state pass and global supply cache writes. -/
-def anchorOwnerStatePass : RustAnchor :=
-  ⟨"src/state/apply/mod.rs", 198, 256,
-    "owner balances, supply cache, native total write", "capture_supply_changed"⟩
-
-/-- Treasury/NFT phase. -/
-def anchorTreasuryPhase : RustAnchor :=
-  ⟨"src/state/apply/mod.rs", 258, 272,
-    "treasury cap write-back and NFT hints", "apply_treasury_nft_balances"⟩
-
-/-- Deleted and created object passes. -/
-def anchorObjectPasses : RustAnchor :=
-  ⟨"src/state/apply/mod.rs", 274, 451,
-    "deleted and created object passes", "created_objects"⟩
-
-/-- Explicit gas-object pass. -/
+/-- Explicit gas-object debit pass. -/
 def anchorGasObjectPass : RustAnchor :=
-  ⟨"src/state/apply/mod.rs", 454, 559,
-    "explicit gas-object balance adjustment", "write_balance_to_object_bytes"⟩
+  ⟨"src/state/apply/mod.rs", 578, 673,
+    "explicit gas-object balance adjustment", "fn apply_gas_object_debits"⟩
 
-/-- Owner recompute loop. -/
-def anchorRecompute : RustAnchor :=
-  ⟨"src/state/apply/mod.rs", 569, 620,
-    "owner balance recompute", "recompute_token_balances_for_owner"⟩
+/-- Explicit native burn: conflict gate, underflow check, cap write. -/
+def anchorNativeBurn : RustAnchor :=
+  ⟨"src/state/apply/apply_treasury.rs", 20, 40,
+    "explicit native burn gate and cap update", "apply_explicit_native_burn"⟩
 
-/-- Object-derived locked inventory and canonical visible index. -/
-def anchorLockedAndFlush : RustAnchor :=
-  ⟨"src/state/supply/supply_balances.rs", 144, 282,
+/-- Single canonical `TreasuryCap<KANARI>` write. -/
+def anchorNativeCapWrite : RustAnchor :=
+  ⟨"src/state/supply/supply_store.rs", 16, 43,
+    "canonical TreasuryCap object write", "save_native_total_supply"⟩
+
+/-- Deleted-object cascade and tombstones. -/
+def anchorDeletedObjects : RustAnchor :=
+  ⟨"src/state/apply/apply_phases.rs", 17, 99,
+    "deleted-object cascade and tombstones", "apply_deleted_objects"⟩
+
+/-- Collection and NFT membership index. -/
+def anchorCollectionIndex : RustAnchor :=
+  ⟨"src/state/apply/apply_phases.rs", 101, 129,
+    "collection membership index", "index_collections"⟩
+
+/-- Generic Move module/system writes. -/
+def anchorMoveWrites : RustAnchor :=
+  ⟨"src/state/apply/apply_phases.rs", 133, 157,
+    "move module and system metadata writes", "apply_move_writes"⟩
+
+/-- Dynamic-field additions and removals. -/
+def anchorDynamicFields : RustAnchor :=
+  ⟨"src/state/apply/apply_phases.rs", 160, 274,
+    "dynamic-field add/remove", "apply_dynamic_fields"⟩
+
+/-- Canonical object inventory, issued supply and locked values. -/
+def anchorObjectInventory : RustAnchor :=
+  ⟨"src/state/supply/supply_balances.rs", 147, 348,
     "canonical object inventory and locked values", "compute_object_supply_inventory"⟩
 
-/-- Generic Move writes, dynamic fields, access versions. -/
-def anchorNonSupplyTail : RustAnchor :=
-  ⟨"src/state/apply/mod.rs", 632, 642,
-    "move writes / dynamic fields / access versions", "apply_move_writes"⟩
+/-- Layout-driven decode of embedded `Coin<T>`/`Balance<T>` values. -/
+def anchorLockedDecode : RustAnchor :=
+  ⟨"src/state/supply/supply_balances.rs", 350, 376,
+    "layout-driven locked-value decode", "decode_locked_values"⟩
 
-/-- Snapshot and debit validation helpers. -/
-def anchorSnapshotHelpers : RustAnchor :=
-  ⟨"src/state/apply/apply_phases.rs", 16, 86,
-    "native snapshots and debit validation", "validate_owner_debits"⟩
-
-/-- Treasury, deleted objects, indexes, Move writes, dynamic fields. -/
-def anchorPhaseHelpers : RustAnchor :=
-  ⟨"src/state/apply/apply_phases.rs", 90, 282,
-    "treasury / deletes / indexes / move / dynamic fields", "apply_treasury_nft_balances"⟩
-
-/-- Tracked types, canonical object inventory, holder decode. -/
-def anchorSnapshotRecords : RustAnchor :=
-  ⟨"src/state/supply/supply_balances.rs", 144, 311,
-    "object inventory and embedded value decode", "decode_locked_values"⟩
-
-/-- Persisted cap write-back and owned-object id helpers. -/
-def anchorTreasuryHelpers : RustAnchor :=
-  ⟨"src/state/apply/apply_treasury.rs", 9, 77,
-    "persist_treasury_cap_state", "persist_treasury_cap_state"⟩
-
-/-- Canonical visible index derived from standalone coin objects. -/
-def anchorBalanceProbes : RustAnchor :=
-  ⟨"src/state/supply/supply_balances.rs", 625, 630,
+/-- Wallet-visible supply derived from standalone coin objects. -/
+def anchorWalletSupply : RustAnchor :=
+  ⟨"src/state/supply/supply_balances.rs", 759, 761,
     "canonical visible supply", "compute_wallet_supply_index"⟩
+
+/-- Per-owner balance recompute from owned coin objects. -/
+def anchorOwnedBalances : RustAnchor :=
+  ⟨"src/state/supply/supply_balances.rs", 783, 807,
+    "per-owner balance recompute", "compute_owned_token_balances"⟩
+
+/-- Derived tracked token set: visible, locked, issued and gas coin. -/
+def anchorTrackedSet : RustAnchor :=
+  ⟨"src/state/supply/supply_validation.rs", 9, 25,
+    "derived tracked token set", "tracked_fungible_token_types_from_inventory"⟩
+
+/-- Per-token bound check. -/
+def anchorValidation : RustAnchor :=
+  ⟨"src/state/supply/supply_validation.rs", 27, 48,
+    "per-token supply bound check", "validate_token_supply_bound"⟩
+
+/-- Strict no-lost-tokens validation grid over one canonical inventory. -/
+def anchorStrictValidation : RustAnchor :=
+  ⟨"src/state/supply/supply_validation.rs", 129, 182,
+    "strict no-lost-tokens validation", "validate_supply_inventory"⟩
+
+/-- Issued supply lookup, indexed wallet supply. -/
+def anchorSupplyStore : RustAnchor :=
+  ⟨"src/state/supply/supply_store.rs", 48, 78,
+    "issued supply lookup and indexed wallet supply", "issued_supply_for_token"⟩
 
 /-- Clock and locked-holder type predicates. -/
 def anchorClockPredicates : RustAnchor :=
-  ⟨"src/state/apply/apply_clock.rs", 9, 46,
+  ⟨"src/state/apply/apply_clock.rs", 21, 46,
     "clock and locked-holder predicates", "is_system_clock_type"⟩
 
-/-- Native cap check, tracked set, per-token bound, cached gate. -/
-def anchorValidation : RustAnchor :=
-  ⟨"src/state/supply/supply_validation.rs", 12, 150,
-    "tracked set, bound check, cached gate", "validate_token_supply_bound"⟩
-
-/-- Supply key construction, native total write, issued supply lookup. -/
-def anchorSupplyStore : RustAnchor :=
-  ⟨"src/state/supply/supply_store.rs", 11, 152,
-    "supply keys and issued supply", "issued_supply_for_token"⟩
-
-/-- Strict no-lost-tokens validation on the candidate clone. -/
-def anchorStrictValidation : RustAnchor :=
-  ⟨"src/state/supply/supply_validation.rs", 59, 137,
-    "strict no-lost-tokens validation", "validate_no_lost_tokens"⟩
-
-/-- Global supply adjustment, capture, and owner recompute. -/
-def anchorSupplyTracking : RustAnchor :=
-  ⟨"src/state/supply/supply_tracking.rs", 38, 140,
-    "supply capture and owner recompute", "capture_supply_changed"⟩
+/-- Owned-object index maintenance helpers. -/
+def anchorTreasuryHelpers : RustAnchor :=
+  ⟨"src/state/apply/apply_treasury.rs", 44, 114,
+    "owned-object index maintenance helpers",
+    "remove_owned_object_index_variants"⟩
 
 /-- All included anchors. -/
 def rustAnchors : List RustAnchor :=
-  [ anchorEntryGuards, anchorValidatedWrapper, anchorNativeDelta, anchorGasSelection,
-    anchorOwnerStatePass, anchorTreasuryPhase, anchorObjectPasses, anchorGasObjectPass,
-    anchorRecompute, anchorLockedAndFlush, anchorNonSupplyTail, anchorSnapshotHelpers,
-    anchorPhaseHelpers, anchorSnapshotRecords, anchorTreasuryHelpers, anchorBalanceProbes,
-    anchorClockPredicates, anchorValidation, anchorSupplyStore, anchorStrictValidation,
-    anchorSupplyTracking ]
+  [ anchorEntryGuards, anchorValidatedWrapper, anchorApplyCore, anchorCreatedObjects,
+    anchorGasObjectPass, anchorNativeBurn, anchorNativeCapWrite, anchorDeletedObjects,
+    anchorCollectionIndex, anchorMoveWrites, anchorDynamicFields, anchorObjectInventory,
+    anchorLockedDecode, anchorWalletSupply, anchorOwnedBalances, anchorTrackedSet,
+    anchorValidation, anchorStrictValidation, anchorSupplyStore, anchorClockPredicates,
+    anchorTreasuryHelpers ]
 
 theorem rustAnchors_wellFormed : ∀ a ∈ rustAnchors, a.first ≤ a.last := by
   decide
 
-/-- Batch-burn eligibility gates and the rejected-extras check. -/
+/-- Batch-burn entry and structural eligibility gates. -/
 def anchorBatchBurnEligibility : RustAnchor :=
-  ⟨"src/state/apply/mod.rs", 667, 698,
+  ⟨"src/state/apply/mod.rs", 675, 744,
     "batch-burn entry and structural eligibility gates",
     "try_apply_owned_native_burn_batch_without_supply_validation"⟩
 
-/-- Checked owner-delta and supply-delta fold in the batch fast path. -/
+/-- Parallel eligibility, checked burn derivation and coin rewrite. -/
 def anchorBatchBurnDeltas : RustAnchor :=
-  ⟨"src/state/apply/mod.rs", 700, 770,
-    "batch-burn canonical gas, debit checks and checked delta folds",
-    "Native owned batch supply delta overflow"⟩
-
-/-- The positive-delta rejection and single checked burn of total and cache. -/
-def anchorBatchBurnSupply : RustAnchor :=
-  ⟨"src/state/apply/mod.rs", 783, 817,
-    "batch-burn net-delta gate, total burn and visible-supply burn",
+  ⟨"src/state/apply/mod.rs", 745, 807,
+    "batch-burn checked delta derivation and object rewrite",
     "let burn_amount"⟩
 
-/-- Owner balance writes, object writes, index and access-version tail. -/
+/-- Net burn total, cap update and visible-supply burn. -/
+def anchorBatchBurnSupply : RustAnchor :=
+  ⟨"src/state/apply/mod.rs", 809, 839,
+    "batch-burn net-delta gate and total supply update",
+    "let next_total_supply"⟩
+
+/-- Owner-index-free object writes and access versions. -/
 def anchorBatchBurnCommit : RustAnchor :=
-  ⟨"src/state/apply/mod.rs", 819, 856,
-    "batch-burn owner recompute, object writes and access versions",
-    "advance_access_versions"⟩
+  ⟨"src/state/apply/mod.rs", 841, 854,
+    "batch-burn object writes and access versions",
+    "advance_access_versions_for_keys"⟩
 
 /-- All batch-burn anchors. -/
 def batchBurnAnchors : List RustAnchor :=
@@ -229,23 +237,23 @@ inductive RustPhase where
   | objectLockedInventory
   | nonSupplyTail
   | canonicalVisibleCache
-  | cachedGate
+  | validationGate
 
 /-- Anchor attached to each mirrored phase. -/
 def phaseAnchor : RustPhase → RustAnchor
   | .entryGuards => anchorEntryGuards
   | .validatedWrapper => anchorValidatedWrapper
-  | .nativeDeltaFold => anchorNativeDelta
-  | .nativeTotalWrite => anchorNativeDelta
-  | .ownerStatePass => anchorOwnerStatePass
-  | .treasuryCapWrite => anchorTreasuryPhase
-  | .objectPasses => anchorObjectPasses
+  | .nativeDeltaFold => anchorNativeBurn
+  | .nativeTotalWrite => anchorNativeCapWrite
+  | .ownerStatePass => anchorTreasuryHelpers
+  | .treasuryCapWrite => anchorNativeCapWrite
+  | .objectPasses => anchorCreatedObjects
   | .gasObjectPass => anchorGasObjectPass
-  | .recomputeOwners => anchorRecompute
-  | .objectLockedInventory => anchorLockedAndFlush
-  | .nonSupplyTail => anchorNonSupplyTail
-  | .canonicalVisibleCache => anchorStrictValidation
-  | .cachedGate => anchorValidation
+  | .recomputeOwners => anchorOwnedBalances
+  | .objectLockedInventory => anchorObjectInventory
+  | .nonSupplyTail => anchorMoveWrites
+  | .canonicalVisibleCache => anchorWalletSupply
+  | .validationGate => anchorValidation
 
 /-- Phase anchors are a subset of the declared anchor list. -/
 theorem phaseAnchor_mem_rustAnchors (p : RustPhase) : phaseAnchor p ∈ rustAnchors := by
@@ -254,7 +262,7 @@ theorem phaseAnchor_mem_rustAnchors (p : RustPhase) : phaseAnchor p ∈ rustAnch
 /-! ## Object-decoded locked values and tracked set -/
 
 /-- Mirror of one embedded `Coin<T>`/`Balance<T>` value decoded from holder
-object bytes by `decode_locked_values` (`state/supply/supply_balances.rs:285`). -/
+object bytes by `decode_locked_values` (`state/supply/supply_balances.rs:350`). -/
 structure EmbeddedCoinValue where
   holderObjectId : Nat
   holderType : TokenType
@@ -268,7 +276,7 @@ def sumAmounts : List EmbeddedCoinValue → Nat
   | r :: rs => r.amount + sumAmounts rs
 
 /-- Checked sum of decoded embedded values for one normalized token type, as
-computed by `compute_object_supply_inventory()` (`supply_balances.rs:144`). -/
+computed by `compute_object_supply_inventory()` (`supply_balances.rs:147`). -/
 def embeddedSupplyOf (records : List EmbeddedCoinValue) (T : TokenType) : Nat :=
   sumAmounts (records.filter fun r => r.tokenType = T)
 
@@ -298,47 +306,38 @@ theorem embeddedSupplyOf_append (as bs : List EmbeddedCoinValue) (T : TokenType)
     embeddedSupplyOf (as ++ bs) T = embeddedSupplyOf as T + embeddedSupplyOf bs T := by
   simp [embeddedSupplyOf, sumAmounts_append]
 
-/-- Supply-relevant Rust state with the finite inputs Rust uses to derive
-`tracked_fungible_token_types` kept explicit. -/
+/-- Supply-relevant Rust state with the finite inputs Rust uses to derive the
+tracked set kept explicit. -/
 structure RustState where
   full : FullState
   embeddedValues : List EmbeddedCoinValue
-  treasuryIndex : List TokenType
-  walletKeys : List TokenType
+  issuedKeys : List TokenType
+  visibleKeys : List TokenType
 
 /-- The `locked` function of `FullState` must be the checked embedded-value sum. -/
 def RustStateWF (r : RustState) : Prop :=
   ∀ T : TokenType, r.full.locked T = embeddedSupplyOf r.embeddedValues T
 
-/-- Mirror of Rust's derived tracked set: treasury index, wallet cache keys,
-object-decoded locked token types, and the unconditional gas coin. -/
+/-- Mirror of Rust's derived tracked set: cap-object token types, canonical
+visible keys, object-decoded locked token types, and the unconditional gas
+coin. -/
 def derivedTracked (r : RustState) : List TokenType :=
-  r.treasuryIndex ++ r.walletKeys ++
+  r.issuedKeys ++ r.visibleKeys ++
     r.embeddedValues.map (fun rec => rec.tokenType) ++ [gasCoin]
 
-/-- Default address used only when reconstructing a `TreasuryCap` from the
-simplified `FullState.caps` map. -/
-def rustDefaultAddress : Address := ⟨"0x0"⟩
-
-/-- View of `FullState` through the faithful `SupplyStore` shape. The owner and
-token-type fields are universal placeholders; the map stores only the cap total,
-which is the only field `FullState` retains. -/
+/-- View of `FullState` through the faithful `SupplyStore` shape. The map stores
+only the cap total, which is the only field `FullState` retains. -/
 def rustSupplyStoreOf (r : RustState) : SupplyStore :=
   { nativeTotal := r.full.total
-    supplyKey := fun T =>
-      match r.full.caps T with
-      | some c => some (PersistedSupply.treasury
-          { total_supply := c, owner := rustDefaultAddress, tokenType := T })
-      | none => none
-    supplyKeyRaw := fun _ => none
+    capSupply := r.full.caps
     walletCache := r.full.walletCache }
 
 /- The corresponding `Supply.Cover.TrackedStore`, used only to identify the
 derived tracked set with `Cover.trackedTokens`. -/
 def coverStoreOf (r : RustState) : Supply.Cover.TrackedStore :=
   { store := rustSupplyStoreOf r
-    treasuryIndex := r.treasuryIndex
-    walletKeys := r.walletKeys
+    issuedKeys := r.issuedKeys
+    visibleKeys := r.visibleKeys
     lockedKeys := r.embeddedValues.map (fun rec => rec.tokenType) }
 
 theorem derivedTracked_eq_coverTracked (r : RustState) :
@@ -349,8 +348,8 @@ theorem gasCoin_mem_derivedTracked (r : RustState) : gasCoin ∈ derivedTracked 
   simp [derivedTracked]
 
 theorem derivedTracked_mono {r r' : RustState}
-    (hidx : List.Subset r.treasuryIndex r'.treasuryIndex)
-    (hw : List.Subset r.walletKeys r'.walletKeys)
+    (hidx : List.Subset r.issuedKeys r'.issuedKeys)
+    (hw : List.Subset r.visibleKeys r'.visibleKeys)
     (hl : List.Subset (r.embeddedValues.map (fun rec => rec.tokenType))
       (r'.embeddedValues.map (fun rec => rec.tokenType))) :
     List.Subset (derivedTracked r) (derivedTracked r') := by
@@ -363,36 +362,38 @@ Each definition below is an alias of the corresponding already-proved
 `FullApplyProof` phase. The anchor in the doc comment records the Rust range;
 the alias body records the exact Lean transition used by the proof. -/
 
-/-- @rust_mirror `mod.rs:87-131` checked delta fold and native total write. -/
+/-- @rust_mirror `apply_treasury.rs:20-40`, `supply_store.rs:16-43`.
+The Lean `ownerDeltas` field abstracts the object-derived native balance
+changes; current Rust has no explicit i128 fold. -/
 def rustNativeDeltaFold (s : FullState) (cs : ChangeSetModel) : Option FullState :=
   applyNativePhase s cs.ownerDeltas
 
-/-- @rust_mirror `apply_treasury.rs:9-31`, `mod.rs:258-272`, `mod.rs:408-413`. -/
+/-- @rust_mirror `apply_treasury.rs:20-40`, `supply_store.rs:16-43`. -/
 def rustTreasuryCapWrite (s : FullState) (cs : ChangeSetModel) : FullState :=
   writeCaps s cs.capWrites
 
-/-- @rust_mirror `mod.rs:315-355`, `mod.rs:454-559`. -/
+/-- @rust_mirror `mod.rs:578-673`. -/
 def rustGasObjectPass (s : FullState) (cs : ChangeSetModel) : Option FullState :=
   applyGasOption s cs.gas
 
-/-- @rust_mirror `supply_balances.rs:144-311`, `mod.rs:105`. -/
+/-- @rust_mirror `supply_balances.rs:147-348`, `supply_validation.rs:57-60`. -/
 def rustObjectLockedInventory (before after : FullState) (cs : ChangeSetModel) :
     Option (TokenType → Nat) :=
   reconcileAll before after cs.tracked
 
-/-- @rust_mirror `mod.rs:562-567`, `mod.rs:632-642`. -/
+/-- @rust_mirror `apply_phases.rs:133-274`, `mod.rs:348-354`. -/
 def rustNonSupplyPass (s : FullState) (cs : ChangeSetModel) : FullState :=
   applyNonSupply s cs
 
-/-- @rust_mirror `supply_balances.rs:625-630`, `apply/mod.rs:105`. -/
+/-- @rust_mirror `supply_balances.rs:759-761`, `apply/mod.rs:103-104`. -/
 def rustCanonicalVisibleCache (s : FullState) (cs : ChangeSetModel) : FullState :=
   applyCanonicalVisibleCache s cs.nativeIndexVisible
 
-/-- @rust_mirror `supply_validation.rs:54-75`, `supply_validation.rs:129-150`. -/
-def rustCachedGate (s : FullState) (cs : ChangeSetModel) : Bool :=
+/-- @rust_mirror `supply_validation.rs:129-182`. -/
+def rustSupplyGate (s : FullState) (cs : ChangeSetModel) : Bool :=
   fullGate s cs.tracked
 
-/-- @rust_mirror `supply_validation.rs:54-75` per-token bound. -/
+/-- @rust_mirror `supply_validation.rs:27-48` per-token bound. -/
 def rustValidateTokenSupplyBound (total wallet locked : Nat) : Bool :=
   Supply.rustTokenBound total wallet locked
 
@@ -414,8 +415,8 @@ theorem rustNonSupplyPass_eq (s : FullState) (cs : ChangeSetModel) :
 theorem rustCanonicalVisibleCache_eq (s : FullState) (cs : ChangeSetModel) :
     rustCanonicalVisibleCache s cs = applyCanonicalVisibleCache s cs.nativeIndexVisible := rfl
 
-theorem rustCachedGate_eq (s : FullState) (cs : ChangeSetModel) :
-    rustCachedGate s cs = fullGate s cs.tracked := rfl
+theorem rustSupplyGate_eq (s : FullState) (cs : ChangeSetModel) :
+    rustSupplyGate s cs = fullGate s cs.tracked := rfl
 
 theorem rustValidateTokenSupplyBound_ok_iff {total wallet locked : Nat} :
     rustValidateTokenSupplyBound total wallet locked = true ↔
@@ -454,11 +455,11 @@ theorem rustCanonicalVisibleCache_preserves_bound {s : FullState} {cs : ChangeSe
 
 /-- The gate over the mirrored derived tracked set gives the full bound for
 exactly that set. -/
-theorem rustCachedGate_sound_of_derived {r : RustState} {cs : ChangeSetModel}
+theorem rustSupplyGate_sound_of_derived {r : RustState} {cs : ChangeSetModel}
     (htr : cs.tracked = derivedTracked r)
-    (hg : rustCachedGate r.full cs = true) :
+    (hg : rustSupplyGate r.full cs = true) :
     fullBound r.full (derivedTracked r) := by
-  rw [rustCachedGate_eq] at hg
+  rw [rustSupplyGate_eq] at hg
   rw [htr] at hg
   exact fullGate_sound hg
 
@@ -485,7 +486,7 @@ def rustApplyFull (s : FullState) (cs : ChangeSetModel) : Option FullState :=
   | none => none
   | some s0 =>
       let s' := rustCanonicalVisibleCache s0 cs
-      if rustCachedGate s' cs then some s' else none
+      if rustSupplyGate s' cs then some s' else none
 
 theorem rustApplyFullCore_eq_fullApplyCore (s : FullState) (cs : ChangeSetModel) :
     rustApplyFullCore s cs = applyFullCore s cs := rfl

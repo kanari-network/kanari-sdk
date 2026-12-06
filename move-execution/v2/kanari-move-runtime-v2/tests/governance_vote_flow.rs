@@ -644,11 +644,13 @@ fn shared_object_input(
     let object = state
         .get_object(object_id)?
         .with_context(|| format!("shared object {object_id} missing from state"))?;
-    Ok(ObjectInput {
-        object_ref: object.object_ref(object_id),
-        owner: Some(object.owner_kind),
-        mutable,
-    })
+    // Shared refs carry `initial_shared_version`, not the latest version, paired
+    // with the digest of the current object state.
+    let mut object_ref = object.object_ref(object_id);
+    if let Some(initial_shared_version) = object.owner_kind.initial_shared_version() {
+        object_ref.version = initial_shared_version;
+    }
+    Ok(ObjectInput { object_ref, owner: Some(object.owner_kind), mutable })
 }
 
 fn object_arg(object_id: &str) -> Result<Vec<u8>> {

@@ -17,6 +17,7 @@ public import KanariMoveRuntime.Runtime.ResidualGuards
 public import KanariMoveRuntime.Runtime.RustApplyCorrespondence
 public import KanariMoveRuntime.Runtime.SchedulerProof
 public import KanariMoveRuntime.Runtime.EngineLoop
+public import KanariMoveRuntime.Runtime.ObjectRefValidation
 
 /-!
 # Kanari Move Runtime v2
@@ -29,14 +30,14 @@ loop under explicit locality hypotheses. It also contains a **line-anchored
 supply-relevant correspondence** for the Rust apply ranges: named file/line
 anchors, a drift checker, and a terminal theorem reducing the mirrored pipeline
 to `applyFull_safe`. Supply models and guards cover the sibling batch-burn
-fast path, legacy raw supply-key startup checks, and generic Move writes that
+fast path, the object-derived startup cover check, and generic Move writes that
 would overwrite supply fields. It is not a line-by-line verification of the
 whole Rust runtime. The bounded attestation, its preconditions, and the parts
 that are only modelled and tested are recorded in `VERIFICATION.md`.
 
 This library formalizes the supply invariant enforced by
-`validate_cached_supply_invariants` in
-`crates/kanari-move-runtime-v2/src/state/apply/mod.rs`:
+`validate_supply_inventory` in
+`crates/kanari-move-runtime-v2/src/state/supply/supply_validation.rs`:
 
     ∀ T ∈ tracked, wallet_visible_supply(T) ≤ total_supply(T)
         ∧ wallet_visible_supply(T) + object_locked_supply(T) ≤ total_supply(T)
@@ -51,28 +52,26 @@ in `crates/kanari-core/tests/unit/engine_tests.rs`.
   the invariant is preserved.
 * `Supply.coinSupplyOf_transfer_pair` — transfers between wallets of the same
   token type do not change the wallet-visible sum.
-* `Supply.tokenBoundHolds_sound`, `Supply.cachedSupplyCheck_sound` — the
+* `Supply.tokenBoundHolds_sound`, `Supply.supplyCheck_sound` — the
   runtime's executable check never accepts a state that violates the
   invariant; `Supply.holds` is the runtime-facing form of that guarantee.
-* `Supply.cachedSupplyCheck_complete` — the check accepts every state whose
+* `Supply.supplyCheck_complete` — the check accepts every state whose
   tracked tokens satisfy the accounted bound.
 * `Supply.reachable_invariant` — the invariant is inductive over an arbitrary
   execution trace of mint / burn / transfer steps.
 * `Supply.Ledger.fundOutside_breaks` and `Counterexample.invariant_fails`,
   `Counterexample.check_rejects` — funding a wallet outside the treasury cap
   breaks the invariant and is rejected by the check.
-* `Supply.rustCachedSupplyCheck_sound`, `Supply.ofState_check_sound` — the
+* `Supply.rustSupplyCheck_sound`, `Supply.ofState_check_sound` — the
   same result for the faithful model of `issued_supply_for_token` and
-  `u64::checked_add` in `Supply/Store.lean`; `Supply.fallback_check_accepts`
-  records that a token with no persisted total has no fixed cap.
+  `u64::checked_add` in `Supply/Store.lean`; `Supply.no_cap_check_zero`
+  records that a token with no cap object can only pass with zero supply.
 * `Supply.Cover.CoverInv`, `Supply.Cover.coveredCheck_sound` and the four
   preservation lemmas — a concrete startup invariant over the finite inputs
   Rust uses to derive `tracked`. `Supply.Cover.coverCheckStartup_sound` turns
-  acceptance of an executable startup check into `CoverInv`, and
-  `Supply.Cover.coverCheckStartup_raw_bound` bounds legacy raw `supply:<T>`
-  caps once they are forced into the derived tracked set. Generic `move_writes`
-  supply writes are still
-  an API risk; `Runtime.ResidualGuards` provides a guard for them.
+  acceptance of an executable startup check into `CoverInv`. Generic
+  `move_writes` supply writes are still an API risk;
+  `Runtime.ResidualGuards` provides a guard for them.
 * `Runtime.ApplyProof.applyChangesetNative_preserves`,
   `Runtime.ApplyProof.applyChangesetValidated_safe` — the compositional native
   apply proof: checked `i128` net delta, a single checked `u64` total update,
@@ -81,9 +80,9 @@ in `crates/kanari-core/tests/unit/engine_tests.rs`.
   `Runtime.FullApplyProof.applyFullCore_preserves`,
   `Runtime.FullApplyProof.applyFull_safe` — the supply-relevant full apply
   pipeline: treasury write-back, gas-object adjustment and owner recompute,
-  object-locked reconciliation with the signed issued/visible delta, candidate
-  legacy repair, supply-neutral index / Move / access-version writes, and
-  validate-and-reject.
+  object-locked reconciliation with the signed issued/visible delta, the
+  object-derived visible projection, supply-neutral index / Move /
+  access-version writes, and validate-and-reject.
 * `Runtime.BatchBurn.batchBurnNative_safe`,
   `Runtime.BatchBurn.batchBurnNative_total_nonincreasing` — the supply model of
   the sibling batch-native-burn fast path: eligibility gates, checked net delta,
@@ -91,10 +90,9 @@ in `crates/kanari-core/tests/unit/engine_tests.rs`.
   transition. Object bytes, versions and index writes are not proved.
 * `Runtime.ResidualGuards.guardedApplyMoveWrites_no_critical`,
   `Runtime.ResidualGuards.guardedApplyMoveWrites_preserves_bound` — a guard that
-  rejects generic Move writes classified as `total_supply`,
-  `global_token_supplies`, `supply:<T>` or `treasury:<T>` keys; successful
-  writes are supply-neutral. It depends on a faithful key classifier supplied
-  by the caller.
+  rejects generic Move writes classified as `total_supply`, `object:` or
+  `object_index` keys; successful writes are supply-neutral. It depends on a
+  faithful key classifier supplied by the caller.
 * `Runtime.SchedulerProof.schedule_flatten`,
   `Runtime.SchedulerProof.schedule_waves_nonempty`,
   `Runtime.SchedulerProof.schedule_wave_size`,
@@ -108,7 +106,6 @@ in `crates/kanari-core/tests/unit/engine_tests.rs`.
   `Runtime.RustApply.rustTreasuryCapWrite_nativeCapAgrees`,
   `Runtime.RustApply.rustLockedReconciliation_preserves_bound`,
   `Runtime.RustApply.rustNonSupplyPass_preserves_bound`,
-  `Runtime.RustApply.rustLegacyRepair_preserves_bound`,
   `Runtime.RustApply.rustApplyFull_safe` — a line-anchored mirror of the
   21 apply anchors and 4 batch-burn anchors, with
   `scripts/CheckRustAnchors.lean` detecting shifted anchors. The terminal

@@ -8,37 +8,30 @@ public import KanariMoveRuntime.Supply.Store
 `Supply/Store.lean` states the residual precondition as an opaque function
 
 ```text
-hcover : ∀ T c, capOf T = some c → T ∈ tracked
+hcover : ∀ T c, capSupply T = some c → T ∈ tracked
 ```
 
 This module replaces it with a **concrete database invariant** over the finite
-inputs Rust uses to build `tracked_fungible_token_types`
-(`src/state/supply/supply_validation.rs:32-52`):
+inputs Rust uses in `tracked_fungible_token_types_from_inventory`
+(`src/state/supply/supply_validation.rs:9`):
 
-* `treasuryIndex` — the `b"treasury_index"` internal list;
-* `walletKeys` — the keys of `global_token_supplies`;
-* `lockedKeys` — the token types of object-locked records;
+* `issuedKeys` — token types with a canonical `TreasuryCap<T>` object in the
+  `ObjectSupplyInventory.issued` map;
+* `visibleKeys` — keys of `inventory.visible` (canonical `Coin<T>` /
+  `Balance<T>` objects);
+* `lockedKeys` — token types decoded from holder object bytes;
 * `gasCoin` — inserted unconditionally by Rust.
 
-`CoverInv` says every token with a persisted cap at `supply:<T>` appears in
-that derived set. The two Rust paths that write a `TreasuryCap`
-(`apply_treasury.rs:9-24` and `apply_phases.rs:97-110`) both insert
-`treasury:<normalized T>` into the index, and the check strips that prefix and
-normalizes again. The native-supply path writes `supply:<GAS_COIN>` without an
-index entry, but gas is in the derived set unconditionally. These facts are
-proved below as preservation lemmas:
+`CoverInv` says every token whose cap scan returns a total appears in that
+derived set. Rust builds the tracked set directly from `issued.keys()` and
+always adds the gas coin, so the invariant is maintained by construction:
+writing a cap object adds its token type to `issuedKeys`, while visible and
+locked values only grow the set.
 
-* `writeTreasuryCap_preserves_CoverInv`
-* `writeNativeSupply_preserves_CoverInv`
-* `addWalletKey_preserves_CoverInv`, `addLockedKey_preserves_CoverInv`
-
-Consequently `CoverInv` needs to be checked **once on the initial database**;
-it is an inductive invariant of every normal write. The remaining residual
-risk is therefore not an untestable function property but a startup condition:
-legacy databases with an unindexed `supply:<T>` record, or changesets that
-write `supply:` keys through the generic `move_writes` escape hatch, violate
-`CoverInv` and are rejected by `validate_no_lost_tokens()` at startup. There is
-no runtime repair path.
+Consequently `CoverInv` needs to be checked **once on the initial inventory**;
+it is an inductive invariant of every normal write. Generic `move_writes` that
+target `object:` / `object_index` remain the escape hatch and are covered by
+`Runtime/ResidualGuards`.
 
 No claim is made about Rust code that has not been modelled here. -/
 
@@ -48,75 +41,60 @@ namespace KanariMoveRuntime
 namespace Supply
 namespace Cover
 
-/-- The finite inputs from which Rust derives `tracked_fungible_token_types`. -/
+/-- The finite inputs from which Rust derives the tracked set. -/
 structure TrackedStore where
   store : SupplyStore
-  treasuryIndex : List TokenType
-  walletKeys : List TokenType
+  issuedKeys : List TokenType
+  visibleKeys : List TokenType
   lockedKeys : List TokenType
 
-/-- Rust's derived tracked set: treasury index, wallet cache keys, object-decoded
-locked token types, and the unconditionally inserted gas coin. `List.all` is insensitive
-to order and duplicates, so a flat append is faithful for membership. -/
+/-- Rust's derived tracked set: cap-object token types, canonical visible keys,
+object-decoded locked token types, and the unconditionally inserted gas coin.
+`List.all` is insensitive to order and duplicates, so a flat append is faithful
+for membership. -/
 def trackedTokens (v : TrackedStore) : List TokenType :=
-  v.treasuryIndex ++ v.walletKeys ++ v.lockedKeys ++ [gasCoin]
+  v.issuedKeys ++ v.visibleKeys ++ v.lockedKeys ++ [gasCoin]
 
-/-- Every token with a persisted `TreasuryCap` at the canonical key is tracked.
-This is the concrete replacement for the opaque `hcover` hypothesis. -/
+/-- Every token whose cap scan returns a total is tracked. This is the concrete
+replacement for the opaque `hcover` hypothesis. -/
 def CoverInv (v : TrackedStore) : Prop :=
-  ∀ (T : TokenType) (c : TreasuryCap),
-    v.store.supplyKey T = some (PersistedSupply.treasury c) →
-      T ∈ trackedTokens v
+  ∀ (T : TokenType) (c : Nat),
+    v.store.capSupply T = some c → T ∈ trackedTokens v
 
 /-- The checker over the derived tracked set, with the locked map supplied
 separately (Rust derives it from `compute_object_supply_inventory()`). -/
 def coveredCheck (v : TrackedStore) (locked : TokenType → Nat) : Bool :=
-  rustCachedSupplyCheck v.store locked (trackedTokens v)
+  rustSupplyCheck v.store locked (trackedTokens v)
 
 /-- **No opaque cover assumption needed here.** Acceptance by the checker over
-the derived set bounds every token that has a persisted cap. -/
+the derived set bounds every token that has a cap total. -/
 theorem coveredCheck_sound {v : TrackedStore} {locked : TokenType → Nat}
     (hv : CoverInv v) (hcheck : coveredCheck v locked = true)
-    (T : TokenType) (c : TreasuryCap)
-    (hc : v.store.supplyKey T = some (PersistedSupply.treasury c)) :
+    (T : TokenType) {c : Nat} (hc : v.store.capSupply T = some c) :
     v.store.walletCache T ≤ v.store.issuedSupply T ∧
       v.store.walletCache T + locked T ≤ v.store.issuedSupply T := by
-  exact rustCachedSupplyCheck_sound hcheck (hv T c hc)
+  exact rustSupplyCheck_sound hcheck (hv T c hc)
 
-/-- Generic-model predicate for a persisted treasury cap at either spelling.
-The raw spelling is not accepted by the v2 runtime; it is kept here only so the
-proof library can state the older database shape. -/
-def hasPersistedTreasury (v : TrackedStore) (T : TokenType) : Bool :=
-  match v.store.supplyKey T, v.store.supplyKeyRaw T with
-  | some (PersistedSupply.treasury _), _ => true
-  | _, some (PersistedSupply.treasury _) => true
-  | _, _ => false
+/-- The cap scan found a treasury cap for `T`. -/
+def hasCapObject (v : TrackedStore) (T : TokenType) : Bool :=
+  (v.store.capSupply T).isSome
 
-theorem hasPersistedTreasury_of_canonical {v : TrackedStore} {T : TokenType}
-    {c : TreasuryCap} (hc : v.store.supplyKey T = some (PersistedSupply.treasury c)) :
-    hasPersistedTreasury v T = true := by
-  simp [hasPersistedTreasury, hc]
-
-theorem hasPersistedTreasury_of_raw {v : TrackedStore} {T : TokenType}
-    {c : TreasuryCap} (hc : v.store.supplyKeyRaw T = some (PersistedSupply.treasury c)) :
-    hasPersistedTreasury v T = true := by
-  rcases hk : v.store.supplyKey T with _ | p
-  · simp [hasPersistedTreasury, hk, hc]
-  · cases p <;> simp [hasPersistedTreasury, hk, hc]
+theorem hasCapObject_of_some {v : TrackedStore} {T : TokenType} {c : Nat}
+    (hc : v.store.capSupply T = some c) : hasCapObject v T = true := by
+  simp [hasCapObject, hc]
 
 /-- Executable startup check. `candidates` is the finite list of token types
-whose canonical or raw supply keys were enumerated from the database. The check
-accepts only when every token with a persisted cap is in the derived tracked
-set. -/
+whose cap objects were enumerated from the initial inventory. The check accepts
+only when every token with a cap total is in the derived tracked set. -/
 def coverCheckStartup (v : TrackedStore) : List TokenType → Bool
   | [] => true
-  | T :: Ts => (!hasPersistedTreasury v T || T ∈ trackedTokens v) && coverCheckStartup v Ts
+  | T :: Ts => (!hasCapObject v T || T ∈ trackedTokens v) && coverCheckStartup v Ts
 
 /-- Membership witness extracted from a successful startup check. -/
 theorem coverCheckStartup_mem_of_mem (v : TrackedStore) (candidates : List TokenType)
     (T : TokenType) (hcheck : coverCheckStartup v candidates = true)
     (hcand : T ∈ candidates) :
-    hasPersistedTreasury v T = true → T ∈ trackedTokens v := by
+    hasCapObject v T = true → T ∈ trackedTokens v := by
   induction candidates with
   | nil => simp at hcand
   | cons U Us ih =>
@@ -132,32 +110,16 @@ theorem coverCheckStartup_mem_of_mem (v : TrackedStore) (candidates : List Token
 /-- Acceptance of the startup check gives `CoverInv` without any opaque
 `hcover` hypothesis, provided the candidate list is complete. -/
 theorem coverCheckStartup_sound {v : TrackedStore} {candidates : List TokenType}
-    (hcomplete : ∀ T, hasPersistedTreasury v T = true → T ∈ candidates)
+    (hcomplete : ∀ T, hasCapObject v T = true → T ∈ candidates)
     (hcheck : coverCheckStartup v candidates = true) : CoverInv v := by
   intro T c hc
-  have hpt := hasPersistedTreasury_of_canonical hc
+  have hpt := hasCapObject_of_some hc
   exact coverCheckStartup_mem_of_mem v candidates T hcheck (hcomplete T hpt) hpt
-
-/-- A legacy raw `supply:<T>` cap is also bounded once the startup check accepts
-and the cached checker passes: the check forces that token into the derived
-tracked set before `rustCachedSupplyCheck_sound` is applied. -/
-theorem coverCheckStartup_raw_bound {v : TrackedStore} {candidates : List TokenType}
-    {locked : TokenType → Nat} {T : TokenType} {c : TreasuryCap}
-    (hcomplete : ∀ U, hasPersistedTreasury v U = true → U ∈ candidates)
-    (hcheck : coverCheckStartup v candidates = true)
-    (hcached : coveredCheck v locked = true)
-    (hc : v.store.supplyKeyRaw T = some (PersistedSupply.treasury c)) :
-    v.store.walletCache T ≤ v.store.issuedSupply T ∧
-      v.store.walletCache T + locked T ≤ v.store.issuedSupply T := by
-  have hpt := hasPersistedTreasury_of_raw hc
-  have hmem : T ∈ trackedTokens v :=
-    coverCheckStartup_mem_of_mem v candidates T hcheck (hcomplete T hpt) hpt
-  exact rustCachedSupplyCheck_sound hcached hmem
 
 /-- If each finite input only grows, the derived tracked set only grows. -/
 theorem trackedTokens_mono {v w : TrackedStore}
-    (hi : List.Subset v.treasuryIndex w.treasuryIndex)
-    (hw : List.Subset v.walletKeys w.walletKeys)
+    (hi : List.Subset v.issuedKeys w.issuedKeys)
+    (hw : List.Subset v.visibleKeys w.visibleKeys)
     (hl : List.Subset v.lockedKeys w.lockedKeys) :
     List.Subset (trackedTokens v) (trackedTokens w) := by
   intro U hU
@@ -168,14 +130,16 @@ theorem trackedTokens_mono {v w : TrackedStore}
   · exact Or.inl (Or.inr (hl hU))
   · exact Or.inr hU
 
-/-- A treasury-cap write through the normal Rust path: persist the cap at
-`supply:<T>` **and** insert `treasury:<T>` into the index. -/
+/-- A treasury-cap object write: the cap scan reports its total and the token
+type joins the issued keys (Rust derives `inventory.issued` from the same
+canonical object pass). -/
 def writeTreasuryCap (v : TrackedStore) (T : TokenType) (cap : TreasuryCap) : TrackedStore where
   store :=
     { v.store with
-      supplyKey := fun U => if U = T then some (PersistedSupply.treasury cap) else v.store.supplyKey U }
-  treasuryIndex := T :: v.treasuryIndex
-  walletKeys := v.walletKeys
+      capSupply := fun U =>
+        if U = T then some cap.total_supply else v.store.capSupply U }
+  issuedKeys := T :: v.issuedKeys
+  visibleKeys := v.visibleKeys
   lockedKeys := v.lockedKeys
 
 /-- Writing a cap through the normal path preserves `CoverInv`. -/
@@ -194,15 +158,16 @@ theorem writeTreasuryCap_preserves_CoverInv {v : TrackedStore} {T : TokenType}
       (fun U' hU' => List.mem_cons_of_mem T hU')
       (List.Subset.refl _) (List.Subset.refl _) hmem
 
-/-- The native path writes `supply:<GAS_COIN>` without an index insert; gas is
-nevertheless in the derived set because Rust inserts it unconditionally. -/
+/-- The native path writes the `GAS_COIN` cap object. Gas is in the derived set
+unconditionally, and the write also records its token type in `issuedKeys`. -/
 def writeNativeSupply (v : TrackedStore) (cap : TreasuryCap) : TrackedStore where
   store :=
     { v.store with
       nativeTotal := cap.total_supply
-      supplyKey := fun U => if U = gasCoin then some (PersistedSupply.treasury cap) else v.store.supplyKey U }
-  treasuryIndex := v.treasuryIndex
-  walletKeys := v.walletKeys
+      capSupply := fun U =>
+        if U = gasCoin then some cap.total_supply else v.store.capSupply U }
+  issuedKeys := gasCoin :: v.issuedKeys
+  visibleKeys := v.visibleKeys
   lockedKeys := v.lockedKeys
 
 /-- The native-supply write preserves `CoverInv`. -/
@@ -218,18 +183,19 @@ theorem writeNativeSupply_preserves_CoverInv {v : TrackedStore} {cap : TreasuryC
     have hmem := hv U cap' hU
     exact trackedTokens_mono
       (v := v) (w := writeNativeSupply v cap)
-      (List.Subset.refl _) (List.Subset.refl _) (List.Subset.refl _) hmem
+      (fun U' hU' => List.mem_cons_of_mem gasCoin hU')
+      (List.Subset.refl _) (List.Subset.refl _) hmem
 
-/-- Adding a wallet-cache key only enlarges the derived tracked set. -/
-def addWalletKey (v : TrackedStore) (T : TokenType) : TrackedStore :=
-  { v with walletKeys := T :: v.walletKeys }
+/-- Adding a visible-index key only enlarges the derived tracked set. -/
+def addVisibleKey (v : TrackedStore) (T : TokenType) : TrackedStore :=
+  { v with visibleKeys := T :: v.visibleKeys }
 
-theorem addWalletKey_preserves_CoverInv {v : TrackedStore} {T : TokenType}
-    (hv : CoverInv v) : CoverInv (addWalletKey v T) := by
+theorem addVisibleKey_preserves_CoverInv {v : TrackedStore} {T : TokenType}
+    (hv : CoverInv v) : CoverInv (addVisibleKey v T) := by
   intro U cap' hU
   have hmem := hv U cap' hU
   exact trackedTokens_mono
-    (v := v) (w := addWalletKey v T)
+    (v := v) (w := addVisibleKey v T)
     (List.Subset.refl _) (fun U' hU' => List.mem_cons_of_mem T hU')
     (List.Subset.refl _) hmem
 

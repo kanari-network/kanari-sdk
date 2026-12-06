@@ -17,7 +17,7 @@ This file proves:
 * the wallet-visible supply of USD is `5`;
 * the treasury-cap total supply of USD is `0`;
 * the supply invariant therefore *fails* on that state (`invariant_fails`);
-* `validate_cached_supply_invariants` rejects it (`check_rejects`).
+* `validate_supply_inventory` rejects it (`check_rejects`).
 
 Together with `Proof.lean` this pins down the exact contract: the invariant is
 not true of arbitrary states, it is true of states the runtime admits, and the
@@ -55,7 +55,6 @@ def usdCap : TreasuryCap where
 def emptyState : State where
   tokenSupplies := fun _ => 0
   capTotal := fun _ => 0
-  supplyRecord := fun _ => 0
 
 /-- `capOf` maps USD to its shared treasury cap and nothing else. -/
 def capOfUSD (T : TokenType) : Option TreasuryCap :=
@@ -84,11 +83,11 @@ theorem invariant_fails :
   rw [walletVisibleSupply_funded, totalSupply_usdCap] at hb
   omega
 
-/-- `validate_cached_supply_invariants` returns an error on the bug state:
+/-- `validate_supply_inventory` returns an error on the bug state:
 the checker rejects `wallet_visible_supply (5) <= total_supply (0)`. -/
 theorem check_rejects :
-    cachedSupplyCheck emptyState fundedGasObject capOfUSD (fun _ => 0) [usd] = false := by
-  simp [cachedSupplyCheck, capOfUSD_usd, tokenBoundHolds,
+    supplyCheck emptyState fundedGasObject capOfUSD (fun _ => 0) [usd] = false := by
+  simp [supplyCheck, capOfUSD_usd, tokenBoundHolds,
     walletVisibleSupply_funded, totalSupply_usdCap]
 
 end Counterexample

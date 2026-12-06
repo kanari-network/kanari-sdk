@@ -62,7 +62,11 @@ pub fn spendable_coin_objects(
             .context("coin object is missing its digest")?;
         coins.push(SpendableCoinObject {
             coin_object_id: obj.id.clone(),
-            coin_object_ref: ObjectRef::new(obj.id.clone(), obj.version, digest),
+            coin_object_ref: ObjectRef::new(
+                obj.id.clone(),
+                obj.owner_kind.ref_version(obj.version),
+                digest,
+            ),
             balance,
         });
     }

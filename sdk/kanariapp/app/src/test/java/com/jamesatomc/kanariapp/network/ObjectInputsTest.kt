@@ -12,7 +12,7 @@ class ObjectInputsTest {
     private val client = KanariClient(KanariEnvironment.dev)
 
     @Test
-    fun sharedObjectViewInputKeepsCurrentVersionByDefault() {
+    fun sharedObjectInputUsesInitialSharedVersion() {
         val input = client.buildObjectInput(
             obj = ObjectInfo(
                 id = "0x11",
@@ -24,33 +24,15 @@ class ObjectInputsTest {
             mutable = true
         )
 
+        // Shared refs must carry `initial_shared_version` as the version while
+        // still committing to the digest of the current object state.
         assertEquals(
-            "9",
+            "1",
             input.getValue("object_ref").jsonObject.getValue("version").jsonPrimitive.content
         )
         assertEquals(
             "current-digest",
             input.getValue("object_ref").jsonObject.getValue("digest").jsonPrimitive.content
-        )
-    }
-
-    @Test
-    fun sharedTransactionInputUsesInitialSharedVersion() {
-        val input = client.buildObjectInput(
-            obj = ObjectInfo(
-                id = "0x11",
-                owner = "0x22",
-                ownerKind = ObjectOwnerKind.Shared(initialSharedVersion = 1u),
-                version = 9,
-                digest = "current-digest"
-            ),
-            mutable = true,
-            useInitialSharedVersion = true
-        )
-
-        assertEquals(
-            "1",
-            input.getValue("object_ref").jsonObject.getValue("version").jsonPrimitive.content
         )
     }
 

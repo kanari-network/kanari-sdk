@@ -287,8 +287,11 @@ fn execute(
 
 fn object_input(state: &StateManager, object_id: &str, mutable: bool) -> Result<ObjectInput> {
     let object = state.get_object(object_id)?.context("object input must exist")?;
+    // Shared refs use `initial_shared_version` (not the latest version) plus the
+    // current object digest; owned refs use their current version.
+    let version = object.owner_kind.initial_shared_version().unwrap_or(object.version);
     Ok(ObjectInput {
-        object_ref: ObjectRef::new(object_id.to_string(), object.version, object.digest(object_id)),
+        object_ref: ObjectRef::new(object_id.to_string(), version, object.digest(object_id)),
         owner: Some(object.owner_kind),
         mutable,
     })

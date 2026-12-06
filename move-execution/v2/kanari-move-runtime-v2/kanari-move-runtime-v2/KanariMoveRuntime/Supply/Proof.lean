@@ -9,9 +9,9 @@ open KanariMoveRuntime
 /-
 # Kanari Move Runtime v2 — supply invariant proof
 
-Proofs for `Supply.Statement`: the cached supply invariant enforced by
-`validate_cached_supply_invariants` in
-`crates/kanari-move-runtime-v2/src/state/apply/mod.rs`.
+Proofs for `Supply.Statement`: the object-derived supply invariant enforced by
+`validate_supply_inventory` in
+`crates/kanari-move-runtime-v2/src/state/supply/supply_validation.rs`.
 
 The original version of this file proved `Statement` by `sorry`. That
 statement quantified over *arbitrary* states and is in fact false: any state
@@ -27,10 +27,10 @@ what the runtime relies on — is proved here:
    so the invariant is preserved;
 3. `transfer_pair_preserves` — transferring between two coins of the same
    token type leaves the wallet-visible sum unchanged;
-4. `tokenBoundHolds_sound` / `cachedSupplyCheck_sound` — if
-   `validate_cached_supply_invariants` accepts a state, the invariant holds
+4. `tokenBoundHolds_sound` / `supplyCheck_sound` — if
+   `validate_supply_inventory` accepts a state, the invariant holds
    (the checker never accepts a violating state);
-5. `cachedSupplyCheck_complete` — if every tracked token is within its bound,
+5. `supplyCheck_complete` — if every tracked token is within its bound,
    the checker accepts.
 
 `Trace.lean` lifts (2)–(3) to an arbitrary execution trace (mint/burn/transfer
@@ -170,15 +170,15 @@ theorem tokenBoundHolds_complete {total wallet locked : Nat}
     tokenBoundHolds total wallet locked = true := by
   simp [tokenBoundHolds, hwallet, haccounted]
 
-/-- **Soundness of `validate_cached_supply_invariants`.** If the runtime's
-cached check accepts a state (for a token-type list covering every capped
+/-- **Soundness of `validate_supply_inventory`.** If the runtime's
+checker accepts a state (for a token-type list covering every capped
 token), then the supply invariant holds. An accepted state therefore cannot
 exhibit the `usd_shared_cap_mint_pays_out_twice_to_any_recipient` overcount. -/
-theorem cachedSupplyCheck_sound
+theorem supplyCheck_sound
     {st : State} {coins : List Coin}
     {capOf : TokenType → Option TreasuryCap}
     {locked : TokenType → Nat} {tracked : List TokenType}
-    (hcheck : cachedSupplyCheck st coins capOf locked tracked = true)
+    (hcheck : supplyCheck st coins capOf locked tracked = true)
     (hcover : ∀ (T : TokenType) (c : TreasuryCap), capOf T = some c → T ∈ tracked) :
     SupplyInvariant st coins capOf := by
   intro T c hc
@@ -190,7 +190,7 @@ theorem cachedSupplyCheck_sound
   simp only [hc] at hall
   exact (tokenBoundHolds_sound hall).1
 
-/-- Runtime-facing form of the previous `theorem holds`: if the cached check
+/-- Runtime-facing form of the previous `theorem holds`: if the checker
 accepts the state (and `tracked` covers every capped token), then the supply
 statement holds. This replaces the unprovable `Statement st ... := by sorry`
 from the previous draft with the guarantee the runtime actually establishes. -/
@@ -198,18 +198,18 @@ theorem holds
     {st : State} {coins : List Coin}
     {capOf : TokenType → Option TreasuryCap}
     {locked : TokenType → Nat} {tracked : List TokenType}
-    (hcheck : cachedSupplyCheck st coins capOf locked tracked = true)
+    (hcheck : supplyCheck st coins capOf locked tracked = true)
     (hcover : ∀ (T : TokenType) (c : TreasuryCap), capOf T = some c → T ∈ tracked) :
     Statement st coins capOf :=
-  cachedSupplyCheck_sound hcheck hcover
+  supplyCheck_sound hcheck hcover
 
-/-- **Completeness of `validate_cached_supply_invariants`.** If every tracked
+/-- **Completeness of `validate_supply_inventory`.** If every tracked
 token satisfies the accounted bound, the checker accepts the state. -/
-theorem cachedSupplyCheck_complete    {st : State} {coins : List Coin}
+theorem supplyCheck_complete    {st : State} {coins : List Coin}
     {capOf : TokenType → Option TreasuryCap}
     {locked : TokenType → Nat} {tracked : List TokenType}
     (hinv : AccountedInvariant st coins capOf locked) :
-    cachedSupplyCheck st coins capOf locked tracked = true := by
+    supplyCheck st coins capOf locked tracked = true := by
   apply List.all_eq_true.mpr
   intro T _
   change (match capOf T with

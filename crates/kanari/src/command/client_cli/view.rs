@@ -57,7 +57,7 @@ pub struct View {
     #[clap(long = "owned-input")]
     pub owned_inputs: Vec<String>,
 
-    /// Explicit shared object input in the form OBJECT_ID,VERSION,DIGEST.
+    /// Explicit shared object input in the form OBJECT_ID,INITIAL_VERSION,DIGEST.
     /// Normally unnecessary: pass the object id using `--arg` instead.
     #[clap(long = "shared-input")]
     pub shared_inputs: Vec<String>,
@@ -236,16 +236,35 @@ impl View {
         })
     }
 
+    /// A shared object is always addressed by its stable initial version, so the
+    /// version the caller supplies *is* the `initial_shared_version` the runtime
+    /// and RPC boundary require. The digest still commits to current state.
+    fn parse_shared_input(&self, raw: &str) -> Result<ObjectInput> {
+        let parts: Vec<_> = raw.split(',').map(str::trim).collect();
+        if parts.len() != 3 {
+            anyhow::bail!("Invalid shared input. Expected OBJECT_ID,INITIAL_VERSION,DIGEST");
+        }
+
+        let initial_shared_version: u64 =
+            parts[1].parse().context("Invalid shared input initial version")?;
+        Ok(ObjectInput {
+            object_ref: ObjectRef::new(
+                parts[0].to_string(),
+                initial_shared_version,
+                parts[2].to_string(),
+            ),
+            owner: Some(ObjectOwnerKind::Shared { initial_shared_version }),
+            mutable: false,
+        })
+    }
+
     fn parse_object_inputs(&self) -> Result<Vec<ObjectInput>> {
         let mut inputs = Vec::new();
         for input in &self.owned_inputs {
             inputs.push(self.parse_owned_input(input)?);
         }
         for input in &self.shared_inputs {
-            inputs.push(self.parse_unowned_input(
-                input,
-                ObjectOwnerKind::Shared { initial_shared_version: 1 },
-            )?);
+            inputs.push(self.parse_shared_input(input)?);
         }
         for input in &self.immutable_inputs {
             inputs.push(self.parse_unowned_input(input, ObjectOwnerKind::Immutable)?);

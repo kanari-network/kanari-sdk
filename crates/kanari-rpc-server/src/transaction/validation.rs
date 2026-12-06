@@ -76,6 +76,12 @@ fn validate_object_inputs_and_gas_mode(
                     ),
                 )));
             }
+            if input.object_ref.digest.is_empty() {
+                return Err(Box::new(invalid_params_response(
+                    id,
+                    format!("object_inputs[{index}].object_ref must include a digest"),
+                )));
+            }
         } else {
             validate_object_ref_completeness(
                 id,
@@ -151,10 +157,19 @@ pub(crate) fn validate_object_inputs_match_state(
     object_inputs: &[kanari_types::transaction::ObjectInput],
 ) -> Result<(), Box<RpcResponse>> {
     for input in object_inputs {
-        if let Some(ObjectOwnerKind::Shared { initial_shared_version }) = input.owner.as_ref()
-            && input.object_ref.version == *initial_shared_version
-        {
+        if let Some(ObjectOwnerKind::Shared { initial_shared_version }) = input.owner.as_ref() {
             let object_id = &input.object_ref.object_id;
+            // Shared refs name the stable initial version; the digest commits to
+            // the current object state, so both are checked on every path (the
+            // runtime enforces the same contract in `load_object_by_ref_checked`).
+            if input.object_ref.version != *initial_shared_version {
+                return Err(Box::new(invalid_params_response(
+                    id,
+                    format!(
+                        "Shared object input {object_id} must use its initial shared version {initial_shared_version}"
+                    ),
+                )));
+            }
             let stored = match state.engine.state_read().get_object(object_id) {
                 Ok(Some(object)) => object,
                 Ok(None) => {
@@ -178,9 +193,7 @@ pub(crate) fn validate_object_inputs_match_state(
                     ),
                 )));
             }
-            if stored.version == *initial_shared_version
-                && stored.digest(object_id) != input.object_ref.digest
-            {
+            if stored.digest(object_id) != input.object_ref.digest {
                 return Err(Box::new(invalid_params_response(
                     id,
                     format!("Shared object input {object_id} digest does not match state"),
