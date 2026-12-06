@@ -12,28 +12,22 @@ open KanariMoveRuntime.Supply
 /-!
 # Kanari Move Runtime v2 — apply-pipeline model (supply control)
 
-`Trace.lean` models supply operations as abstract ledger steps. The real
-runtime, `StateManager::apply_changeset` (`state/apply/mod.rs`), additionally
-moves the native supply through per-owner deltas: it computes the net supply
-delta from `owner_deltas` (`supply_deltas`), updates the native total via
-`next_total_supply` (mint on a positive delta, burn with the
-`total_supply >= burn_amount` precheck on a negative one), applies each owner
-delta with debit validation (`validate_owner_debits`), and relies on the
-post-apply check (`validate_cached_supply_invariants`) to reject effects that
-break the invariant — the
-`usd_shared_cap_mint_pays_out_twice_to_any_recipient` shape.
-
-This module keeps the **component-level** model and the Mathlib demonstrations
-for the invariant `Ledger.Inv` (`visible T <= total T` per token type):
+`Trace.lean` models supply operations as abstract ledger steps. The current
+Rust apply path is object-derived: it does not expose scalar `supply_deltas` /
+`validate_owner_debits` functions or a literal `owner_deltas` field, and the
+post-apply gate is `validate_supply_inventory` (reached through
+`validate_supply_invariants` / `validate_no_lost_tokens`). This module keeps the
+**component-level** model and the Mathlib demonstrations for the invariant
+`Ledger.Inv` (`visible T <= total T` per token type) as an abstraction reused by
+`ApplyProof`:
 
 * `applyOwnerDelta` — one per-owner native delta as a standalone cap-aware
   mint/burn (`Ledger.mint` / `Ledger.burn`), with its preservation theorems;
 * `applyOwnerDeltas` — the fold over such standalone steps;
 * `applyOwnerDeltas_allCredits_preserves` — the fold preserves the invariant
   when every delta is a credit;
-* `supplyDelta` — the runtime's `supply_deltas` fold;
-* `nextTotalSupply` — the runtime's `next_total_supply` decision, with the
-  mint/burn cases.
+* `supplyDelta` — the abstract checked net-delta fold (no scalar Rust field);
+* `nextTotalSupply` — the abstract `u64` total update, with the mint/burn cases.
 
 **Important:** `applyOwnerDelta` already changes the cap total via
 `Ledger.mint`/`Ledger.burn`. It must **not** be composed with `nextTotalSupply`
@@ -59,9 +53,9 @@ namespace Runtime
 
 /-! ## Net native delta and next total -/
 
-/-- Sum of the per-owner native balance deltas: the runtime's
-`supply_deltas` fold in `apply_changeset_with_options`
-(`owner_deltas.values().try_fold(0i128, ...)`). -/
+/-- Sum of the abstract per-owner native balance deltas. Current Rust derives
+balances from objects, so this is a model of the net change, not a literal
+`supply_deltas` field read. -/
 def supplyDelta (deltas : List Int) : Int :=
   deltas.foldl (fun acc δ => acc + δ) 0
 
@@ -77,7 +71,7 @@ private lemma foldl_add (l : List Int) (a b : Int) :
       rw [show (a + b) + x = a + (b + x) by omega]
       exact ih (b + x)
 
-/-- The runtime's `supply_deltas` fold equals Mathlib's `List.sum`. -/
+/-- The abstract net-delta fold equals Mathlib's `List.sum`. -/
 theorem supplyDelta_eq_sum (deltas : List Int) : supplyDelta deltas = deltas.sum := by
   induction deltas with
   | nil => simp [supplyDelta]
@@ -112,7 +106,7 @@ theorem supplyDelta_nonneg_of_all_nonneg (deltas : List Int)
       intro a ha
       exact h a (by simpa using ha))
 
-/-- Model of `apply_changeset`'s `next_total_supply`: the native total after a
+/-- Model of the abstract native-total update: the native total after a
 nonzero supply delta — minted when the delta is positive; when negative, the
 runtime burns the total and prechecks `total_supply ≥ burn_amount` (modeled as
 `total + supply_delta ≥ 0`; `none` when the burn would take the total
@@ -148,10 +142,11 @@ theorem nextTotalSupply_burn_eq {total : Int} (δ : Int) (hlt : δ < 0)
 
 /-! ## Per-owner native deltas -/
 
-/-- Model of one step of the owner-delta pass of `apply_changeset`: a credit
-(`δ ≥ 0`) mints to the wallet (`Ledger.mint`); a debit (`δ < 0`) burns from
-the wallet — the runtime's `validate_owner_debits` guarantees the debit is
-covered by the owner's balance (see `applyOwnerDelta_burn_preserves`). -/
+/-- Model of one step of the abstract owner-delta pass: a credit (`δ ≥ 0`) mints
+to the wallet (`Ledger.mint`); a debit (`δ < 0`) burns from the wallet — the
+debit must be covered by the owner's balance (see
+`applyOwnerDelta_burn_preserves`). Current Rust derives this decrease from the
+object bytes instead of an explicit owner loop. -/
 def applyOwnerDelta (l : Ledger) (T : TokenType) (δ : Int) : Ledger :=
   if 0 ≤ δ then l.mint T δ.toNat else l.burn T (-δ).toNat
 
@@ -184,9 +179,8 @@ def applyOwnerDeltas (l : Ledger) (deltas : List (TokenType × Int)) : Ledger :=
   | p :: ps => applyOwnerDeltas (applyOwnerDelta l p.1 p.2) ps
 
 /-- The pipeline of per-owner deltas preserves the invariant when every delta is
-a credit — the shape of a runtime change set that mints through the treasury
-caps (the debits in a valid change set are covered by the owner balances
-validated by `validate_owner_debits`). -/
+a credit — the shape of a change set that mints through the treasury caps (the
+debits in a valid change set are covered by the object-derived owner balances). -/
 theorem applyOwnerDeltas_allCredits_preserves :
     ∀ (deltas : List (TokenType × Int)) (l : Ledger), l.Inv →
       (∀ p ∈ deltas, p.2 ≥ 0) → (applyOwnerDeltas l deltas).Inv := by

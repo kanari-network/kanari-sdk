@@ -93,17 +93,19 @@ pub(crate) fn build_object_input(
 
 /// Convert a resolved object record into the canonical transaction input.
 ///
-/// View calls do not have a transaction sender, so they preserve the
-/// authoritative owner-kind from storage without the submitted-transaction
-/// ownership check performed by [`build_object_input`].
+/// Preserves the authoritative owner-kind from storage. Shared refs carry the
+/// stable initial shared version as their `version` field while the digest
+/// commits to current object state (the same contract enforced by the runtime
+/// and RPC validation).
 fn object_input_from_info(object: &kanari_rpc_api::ObjectInfo) -> anyhow::Result<ObjectInput> {
     let digest = object
         .digest
         .clone()
         .filter(|digest| !digest.is_empty())
         .ok_or_else(|| anyhow::anyhow!("Object input {} is missing its digest", object.id))?;
+    let version = object.owner_kind.ref_version(object.version);
     Ok(ObjectInput {
-        object_ref: ObjectRef::new(object.id.clone(), object.version, digest),
+        object_ref: ObjectRef::new(object.id.clone(), version, digest),
         owner: Some(object.owner_kind.clone()),
         mutable: !matches!(object.owner_kind, ObjectOwnerKind::Immutable),
     })
@@ -112,11 +114,7 @@ fn object_input_from_info(object: &kanari_rpc_api::ObjectInfo) -> anyhow::Result
 fn transaction_object_input_from_info(
     object: &kanari_rpc_api::ObjectInfo,
 ) -> anyhow::Result<ObjectInput> {
-    let mut input = object_input_from_info(object)?;
-    if let ObjectOwnerKind::Shared { initial_shared_version } = &object.owner_kind {
-        input.object_ref.version = *initial_shared_version;
-    }
-    Ok(input)
+    object_input_from_info(object)
 }
 
 pub(crate) fn infer_object_inputs(

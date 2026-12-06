@@ -3811,9 +3811,11 @@ impl BlockchainEngine {
                     initial_shared_version,
                     stored_initial_version
                 );
-                if stored.version == initial_shared_version
-                    && stored.digest(&input.object_ref.object_id) != input.object_ref.digest
-                {
+                // The version field of a shared ref is the *initial* shared
+                // version, but the digest commits to the *current* object state
+                // (see `MoveRuntime::load_object_by_ref_checked`). Enforce it at
+                // every version, not only before the object is first mutated.
+                if stored.digest(&input.object_ref.object_id) != input.object_ref.digest {
                     return Err(ObjectRaceError {
                         object_id: input.object_ref.object_id.clone(),
                         detail: "digest mismatch".to_string(),

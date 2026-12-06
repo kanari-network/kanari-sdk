@@ -10,16 +10,17 @@ arithmetic. This module extends the proof to the remaining supply-relevant
 phases of `StateManager::apply_changeset` (`src/state/apply/mod.rs`):
 
 * treasury write-back from created `TreasuryCap` objects
-  (`apply_treasury.rs::persist_treasury_cap_state`);
-* explicit gas-object debit and owner-balance recompute
-  (`mod.rs` gas-object pass, `supply_tracking.rs::recompute_token_balances_for_owner`);
+  (`apply_created_objects` in `src/state/apply/mod.rs`; the cap bytes are the
+  authority, there is no separate scalar supply record);
+* explicit gas-object debit and object-derived balance recompute
+  (`apply_gas_object_debits`, `compute_owned_token_balances`);
 * object-derived locked-supply inventory
   (`supply_balances.rs::compute_object_supply_inventory`, which decodes
   `Coin<T>`/`Balance<T>` from holder object bytes);
 * the canonical object-index projection on the candidate clone
-  (`applyCanonicalVisibleCache`, a derived cache, never the supply authority);
+  (`compute_wallet_supply_index`, a derived cache, never the supply authority);
 * the validate-and-reject gate on the candidate clone
-  (`mod.rs::apply_changeset_with_options`, `supply_validation.rs`);
+  (`mod.rs::apply_changeset_with_options`, `supply_validation.rs:129`);
 * index / Move-write / dynamic-field / access-version writes, which are modeled
   as explicit fields and proved to leave every supply field unchanged.
 
@@ -52,11 +53,14 @@ per-token sum, which is exactly what `validate_no_lost_tokens` consumes. -/
 structure FullState where
   /-- Native `state.total_supply`. -/
   total : Nat
-  /-- Native owner ledger balances (`OwnerState.native_balance`). -/
+  /-- Native owner/coin balances: an abstract projection of canonical
+  `Coin<KANARI>` objects (the current Rust has no persistent owner ledger). -/
   ownerBalances : List Nat
-  /-- `global_token_supplies`: cached wallet-visible supply. -/
+  /-- Derived wallet-visible supply (`inventory.visible`). -/
   walletCache : TokenType → Nat
-  /-- Persisted treasury caps; `none` means the fallback cache is used. -/
+  /-- Scanned treasury caps. `none` is modeled permissively as the wallet cache;
+  current Rust reports zero issued supply in that case, so model acceptance is a
+  superset of Rust acceptance. -/
   caps : TokenType → Option Nat
   /-- Coin objects with a balance-bearing type. -/
   coins : List CoinObject
@@ -81,8 +85,8 @@ structure GasChange where
   ownerIndex : Nat
 
 /-- The changeset fields consumed by the supply-relevant phases. Snapshots are
-not stored here: `applyFullCore` captures them from the pre-state, exactly as
-`capture_supply_snapshots` does before `apply_changeset`'s write phases. -/
+not stored here: `applyFullCore` captures them from the pre-state, just as
+`apply_changeset_with_options` clones the candidate before its write phases. -/
 structure ChangeSetModel where
   ownerDeltas : List Int
   capWrites : List CapWrite
@@ -110,13 +114,15 @@ def setOwner : List Nat → Nat → Nat → List Nat
   | [], n + 1, v => 0 :: setOwner [] n v
   | x :: xs, n + 1, v => x :: setOwner xs n v
 
-/-- `issued_supply_for_token` restricted to the fields modeled here:
-native total, persisted cap, then wallet-cache fallback. -/
+/-- `issued_supply_for_token` restricted to the fields modeled here: native
+total, scanned cap, then a permissive wallet-cache fallback retained for the
+proof library (current Rust reports zero for a missing cap). -/
 def issuedOf (s : FullState) (T : TokenType) : Nat :=
   if T = gasCoin then s.total else (s.caps T).getD (s.walletCache T)
 
-/-- Native persisted cap must agree with the cached native total
-(`validate_persisted_native_supply`). -/
+/-- Native cap agreement: the cached native total equals the scanned
+`TreasuryCap<KANARI>` total (`apply_explicit_native_burn` enforces this when it
+updates the cap object). -/
 def nativeCapAgrees (s : FullState) : Prop :=
   ∀ c, s.caps gasCoin = some c → c = s.total
 
@@ -195,9 +201,9 @@ theorem fullGate_complete {s : FullState} {tracked : List TokenType}
 
 /-! ## Treasury write-back from created cap objects -/
 
-/-- One `persist_treasury_cap_state` call. A native cap object also overwrites
-the cached `state.total_supply`; the validation gate later requires the two to
-agree. -/
+/-- One treasury-cap write-back from a created cap object. A native cap object
+also overwrites the cached `state.total_supply`; the validation gate later
+requires the two to agree. -/
 def writeCap (s : FullState) (T : TokenType) (cap : Nat) : FullState :=
   { s with caps := updateAt s.caps T (some cap), total := if T = gasCoin then cap else s.total }
 
@@ -305,8 +311,8 @@ theorem ownerAt_setOwner (l : List Nat) (i v : Nat) :
       | nil => simpa [ownerAt, setOwner] using ih (l := [])
       | cons x xs => simpa [ownerAt, setOwner] using ih (l := xs)
 
-/-- The checked object-backed balance from
-`recompute_token_balances_for_owner`. -/
+/-- The checked object-backed balance recompute used by
+`compute_owned_token_balances`. -/
 def recomputeNative (objectAfter priorNonObject credit ledgerAfter : Nat)
     (delta : Int) : Option Nat :=
   match Supply.checkedAdd objectAfter priorNonObject with

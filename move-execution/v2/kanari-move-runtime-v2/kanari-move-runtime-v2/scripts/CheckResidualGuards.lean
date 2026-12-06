@@ -9,7 +9,7 @@ This is **not** a Rust differential test: it evaluates the Lean models only.
 It checks that the machine-checked guards and the batch-burn supply mirror
 agree with the ordinary native apply transition over a small exhaustive grid,
 that the Move-write guard rejects supply-critical keys, and that the startup
-cover check rejects a legacy raw `supply:<T>` cap that is not in the derived
+cover check rejects a cap object whose token type is not in the derived
 tracked set.
 
 Run with:
@@ -64,9 +64,8 @@ def batchOk (s : NativeState) (ds : List Int) : Bool :=
 
 def keyClass : Nat → SupplyWriteClass
   | 0 => .totalSupply
-  | 1 => .globalSupplies
-  | 2 => .supplyKey
-  | 3 => .treasuryKey
+  | 1 => .objectKey
+  | 2 => .objectIndex
   | _ => .other
 
 def baseFull : FullState :=
@@ -84,26 +83,22 @@ def guardOk (writes : List Nat) : Bool :=
         s'.walletCache gasCoin == baseFull.walletCache gasCoin &&
         s'.moveWrites == writes
 
-def guardWrites : List (List Nat) := [[], [9, 10], [0], [2], [9, 3, 10], [1, 2, 3]]
+def guardWrites : List (List Nat) := [[], [9, 10], [0], [1], [2], [9, 1, 10], [1, 2]]
 
 def usd : TokenType := ⟨"0x2::usd::USD", false⟩
 
-def cap : TreasuryCap :=
-  { total_supply := 7, owner := ⟨"0x1"⟩, tokenType := usd }
-
-def rawSupply : SupplyStore :=
-  { nativeTotal := 10, supplyKey := fun _ => none,
-    supplyKeyRaw := fun T => if T = usd then some (PersistedSupply.treasury cap) else none,
+def capSupply : SupplyStore :=
+  { nativeTotal := 10, capSupply := fun T => if T = usd then some 7 else none,
     walletCache := fun _ => 0 }
 
-def rawStore : TrackedStore := TrackedStore.mk rawSupply [] [] []
+def capStore : TrackedStore := TrackedStore.mk capSupply [] [] []
 
-def rawStoreTracked : TrackedStore := { rawStore with walletKeys := [usd] }
+def capStoreTracked : TrackedStore := { capStore with issuedKeys := [usd] }
 
 def coverOk : Bool :=
-  coverCheckStartup rawStore [usd] == false &&
-  coverCheckStartup rawStoreTracked [usd] == true &&
-  hasPersistedTreasury rawStore usd == true
+  coverCheckStartup capStore [usd] == false &&
+  coverCheckStartup capStoreTracked [usd] == true &&
+  hasCapObject capStore usd == true
 
 def failures : List String :=
   (nativeStates.filter (fun s => validNative s == true)).flatMap fun s =>

@@ -3311,6 +3311,108 @@ fn usd_shared_cap_mint_pays_out_twice_to_any_recipient() {
     assert_eq!(dao_info.balances.get(USD_COIN), Some(&total_dao_gas_fees));
 }
 
+/// Shared refs commit to the *current* object digest while naming the stable
+/// initial shared version. Once the object is mutated, a ref carrying the
+/// pre-mutation digest is stale and must be rejected even though its version
+/// field still equals `initial_shared_version`.
+#[test]
+fn shared_object_ref_rejects_stale_digest_after_mutation() {
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let (cap_id, initial_version, stale_digest) = {
+        let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
+        let caps = state
+            .query_objects(
+                None,
+                None,
+                Some(&format!("0x2::coin::TreasuryCap<{USD_COIN}>")),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(caps.len(), 1);
+        let stored = state.get_object(&caps[0].0).unwrap().unwrap();
+        (
+            caps[0].0.clone(),
+            stored.owner_kind.initial_shared_version().unwrap(),
+            stored.digest(&caps[0].0),
+        )
+    };
+
+    // Advance the shared cap so `stale_digest` no longer commits to current
+    // state (funding rewrites the cap's data and version).
+    fund_sender_with_coin_type(
+        &engine,
+        &sender.address,
+        "0x00000000000000000000000000000000000000000000000000000000000000ab",
+        1_000_000,
+        USD_COIN,
+    );
+
+    let (current_version, current_digest) = {
+        let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
+        let stored = state.get_object(&cap_id).unwrap().unwrap();
+        (stored.version, stored.digest(&cap_id))
+    };
+    assert!(
+        current_version > initial_version,
+        "shared cap version must advance after mutation"
+    );
+    assert_ne!(current_digest, stale_digest, "mutation must change the digest");
+
+    // Gas payment is mandatory for strict ExecuteFunction metadata; fund a
+    // native coin so the positive case can clear the gas checks.
+    let gas_object_id = "0x00000000000000000000000000000000000000000000000000000000000000ac";
+    fund_sender_with_coin(&engine, &sender.address, gas_object_id, 1_000_000);
+    let gas_ref = {
+        let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
+        let stored = state.get_object(gas_object_id).unwrap().unwrap();
+        ObjectRef::new(gas_object_id, stored.version, stored.digest(gas_object_id))
+    };
+
+    let make_tx = |digest: String| Transaction::ExecuteFunction {
+        sender: sender.tagged_address(),
+        module: "0x2::test".to_string(),
+        function: "mutate".to_string(),
+        type_args: vec![],
+        args: vec![],
+        object_inputs: vec![ObjectInput {
+            object_ref: ObjectRef::new(cap_id.clone(), initial_version, digest),
+            owner: Some(ObjectOwnerKind::Shared { initial_shared_version: initial_version }),
+            mutable: true,
+        }],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![gas_ref.clone()],
+            owner: sender.address.clone(),
+            budget: 100_000,
+            price: 1,
+            coin_type: None,
+            price_version: None,
+        }),
+        gas_limit: 100_000,
+        gas_price: 1,
+    };
+
+    let sender_addr = AccountAddress::from_hex_literal(&sender.address).unwrap();
+    let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
+
+    let err = BlockchainEngine::validate_transaction_object_access(
+        &state,
+        &make_tx(stale_digest),
+        sender_addr,
+    )
+    .expect_err("stale shared digest must be rejected");
+    assert!(err.to_string().contains("digest mismatch"), "unexpected error: {err}");
+
+    BlockchainEngine::validate_transaction_object_access(
+        &state,
+        &make_tx(current_digest),
+        sender_addr,
+    )
+    .expect("current shared digest must be accepted");
+}
+
 /// Fresh shared TreasuryCap refs for USD, re-read each leg so the reference carries
 /// the stable initial version while the assigned version follows the current state.
 fn usd_shared_cap_refs(engine: &BlockchainEngine) -> (String, u64, String) {

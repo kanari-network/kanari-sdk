@@ -61,6 +61,15 @@ impl ObjectOwnerKind {
         }
     }
 
+    /// Version that must appear in an `ObjectRef` for this owner kind.
+    ///
+    /// Shared objects are addressed by their stable initial shared version while
+    /// their digest commits to current state. All other owner kinds use the
+    /// object's stored version.
+    pub fn ref_version(&self, stored_version: u64) -> u64 {
+        self.initial_shared_version().unwrap_or(stored_version)
+    }
+
     /// Whether this owner variant is immutable.
     #[must_use]
     pub fn is_immutable(&self) -> bool {

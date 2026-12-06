@@ -425,8 +425,12 @@ fn shared_object_input(
     mutable: bool,
 ) -> Result<ObjectInput> {
     let object = state.get_object(object_id)?.context("shared object input must exist")?;
+    // Shared refs carry `initial_shared_version`, not the latest version, paired
+    // with the digest of the current object state (see
+    // `MoveRuntime::load_object_by_ref_checked` and the RPC validation layer).
+    let version = object.owner_kind.initial_shared_version().unwrap_or(object.version);
     Ok(ObjectInput {
-        object_ref: ObjectRef::new(object_id.to_string(), object.version, object.digest(object_id)),
+        object_ref: ObjectRef::new(object_id.to_string(), version, object.digest(object_id)),
         owner: Some(object.owner_kind),
         mutable,
     })

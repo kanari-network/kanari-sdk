@@ -13,7 +13,7 @@ use crate::RpcServerState;
 use crate::transaction::gas_selection::{
     select_gas_payment_with_table, select_token_transfer_gas_payment,
 };
-use kanari_move_runtime_v2::changeset::ChangeSet;
+use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
 use kanari_rpc_api::TransactionErrorReason;
 use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::GAS_COIN;
@@ -278,6 +278,96 @@ fn shared_view_input_requires_a_full_current_ref() {
             .expect("rpc error")
             .message
             .contains("must include both version and digest")
+    );
+}
+
+#[test]
+fn shared_object_input_rejects_stale_digest_after_mutation() {
+    use kanari_types::transaction::{ObjectInput, ObjectOwnerKind, ObjectRef};
+
+    let engine = kanari_core::BlockchainEngine::new_in_memory().expect("in-memory engine");
+    let (cap_id, initial_version, stale_digest) = {
+        let state = engine.state_read();
+        let caps = state
+            .query_objects(
+                None,
+                None,
+                Some(&format!("0x2::coin::TreasuryCap<{USD_COIN}>")),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(caps.len(), 1);
+        let stored = state.get_object(&caps[0].0).unwrap().unwrap();
+        (
+            caps[0].0.clone(),
+            stored.owner_kind.initial_shared_version().unwrap(),
+            stored.digest(&caps[0].0),
+        )
+    };
+
+    // Advance the shared object so the captured digest becomes stale.
+    {
+        let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
+        let stored = state.get_object(&cap_id).unwrap().unwrap();
+        let mut next = stored;
+        next.version += 1;
+        let mut cs = ChangeSet::new();
+        cs.created_objects.push((
+            cap_id.clone(),
+            CreatedObject {
+                owner: next.owner,
+                owner_kind: next.owner_kind,
+                uid: next.uid,
+                id: next.id,
+                type_: next.type_,
+                data: next.data,
+                version: next.version,
+            },
+        ));
+        state.apply_changeset_without_supply_validation(&cs).unwrap();
+    }
+
+    let (current_version, current_digest) = {
+        let state = engine.state_read();
+        let stored = state.get_object(&cap_id).unwrap().unwrap();
+        (stored.version, stored.digest(&cap_id))
+    };
+    assert!(current_version > initial_version, "shared object version must advance");
+
+    let rpc_state = RpcServerState::new(std::sync::Arc::new(engine));
+
+    let stale = ObjectInput {
+        object_ref: ObjectRef::new(cap_id.clone(), initial_version, stale_digest),
+        owner: Some(ObjectOwnerKind::Shared { initial_shared_version: initial_version }),
+        mutable: true,
+    };
+    let err = validate_object_inputs_match_state(&rpc_state, 44, &[stale])
+        .expect_err("stale shared digest must be rejected");
+    assert_eq!(err.error.as_ref().expect("rpc error").code, -32602);
+    assert!(err.error.as_ref().expect("rpc error").message.contains("digest does not match state"));
+
+    let current = ObjectInput {
+        object_ref: ObjectRef::new(cap_id.clone(), initial_version, current_digest.clone()),
+        owner: Some(ObjectOwnerKind::Shared { initial_shared_version: initial_version }),
+        mutable: true,
+    };
+    validate_object_inputs_match_state(&rpc_state, 44, &[current])
+        .expect("current shared digest must be accepted");
+
+    let non_initial = ObjectInput {
+        object_ref: ObjectRef::new(cap_id, initial_version + 1, current_digest),
+        owner: Some(ObjectOwnerKind::Shared { initial_shared_version: initial_version }),
+        mutable: true,
+    };
+    let err = validate_object_inputs_match_state(&rpc_state, 44, &[non_initial])
+        .expect_err("shared refs must name the initial shared version");
+    assert!(
+        err.error
+            .as_ref()
+            .expect("rpc error")
+            .message
+            .contains("must use its initial shared version")
     );
 }
 
