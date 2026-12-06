@@ -38,10 +38,19 @@ impl super::MoveRuntime {
         meter.charge_storage(storage_written, &config)?;
         meter.rebate_storage(storage_deleted);
 
-        // Report gas units derived from GasOperation. The VM-internal KanariGasMeter
-        // is still used as an execution cap, but monetary debit/credit happens later
-        // in kanari-core so publish/call/immediate/mempool paths stay consistent.
-        cs.set_gas_used(gas_op.gas_units());
+        // Convert positive net storage fee to gas units so monetary charging in core
+        // (gas_used * unit_price) includes storage cost within the gas budget.
+        let net_storage_fee = meter.net_storage_fee(&config);
+        if net_storage_fee > 0 {
+            let fee_mist = net_storage_fee as u64;
+            let price = gas_price.max(1);
+            let storage_units = fee_mist.div_ceil(price);
+            meter.consume(storage_units)?;
+        }
+
+        // Report gas units including storage fee. VM metered gas is still tracked
+        // separately and core takes the max.
+        cs.set_gas_used(meter.gas_used);
 
         Ok(())
     }
