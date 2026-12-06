@@ -1108,6 +1108,46 @@
       ]
     },
     {
+      "name": "kanari_getAccountPackages",
+      "summary": "Get account packages",
+      "description": "Returns Move packages/modules related to an account address (published modules and package ids referenced by owned objects).",
+      "params": [
+        {
+          "name": "request",
+          "description": "Account package lookup payload.",
+          "required": true,
+          "schema": {
+            "additionalProperties": false,
+            "properties": {
+              "address": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "address"
+            ],
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "packages",
+        "description": "Account package summary.",
+        "required": true,
+        "schema": {
+          "type": "object"
+        }
+      },
+      "tags": [
+        {
+          "name": "module"
+        },
+        {
+          "name": "account"
+        }
+      ]
+    },
+    {
       "name": "kanari_verifyModule",
       "summary": "Verify module bytecode",
       "description": "Deserializes module bytes and returns basic verification outcome.",

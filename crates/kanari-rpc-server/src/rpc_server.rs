@@ -35,9 +35,9 @@ use crate::{
     },
     krc_1155::{handle_get_krc1155_token_type, handle_get_owned_krc1155_balances},
     module::{
-        handle_get_module, handle_get_object, handle_get_object_by_ref, handle_get_objects,
-        handle_get_objects_by_type, handle_get_owned_objects, handle_list_modules,
-        handle_verify_module,
+        handle_get_account_packages, handle_get_module, handle_get_object,
+        handle_get_object_by_ref, handle_get_objects, handle_get_objects_by_type,
+        handle_get_owned_objects, handle_list_modules, handle_verify_module,
     },
     nft::{handle_get_nfts_by_collection, handle_get_owned_nfts, handle_list_collections},
     transaction::{
@@ -311,6 +311,7 @@ async fn handle_rpc(State(state): State<RpcServerState>, req: Request) -> impl I
             }
             methods::GET_MODULE => handle_get_module(&state, &request).await,
             methods::LIST_MODULES => handle_list_modules(&state, &request).await,
+            methods::GET_ACCOUNT_PACKAGES => handle_get_account_packages(&state, &request).await,
             methods::VERIFY_MODULE => handle_verify_module(&state, &request).await,
 
             // Function calls

@@ -31,10 +31,18 @@ import {
   getOwnedObjects,
   getTokens,
   getTransaction,
+  getAccountPackages,
+  listModules,
 } from "../lib/rpc";
 import { useTxPager, type TxPager } from "../lib/useTxPager";
 
-type AccountTab = "coins" | "nfts" | "krc1155" | "objects" | "activity";
+type AccountTab =
+  | "coins"
+  | "nfts"
+  | "krc1155"
+  | "objects"
+  | "packages"
+  | "activity";
 
 /**
  * No fallback: returns decimals string only when API/registry has it,
@@ -208,6 +216,7 @@ function AccountContent() {
   const [modalLoading, setModalLoading] = useState(false);
   const [activityOwner, setActivityOwner] = useState<string | null>(null);
   const [activityTick, setActivityTick] = useState(0);
+  const [publishedModules, setPublishedModules] = useState<unknown[]>([]);
 
   const activityPager = useTxPager({
     owner: activityOwner ?? undefined,
@@ -230,15 +239,21 @@ function AccountContent() {
     setActivityTick((tick) => tick + 1);
     setLoading(true);
     try {
-      const [accountData, balanceData, nftData, krc1155Data, objectData, registryData] =
-        await Promise.all([
-          getAccount(trimmed).catch(() => null),
-          getAllBalances(trimmed).catch(() => []),
-          getOwnedNfts(trimmed).catch(() => []),
-          getOwnedKrc1155Balances(trimmed).catch(() => []),
-          getOwnedObjects(trimmed).catch(() => []),
-          getTokens().catch(() => []),
-        ]);
+      const [
+        accountData,
+        balanceData,
+        nftData,
+        krc1155Data,
+        objectData,
+        registryData,
+      ] = await Promise.all([
+        getAccount(trimmed).catch(() => null),
+        getAllBalances(trimmed).catch(() => []),
+        getOwnedNfts(trimmed).catch(() => []),
+        getOwnedKrc1155Balances(trimmed).catch(() => []),
+        getOwnedObjects(trimmed).catch(() => []),
+        getTokens().catch(() => []),
+      ]);
       setAccount(accountData);
       setBalances(asArray(balanceData));
       setTokenRegistry(asArray(registryData));
@@ -250,6 +265,16 @@ function AccountContent() {
           ...readArrayField(accountData, "owned_objects"),
         ]),
       );
+      let pkgData = await getAccountPackages(trimmed).catch(() => null);
+      if (!Array.isArray(pkgData)) {
+        const all = await listModules().catch(() => []);
+        const target = trimmed.trim().toLowerCase();
+        pkgData = asArray(all).filter((m) => {
+          const r = (m ?? {}) as Record<string, unknown>;
+          return readString(r, "address", "").toLowerCase() === target;
+        });
+      }
+      setPublishedModules(asArray(pkgData));
     } finally {
       setLoading(false);
     }
@@ -292,6 +317,28 @@ function AccountContent() {
     activityPager.total != null && activityRows.length > 0
       ? `Showing ${activityRangeStart.toLocaleString()}-${activityRangeEnd.toLocaleString()} of ${activityPager.total.toLocaleString()} transactions`
       : `Showing ${activityRows.length} transactions`;
+  const packages = (() => {
+    const byId = new Map<
+      string,
+      { packageId: string; modules: Record<string, unknown>[] }
+    >();
+    for (const item of publishedModules) {
+      const r = (item ?? {}) as Record<string, unknown>;
+      const packageId = readString(r, "address", "").toLowerCase();
+      if (!packageId) continue;
+      const e = byId.get(packageId) ?? { packageId, modules: [] };
+      e.modules.push(r);
+      byId.set(packageId, e);
+    }
+    return Array.from(byId.values())
+      .map((p) => ({
+        ...p,
+        modules: p.modules.sort((a, b) =>
+          readString(a, "name").localeCompare(readString(b, "name")),
+        ),
+      }))
+      .sort((a, b) => a.packageId.localeCompare(b.packageId));
+  })();
 
   return (
     <div className="explorer-wrap">
@@ -339,6 +386,7 @@ function AccountContent() {
           ["nfts", `NFTs ${nfts.length}`],
           ["krc1155", `KRC-1155 ${krc1155Balances.length}`],
           ["objects", `Objects ${objects.length}`],
+          ["packages", `Packages ${packages.length}`],
           [
             "activity",
             `Activity ${activityPager.total ?? activityRows.length}`,
@@ -480,28 +528,37 @@ function AccountContent() {
         ) : (
           <div className="data-list">
             {krc1155Balances.map((balance, index) => {
-              const objectId = readString(balance, "object_id", `krc1155-${index}`);
+              const objectId = readString(
+                balance,
+                "object_id",
+                `krc1155-${index}`,
+              );
               return (
-                <div
-                  className="data-row data-row--account"
-                  key={objectId}
-                >
+                <div className="data-row data-row--account" key={objectId}>
                   <div className="token-identity primary-text">
                     <span className="token-logo" aria-hidden="true">
                       1155
                     </span>
                     <span>
-                      <strong className="mono">{readString(balance, "name", shortHash(objectId))}</strong>
-                      <span className="muted-text mono">{readString(balance, "token_type", "-")}</span>
+                      <strong className="mono">
+                        {readString(balance, "name", shortHash(objectId))}
+                      </strong>
+                      <span className="muted-text mono">
+                        {readString(balance, "token_type", "-")}
+                      </span>
                     </span>
                   </div>
                   <div>
                     <p className="tiny-label">Amount</p>
-                    <span className="mono">{readString(balance, "amount", "0")}</span>
+                    <span className="mono">
+                      {readString(balance, "amount", "0")}
+                    </span>
                   </div>
                   <div>
                     <p className="tiny-label">Max supply</p>
-                    <span className="mono">{readString(balance, "max_supply", "-")}</span>
+                    <span className="mono">
+                      {readString(balance, "max_supply", "-")}
+                    </span>
                   </div>
                 </div>
               );
@@ -692,6 +749,107 @@ function AccountContent() {
               onPageSize={(size) => activityPager.changePageSize(size)}
             />
           ) : null}
+        </section>
+      ) : null}
+
+      {!loading && activeTab === "packages" ? (
+        <section className="panel">
+          <div className="panel-head">
+            <div>
+              <h2 className="panel-title">Packages</h2>
+              <p className="panel-subtitle">
+                Published modules for this account.
+              </p>
+            </div>
+          </div>
+
+          {packages.length === 0 ? (
+            <EmptyState label="No packages found for this account." />
+          ) : null}
+
+          <div className="data-list">
+            {packages.flatMap((pkg) =>
+              pkg.modules.map((m, i) => {
+                const name = readString(m, "name", `module-${i}`);
+                const fullName = `${pkg.packageId}::${name}`;
+                const fns = Array.isArray(m["functions"])
+                  ? (m["functions"] as unknown[]).map(String)
+                  : [];
+                const deps = Array.isArray(m["dependencies"])
+                  ? (m["dependencies"] as unknown[]).map(String)
+                  : [];
+                return (
+                  <div
+                    className="data-row data-row--module"
+                    key={`${pkg.packageId}-${name}-${i}`}
+                  >
+                    <div className="object-main primary-text">
+                      <p className="tiny-label">Module</p>
+                      <span className="copy-row copy-row--inline">
+                        <strong className="mono break-anywhere">
+                          {fullName}
+                        </strong>
+                        <CopyButton value={fullName} label="Copy module" />
+                      </span>
+                    </div>
+
+                    <div className="object-detail-grid">
+                      <div className="object-detail-field">
+                        <p className="tiny-label">Size</p>
+                        <span className="mono">
+                          {readString(m, "size", "-")}
+                        </span>
+                      </div>
+                      <div className="object-detail-field">
+                        <p className="tiny-label">Functions</p>
+                        <span className="mono">
+                          {readString(m, "function_count", String(fns.length))}
+                        </span>
+                      </div>
+                      <div className="object-detail-field object-detail-field--wide">
+                        <p className="tiny-label">Bytecode Hash</p>
+                        <span className="mono break-anywhere">
+                          {readString(m, "bytecode_hash", "-")}
+                        </span>
+                      </div>
+                    </div>
+
+                    {deps.length ? (
+                      <details className="object-json-details module-functions-details">
+                        <summary>Dependencies ({deps.length})</summary>
+                        <div className="module-functions-list">
+                          {deps.map((dep, idx) => (
+                            <div
+                              className="module-functions-list__item"
+                              key={`${dep}-${idx}`}
+                            >
+                              <span className="mono break-anywhere">{dep}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    ) : null}
+
+                    {fns.length ? (
+                      <details className="object-json-details module-functions-details">
+                        <summary>Functions ({fns.length})</summary>
+                        <div className="module-functions-list">
+                          {fns.map((fn, idx) => (
+                            <div
+                              className="module-functions-list__item"
+                              key={`${fn}-${idx}`}
+                            >
+                              <span className="mono break-anywhere">{fn}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    ) : null}
+                  </div>
+                );
+              }),
+            )}
+          </div>
         </section>
       ) : null}
 
