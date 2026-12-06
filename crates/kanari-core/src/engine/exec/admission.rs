@@ -1,0 +1,148 @@
+// Copyright (c) KanariNetwork, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Admission-time transaction validation and shape checking for the blockchain engine.
+//! This module provides functionality for validating transactions at the admission stage, ensuring that they conform to the expected shape and constraints before being accepted into the mempool.
+//! It includes checks for transaction size, object references, gas payment validity, and other protocol-specific rules to prevent malformed or invalid transactions from entering the system.
+//! The validation process helps maintain the integrity of the blockchain by rejecting transactions that do not meet the required criteria, ensuring that only well-formed transactions are processed and executed.
+//!
+use super::*;
+
+impl super::BlockchainEngine {
+    /// Reject malformed payloads at admission so they cannot occupy a mempool
+    /// lane or later become zero-gas failed checkpoint effects.
+    pub(crate) fn validate_transaction_admission_shape(&self, tx: &Transaction) -> Result<()> {
+        self.validate_transaction_admission_shape_with_size(tx, bcs::serialized_size(tx)?)
+    }
+
+    pub(crate) fn validate_transaction_admission_shape_with_size(
+        &self,
+        tx: &Transaction,
+        serialized_tx_bytes: usize,
+    ) -> Result<()> {
+        self.validate_transaction_admission_shape_inner(tx, serialized_tx_bytes, None)
+    }
+
+    /// Admission-batch variant: the caller parsed this sender once for the whole
+    /// batch. Only the sender-address parse is skipped; every other check and
+    /// error message is identical to the shared implementation.
+    pub(crate) fn validate_transaction_admission_shape_with_parsed_sender(
+        &self,
+        tx: &Transaction,
+        serialized_tx_bytes: usize,
+        sender_address_valid: bool,
+    ) -> Result<()> {
+        self.validate_transaction_admission_shape_inner(
+            tx,
+            serialized_tx_bytes,
+            Some(sender_address_valid),
+        )
+    }
+
+    pub(super) fn validate_transaction_admission_shape_inner(
+        &self,
+        tx: &Transaction,
+        serialized_tx_bytes: usize,
+        sender_address_valid: Option<bool>,
+    ) -> Result<()> {
+        ensure!(
+            serialized_tx_bytes <= MAX_TRANSACTION_BYTES,
+            "Transaction exceeds {} byte admission limit",
+            MAX_TRANSACTION_BYTES
+        );
+        let object_count = tx.object_inputs_ref().len()
+            + tx.gas_payment_ref().map(|payment| payment.payment_objects.len()).unwrap_or(0);
+        ensure!(
+            object_count <= MAX_TRANSACTION_OBJECTS,
+            "Transaction references {} objects, exceeding maximum {}",
+            object_count,
+            MAX_TRANSACTION_OBJECTS
+        );
+        // Object ids must canonicalize: storage and access tracking key by
+        // the canonical full form, so a non-hex id can never resolve.
+        // Rejecting at admission keeps every downstream canonicalization
+        // infallible on execution paths.
+        for input in tx.object_inputs_ref() {
+            ensure!(
+                kanari_types::object::canonical_object_id(&input.object_ref.object_id).is_some(),
+                "Object input id {} is not a valid hex object address",
+                input.object_ref.object_id
+            );
+        }
+        if let Some(payment) = tx.gas_payment_ref() {
+            for payment_object in &payment.payment_objects {
+                ensure!(
+                    kanari_types::object::canonical_object_id(&payment_object.object_id).is_some(),
+                    "Gas payment object id {} is not a valid hex object address",
+                    payment_object.object_id
+                );
+            }
+            // The executor settles against the protocol-fixed table, so a
+            // wallet-pinned price version newer or stale relative to it must
+            // never reach the mempool. `None` is treated as the current fixed
+            // version for transactions without an explicit version.
+            let table = kanari_types::gas_market::GasPriceTable::protocol();
+            if let Err(error) = table.check_version(payment.price_version) {
+                anyhow::bail!("Invalid gas price version: {error}");
+            }
+        }
+        ensure!(
+            tx.gas_limit() <= MAX_TRANSACTION_GAS_LIMIT,
+            "Transaction gas limit {} exceeds protocol maximum {}",
+            tx.gas_limit(),
+            MAX_TRANSACTION_GAS_LIMIT
+        );
+        let gas_coin = Self::tx_gas_coin_type(tx);
+        ensure!(
+            Self::is_supported_gas_coin_type(&gas_coin),
+            "Unsupported gas coin type: {gas_coin}"
+        );
+        // Backend fast-path transfers/burns must move a non-zero amount,
+        // mirroring the Move coin module's EZERO_AMOUNT rule. Zero-amount
+        // requests are client bugs, never valid state transitions.
+        if let Some(native_call) = tx.native_call() {
+            let amount = match native_call {
+                kanari_types::transaction::NativeCall::Transfer { amount, .. }
+                | kanari_types::transaction::NativeCall::Burn { amount } => amount,
+            };
+            ensure!(amount > 0, "Native transfer/burn amount must be non-zero");
+        }
+        match sender_address_valid {
+            None => {
+                KanariAddress::parse_to_account_address(tx.sender_address())
+                    .context("Invalid transaction sender address")?;
+            }
+            Some(true) => {}
+            Some(false) => anyhow::bail!("Invalid transaction sender address"),
+        }
+
+        if let Transaction::ExecuteFunction { module, type_args, .. } = tx {
+            let mut parts = module.split("::");
+            let address = parts.next().filter(|part| !part.is_empty()).ok_or_else(|| {
+                anyhow::anyhow!("Invalid module format. Expected: address::module")
+            })?;
+            let module_name = parts.next().filter(|part| !part.is_empty()).ok_or_else(|| {
+                anyhow::anyhow!("Invalid module format. Expected: address::module")
+            })?;
+            anyhow::ensure!(
+                parts.next().is_none(),
+                "Invalid module format. Expected: address::module"
+            );
+            KanariAddress::parse_to_account_address(address)
+                .context("Invalid entry-function module address")?;
+            move_core_types::identifier::Identifier::new(module_name)
+                .context("Invalid entry-function module name")?;
+            for type_arg in type_args {
+                parse_type_tag(type_arg).ok_or_else(|| anyhow::anyhow!("Invalid type argument"))?;
+            }
+        }
+        ensure!(tx.gas_limit() > 0, "Transaction gas limit must be non-zero");
+        ensure!(
+            gas_price_is_valid(tx.gas_price()),
+            "Transaction gas price {} is not valid for the active gas model ({}); minimum is 1 Mist",
+            tx.gas_price(),
+            kanari_types::gas::GAS_MODEL,
+        );
+        Ok(())
+    }
+}

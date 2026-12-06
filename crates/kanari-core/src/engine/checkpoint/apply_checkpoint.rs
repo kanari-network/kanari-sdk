@@ -1,6 +1,12 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Checkpoint application and finalization for the blockchain engine.
+//! This module provides functionality for applying and finalizing checkpoints in the blockchain engine.
+//! It includes functions for preparing checkpoint state by executing transactions, computing the new state root, and ensuring that the computed root matches the expected root in the checkpoint.
+//! The module also handles the finalization of checkpoints by committing the new state to the persistent store, updating blockchain metadata, and clearing committed transactions from the mempool.
+//! The checkpoint application and finalization process ensures that the blockchain state remains consistent and valid, while also maintaining the integrity of the blockchain metadata and transaction history.
+//!
 use super::BlockchainEngine;
 use crate::consensus::Checkpoint;
 use anyhow::{Context, Result, bail};
