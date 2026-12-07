@@ -19,7 +19,6 @@ anyhow = { workspace = true }
 bcs = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-rocksdb = { workspace = true }
 hex = { workspace = true }
 sha3 = { workspace = true }
 

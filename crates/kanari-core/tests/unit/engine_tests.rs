@@ -527,6 +527,184 @@ fn backend_native_transfer_partial_split_indexes_output_coin() {
 }
 
 #[test]
+fn auto_split_transfer_keeps_owner_indexes_unique_and_verifiable() {
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+    let transfer_coin_id = "0x000000000000000000000000000000000000000000000000000000000000cd02";
+    let gas_coin_id = "0x000000000000000000000000000000000000000000000000000000000000cd03";
+    let starting_balance = 2_000_000u64;
+    let amount = 100_000u64;
+    fund_sender_with_coin(&engine, &sender.address, transfer_coin_id, starting_balance);
+    fund_sender_with_coin(&engine, &sender.address, gas_coin_id, 2_000_000);
+
+    let mut tx = Transaction::new_transfer_with_object_ref_and_gas(
+        sender.tagged_address(),
+        native_coin_object_ref(&sender.address, transfer_coin_id, starting_balance),
+        recipient.address.clone(),
+        amount,
+        100_000,
+        1,
+    );
+    if let Transaction::ExecuteFunction { gas_payment: Some(gas_payment), .. } = &mut tx {
+        gas_payment.payment_objects =
+            vec![native_coin_object_ref(&sender.address, gas_coin_id, 2_000_000)];
+    }
+    let _ = engine
+        .execute_transaction_with_runtime_internal(
+            &tx,
+            &tx.hash(),
+            &engine.runtime_pool[0],
+            &engine.state,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+
+    let sender_addr = AccountAddress::from_hex_literal(&sender.address).unwrap();
+    let recipient_addr = AccountAddress::from_hex_literal(&recipient.address).unwrap();
+    let state = engine.state.read().unwrap();
+    state.verify_indexes().unwrap();
+    for owner in [&sender_addr, &recipient_addr] {
+        let owned = state.get_owned_objects(owner).unwrap();
+        let mut uniq = owned.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(owned.len(), uniq.len(), "owner index must not contain duplicates");
+    }
+}
+
+#[test]
+fn pay_split_transaction_keeps_owner_indexes_unique_and_verifiable() {
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+    let coin_id = "0x000000000000000000000000000000000000000000000000000000000000ce02";
+    let gas_coin_id = "0x000000000000000000000000000000000000000000000000000000000000ce03";
+    fund_sender_with_coin(&engine, &sender.address, coin_id, 2_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_coin_id, 2_000_000);
+
+    let tx = Transaction::ExecuteFunction {
+        sender: sender.tagged_address(),
+        module: PayModule::module_path(),
+        function: PayModule::function_names().split.to_string(),
+        type_args: vec![GAS_COIN.to_string()],
+        args: vec![
+            bcs::to_bytes(&AccountAddress::from_hex_literal(&recipient.address).unwrap()).unwrap(),
+            bcs::to_bytes(&10_000u64).unwrap(),
+        ],
+        object_inputs: vec![ObjectInput {
+            object_ref: native_coin_object_ref(&sender.address, coin_id, 2_000_000),
+            owner: Some(ObjectOwnerKind::AddressOwner(sender.address.clone())),
+            mutable: true,
+        }],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![native_coin_object_ref(&sender.address, gas_coin_id, 2_000_000)],
+            owner: sender.address.clone(),
+            budget: 100_000,
+            price: 1,
+            coin_type: Some(GAS_COIN.to_string()),
+            price_version: None,
+        }),
+        gas_limit: 100_000,
+        gas_price: 1,
+    };
+    let mut signed = SignedTransaction::new(tx);
+    signed.sign(&sender.private_key, sender.curve_type).unwrap();
+    let res = engine.execute_transaction_immediate(signed);
+    assert!(res.is_ok(), "split tx failed: {:?}", res.err());
+
+    let sender_addr = AccountAddress::from_hex_literal(&sender.address).unwrap();
+    let recipient_addr = AccountAddress::from_hex_literal(&recipient.address).unwrap();
+    let state = engine.state.read().unwrap();
+    state.verify_indexes().unwrap();
+    for owner in [&sender_addr, &recipient_addr] {
+        let owned = state.get_owned_objects(owner).unwrap();
+        let mut uniq = owned.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(owned.len(), uniq.len(), "owner index must not contain duplicates");
+    }
+}
+
+#[test]
+fn conflict_free_executor_executes_disjoint_owned_transactions_end_to_end() {
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender_a = generate_keypair(CurveType::Ed25519).unwrap();
+    let sender_b = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    fund_sender_with_coin(
+        &engine,
+        &sender_a.address,
+        "0x000000000000000000000000000000000000000000000000000000000000cf01",
+        1_000_000,
+    );
+    fund_sender_with_coin(
+        &engine,
+        &sender_a.address,
+        "0x000000000000000000000000000000000000000000000000000000000000cf02",
+        1_000_000,
+    );
+    fund_sender_with_coin(
+        &engine,
+        &sender_b.address,
+        "0x000000000000000000000000000000000000000000000000000000000000cf03",
+        1_000_000,
+    );
+    fund_sender_with_coin(
+        &engine,
+        &sender_b.address,
+        "0x000000000000000000000000000000000000000000000000000000000000cf04",
+        1_000_000,
+    );
+
+    let mk = |sender: &kanari_crypto::keys::KeyPair, coin_id: &str, gas_id: &str| {
+        let mut tx = Transaction::new_transfer_with_object_ref_and_gas(
+            sender.tagged_address(),
+            native_coin_object_ref(&sender.address, coin_id, 1_000_000),
+            recipient.address.clone(),
+            100_000,
+            100_000,
+            1,
+        );
+        if let Transaction::ExecuteFunction { gas_payment: Some(gas_payment), .. } = &mut tx {
+            gas_payment.payment_objects =
+                vec![native_coin_object_ref(&sender.address, gas_id, 1_000_000)];
+        }
+        let mut signed = SignedTransaction::new(tx);
+        signed.sign(&sender.private_key, sender.curve_type).unwrap();
+        signed
+    };
+
+    let tx_a = mk(
+        &sender_a,
+        "0x000000000000000000000000000000000000000000000000000000000000cf01",
+        "0x000000000000000000000000000000000000000000000000000000000000cf02",
+    );
+    let tx_b = mk(
+        &sender_b,
+        "0x000000000000000000000000000000000000000000000000000000000000cf03",
+        "0x000000000000000000000000000000000000000000000000000000000000cf04",
+    );
+
+    let (executed, failed, effects) = engine
+        .execute_conflict_free_transactions_parallel_with_effects(
+            &[tx_a, tx_b],
+            &engine.state,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+
+    assert_eq!(executed, 2);
+    assert_eq!(failed, 0);
+    assert_eq!(effects.len(), 2);
+}
+
+#[test]
 fn backend_native_transfer_auto_splits_amount_into_distinct_outputs() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();

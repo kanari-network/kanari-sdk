@@ -1189,11 +1189,10 @@ impl StateManager {
             })
             .collect::<Vec<_>>();
 
-        let mut object_writes = Vec::with_capacity(prepared.len() * 4);
         let mut object_index_additions = Vec::with_capacity(prepared.len() * 4);
         let mut owner_index_additions = Vec::with_capacity(prepared.len() * 4);
         let mut owned_by_owner: BTreeMap<AccountAddress, Vec<String>> = BTreeMap::new();
-        let mut written_ids = BTreeSet::new();
+        let mut written_ids = ahash::AHashSet::with_capacity(prepared.len() * 4);
 
         for entry in prepared {
             let Some(update) = entry? else {
@@ -1206,17 +1205,13 @@ impl StateManager {
                 return Ok(false);
             }
             for (key, bytes) in update.object_keys.into_iter().zip(update.object_bytes) {
-                object_writes.push((key, bytes));
+                std::sync::Arc::make_mut(&mut self.overlay).insert(key, Some(bytes));
             }
             object_index_additions.extend(update.object_ids);
             owner_index_additions.extend(update.owner_hexes);
             for (owner, id) in update.new_owned {
                 owned_by_owner.entry(owner).or_default().push(id);
             }
-        }
-
-        for (key, bytes) in object_writes {
-            std::sync::Arc::make_mut(&mut self.overlay).insert(key, Some(bytes));
         }
 
         self.begin_index_batch();

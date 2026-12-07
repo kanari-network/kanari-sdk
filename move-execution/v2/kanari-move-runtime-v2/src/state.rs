@@ -30,11 +30,10 @@ use kanari_types::object::{IDRecord, UIDRecord};
 use kanari_types::transaction::ObjectOwnerKind;
 use move_core_types::account_address::AccountAddress;
 use move_core_types::language_storage::StructTag;
-use rocksdb::WriteBatch;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use smt;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -76,11 +75,6 @@ pub(crate) fn deleted_object_key(object_id: &str) -> Vec<u8> {
     key
 }
 
-type RawStateKey = Vec<u8>;
-type RawStateValue = Vec<u8>;
-type RawStateUpdate = (RawStateKey, RawStateValue);
-type RawStateDelete = RawStateKey;
-type OverlaySmtChanges = (Vec<RawStateUpdate>, Vec<RawStateDelete>);
 pub type PrecomputedSmtChanges = (Vec<(Vec<u8>, Vec<u8>)>, Vec<Vec<u8>>, smt::SmtNodeOverlay);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -141,8 +135,6 @@ pub struct StateManager {
     /// the overlay map on write (`Arc::make_mut`), preserving value semantics.
     pub overlay: crate::StateOverlay,
 
-    // SMT for state root calculation (Optional: requires DB backend)
-    pub smt: Option<Arc<smt::SparseMerkleTree>>,
     pub events: Vec<Event>,
 
     /// Monotonic versions for deterministic conflict validation. Runtime metadata
@@ -167,6 +159,23 @@ pub struct StateManager {
 }
 
 impl StateManager {
+    fn ensure_runtime_state_schema(&mut self) -> Result<()> {
+        let stored = self.store.load::<u32>(RUNTIME_STATE_SCHEMA_KEY)?;
+        match stored {
+            Some(v) if v == RUNTIME_STATE_SCHEMA_VERSION => Ok(()),
+            Some(v) => anyhow::bail!(
+                "Unsupported runtime state schema version: found {}, expected {}",
+                v,
+                RUNTIME_STATE_SCHEMA_VERSION
+            ),
+            None => {
+                self.save_internal(RUNTIME_STATE_SCHEMA_KEY, &RUNTIME_STATE_SCHEMA_VERSION)?;
+                self.commit()?;
+                Ok(())
+            }
+        }
+    }
+
     /// Create a new in-memory state manager for testing
     pub fn new_in_memory() -> Self {
         Self::try_new_in_memory().invariant("failed to create in-memory state manager")
@@ -195,25 +204,8 @@ impl StateManager {
     /// Create new state with genesis allocation and return initialization errors.
     ///
     /// The canonical state root is always computed from canonical state entries.
-    /// A DB-backed SMT is deliberately not attached to the hot execution path:
-    /// per-checkpoint node lookups/writes made large batches orders of magnitude
-    /// slower. Use `try_new_with_persisted_smt` only for explicit diagnostics or
-    /// maintenance tooling.
+    /// Canonical state root is computed from canonical state entries (no persisted SMT DB in runtime-v2).
     pub fn try_new(store: Arc<PersistentStore>) -> Result<Self> {
-        Self::try_new_with_smt_mode(store, false)
-    }
-
-    /// Explicitly attach the persisted SMT for diagnostics/maintenance. This is
-    /// not used by consensus or checkpoint execution.
-    #[cfg(test)]
-    pub(crate) fn try_new_with_persisted_smt(store: Arc<PersistentStore>) -> Result<Self> {
-        Self::try_new_with_smt_mode(store, true)
-    }
-
-    fn try_new_with_smt_mode(
-        store: Arc<PersistentStore>,
-        enable_persisted_smt: bool,
-    ) -> Result<Self> {
         let genesis_marker = store
             .load::<bool>(GENESIS_INITIALIZED_KEY)
             .context("Failed to load genesis initialization marker")?
@@ -256,17 +248,9 @@ impl StateManager {
             });
         let genesis_already_initialized = genesis_marker || canonical_genesis_evidence;
 
-        // Hot execution never consults DB-backed SMT nodes: canonical root
-        // recomputation is cheaper and already fails closed on corrupt indexes.
-        // The optional tree exists only for explicit maintenance diagnostics.
-        let smt = enable_persisted_smt
-            .then(|| store.get_db().map(|db| Arc::new(smt::SparseMerkleTree::new(db))))
-            .flatten();
-
         let mut state = Self {
             store,
             overlay: Arc::new(BTreeMap::new()),
-            smt,
             events: Vec::new(),
             access_versions,
             access_epoch: highest_access_epoch,
@@ -275,8 +259,6 @@ impl StateManager {
             index_batch_depth: 0,
             supply_inventory_cache: Arc::new(None),
         };
-
-        state.ensure_smt_initialized().context("Failed to initialize state SMT")?;
 
         if genesis_already_initialized && !genesis_marker {
             state
@@ -317,6 +299,14 @@ impl StateManager {
 
         state.ensure_runtime_state_schema().context("Failed to verify runtime state schema")?;
 
+        // Indexes are derived caches only; rebuild from canonical objects on startup.
+        state
+            .rebuild_indexes_from_objects()
+            .context("Failed to rebuild derived object indexes from canonical objects")?;
+        if !state.overlay.is_empty() {
+            state.commit().context("Failed to persist rebuilt derived object indexes")?;
+        }
+
         // Startup must use the strict no-lost check, not the bounds-only
         // variant. An undercount (e.g. a stale wallet index shadowing real
         // `Coin<T>` objects) still satisfies `wallet_visible <= total_supply`,
@@ -324,8 +314,6 @@ impl StateManager {
         if let Err(e) = state.validate_no_lost_tokens() {
             Self::report_supply_invariant_violation("on startup", &e)?;
         }
-
-        state.ensure_smt_consistent().context("Failed to verify state SMT")?;
 
         Ok(state)
     }

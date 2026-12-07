@@ -202,6 +202,27 @@ fn access_versions_reject_stale_snapshot_and_survive_commit() -> Result<()> {
 }
 
 #[test]
+fn advance_access_versions_for_keys_dedupes_and_increments_once_per_epoch() -> Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let store = Arc::new(PersistentStore::open_with_path(Some(temp_dir.path().join("state")))?);
+    let mut state = StateManager::try_new(store.clone())?;
+    let key = b"object:0xabc".to_vec();
+
+    state.advance_access_versions_for_keys(vec![key.clone(), key.clone(), key.clone()])?;
+    assert_eq!(state.access_version_snapshot().get(&key), Some(&1));
+
+    // Repeating the same key in a later batch should increment once more.
+    state.advance_access_versions_for_keys(vec![key.clone(), key.clone()])?;
+    assert_eq!(state.access_version_snapshot().get(&key), Some(&2));
+
+    // Persisted epoch/batch replay must preserve the same version.
+    state.commit()?;
+    let reopened = StateManager::try_new(store)?;
+    assert_eq!(reopened.access_version_snapshot().get(&key), Some(&2));
+    Ok(())
+}
+
+#[test]
 fn object_access_versions_survive_commit_and_reopen() -> Result<()> {
     let mut state = StateManager::new_in_memory();
     let key = b"object:0xabc".to_vec();
@@ -383,24 +404,25 @@ fn move_writes_commit_with_canonical_state_and_update_module_index() -> Result<(
 fn smt_diagnostics_are_read_only_and_full_audit_is_explicit() -> Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let store = Arc::new(PersistentStore::open_with_path(Some(temp_dir.path().join("state")))?);
-    let state = StateManager::try_new_with_persisted_smt(store)?;
+    let state = StateManager::try_new(store)?;
 
     let status = state.smt_diagnostics(false)?;
-    assert!(status.enabled);
+    assert!(!status.enabled);
     assert!(!status.audit_requested);
     assert!(!status.audit_performed);
-    assert!(status.persisted_root.is_some());
+    assert!(status.persisted_root.is_none());
     assert!(status.persisted_leaf_count.is_none());
     assert!(status.consistent.is_none());
-    assert_eq!(status.overlay_entries, 0);
+    assert_eq!(status.overlay_updates + status.overlay_deletes, status.overlay_entries);
+    assert_eq!(status.effective_root, hex::encode(state.compute_state_root()));
 
     let audited = state.smt_diagnostics(true)?;
     assert!(audited.audit_requested);
-    assert!(audited.audit_performed);
-    assert_eq!(audited.consistent, Some(true));
+    assert!(!audited.audit_performed);
+    assert_eq!(audited.consistent, None);
     assert!(audited.consistency_error.is_none());
-    assert!(audited.persisted_leaf_count.is_some_and(|count| count > 0));
-    assert_eq!(audited.persisted_root, Some(audited.effective_root));
+    assert!(audited.persisted_leaf_count.is_none());
+    assert_eq!(audited.persisted_root, None);
 
     Ok(())
 }
@@ -1224,6 +1246,48 @@ fn compute_state_root_reflects_overlay_before_commit() -> Result<()> {
         "pending overlay writes should affect speculative state roots"
     );
 
+    Ok(())
+}
+
+#[test]
+fn compute_state_root_no_overlay_path_matches_canonical_entries() -> Result<()> {
+    let mut state = StateManager::new_in_memory();
+    state.save_internal(b"system:test_a", &vec![1u8])?;
+    state.save_internal(b"system:test_b", &vec![2u8])?;
+    state.commit()?;
+    assert!(state.overlay.is_empty());
+
+    let root = state.try_compute_state_root()?;
+    let mut entries = state.store.logical_entries()?;
+    StateManager::retain_canonical_state_root_entries_vec(&mut entries)?;
+    let expected = smt::compute_sparse_root(&entries).to_vec();
+    assert_eq!(root, expected);
+    Ok(())
+}
+
+#[test]
+fn compute_state_root_overlay_delete_and_insert_merge_matches_committed_view() -> Result<()> {
+    let mut state = StateManager::new_in_memory();
+    state.save_internal(b"system:test_keep", &vec![1u8])?;
+    state.save_internal(b"system:test_delete", &vec![2u8])?;
+    state.commit()?;
+    let root_before = state.compute_state_root();
+
+    // Delete one existing key and add a new one in the same overlay.
+    std::sync::Arc::make_mut(&mut state.overlay).insert(b"system:test_delete".to_vec(), None);
+    state.save_internal(b"system:test_new", &vec![3u8])?;
+    let pending_root = state.compute_state_root();
+
+    let mut expected = StateManager::new_in_memory();
+    expected.save_internal(b"system:test_keep", &vec![1u8])?;
+    expected.save_internal(b"system:test_new", &vec![3u8])?;
+    let expected_root = expected.compute_state_root();
+
+    assert_ne!(pending_root, root_before);
+    assert_eq!(pending_root, expected_root);
+
+    state.commit()?;
+    assert_eq!(state.compute_state_root(), expected_root);
     Ok(())
 }
 
