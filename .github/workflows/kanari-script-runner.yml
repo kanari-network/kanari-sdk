@@ -206,38 +206,45 @@ jobs:
             catch {
               throw "Invalid args_json: $($_.Exception.Message)"
             }
+
             if ($null -ne $parsed) {
               if ($parsed -is [System.Collections.IList]) {
+                # Supports ["-Hours","4","-Cases","8192"] and named-value pairs.
                 $i = 0
                 while ($i -lt $parsed.Count) {
-                  $arg = [string]$parsed[$i]
-                  if ($arg.StartsWith('-')) {
-                    $paramName = $arg.TrimStart('-')
-                    if (($i + 1) -lt $parsed.Count -and -not ([string]$parsed[$i + 1]).StartsWith('-')) {
-                      $scriptArgs[$paramName] = $parsed[$i + 1]
+                  $token = [string]$parsed[$i]
+                  if ($token.StartsWith('-')) {
+                    $name = $token.TrimStart('-')
+                    $hasNext = ($i + 1) -lt $parsed.Count
+                    $next = if ($hasNext) { [string]$parsed[$i + 1] } else { $null }
+                    if ($hasNext -and -not $next.StartsWith('-')) {
+                      $scriptArgs[$name] = $parsed[$i + 1]
                       $i += 2
-                    }
-                    else {
-                      $scriptArgs[$paramName] = $true
+                    } else {
+                      $scriptArgs[$name] = $true
                       $i += 1
                     }
-                  }
-                  else {
-                    throw "Unexpected argument format at index $i: $arg (expected -ParameterName)"
+                  } else {
+                    throw "Unexpected args_json array token at index ${i}: '$token' (expected -ParameterName)"
                   }
                 }
               }
-              elseif ($parsed -is [System.Collections.IDictionary] -or $parsed.PSObject.Properties.Count -gt 0) {
-                $scriptArgs = @{}
+              elseif ($parsed -is [System.Collections.IDictionary]) {
+                foreach ($key in $parsed.Keys) {
+                  $scriptArgs[[string]$key] = $parsed[$key]
+                }
+              }
+              elseif ($parsed.PSObject -and $parsed.PSObject.Properties.Count -gt 0) {
                 foreach ($prop in $parsed.PSObject.Properties) {
                   $scriptArgs[$prop.Name] = $prop.Value
                 }
               }
               else {
-                throw "args_json must be an array or object"
+                throw "args_json must be a JSON array or object"
               }
             }
           }
+
           $argJson = $scriptArgs | ConvertTo-Json -Compress
           Write-Host "Running $env:KANARI_SCRIPT_RESOLVED with args: $argJson"
           & $env:KANARI_SCRIPT_RESOLVED @scriptArgs
