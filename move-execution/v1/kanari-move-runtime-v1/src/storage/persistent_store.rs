@@ -115,7 +115,7 @@ impl PersistentStore {
 
     /// Open store using an explicit path (None -> default).
     pub fn open_with_path(path_opt: Option<PathBuf>) -> Result<Self> {
-        let db = kanari_db_common::open_or_get_db(path_opt)?;
+        let db = kanari_storage::db_common::open_or_get_db(path_opt)?;
         let genesis_init_lock = genesis_lock_for_db(&db);
         Ok(PersistentStore {
             db: Some(db),

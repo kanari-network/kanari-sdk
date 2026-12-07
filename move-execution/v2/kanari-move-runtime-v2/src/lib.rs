@@ -7,7 +7,6 @@
 //! - [`changeset`] records object mutations and deterministic access keys.
 //! - [`move_runtime`] executes Move and produces those object mutations.
 //! - [`state`] owns canonical state, object indexes and state-root membership.
-//! - [`storage`] persists object bytes and derived indexes.
 //!
 //! Authority lives in objects (`Coin<T>`, `TreasuryCap<T>`, `CoinMetadata<T>`,
 //! `NftCap`, `Collection`, `Package`, `Clock`). Derived indexes and runtime-local
@@ -25,7 +24,7 @@ pub mod move_runtime;
 pub mod validation;
 
 pub mod state;
-pub mod storage;
+pub use kanari_storage as storage;
 
 pub use changeset::ChangeSet;
 

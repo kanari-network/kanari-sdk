@@ -3,8 +3,8 @@
 
 //! Module and function resolver for the Move VM.
 
-use crate::storage::move_vm_state::MoveVMState;
-use crate::storage::object_storage::ObjectStore;
+use crate::move_vm_state::MoveVMState;
+use crate::object_storage::ObjectStore;
 use anyhow::Result;
 use move_core_types::account_address::AccountAddress;
 use move_core_types::language_storage::{ModuleId, StructTag};
@@ -16,18 +16,18 @@ use std::sync::{Arc, Mutex};
 /// pre-loading everything into memory.
 #[derive(Clone)]
 pub struct KanariMoveResolver {
-    pub(crate) state: MoveVMState,
+    pub state: MoveVMState,
     /// Keeps the backing object store alive for the lifetime of this resolver.
-    pub(crate) object_storage: Arc<dyn ObjectStore>,
+    pub object_storage: Arc<dyn ObjectStore>,
     read_trace: Option<Arc<Mutex<BTreeSet<Vec<u8>>>>>,
 }
 
 impl KanariMoveResolver {
-    pub(crate) fn without_trace(state: MoveVMState, object_storage: Arc<dyn ObjectStore>) -> Self {
+    pub fn without_trace(state: MoveVMState, object_storage: Arc<dyn ObjectStore>) -> Self {
         Self { state, object_storage, read_trace: None }
     }
 
-    pub(crate) fn tracing_clone_with_overlay(
+    pub fn tracing_clone_with_overlay(
         &self,
         overlay: Option<crate::StateOverlay>,
     ) -> (Self, Arc<Mutex<BTreeSet<Vec<u8>>>>) {
@@ -39,7 +39,7 @@ impl KanariMoveResolver {
     /// Clone with an externally owned read trace. Entry execution and its
     /// consensus policy gates share one trace so every dynamic-field read made
     /// on behalf of a transaction lands in the same ChangeSet manifest.
-    pub(crate) fn tracing_clone_with_overlay_and_trace(
+    pub fn tracing_clone_with_overlay_and_trace(
         &self,
         overlay: Option<crate::StateOverlay>,
         trace: Arc<Mutex<BTreeSet<Vec<u8>>>>,
@@ -73,9 +73,7 @@ impl ModuleResolver for KanariMoveResolver {
     type Error = anyhow::Error;
 
     fn get_module(&self, id: &ModuleId) -> Result<Option<Vec<u8>>, Self::Error> {
-        self.record_read(
-            crate::common::keys::module_key(id.address(), id.name().as_str()).into_bytes(),
-        );
+        self.record_read(crate::keys::module_key(id.address(), id.name().as_str()).into_bytes());
         // Fetch module directly from RocksDB via MoveVMState
         self.state.try_get_module(id)
     }

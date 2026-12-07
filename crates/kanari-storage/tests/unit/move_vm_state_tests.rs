@@ -1,5 +1,5 @@
 use super::MoveVMState;
-use crate::storage::object_storage::StoredObject;
+use crate::object_storage::StoredObject;
 use anyhow::Result;
 use kanari_types::transaction::ObjectOwnerKind;
 use move_core_types::account_address::AccountAddress;

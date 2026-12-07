@@ -15,7 +15,8 @@
 //! - Persistence is backed by RocksDB for high-throughput batched writes.
 //! - Transaction tree supports standard inclusion proofs for light clients.
 
-pub use kanari_db_common::open_or_get_db;
+pub mod db;
+pub use db::open_or_get_db;
 
 mod hash;
 mod sparse_merkle;

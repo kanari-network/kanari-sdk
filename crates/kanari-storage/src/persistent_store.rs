@@ -9,7 +9,7 @@ use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
 
-use rocksdb::{ColumnFamily, DB, IteratorMode, WriteBatch};
+use rocksdb::{DB, IteratorMode, WriteBatch};
 
 /// Custom error type for PersistentStore operations
 #[derive(Debug)]
@@ -101,12 +101,12 @@ pub struct PersistentStore {
 
 impl PersistentStore {
     /// Serialize read-modify-write transactions that maintain secondary indexes.
-    pub(crate) fn transaction_guard(&self) -> MutexGuard<'_, ()> {
+    pub fn transaction_guard(&self) -> MutexGuard<'_, ()> {
         kanari_types::sync::mutex_lock_or_recover(&self.transaction_lock)
     }
 
     /// Serialize first-time genesis initialization for this store's database.
-    pub(crate) fn genesis_init_guard(&self) -> MutexGuard<'_, ()> {
+    pub fn genesis_init_guard(&self) -> MutexGuard<'_, ()> {
         kanari_types::sync::mutex_lock_or_recover(&self.genesis_init_lock)
     }
 
@@ -118,8 +118,8 @@ impl PersistentStore {
 
     /// Open store using an explicit path (None -> default).
     pub fn open_with_path(path_opt: Option<PathBuf>) -> Result<Self> {
-        let (db, shard_count) = kanari_db_common::open_or_get_db_with_layout(path_opt)?;
-        let state_cf_names = (0..shard_count).map(kanari_db_common::state_cf_name).collect();
+        let (db, shard_count) = crate::movedb::open_or_get_db_with_layout(path_opt)?;
+        let state_cf_names = (0..shard_count).map(crate::movedb::state_cf_name).collect();
         let genesis_init_lock = genesis_lock_for_db(&db);
         Ok(PersistentStore {
             db: Some(db),
@@ -151,14 +151,15 @@ impl PersistentStore {
         if Self::is_internal_key(key) || key.starts_with(b"meta:") {
             return shard_count;
         }
-        kanari_db_common::shard_index_for_key(key, shard_count)
+        crate::movedb::shard_index_for_key(key, shard_count)
     }
 
     fn cf_handle_for_index<'a>(
         &self,
         db: &'a DB,
         index: usize,
-    ) -> std::result::Result<&'a ColumnFamily, PersistentStoreError> {
+    ) -> std::result::Result<std::sync::Arc<rocksdb::BoundColumnFamily<'a>>, PersistentStoreError>
+    {
         let name = if index == self.state_cf_names.len().max(1) {
             "default"
         } else {
@@ -173,7 +174,8 @@ impl PersistentStore {
         &self,
         db: &'a DB,
         key: &[u8],
-    ) -> std::result::Result<&'a ColumnFamily, PersistentStoreError> {
+    ) -> std::result::Result<std::sync::Arc<rocksdb::BoundColumnFamily<'a>>, PersistentStoreError>
+    {
         self.cf_handle_for_index(db, self.cf_index_for_key(key))
     }
 
@@ -195,7 +197,7 @@ impl PersistentStore {
     fn read_raw(&self, key: &[u8]) -> std::result::Result<Option<Vec<u8>>, PersistentStoreError> {
         if let Some(db) = &self.db {
             let cf = self.cf_for_key(db.as_ref(), key)?;
-            return Ok(db.get_cf(cf, key)?);
+            return Ok(db.get_cf(&cf, key)?);
         }
 
         if let Some(store) = &self.memory_store {
@@ -212,7 +214,7 @@ impl PersistentStore {
     ) -> std::result::Result<(), PersistentStoreError> {
         if let Some(db) = &self.db {
             let cf = self.cf_for_key(db.as_ref(), key)?;
-            db.put_cf(cf, key, value)?;
+            db.put_cf(&cf, key, value)?;
         } else if let Some(store) = &self.memory_store {
             Self::write_memory_store(store).insert(key.to_vec(), value);
         }
@@ -232,6 +234,14 @@ impl PersistentStore {
     /// Whether a raw value exists under `key`, without deserializing it.
     pub fn contains(&self, key: &[u8]) -> std::result::Result<bool, PersistentStoreError> {
         Ok(self.read_raw(key)?.is_some())
+    }
+
+    /// Load raw bytes from `key`.
+    pub fn load_raw(
+        &self,
+        key: &[u8],
+    ) -> std::result::Result<Option<Vec<u8>>, PersistentStoreError> {
+        self.read_raw(key)
     }
 
     /// Load a deserializable value from `key`.
@@ -260,17 +270,18 @@ impl PersistentStore {
         if let Some(db) = &self.db {
             // Resolve a CF handle once per shard instead of once per key while
             // keeping the exact input order expected by callers.
-            let mut handles: Vec<Option<&ColumnFamily>> =
+            let mut handles: Vec<Option<std::sync::Arc<rocksdb::BoundColumnFamily<'_>>>> =
                 vec![None; self.state_cf_names.len().max(1) + 1];
-            let mut cf_keys = Vec::with_capacity(keys.len());
+            let mut cf_keys: Vec<(std::sync::Arc<rocksdb::BoundColumnFamily<'_>>, &[u8])> =
+                Vec::with_capacity(keys.len());
             let mut routing_error = None;
             for key in keys {
                 let index = self.cf_index_for_key(key);
-                let cf = match handles[index] {
-                    Some(cf) => cf,
+                let cf = match &handles[index] {
+                    Some(cf) => cf.clone(),
                     None => match self.cf_handle_for_index(db.as_ref(), index) {
                         Ok(cf) => {
-                            handles[index] = Some(cf);
+                            handles[index] = Some(cf.clone());
                             cf
                         }
                         Err(error) => {
@@ -281,7 +292,7 @@ impl PersistentStore {
                         }
                     },
                 };
-                cf_keys.push((cf, key));
+                cf_keys.push((cf, key.as_slice()));
             }
             if let Some(message) = routing_error {
                 return (0..keys.len())
@@ -289,7 +300,7 @@ impl PersistentStore {
                     .collect();
             }
             return db
-                .multi_get_cf(cf_keys)
+                .multi_get_cf(cf_keys.iter().map(|(cf, k)| (cf, *k)))
                 .into_iter()
                 .map(|result| match result? {
                     Some(bytes) => Ok(Some(bcs::from_bytes::<T>(&bytes)?)),
@@ -314,7 +325,7 @@ impl PersistentStore {
     pub fn delete(&self, key: &[u8]) -> std::result::Result<(), PersistentStoreError> {
         if let Some(db) = &self.db {
             let cf = self.cf_for_key(db.as_ref(), key)?;
-            db.delete_cf(cf, key)?;
+            db.delete_cf(&cf, key)?;
         } else if let Some(store) = &self.memory_store {
             Self::write_memory_store(store).remove(key);
         }
@@ -335,7 +346,7 @@ impl PersistentStore {
                 let Some(cf) = db.cf_handle(cf_name) else {
                     continue;
                 };
-                for item in db.iterator_cf(cf, IteratorMode::Start) {
+                for item in db.iterator_cf(&cf, IteratorMode::Start) {
                     let (key, value) = item?;
                     if Self::is_internal_key(&key) {
                         continue;
@@ -366,7 +377,7 @@ impl PersistentStore {
                     continue;
                 };
                 let mut iter =
-                    db.iterator_cf(cf, IteratorMode::From(prefix, rocksdb::Direction::Forward));
+                    db.iterator_cf(&cf, IteratorMode::From(prefix, rocksdb::Direction::Forward));
                 if let Some(Ok((key, _))) = iter.next()
                     && key.starts_with(prefix)
                 {
@@ -390,7 +401,7 @@ impl PersistentStore {
                 let Some(cf) = db.cf_handle(cf_name) else {
                     continue;
                 };
-                for item in db.iterator_cf(cf, IteratorMode::Start) {
+                for item in db.iterator_cf(&cf, IteratorMode::Start) {
                     let (key, _) = item?;
                     if !Self::is_internal_key(&key) {
                         return Ok(true);
@@ -453,7 +464,7 @@ impl PersistentStore {
     /// Stage routed key updates/deletes into a caller-owned batch. This lets
     /// `commit.rs` keep state keys and SMT nodes in the same atomic RocksDB
     /// write while each state key goes to its own column family.
-    pub(crate) fn stage_raw_changes_in_batch(
+    pub fn stage_raw_changes_in_batch(
         &self,
         batch: &mut WriteBatch,
         updates: &[(Vec<u8>, Vec<u8>)],
@@ -465,31 +476,31 @@ impl PersistentStore {
         // Resolve each CF handle once instead of once per key. Input order is
         // preserved, so repeated keys keep the same last-write-wins result and
         // the batch contains byte-identical entries.
-        let mut handles: Vec<Option<&ColumnFamily>> =
+        let mut handles: Vec<Option<std::sync::Arc<rocksdb::BoundColumnFamily<'_>>>> =
             vec![None; self.state_cf_names.len().max(1) + 1];
         for (key, value) in updates {
             let index = self.cf_index_for_key(key);
-            let cf = match handles[index] {
-                Some(cf) => cf,
+            let cf = match &handles[index] {
+                Some(cf) => cf.clone(),
                 None => {
                     let cf = self.cf_handle_for_index(db.as_ref(), index)?;
-                    handles[index] = Some(cf);
+                    handles[index] = Some(cf.clone());
                     cf
                 }
             };
-            batch.put_cf(cf, key, value);
+            batch.put_cf(&cf, key, value);
         }
         for key in deletes {
             let index = self.cf_index_for_key(key);
-            let cf = match handles[index] {
-                Some(cf) => cf,
+            let cf = match &handles[index] {
+                Some(cf) => cf.clone(),
                 None => {
                     let cf = self.cf_handle_for_index(db.as_ref(), index)?;
-                    handles[index] = Some(cf);
+                    handles[index] = Some(cf.clone());
                     cf
                 }
             };
-            batch.delete_cf(cf, key);
+            batch.delete_cf(&cf, key);
         }
         Ok(())
     }
@@ -504,7 +515,7 @@ impl PersistentStore {
         if let Some(db) = &self.db {
             for cf_name in self.scan_cf_names() {
                 if let Some(cf) = db.cf_handle(cf_name) {
-                    db.flush_cf(cf)?;
+                    db.flush_cf(&cf)?;
                 }
             }
         }
@@ -517,7 +528,7 @@ impl PersistentStore {
         if let Some(db) = &self.db {
             for cf_name in self.scan_cf_names() {
                 if let Some(cf) = db.cf_handle(cf_name) {
-                    db.compact_range_cf::<&[u8], &[u8]>(cf, None, None);
+                    db.compact_range_cf::<&[u8], &[u8]>(&cf, None, None);
                 }
             }
         }
@@ -551,7 +562,7 @@ impl PersistentStore {
             let Some(cf) = db.cf_handle(cf_name) else {
                 continue;
             };
-            if let Some(value) = db.property_int_value_cf(cf, name)? {
+            if let Some(value) = db.property_int_value_cf(&cf, name)? {
                 let slot = total.get_or_insert(0);
                 *slot = (*slot).saturating_add(value);
             }
@@ -560,7 +571,7 @@ impl PersistentStore {
     }
 
     fn is_internal_key(key: &[u8]) -> bool {
-        Self::is_internal_smt_key(key) || key == kanari_db_common::STATE_CF_SHARD_COUNT_KEY
+        Self::is_internal_smt_key(key) || key == crate::movedb::STATE_CF_SHARD_COUNT_KEY
     }
 
     fn is_internal_smt_key(key: &[u8]) -> bool {
@@ -619,10 +630,10 @@ mod tests {
         store.write_raw(b"meta:node_index_version", b"1".to_vec()).unwrap();
 
         let db = store.get_db().unwrap();
-        let index = kanari_db_common::shard_index_for_key(&key, store.state_cf_names.len());
+        let index = crate::movedb::shard_index_for_key(&key, store.state_cf_names.len());
         let cf_name = &store.state_cf_names[index];
         let cf = db.cf_handle(cf_name).unwrap();
-        assert!(db.get_cf(cf, &key).unwrap().is_some());
+        assert!(db.get_cf(&cf, &key).unwrap().is_some());
         assert!(db.get(&key).unwrap().is_none());
         assert!(db.get(b"n:diagnostic").unwrap().is_some());
         assert!(db.get(b"meta:node_index_version").unwrap().is_some());
@@ -637,6 +648,7 @@ mod tests {
         );
         assert!(store.has_any_logical_entry().unwrap());
 
+        drop(cf);
         drop(db);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
@@ -664,10 +676,10 @@ mod tests {
         assert!(db.get(b"object:stale").unwrap().is_none());
         assert_eq!(db.get(b"n:stale-node").unwrap(), Some(vec![6]));
         assert_eq!(db.get(b"meta:node_index_version").unwrap(), Some(b"1".to_vec()));
-        assert!(db.get(kanari_db_common::STATE_CF_SHARD_COUNT_KEY).unwrap().is_some());
+        assert!(db.get(crate::movedb::STATE_CF_SHARD_COUNT_KEY).unwrap().is_some());
 
         let cf = store.cf_for_key(db.as_ref(), b"object:stale").unwrap();
-        assert_eq!(db.get_cf(cf, b"object:stale").unwrap(), Some(vec![9, 8, 7]));
+        assert_eq!(db.get_cf(&cf, b"object:stale").unwrap(), Some(vec![9, 8, 7]));
         assert_eq!(
             store.logical_entries().unwrap(),
             vec![
@@ -676,6 +688,7 @@ mod tests {
             ]
         );
 
+        drop(cf);
         drop(db);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

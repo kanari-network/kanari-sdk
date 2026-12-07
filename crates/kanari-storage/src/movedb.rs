@@ -1,6 +1,11 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Move VM state adapter bridging the VM resolver to Kanari storage.
+//! This module is a temporary bridge to the new RocksDB-based Move VM state. It will be removed once the Move VM is fully integrated with Kanari storage.
+//! Move VM state is stored in a RocksDB database, with a sharded layout for performance.
+//! The number of shards can be configured via the `KANARI_STATE_CF_SHARDS` environment variable, with a default of 8 and a maximum of 64.
+//! The database path can be overridden with the `KANARI_MOVE_VM_DB` environment variable.
 use anyhow::{Context, Result};
 use once_cell::sync::Lazy;
 use rocksdb::{DB, IteratorMode, Options, WriteBatch};
@@ -110,7 +115,7 @@ fn requested_shard_count() -> usize {
 
 fn read_or_init_shard_count(db: &DB, requested: usize) -> Result<usize> {
     let default_cf = db.cf_handle("default").context("Missing default RocksDB column family")?;
-    if let Some(bytes) = db.get_cf(default_cf, STATE_CF_SHARD_COUNT_KEY)? {
+    if let Some(bytes) = db.get_cf(&default_cf, STATE_CF_SHARD_COUNT_KEY)? {
         anyhow::ensure!(bytes.len() == 4, "Invalid persisted state shard count marker");
         let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
         anyhow::ensure!(
@@ -119,7 +124,7 @@ fn read_or_init_shard_count(db: &DB, requested: usize) -> Result<usize> {
         );
         return Ok(count);
     }
-    db.put_cf(default_cf, STATE_CF_SHARD_COUNT_KEY, (requested as u32).to_le_bytes())?;
+    db.put_cf(&default_cf, STATE_CF_SHARD_COUNT_KEY, (requested as u32).to_le_bytes())?;
     Ok(requested)
 }
 
@@ -128,12 +133,12 @@ fn read_or_init_shard_count(db: &DB, requested: usize) -> Result<usize> {
 /// so a crash cannot expose a half-migrated database to canonical root checks.
 fn initialize_sharded_layout(db: &DB, requested: usize) -> Result<usize> {
     let default_cf = db.cf_handle("default").context("Missing default RocksDB column family")?;
-    if db.get_cf(default_cf, STATE_CF_SHARD_COUNT_KEY)?.is_some() {
+    if db.get_cf(&default_cf, STATE_CF_SHARD_COUNT_KEY)?.is_some() {
         return read_or_init_shard_count(db, requested);
     }
 
     let mut batch = WriteBatch::default();
-    for item in db.iterator_cf(default_cf, IteratorMode::Start) {
+    for item in db.iterator_cf(&default_cf, IteratorMode::Start) {
         let (key, value) = item?;
         if is_store_internal_key(&key) {
             continue;
@@ -143,10 +148,10 @@ fn initialize_sharded_layout(db: &DB, requested: usize) -> Result<usize> {
         let target_cf = db
             .cf_handle(&target_name)
             .with_context(|| format!("Missing RocksDB column family {target_name}"))?;
-        batch.delete_cf(default_cf, &key);
-        batch.put_cf(target_cf, &key, &value);
+        batch.delete_cf(&default_cf, &key);
+        batch.put_cf(&target_cf, &key, &value);
     }
-    batch.put_cf(default_cf, STATE_CF_SHARD_COUNT_KEY, (requested as u32).to_le_bytes());
+    batch.put_cf(&default_cf, STATE_CF_SHARD_COUNT_KEY, (requested as u32).to_le_bytes());
     db.write(batch)?;
     Ok(requested)
 }
