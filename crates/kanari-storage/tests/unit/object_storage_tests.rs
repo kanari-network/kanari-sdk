@@ -1,5 +1,5 @@
 use super::*;
-use crate::common::keys::owned_objects_key;
+use crate::keys::owned_objects_key;
 use kanari_types::transaction::ObjectOwnerKind;
 
 fn address_owner(owner: AccountAddress) -> ObjectOwnerKind {

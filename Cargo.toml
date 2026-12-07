@@ -37,7 +37,6 @@ members = [
       "crates/smt",
       "crates/kanari-benchmarks", 
       "crates/kanari-system-natives",
-      "crates/kanari-db-common", 
       "sdk/wallet", 
       "crates/kanari-indexer", 
       "crates/run-auth",
@@ -311,7 +310,7 @@ kanari-move-fmt = { path = "crates/kanari-move-fmt" }
 kanari-move-audit = { path = "crates/kanari-move-audit" }
 kanari-core = { path = "crates/kanari-core" }
 kanari-system-natives = { path = "crates/kanari-system-natives" }
-kanari-db-common = { path = "crates/kanari-db-common" }
+kanari-storage = { path = "crates/kanari-storage" }
 kanari-open-rpc = { path = "crates/kanari-open-rpc" }
 kanari-open-rpc-macros = { path = "crates/kanari-open-rpc-macros" }
 kanari-open-rpc-spec = { path = "crates/kanari-open-rpc-spec" }

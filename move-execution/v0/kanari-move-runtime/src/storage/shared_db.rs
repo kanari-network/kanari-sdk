@@ -6,7 +6,7 @@ use anyhow::Result;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Delegate to the centralized DB opener implemented in `kanari-db-common`.
+/// Delegate to the centralized DB opener implemented in `kanari-storage`.
 pub fn get_or_open_db(path_opt: Option<PathBuf>) -> Result<Arc<rocksdb::DB>> {
-    kanari_db_common::open_or_get_db(path_opt)
+    kanari_storage::db_common::open_or_get_db(path_opt)
 }

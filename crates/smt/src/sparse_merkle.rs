@@ -1,8 +1,8 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::db::open_or_get_db;
 use crate::hash::{digest, hash_leaf, hash_node};
-use crate::open_or_get_db;
 use anyhow::{Context, Result};
 use once_cell::sync::Lazy;
 use rayon::prelude::*;

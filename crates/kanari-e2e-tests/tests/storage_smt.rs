@@ -1,7 +1,6 @@
 //! Storage + SMT: RocksDB shared handle + Sparse Merkle Tree operations
 
-use kanari_db_common::open_or_get_db;
-use smt::{SparseMerkleTree, verify_proof};
+use smt::{SparseMerkleTree, open_or_get_db, verify_proof};
 
 #[test]
 fn rocksdb_shared_handle_and_read_write() {

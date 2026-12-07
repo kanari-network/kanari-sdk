@@ -7,7 +7,7 @@
 //! lookup only; startup and the state root never trust them as supply or
 //! ownership authority.
 
-pub(crate) mod move_vm_state;
+pub mod move_vm_state;
 pub mod object_storage;
 pub mod persistent_store;
-pub(crate) mod resolver;
+pub mod resolver;

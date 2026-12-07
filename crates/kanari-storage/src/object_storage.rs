@@ -3,8 +3,8 @@
 
 //! Object storage backend with persistent and in-memory implementations.
 
-use crate::common::keys::owned_index_key;
-use crate::storage::persistent_store::{PersistentStore, PersistentStoreError};
+use crate::keys::owned_index_key;
+use crate::persistent_store::{PersistentStore, PersistentStoreError};
 use anyhow::Result;
 use kanari_types::transaction::{ObjectOwnerKind, object_digest_v1};
 use move_core_types::account_address::AccountAddress;
@@ -54,7 +54,6 @@ pub trait ObjectStore: Send + Sync {
     /// rewritten out-of-band.
     /// Backends without a local cache can no-op.
     fn refresh_cached_object(&self, _obj: StoredObject) {}
-    #[cfg(test)]
     fn count(&self) -> usize;
     fn clear(&self) -> Result<(), ObjectStorageError>;
 }
@@ -143,7 +142,7 @@ impl ObjectStorage {
         store: &PersistentStore,
         owner: &AccountAddress,
     ) -> Result<Vec<String>, ObjectStorageError> {
-        Self::load_id_index(store, &crate::common::keys::owned_objects_key(owner))
+        Self::load_id_index(store, &crate::keys::owned_objects_key(owner))
     }
 
     fn add_index_id(ids: &mut Vec<String>, id: &str) -> bool {
@@ -174,7 +173,7 @@ impl ObjectStorage {
     }
 
     /// Returns a boxed in-memory object store with no persistence.
-    pub(crate) fn boxed_inmemory() -> Box<dyn ObjectStore> {
+    pub fn boxed_inmemory() -> Box<dyn ObjectStore> {
         Box::new(Self::new())
     }
 }
@@ -187,12 +186,12 @@ impl Default for ObjectStorage {
 
 impl ObjectStorage {
     /// Creates an ObjectStorage backed by the given persistent store, loading existing objects.
-    pub(crate) fn new_with_store(store: Arc<PersistentStore>) -> Result<Self> {
+    pub fn new_with_store(store: Arc<PersistentStore>) -> Result<Self> {
         let mut objects_map: BTreeMap<String, StoredObject> = BTreeMap::new();
 
         if let Some(ids) = store.load::<Vec<String>>(Self::OBJECT_INDEX_KEY.as_bytes())? {
             for id in ids {
-                let object_key = crate::common::keys::object_key(&id);
+                let object_key = crate::keys::object_key(&id);
                 let mut object = store.load::<StoredObject>(&object_key)?.ok_or_else(|| {
                     anyhow::anyhow!(
                         "object index references missing object {id}; refusing to start with a partial object cache"
@@ -210,7 +209,7 @@ impl ObjectStorage {
     }
 
     /// Returns a boxed object store backed by the given persistent store, or in-memory under Miri.
-    pub(crate) fn boxed_with_store(store: Arc<PersistentStore>) -> Result<Box<dyn ObjectStore>> {
+    pub fn boxed_with_store(store: Arc<PersistentStore>) -> Result<Box<dyn ObjectStore>> {
         if cfg!(miri) {
             return Ok(Self::boxed_inmemory());
         }
@@ -235,16 +234,14 @@ impl ObjectStorage {
 
         if old_owner.is_none()
             && let Some(store) = &self.persistent
-            && let Some(existing) =
-                store.load::<StoredObject>(&crate::common::keys::object_key(&id))?
+            && let Some(existing) = store.load::<StoredObject>(&crate::keys::object_key(&id))?
         {
             old_owner = Some(existing.current_address_owner().unwrap_or(existing.owner));
             old_owner_kind = Some(existing.owner_kind);
         }
 
         if let Some(store) = &self.persistent {
-            let mut updates =
-                vec![Self::encode_update(crate::common::keys::object_key(&id), &obj)?];
+            let mut updates = vec![Self::encode_update(crate::keys::object_key(&id), &obj)?];
 
             let new_key = owned_index_key(&owner, &obj.owner_kind);
             let old_key = old_owner
@@ -292,7 +289,7 @@ impl ObjectStorage {
     fn get_object(&self, id: &str) -> Result<Option<StoredObject>, ObjectStorageError> {
         // Single spelling: canonicalize once, then exact lookups. An id that
         // does not canonicalize never names an object.
-        let Some(canonical_id) = crate::common::ids::canonical_object_id(id) else {
+        let Some(canonical_id) = crate::ids::canonical_object_id(id) else {
             return Ok(None);
         };
         {
@@ -306,7 +303,7 @@ impl ObjectStorage {
 
         if let Some(store) = &self.persistent
             && let Some(mut obj) =
-                store.load::<StoredObject>(&crate::common::keys::object_key(&canonical_id))?
+                store.load::<StoredObject>(&crate::keys::object_key(&canonical_id))?
         {
             obj.normalize_owner();
             let mut write_state = kanari_types::sync::rw_write_or_recover(&self.state);
@@ -357,10 +354,10 @@ impl ObjectStorage {
 
         if let Some(store) = &self.persistent {
             if old_object.is_none() {
-                old_object = store.load::<StoredObject>(&crate::common::keys::object_key(id))?;
+                old_object = store.load::<StoredObject>(&crate::keys::object_key(id))?;
             }
             let mut updates = Vec::new();
-            let deletes = vec![crate::common::keys::object_key(id)];
+            let deletes = vec![crate::keys::object_key(id)];
 
             if let Some(object) = &old_object
                 && let Some(owner_key) = owned_index_key(&object.owner, &object.owner_kind)
@@ -386,7 +383,6 @@ impl ObjectStorage {
         Ok(())
     }
 
-    #[cfg(test)]
     fn count(&self) -> usize {
         kanari_types::sync::rw_read_or_recover(&self.state).objects.len()
     }
@@ -415,7 +411,6 @@ impl ObjectStore for ObjectStorage {
         ObjectStorage::refresh_cached_object(self, obj);
     }
 
-    #[cfg(test)]
     fn count(&self) -> usize {
         ObjectStorage::count(self)
     }
@@ -426,5 +421,5 @@ impl ObjectStore for ObjectStorage {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/object_storage_tests.rs"]
+#[path = "../tests/unit/object_storage_tests.rs"]
 mod tests;

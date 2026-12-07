@@ -3546,16 +3546,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kanari-db-common"
-version = "0.4.1"
-dependencies = [
- "anyhow",
- "dirs",
- "once_cell",
- "rocksdb",
-]
-
-[[package]]
 name = "kanari-e2e-tests"
 version = "0.4.1"
 dependencies = [
@@ -3565,7 +3555,6 @@ dependencies = [
  "kanari-common",
  "kanari-core",
  "kanari-crypto",
- "kanari-db-common",
  "kanari-faucet",
  "kanari-frameworks",
  "kanari-indexer",
@@ -3704,8 +3693,8 @@ dependencies = [
  "blake2 0.11.0",
  "hex",
  "kanari-crypto",
- "kanari-db-common",
  "kanari-frameworks",
+ "kanari-storage",
  "kanari-system-natives",
  "kanari-types",
  "log",
@@ -3866,6 +3855,20 @@ dependencies = [
  "tower",
  "tower-http 0.7.1",
  "tracing",
+]
+
+[[package]]
+name = "kanari-storage"
+version = "0.4.1"
+dependencies = [
+ "anyhow",
+ "bcs",
+ "dirs",
+ "kanari-types",
+ "move-core-types",
+ "once_cell",
+ "rocksdb",
+ "serde",
 ]
 
 [[package]]
@@ -7213,8 +7216,8 @@ name = "smt"
 version = "0.4.1"
 dependencies = [
  "anyhow",
+ "dirs",
  "kanari-crypto",
- "kanari-db-common",
  "once_cell",
  "proptest",
  "rayon",

@@ -268,6 +268,7 @@ impl MoveRuntime {
             .collect::<std::collections::BTreeSet<_>>();
         let mut published_module_updates = Vec::new();
         let mut published_module_deletes = Vec::new();
+        let mut cache_invalidate_keys: Vec<Vec<u8>> = Vec::new();
 
         for (addr, account_changes) in move_cs.accounts() {
             // Object-only state: address-account global storage has no place in
@@ -287,11 +288,13 @@ impl MoveRuntime {
                     move_core_types::effects::Op::New(bytes)
                     | move_core_types::effects::Op::Modify(bytes) => {
                         updates.push((key.as_bytes().to_vec(), bcs::to_bytes(bytes)?));
+                        cache_invalidate_keys.push(key.as_bytes().to_vec());
                         module_index.insert(key);
                         published_module_updates.push(module_id);
                     }
                     move_core_types::effects::Op::Delete => {
                         deletes.push(key.as_bytes().to_vec());
+                        cache_invalidate_keys.push(key.as_bytes().to_vec());
                         module_index.remove(&key);
                         published_module_deletes.push(module_id);
                     }
@@ -304,6 +307,8 @@ impl MoveRuntime {
             bcs::to_bytes(&module_index.into_iter().collect::<Vec<_>>())?,
         ));
         store.apply_raw_changes(&updates, &deletes)?;
+        cache_invalidate_keys.push(b"module_index".to_vec());
+        self.state.invalidate_read_cache_keys(cache_invalidate_keys);
 
         let mut modules = kanari_types::sync::rw_write_or_recover(&self.published_modules);
         modules.extend(published_module_updates);
