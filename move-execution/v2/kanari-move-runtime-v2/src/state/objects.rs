@@ -5,6 +5,8 @@
 
 use super::*;
 
+type CanonicalEntryKeepSets = (ahash::AHashSet<Vec<u8>>, ahash::AHashSet<Vec<u8>>);
+
 impl StateManager {
     pub(crate) fn write_balance_to_object_bytes(
         data: &mut [u8],
@@ -69,19 +71,12 @@ impl StateManager {
             && (key.starts_with(b"object:") || key.starts_with(b"system:"))
     }
 
-    pub(crate) fn retain_canonical_state_root_entries(
-        entries: &mut BTreeMap<Vec<u8>, Vec<u8>>,
-    ) -> Result<()> {
+    fn canonical_entry_keep_sets(items: &[(&Vec<u8>, &Vec<u8>)]) -> Result<CanonicalEntryKeepSets> {
         use rayon::prelude::*;
-        let items: Vec<(&Vec<u8>, &Vec<u8>)> = entries.iter().collect();
-
-        // Validate in parallel (full BCS decode preserved) to cut retain cost.
         let mut canonical_module_keys = ahash::AHashSet::new();
         let mut module_index: Option<Result<ahash::AHashSet<Vec<u8>>>> = None;
-
-        // Split module_index (rare) from object entries for parallel validation.
         let mut object_items = Vec::with_capacity(items.len());
-        for (key, value) in items {
+        for (key, value) in items.iter().copied() {
             if key.as_slice() == b"module_index" {
                 module_index = Some((|| {
                     let module_ids = bcs::from_bytes::<Vec<String>>(value)
@@ -96,11 +91,9 @@ impl StateManager {
                 object_items.push((key, value));
             }
         }
-
         if let Some(result) = module_index {
             canonical_module_keys = result?;
         }
-
         let object_results: Vec<Result<Option<Vec<u8>>>> = object_items
             .par_iter()
             .map(|(key, value)| {
@@ -122,15 +115,36 @@ impl StateManager {
                 Ok(Some((*key).clone()))
             })
             .collect();
-
         let mut canonical_object_keys = ahash::AHashSet::with_capacity(object_results.len());
         for result in object_results {
             if let Some(key) = result? {
                 canonical_object_keys.insert(key);
             }
         }
+        Ok((canonical_module_keys, canonical_object_keys))
+    }
 
+    pub(crate) fn retain_canonical_state_root_entries(
+        entries: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> Result<()> {
+        let items: Vec<(&Vec<u8>, &Vec<u8>)> = entries.iter().collect();
+        let (canonical_module_keys, canonical_object_keys) =
+            Self::canonical_entry_keep_sets(&items)?;
         entries.retain(|key, _| {
+            Self::is_canonical_state_root_key(key)
+                || canonical_module_keys.contains(key)
+                || canonical_object_keys.contains(key)
+        });
+        Ok(())
+    }
+
+    pub(crate) fn retain_canonical_state_root_entries_vec(
+        entries: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<()> {
+        let items: Vec<(&Vec<u8>, &Vec<u8>)> = entries.iter().map(|(k, v)| (k, v)).collect();
+        let (canonical_module_keys, canonical_object_keys) =
+            Self::canonical_entry_keep_sets(&items)?;
+        entries.retain(|(key, _)| {
             Self::is_canonical_state_root_key(key)
                 || canonical_module_keys.contains(key)
                 || canonical_object_keys.contains(key)

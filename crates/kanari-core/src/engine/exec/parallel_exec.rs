@@ -86,8 +86,9 @@ impl super::BlockchainEngine {
             && Self::owned_conflict_keys_are_disjoint(transactions, selection_already_validated);
         let native_fast_apply =
             conflict_keys_ok && Self::is_native_owned_fast_apply_shape(&changesets);
-        let pay_split_fast_apply =
-            conflict_keys_ok && Self::is_owned_pay_split_fast_apply_shape(&changesets);
+        let pay_split_fast_apply = !native_fast_apply
+            && conflict_keys_ok
+            && Self::is_owned_pay_split_fast_apply_shape(&changesets);
         let structured_fast_apply = native_fast_apply || pay_split_fast_apply;
 
         // Structured owned batches have dedicated apply paths and do not need
@@ -97,7 +98,7 @@ impl super::BlockchainEngine {
         let access_sets = if structured_fast_apply {
             None
         } else {
-            if !conflict_keys_ok || changesets.iter().any(|cs| !cs.shared_inputs.is_empty()) {
+            if !conflict_keys_ok {
                 return self.execute_tx_waves_deterministic_parallel_with_effects(
                     transactions.to_vec(),
                     state_arc,

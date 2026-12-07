@@ -356,9 +356,12 @@ impl PersistentStore {
             }
             entries.extend(merged);
         } else if let Some(store) = &self.memory_store {
+            let guard = Self::read_memory_store(store);
+            entries.reserve(guard.len());
             entries.extend(
-                Self::read_memory_store(store)
+                guard
                     .iter()
+                    .filter(|(key, _)| !Self::is_internal_key(key))
                     .map(|(key, value)| (key.clone(), value.clone())),
             );
         }
@@ -582,6 +585,19 @@ impl PersistentStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_logical_entries_are_sorted_and_exclude_internal_keys() {
+        let store = PersistentStore::open_in_memory().expect("in-memory store");
+        store.save(b"b:key", &b"2".to_vec()).unwrap();
+        store.save(b"a:key", &b"1".to_vec()).unwrap();
+        // internal SMT/db-layout keys should be filtered by logical_entries
+        store.save(b"n:node:00", &b"x".to_vec()).unwrap();
+
+        let entries = store.logical_entries().unwrap();
+        let keys: Vec<Vec<u8>> = entries.iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(keys, vec![b"a:key".to_vec(), b"b:key".to_vec()]);
+    }
 
     #[test]
     fn load_many_preserves_order_and_missing_slots() {
