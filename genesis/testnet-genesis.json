@@ -1,7 +1,7 @@
 {
   "format_version": 1,
   "network": "testnet",
-  "protocol_version": "0.4.1",
+  "protocol_version": "0.4.2",
   "state_schema_version": "canonical-state-root-v4",
   "genesis_checkpoint_hash": "7512686943a8836ae2c04bc77de6ab5f077e6f2fc9b928637b25439ba53189fc",
   "genesis_state_root": "062733121e2538f9479110aa31f2f60934c2a1be00fe0f43ba2217329cb34f7f"
