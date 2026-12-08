@@ -145,7 +145,7 @@ pub async fn handle_verify_module(_state: &RpcServerState, request: &RpcRequest)
         Ok(module) => {
             let module_id = module.self_id();
             RpcResponse {
-                jsonrpc: "2.0".to_string(),
+                jsonrpc: crate::constants::JSONRPC_VERSION.to_string(),
                 result: Some(serde_json::json!({
                     "valid": true,
                     "address": module_id.address().to_hex_literal(),
@@ -156,7 +156,7 @@ pub async fn handle_verify_module(_state: &RpcServerState, request: &RpcRequest)
             }
         }
         Err(e) => RpcResponse {
-            jsonrpc: "2.0".to_string(),
+            jsonrpc: crate::constants::JSONRPC_VERSION.to_string(),
             result: Some(serde_json::json!({
                 "valid": false,
                 "error": e.to_string()

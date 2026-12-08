@@ -15,6 +15,7 @@ use std::time::Instant;
 
 pub mod balance;
 pub mod block;
+pub mod constants;
 pub mod krc_1155;
 pub mod module;
 pub mod nft;
@@ -23,12 +24,13 @@ mod rpc_server;
 pub mod transaction;
 
 #[cfg(test)]
+pub(crate) use constants::{
+    RPC_RATE_LIMIT_PER_WINDOW, RPC_RATE_LIMIT_WINDOW, RPC_RATE_LIMITER_MAX_TRACKED_IPS,
+};
+#[cfg(test)]
 pub(crate) use rpc_runtime::run_rpc_dispatch;
 #[cfg(test)]
-pub(crate) use rpc_server::{
-    RPC_RATE_LIMIT_PER_WINDOW, RPC_RATE_LIMIT_WINDOW, RPC_RATE_LIMITER_MAX_TRACKED_IPS,
-    RpcRateLimiter,
-};
+pub(crate) use rpc_server::RpcRateLimiter;
 pub use rpc_server::{
     create_router, create_router_with_anti_spam, start_server,
     start_server_with_transaction_broadcaster,
@@ -70,11 +72,21 @@ impl RpcServerState {
 }
 
 fn error_response(id: u64, error: RpcError) -> RpcResponse {
-    RpcResponse { jsonrpc: "2.0".to_string(), result: None, error: Some(error), id }
+    RpcResponse {
+        jsonrpc: crate::constants::JSONRPC_VERSION.to_string(),
+        result: None,
+        error: Some(error),
+        id,
+    }
 }
 
 fn respond_with_value(id: u64, val: serde_json::Value) -> RpcResponse {
-    RpcResponse { jsonrpc: "2.0".to_string(), result: Some(val), error: None, id }
+    RpcResponse {
+        jsonrpc: crate::constants::JSONRPC_VERSION.to_string(),
+        result: Some(val),
+        error: None,
+        id,
+    }
 }
 
 pub(crate) fn invalid_params_response(id: u64, message: impl Into<String>) -> RpcResponse {

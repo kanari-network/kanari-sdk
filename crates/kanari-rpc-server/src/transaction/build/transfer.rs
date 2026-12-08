@@ -1029,7 +1029,7 @@ mod tests {
     #[test]
     fn token_join_selection_uses_a_separate_usd_coin_for_gas() {
         let usd = kanari_types::usd_coin::USD_COIN;
-        let gas_limit = 100_000;
+        let gas_limit = crate::constants::DEFAULT_GAS_LIMIT;
         let gas_quote =
             GasPriceTable::from_env_or_default().quote_in_token(gas_limit, usd).unwrap();
         let required_amount = 500_000;

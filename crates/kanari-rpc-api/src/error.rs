@@ -6,6 +6,20 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+pub const JSONRPC_VERSION: &str = "2.0";
+
+pub const PARSE_ERROR_CODE: i32 = -32700;
+pub const INVALID_REQUEST_CODE: i32 = -32600;
+pub const METHOD_NOT_FOUND_CODE: i32 = -32601;
+pub const INVALID_PARAMS_CODE: i32 = -32602;
+pub const INTERNAL_ERROR_CODE: i32 = -32603;
+pub const MODULE_ERROR_CODE: i32 = -32001;
+pub const TRANSACTION_ERROR_CODE: i32 = -32002;
+
+pub const METHOD_NOT_FOUND_PREFIX: &str = "Method not found";
+pub const MODULE_ERROR_PREFIX: &str = "Module error";
+pub const TRANSACTION_ERROR_PREFIX: &str = "Transaction error";
+
 /// RPC request wrapper
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -135,37 +149,57 @@ pub struct RpcError {
 
 impl RpcError {
     pub fn internal_error(msg: impl Into<String>) -> Self {
-        Self { code: -32603, message: msg.into(), data: None }
+        Self { code: INTERNAL_ERROR_CODE, message: msg.into(), data: None }
+    }
+
+    pub fn internal_error_with_data(msg: impl Into<String>, data: serde_json::Value) -> Self {
+        Self { code: INTERNAL_ERROR_CODE, message: msg.into(), data: Some(data) }
     }
 
     pub fn invalid_params(msg: impl Into<String>) -> Self {
-        Self { code: -32602, message: msg.into(), data: None }
+        Self { code: INVALID_PARAMS_CODE, message: msg.into(), data: None }
+    }
+
+    pub fn invalid_params_with_data(msg: impl Into<String>, data: serde_json::Value) -> Self {
+        Self { code: INVALID_PARAMS_CODE, message: msg.into(), data: Some(data) }
     }
 
     pub fn method_not_found(method: impl Into<String>) -> Self {
-        Self { code: -32601, message: format!("Method not found: {}", method.into()), data: None }
+        Self {
+            code: METHOD_NOT_FOUND_CODE,
+            message: format!("{}: {}", METHOD_NOT_FOUND_PREFIX, method.into()),
+            data: None,
+        }
     }
 
     pub fn parse_error(msg: impl Into<String>) -> Self {
-        Self { code: -32700, message: msg.into(), data: None }
+        Self { code: PARSE_ERROR_CODE, message: msg.into(), data: None }
     }
 
     pub fn invalid_request(msg: impl Into<String>) -> Self {
-        Self { code: -32600, message: msg.into(), data: None }
+        Self { code: INVALID_REQUEST_CODE, message: msg.into(), data: None }
     }
 
     pub fn module_error(msg: impl Into<String>) -> Self {
-        Self { code: -32001, message: format!("Module error: {}", msg.into()), data: None }
+        Self {
+            code: MODULE_ERROR_CODE,
+            message: format!("{}: {}", MODULE_ERROR_PREFIX, msg.into()),
+            data: None,
+        }
     }
 
     pub fn transaction_error(msg: impl Into<String>) -> Self {
-        Self { code: -32002, message: format!("Transaction error: {}", msg.into()), data: None }
+        Self {
+            code: TRANSACTION_ERROR_CODE,
+            message: format!("{}: {}", TRANSACTION_ERROR_PREFIX, msg.into()),
+            data: None,
+        }
     }
 
     pub fn transaction_error_with_data(msg: impl Into<String>, data: serde_json::Value) -> Self {
         Self {
-            code: -32002,
-            message: format!("Transaction error: {}", msg.into()),
+            code: TRANSACTION_ERROR_CODE,
+            message: format!("{}: {}", TRANSACTION_ERROR_PREFIX, msg.into()),
             data: Some(data),
         }
     }

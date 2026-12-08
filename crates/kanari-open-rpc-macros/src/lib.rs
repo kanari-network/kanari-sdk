@@ -63,6 +63,7 @@ struct MethodDoc {
     description: Option<LitStr>,
     params: ExprArray,
     result: ExprTuple,
+    errors: ExprArray,
     tags: ExprArray,
 }
 
@@ -74,6 +75,7 @@ fn parse_method_doc(attr: Attribute) -> Result<MethodDoc> {
     let mut description = None;
     let mut params = None;
     let mut result = None;
+    let mut errors = None;
     let mut tags = None;
 
     for meta in metas {
@@ -90,6 +92,9 @@ fn parse_method_doc(attr: Attribute) -> Result<MethodDoc> {
             Meta::NameValue(name_value) if name_value.path.is_ident("result") => {
                 result = Some(expect_tuple(name_value.value, "result")?);
             }
+            Meta::NameValue(name_value) if name_value.path.is_ident("errors") => {
+                errors = Some(expect_array(name_value.value, "errors")?);
+            }
             Meta::NameValue(name_value) if name_value.path.is_ident("tags") => {
                 tags = Some(expect_array(name_value.value, "tags")?);
             }
@@ -104,6 +109,7 @@ fn parse_method_doc(attr: Attribute) -> Result<MethodDoc> {
         description,
         params: params.unwrap_or_else(empty_array),
         result: result.ok_or_else(|| syn::Error::new_spanned(&attr, "missing `result`"))?,
+        errors: errors.unwrap_or_else(empty_array),
         tags: tags.unwrap_or_else(empty_array),
     })
 }
@@ -116,6 +122,13 @@ fn expect_string_literal(expr: Expr, field: &str) -> Result<LitStr> {
     match expr {
         Expr::Lit(ExprLit { lit: Lit::Str(value), .. }) => Ok(value),
         other => Err(syn::Error::new_spanned(other, format!("{field} must be a string literal"))),
+    }
+}
+
+fn expect_str_or_expr(expr: Expr, _field: &str) -> Result<proc_macro2::TokenStream> {
+    match expr {
+        Expr::Lit(ExprLit { lit: Lit::Str(_), .. }) => Ok(quote!(#expr)),
+        other => Ok(quote!(#other)),
     }
 }
 
@@ -146,6 +159,8 @@ fn build_method_tokens(ident: &syn::Ident, doc: MethodDoc) -> Result<proc_macro2
         doc.params.elems.into_iter().map(build_param_tokens).collect::<Result<Vec<_>>>()?;
 
     let result = build_result_tokens(doc.result)?;
+    let errors =
+        doc.errors.elems.into_iter().map(build_error_tokens).collect::<Result<Vec<_>>>()?;
     let tags = doc
         .tags
         .elems
@@ -157,12 +172,13 @@ fn build_method_tokens(ident: &syn::Ident, doc: MethodDoc) -> Result<proc_macro2
         .collect::<Result<Vec<_>>>()?;
 
     Ok(quote! {
-        ::kanari_open_rpc::method(
+        ::kanari_open_rpc::method_with_errors(
             self::#ident,
             #summary,
             #description,
             vec![#(#params),*],
             #result,
+            vec![#(#errors),*],
             &[#(#tags),*],
         )
     })
@@ -204,6 +220,45 @@ fn build_result_tokens(tuple: ExprTuple) -> Result<proc_macro2::TokenStream> {
     Ok(quote! {
         ::kanari_open_rpc::result(#name, #description, #schema)
     })
+}
+
+fn build_error_tokens(expr: Expr) -> Result<proc_macro2::TokenStream> {
+    match expr {
+        Expr::Tuple(tuple) => {
+            if tuple.elems.len() != 3 {
+                return Err(syn::Error::new_spanned(
+                    tuple,
+                    "each errors entry must be (code, message, data_schema_or_none_expr)",
+                ));
+            }
+            let mut elems = tuple.elems.into_iter();
+            let code = expect_int_or_expr(elems.next().unwrap(), "error code")?;
+            let message = expect_str_or_expr(elems.next().unwrap(), "error message")?;
+            let data = elems.next().unwrap();
+            Ok(quote! {
+                ::kanari_open_rpc::error(#code, #message, #data)
+            })
+        }
+        // Allow shared ErrorObject expressions, e.g. crate::methods::err_invalid_params().
+        other => Ok(quote! { #other }),
+    }
+}
+
+fn expect_int_or_expr(expr: Expr, field: &str) -> Result<proc_macro2::TokenStream> {
+    match expr {
+        Expr::Lit(ExprLit { lit: Lit::Int(_), .. }) => Ok(quote!(#expr)),
+        Expr::Unary(ref unary) if matches!(unary.op, syn::UnOp::Neg(_)) => {
+            if let Expr::Lit(ExprLit { lit: Lit::Int(_), .. }) = *unary.expr {
+                Ok(quote!(#expr))
+            } else {
+                Err(syn::Error::new_spanned(
+                    unary,
+                    format!("{field} must be an int literal or expression"),
+                ))
+            }
+        }
+        other => Ok(quote!(#other)),
+    }
 }
 
 fn expect_bool_literal(expr: Expr, field: &str) -> Result<LitBool> {
