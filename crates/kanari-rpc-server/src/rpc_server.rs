@@ -21,7 +21,12 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer};
 use tracing::{debug, info};
 
-const MAX_RPC_BODY_BYTES: usize = 2 * 1024 * 1024;
+use crate::constants::{
+    DEFAULT_RPC_ID, JSON_MEDIA_TYPE, MAX_RPC_BODY_BYTES, RATE_LIMIT_ERROR_CODE, RATE_LIMIT_MESSAGE,
+    RPC_CONCURRENCY_LIMIT, RPC_RATE_LIMIT_PER_WINDOW, RPC_RATE_LIMIT_WINDOW,
+    RPC_RATE_LIMITER_MAX_TRACKED_IPS, RPC_ROUTE_METRICS, RPC_ROUTE_ROOT, RPC_ROUTE_RPC,
+    RPC_TIMEOUT_SECS,
+};
 
 use crate::{
     balance::{
@@ -65,10 +70,6 @@ pub(crate) struct RateWindow {
     pub(crate) request_count: u32,
 }
 
-pub(crate) const RPC_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(1);
-pub(crate) const RPC_RATE_LIMIT_PER_WINDOW: u32 = 200;
-pub(crate) const RPC_RATE_LIMITER_MAX_TRACKED_IPS: usize = 10_000;
-
 impl RpcRateLimiter {
     pub(crate) fn allow(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
@@ -108,6 +109,14 @@ impl RpcRateLimiter {
 /// Falls back to a loopback identity when the server is not served with
 /// [`SocketAddr`] connect info (e.g. in unit tests), which still rate-limits
 /// but cannot attribute requests per source.
+fn jsonrpc_error_body(id: u64, code: i32, message: impl Into<String>) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": crate::constants::JSONRPC_VERSION,
+        "error": { "code": code, "message": message.into() },
+        "id": id,
+    })
+}
+
 async fn rate_limit_by_ip(
     State(limiter): State<RpcRateLimiter>,
     request: Request,
@@ -121,18 +130,7 @@ async fn rate_limit_by_ip(
     if !limiter.allow(ip) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({
-                "jsonrpc": "2.0",
-                "error": {
-                    "code": -32005,
-                    "message": "Rate limit exceeded; retry later",
-                },
-                // RpcResponse.id is a non-optional u64 in the client schema, so
-                // a JSON-RPC null here breaks every client that hits the limit.
-                // Echoing a literal id is the pragmatic choice without buffering
-                // and re-serializing the request body to read the real id.
-                "id": 0,
-            })),
+            Json(jsonrpc_error_body(DEFAULT_RPC_ID, RATE_LIMIT_ERROR_CODE, RATE_LIMIT_MESSAGE)),
         )
             .into_response();
     }
@@ -144,14 +142,14 @@ pub fn create_router(state: RpcServerState) -> Router {
     let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
 
     Router::new()
-        .route("/", post(handle_rpc))
-        .route("/rpc", post(handle_rpc))
-        .route("/metrics", get(handle_metrics))
+        .route(RPC_ROUTE_ROOT, post(handle_rpc))
+        .route(RPC_ROUTE_RPC, post(handle_rpc))
+        .route(RPC_ROUTE_METRICS, get(handle_metrics))
         .layer(RequestBodyLimitLayer::new(MAX_RPC_BODY_BYTES))
-        .layer(tower::limit::ConcurrencyLimitLayer::new(128))
+        .layer(tower::limit::ConcurrencyLimitLayer::new(RPC_CONCURRENCY_LIMIT))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
-            std::time::Duration::from_secs(30),
+            Duration::from_secs(RPC_TIMEOUT_SECS),
         ))
         .layer(cors)
         .with_state(state)
@@ -178,18 +176,18 @@ async fn handle_rpc(State(state): State<RpcServerState>, req: Request) -> impl I
         req.headers().get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).is_some_and(
             |value| {
                 value.split(';').next().is_some_and(|media_type| {
-                    media_type.trim().eq_ignore_ascii_case("application/json")
+                    media_type.trim().eq_ignore_ascii_case(JSON_MEDIA_TYPE)
                 })
             },
         );
     if !is_json {
         return (
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Json(serde_json::json!({
-                "jsonrpc": "2.0",
-                "error": { "code": -32700, "message": "Content-Type must be application/json" },
-                "id": 0
-            })),
+            Json(jsonrpc_error_body(
+                DEFAULT_RPC_ID,
+                RpcError::parse_error("Content-Type must be application/json").code,
+                "Content-Type must be application/json",
+            )),
         )
             .into_response();
     }
@@ -198,35 +196,34 @@ async fn handle_rpc(State(state): State<RpcServerState>, req: Request) -> impl I
         Err(error) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "error": { "code": -32700, "message": format!("Unable to read request body: {error}") },
-                    "id": 0
-                })),
+                Json(jsonrpc_error_body(
+                    DEFAULT_RPC_ID,
+                    RpcError::parse_error(format!("Unable to read request body: {error}")).code,
+                    format!("Unable to read request body: {error}"),
+                )),
             )
                 .into_response();
         }
     };
-    let request = match run_rpc_dispatch(async move { serde_json::from_slice::<RpcRequest>(&body) })
-        .await
-    {
-        Ok(Ok(request)) => request,
-        Ok(Err(error)) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "error": { "code": -32700, "message": format!("Invalid JSON-RPC request: {error}") },
-                    "id": 0
-                })),
-            )
-                .into_response();
-        }
-        Err(error) => {
-            return (StatusCode::SERVICE_UNAVAILABLE, Json(internal_error_response(0, error)))
-                .into_response();
-        }
-    };
+    let request =
+        match run_rpc_dispatch(async move { serde_json::from_slice::<RpcRequest>(&body) }).await {
+            Ok(Ok(request)) => request,
+            Ok(Err(error)) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(jsonrpc_error_body(
+                        DEFAULT_RPC_ID,
+                        RpcError::parse_error(format!("Invalid JSON-RPC request: {error}")).code,
+                        format!("Invalid JSON-RPC request: {error}"),
+                    )),
+                )
+                    .into_response();
+            }
+            Err(error) => {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(internal_error_response(0, error)))
+                    .into_response();
+            }
+        };
     debug!("RPC request: method={}, id={}", request.method, request.id);
 
     let _vm_permit = if is_vm_heavy_rpc(&request.method) {
@@ -237,7 +234,7 @@ async fn handle_rpc(State(state): State<RpcServerState>, req: Request) -> impl I
                     StatusCode::OK,
                     Json(invalid_params_response(
                         request.id,
-                        "VM RPC capacity is temporarily exhausted; retry later",
+                        crate::constants::VM_RPC_CAPACITY_ERROR,
                     )),
                 )
                     .into_response();
@@ -453,18 +450,16 @@ async fn handle_health(state: &RpcServerState, request: &RpcRequest) -> RpcRespo
 async fn handle_gas_info(request: &RpcRequest) -> RpcResponse {
     let config = GasConfig::default();
     let requested = config.default_transaction_gas_price();
-    respond_with_value(
-        request.id,
-        serde_json::json!({
-            "model": GAS_MODEL,
-            "requested_gas_price": requested,
-            "effective_gas_price": effective_gas_price(requested),
-            "minimum_gas_price": config.min_gas_price,
-            "gas_limit": config.max_gas_per_tx,
-            "storage_price_per_byte": config.storage_price_per_byte,
-            "storage_rebate_rate": config.storage_rebate_rate,
-        }),
-    )
+    let response = GasInfoResponse {
+        model: GAS_MODEL.to_string(),
+        requested_gas_price: requested,
+        effective_gas_price: effective_gas_price(requested),
+        minimum_gas_price: config.min_gas_price,
+        gas_limit: config.max_gas_per_tx,
+        storage_price_per_byte: config.storage_price_per_byte,
+        storage_rebate_rate: config.storage_rebate_rate,
+    };
+    respond_with_serialize(request.id, response)
 }
 
 async fn handle_network_status(state: &RpcServerState, request: &RpcRequest) -> RpcResponse {

@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 /// Fixed claim: one 100 USD coin object. Gas is paid by the faucet sponsor in
 /// KANARI; splitting USD into multiple objects does not provide gas funds.
 const CLAIM_AMOUNT: u64 = 100_000_000;
-const FAUCET_GAS_LIMIT: u64 = 100_000;
+const FAUCET_GAS_LIMIT: u64 = crate::constants::DEFAULT_GAS_LIMIT;
 const FAUCET_GAS_PRICE: u64 = 1_000;
 
 #[derive(Debug, Clone)]
@@ -238,7 +238,7 @@ async fn mint_leg(
     let build_response = super::handle_build_call_function(
         state,
         &RpcRequest {
-            jsonrpc: "2.0".to_string(),
+            jsonrpc: crate::constants::JSONRPC_VERSION.to_string(),
             method: methods::BUILD_CALL_FUNCTION.to_string(),
             params: serde_json::to_value(&build_request)
                 .context("Failed to encode faucet build request")?,
@@ -263,7 +263,7 @@ async fn mint_leg(
     let submit_response = super::handle_call_function(
         state,
         &RpcRequest {
-            jsonrpc: "2.0".to_string(),
+            jsonrpc: crate::constants::JSONRPC_VERSION.to_string(),
             method: methods::CALL_FUNCTION.to_string(),
             params: serde_json::to_value(&prepared)
                 .context("Failed to encode faucet submit request")?,

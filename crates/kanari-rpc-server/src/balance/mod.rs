@@ -180,7 +180,7 @@ pub async fn handle_get_token_balance(state: &RpcServerState, request: &RpcReque
     let decimals = get_token_decimals(&state_guard, &target_token);
 
     RpcResponse {
-        jsonrpc: "2.0".into(),
+        jsonrpc: crate::constants::JSONRPC_VERSION.into(),
         result: Some(serde_json::json!({
             "token_type": req_data.token_type,
             "balance": final_balance,
@@ -215,7 +215,7 @@ pub async fn handle_get_owner_balances(
         .collect();
 
     RpcResponse {
-        jsonrpc: "2.0".into(),
+        jsonrpc: crate::constants::JSONRPC_VERSION.into(),
         result: Some(serde_json::json!({ "owner": req_data.owner, "balances": balances })),
         error: None,
         id: request.id,
