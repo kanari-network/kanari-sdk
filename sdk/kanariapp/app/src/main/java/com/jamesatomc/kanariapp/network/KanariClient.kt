@@ -815,8 +815,18 @@ class KanariClient(private val environment: KanariEnvironment) {
                         writeString(out, owner.address)
                     }
 
-                    ObjectOwnerKind.Shared -> writeUleb128(out, 1)
+                    is ObjectOwnerKind.Shared -> {
+                        writeUleb128(out, 1)
+                        // Rust: Shared { initial_shared_version: u64 } — the
+                        // u64 is part of the variant, not an Option.
+                        writeU64(out, owner.initialSharedVersion)
+                    }
+
                     ObjectOwnerKind.Immutable -> writeUleb128(out, 2)
+                    is ObjectOwnerKind.ObjectOwner -> {
+                        writeUleb128(out, 3)
+                        writeString(out, owner.objectId)
+                    }
                 }
             } else {
                 out.write(0)
@@ -854,20 +864,11 @@ class KanariClient(private val environment: KanariEnvironment) {
 
     private fun writeObjectRef(out: ByteArrayOutputStream, ref: ObjectRef) {
         writeString(out, ref.objectId)
-        // version: option<u64>
-        if (ref.version != null) {
-            out.write(1)
-            writeU64(out, ref.version)
-        } else {
-            out.write(0)
-        }
-        // digest: option<string>
-        if (ref.digest != null) {
-            out.write(1)
-            writeString(out, ref.digest)
-        } else {
-            out.write(0)
-        }
+        // Rust ObjectRef has required fields: version: u64, digest: String.
+        // The old Option tags (0x01/0x00) are gone; writing them makes this
+        // wallet sign a different transaction hash than the node computes.
+        writeU64(out, ref.version ?: 0u)
+        writeString(out, ref.digest ?: "")
     }
 
     private fun writeGasPayment(out: ByteArrayOutputStream, gp: GasPayment) {

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 pub use kanari_open_rpc_macros::{open_rpc, open_rpc_method};
 
-pub const OPENRPC_VERSION: &str = "1.3.2";
+pub const OPENRPC_VERSION: &str = "1.3.3";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Project {
@@ -131,7 +131,17 @@ pub struct MethodObject {
     pub params: Vec<ContentDescriptorObject>,
     pub result: ContentDescriptorObject,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<ErrorObject>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<TagObject>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ErrorObject {
+    pub code: i32,
+    pub message: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -156,14 +166,31 @@ pub fn method(
     result: ContentDescriptorObject,
     tags: &[&'static str],
 ) -> MethodObject {
+    method_with_errors(name, summary, description, params, result, Vec::new(), tags)
+}
+
+pub fn method_with_errors(
+    name: &'static str,
+    summary: &'static str,
+    description: Option<&'static str>,
+    params: Vec<ContentDescriptorObject>,
+    result: ContentDescriptorObject,
+    errors: Vec<ErrorObject>,
+    tags: &[&'static str],
+) -> MethodObject {
     MethodObject {
         name,
         summary,
         description,
         params,
         result,
+        errors,
         tags: tags.iter().map(|name| TagObject { name }).collect(),
     }
+}
+
+pub fn error(code: i32, message: &'static str, data: Option<Value>) -> ErrorObject {
+    ErrorObject { code, message, data }
 }
 
 pub fn param(

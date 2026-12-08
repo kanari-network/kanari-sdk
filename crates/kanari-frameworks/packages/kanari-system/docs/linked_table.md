@@ -9,7 +9,7 @@ are linked for ordered insertion and removal.
 NOTE: <code>contains</code> uses name-based existence (<code><a href="dynamic_field.md#0x2_dynamic_field_exists_">dynamic_field::exists_</a></code>)
 because this runtime exposes no typed existence check; a field with the
 same name but a different value type would report present and then abort
-on <code><a href="borrow.md#0x2_borrow">borrow</a></code> with a type mismatch instead.
+on <code>borrow</code> with a type mismatch instead.
 
 
 -  [Resource `LinkedTable`](#0x2_linked_table_LinkedTable)
@@ -340,7 +340,7 @@ Insert at the back. Aborts when <code>k</code> already exists.
 Immutably borrow the value for <code>k</code>. Aborts when absent.
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="borrow.md#0x2_borrow">borrow</a>&lt;K: <b>copy</b>, drop, store, V: store&gt;(<a href="table.md#0x2_table">table</a>: &<a href="linked_table.md#0x2_linked_table_LinkedTable">linked_table::LinkedTable</a>&lt;K, V&gt;, k: K): &V
+<pre><code><b>public</b> <b>fun</b> <a href="linked_table.md#0x2_linked_table_borrow">borrow</a>&lt;K: <b>copy</b>, drop, store, V: store&gt;(<a href="table.md#0x2_table">table</a>: &<a href="linked_table.md#0x2_linked_table_LinkedTable">linked_table::LinkedTable</a>&lt;K, V&gt;, k: K): &V
 </code></pre>
 
 
@@ -349,7 +349,7 @@ Immutably borrow the value for <code>k</code>. Aborts when absent.
 <summary>Implementation</summary>
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="borrow.md#0x2_borrow">borrow</a>&lt;K: <b>copy</b> + drop + store, V: store&gt;(
+<pre><code><b>public</b> <b>fun</b> <a href="linked_table.md#0x2_linked_table_borrow">borrow</a>&lt;K: <b>copy</b> + drop + store, V: store&gt;(
     <a href="table.md#0x2_table">table</a>: &<a href="linked_table.md#0x2_linked_table_LinkedTable">LinkedTable</a>&lt;K, V&gt;,
     k: K
 ): &V {

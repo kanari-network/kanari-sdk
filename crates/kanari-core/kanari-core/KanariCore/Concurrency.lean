@@ -29,7 +29,7 @@ theorem increment_count (c : Counts) (k : AccessKey) :
   unfold increment
   simp
 
--- Decrement of zero saturates (modelled as Nat sub; use saturating in Rust).
+-- Decrement of zero saturates (modelled as Nat subtraction).
 theorem decrement_saturates (c : Counts) (k : AccessKey) (h : c.counts k = 0) :
     (decrement c k).counts k = 0 := by
   unfold decrement
@@ -39,7 +39,7 @@ theorem decrement_saturates (c : Counts) (k : AccessKey) (h : c.counts k = 0) :
 theorem empty_counts_zero (k : AccessKey) : emptyCounts.counts k = 0 := rfl
 
 -- Removing all pending txs resets counts to zero (modelled as fold).
-def removeAll (c : Counts) : Counts := { counts := fun _ => 0 }
+def removeAll (_c : Counts) : Counts := { counts := fun _ => 0 }
 
 theorem removeAll_zero (c : Counts) (k : AccessKey) : (removeAll c).counts k = 0 := rfl
 

@@ -18,7 +18,7 @@ const MODULE_FILE: &str = "james.mv";
 /// (the arg slot itself stays an empty placeholder).
 fn mutable_object_input(object_id: &str, owner: &MoveAccountAddress) -> ObjectInput {
     ObjectInput {
-        object_ref: ObjectRef::new(object_id.to_string(), None, None),
+        object_ref: ObjectRef::new(object_id.to_string(), 1, "0xdigest".to_string()),
         owner: Some(ObjectOwnerKind::AddressOwner(kanari_types::object::object_id_for_address(
             owner,
         ))),

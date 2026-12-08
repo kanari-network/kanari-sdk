@@ -77,7 +77,6 @@ module tester::uniswap_amm {
             id: object::new(ctx),
             supply: balance::new_supply(witness)
         };
-        object::save_object(&faucet);
         transfer::public_transfer(faucet, tx_context::sender(ctx));
     }
 
@@ -90,7 +89,6 @@ module tester::uniswap_amm {
         assert!(amount > 0, E_ZERO_AMOUNT);
         let balance = balance::increase_supply(&mut faucet.supply, amount);
         let coin = coin::from_balance(balance, ctx);
-        object::save_object(faucet);
         transfer::public_transfer(coin, tx_context::sender(ctx));
     }
 
@@ -144,7 +142,7 @@ module tester::uniswap_amm {
         balance::merge(&mut pool.reserve_x, bal_x);
         balance::merge(&mut pool.reserve_y, bal_y);
         pool.lp_supply = pool.lp_supply + (shares as u64);
-        object::save_object(pool);
+
 
         let receipt = Receipt {
             id: object::new(ctx),
@@ -185,7 +183,7 @@ module tester::uniswap_amm {
         balance::merge(&mut pool.reserve_x, in_bal);
         let out_bal = balance::split(&mut pool.reserve_y, (amount_out as u64));
         transfer::public_transfer(coin::from_balance(out_bal, ctx), sender);
-        object::save_object(pool);
+
         event::emit(
             SwapEvent {
                 sender,
@@ -229,7 +227,7 @@ module tester::uniswap_amm {
         let out_y = balance::split(&mut pool.reserve_y, (amount_y as u64));
         transfer::public_transfer(coin::from_balance(out_x, ctx), sender);
         transfer::public_transfer(coin::from_balance(out_y, ctx), sender);
-        object::save_object(pool);
+
         event::emit(
             RemoveLiquidityEvent {
                 sender,

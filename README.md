@@ -28,6 +28,14 @@ Read [Checkpoint and Height Design Invariants](crates/kanari-core/CHECKPOINT_DES
 before changing core checkpoint, DAG, sync, state-root, or transaction-counting
 behavior.
 
+## Move Object Model
+
+The v2 Move runtime stores application state as canonical objects. Owned,
+shared, immutable, and object-owned values use explicit object ownership;
+dynamic-field values are live child objects. Move global-storage writes are
+rejected, and legacy resource keys are not part of the canonical state root.
+Move modules and required system metadata remain separate canonical records.
+
 ## Prerequisites
 
 - Rust stable and Cargo

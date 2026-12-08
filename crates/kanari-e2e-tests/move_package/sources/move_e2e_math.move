@@ -1,4 +1,5 @@
 module kanari_e2e_tests::move_e2e_math {
+
     use kanari_system::math;
 
     const E_BAD_MATH: u64 = 10;
@@ -111,4 +112,5 @@ module kanari_e2e_tests::move_e2e_math {
         assert!(is_even(x) == even, E_BAD_MATH);
         assert!(is_odd(x) == odd, E_BAD_MATH);
     }
+
 }

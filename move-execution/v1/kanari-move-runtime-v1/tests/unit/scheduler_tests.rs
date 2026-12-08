@@ -23,7 +23,7 @@ fn create_dummy_tx(sender: &str, module: &str, object: Option<&str>) -> SignedTr
         object_inputs: object
             .map(|obj| {
                 vec![ObjectInput {
-                    object_ref: ObjectRef::new(obj.to_string(), None, None),
+                    object_ref: ObjectRef::new(obj.to_string(), 1, "0xdigest".to_string()),
                     owner: Some(ObjectOwnerKind::AddressOwner(sender.to_string())),
                     mutable: true,
                 }]

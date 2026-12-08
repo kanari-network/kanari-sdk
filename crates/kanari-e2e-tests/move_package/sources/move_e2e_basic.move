@@ -1,4 +1,5 @@
 module kanari_e2e_tests::move_e2e_basic {
+
     use std::ascii;
     use std::string;
     use kanari_system::coin::{Self, CoinMetadata};
@@ -24,7 +25,9 @@ module kanari_e2e_tests::move_e2e_basic {
 
     /// Mint more TEST_COIN from the shared treasury cap.
     public entry fun mint_more(
-        cap: &mut coin::TreasuryCap<TEST_COIN>, amount: u64, ctx: &mut TxContext
+        cap: &mut coin::TreasuryCap<TEST_COIN>,
+        amount: u64,
+        ctx: &mut TxContext
     ) {
         let sender = tx_context::sender(ctx);
         transfer::public_transfer(
@@ -40,7 +43,8 @@ module kanari_e2e_tests::move_e2e_basic {
 
     /// Entry wrapper so the treasury cap supply can be read back across calls.
     public entry fun e2e_check_total_supply(
-        cap: &coin::TreasuryCap<TEST_COIN>, expected: u64
+        cap: &coin::TreasuryCap<TEST_COIN>,
+        expected: u64
     ) {
         assert!(coin::total_supply(cap) == expected, E_BAD_SUPPLY);
     }
@@ -103,4 +107,5 @@ module kanari_e2e_tests::move_e2e_basic {
         transfer::share_object(metadata);
         transfer::public_transfer(first_mut, sender);
     }
+
 }

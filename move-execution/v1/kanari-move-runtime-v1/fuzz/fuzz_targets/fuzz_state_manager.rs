@@ -80,7 +80,7 @@ fuzz_target!(|data: &[u8]| {
                 let owner_kind = match unstructured.int_in_range::<u32>(0..=3).unwrap_or(0) {
                     0 => ObjectOwnerKind::AddressOwner(owner.to_hex_literal()),
                     1 => ObjectOwnerKind::AddressOwner(object_id.to_hex_literal()),
-                    2 => ObjectOwnerKind::Shared,
+                    2 => ObjectOwnerKind::Shared { initial_shared_version: 1 },
                     _ => ObjectOwnerKind::Immutable,
                 };
 

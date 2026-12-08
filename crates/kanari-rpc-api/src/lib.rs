@@ -33,12 +33,29 @@ pub mod methods {
         schema_object, schema_string,
     };
 
+    pub fn err_invalid_params() -> ::kanari_open_rpc::ErrorObject {
+        ::kanari_open_rpc::error(
+            crate::error::INVALID_PARAMS_CODE,
+            "Invalid params",
+            Some(::kanari_open_rpc::schema_object()),
+        )
+    }
+
+    pub fn err_internal_error() -> ::kanari_open_rpc::ErrorObject {
+        ::kanari_open_rpc::error(
+            crate::error::INTERNAL_ERROR_CODE,
+            "Internal error",
+            Some(::kanari_open_rpc::schema_object()),
+        )
+    }
+
     // Owner & Balance
     #[open_rpc_method(
         summary = "Get owner info",
         description = "Returns owner data including balances, modules, and owned objects.",
         params = [("owner", "Target owner address.", true, schema_string())],
         result = ("owner", "Owner information object.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["owner", "balance"]
     )]
     pub const GET_OWNER: &str = "kanari_getOwner";
@@ -52,6 +69,7 @@ pub mod methods {
             object_schema(&[("owner", schema_string()), ("token_type", schema_string())])
         )],
         result = ("balance", "Token balance payload with raw balance and optional decimals.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["owner", "balance"]
     )]
     pub const GET_TOKEN_BALANCE: &str = "kanari_getTokenBalance";
@@ -65,6 +83,7 @@ pub mod methods {
             object_schema(&[("owner", schema_string())])
         )],
         result = ("balances", "All owner balances.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["owner", "balance"]
     )]
     pub const GET_OWNER_BALANCES: &str = "kanari_getOwnerBalances";
@@ -73,6 +92,7 @@ pub mod methods {
         description = "Returns visible token metadata and supply summaries.",
         params = [],
         result = ("tokens", "List of tracked token summaries.", schema_array(schema_object())),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["balance"]
     )]
     pub const LIST_TOKENS: &str = "kanari_listTokens";
@@ -86,6 +106,7 @@ pub mod methods {
             object_schema(&[("token_type", schema_string())])
         )],
         result = ("asset", "Fungible asset summary.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["asset", "balance"]
     )]
     pub const GET_FUNGIBLE_ASSET: &str = "kanari_getFungibleAsset";
@@ -106,6 +127,7 @@ pub mod methods {
             ])
         )],
         result = ("holders", "Fungible asset holders with optional next_cursor.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["asset", "balance"]
     )]
     pub const GET_FUNGIBLE_ASSET_HOLDERS: &str = "kanari_getFungibleAssetHolders";
@@ -123,6 +145,7 @@ pub mod methods {
             ])
         )],
         result = ("transactions", "Fungible asset transaction list. Each transfer carries transfer_decimals from on-chain CoinMetadata (null when unknown) and previous_owner when the effect records one; effect-derived entries have no transfer_amount. Clients must never assume fallback decimals.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["asset", "transaction"]
     )]
     pub const GET_FUNGIBLE_ASSET_TRANSACTIONS: &str = "kanari_getFungibleAssetTransactions";
@@ -133,6 +156,7 @@ pub mod methods {
         description = "Returns a simplified block view by height.",
         params = [("height", "Block height.", true, schema_integer())],
         result = ("block", "Block summary.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["block"]
     )]
     pub const GET_BLOCK: &str = "kanari_getBlock";
@@ -141,6 +165,7 @@ pub mod methods {
         description = "Returns full block contents including transactions.",
         params = [("height", "Block height.", true, schema_integer())],
         result = ("block", "Full block payload.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["block"]
     )]
     pub const GET_FULL_BLOCK: &str = "kanari_getFullBlock";
@@ -149,6 +174,7 @@ pub mod methods {
         description = "Returns the latest committed block height.",
         params = [],
         result = ("height", "Current chain height.", schema_integer()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["block"]
     )]
     pub const GET_BLOCK_HEIGHT: &str = "kanari_getBlockHeight";
@@ -162,6 +188,7 @@ pub mod methods {
             schema_string()
         )],
         result = ("transaction", "Transaction details. Transfers carry transfer_decimals from on-chain CoinMetadata (null when unknown), previous_owner when recorded, and transfer_amount only when parsed from args. No fallback decimals are ever invented.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["transaction"]
     )]
     pub const GET_TRANSACTION: &str = "kanari_getTransaction";
@@ -179,6 +206,7 @@ pub mod methods {
             ])
         )],
         result = ("transactions", "Transaction detail list, newest first. A page shorter than `limit` means the walk reached the end. Transfers carry transfer_decimals from on-chain CoinMetadata (null when unknown), previous_owner when recorded, and transfer_amount only when parsed from args. No fallback decimals are ever invented.", schema_array(schema_object())),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["transaction"]
     )]
     pub const GET_ALL_TRANSACTIONS: &str = "kanari_getAllTransactions";
@@ -192,6 +220,7 @@ pub mod methods {
             object_schema(&[("owner", optional_schema(schema_string()))])
         )],
         result = ("count", "Number of matching transactions.", schema_integer()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["transaction"]
     )]
     pub const COUNT_TRANSACTIONS: &str = "kanari_countTransactions";
@@ -200,6 +229,7 @@ pub mod methods {
         description = "Submits a transfer or burn transaction to the mempool.",
         params = [("transaction", "Signed transaction payload.", true, schema_object())],
         result = ("submission", "Submission status payload.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["transaction"]
     )]
     pub const SUBMIT_OBJECT_TRANSFER: &str = "kanari_submitObjectTransfer";
@@ -208,6 +238,7 @@ pub mod methods {
         description = "Applies the shared NativeTransferPolicyContract: the backend selects canonical native coin refs and gas payment, then returns a canonical unsigned transfer payload. One native coin may cover transfer plus gas; otherwise distinct transfer and gas coins are selected.",
         params = [("transaction", "Unsigned native transfer payload.", true, schema_object())],
         result = ("transaction", "Prepared object-transfer request.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["transaction"]
     )]
     pub const BUILD_NATIVE_TRANSFER: &str = "kanari_buildNativeTransfer";
@@ -216,6 +247,7 @@ pub mod methods {
         description = "Builds a backend-approved pay::join_vec step for native KANARI or the requested Coin<T>, reserving a separate native KANARI gas coin.",
         params = [("transaction", "Unsigned native coin consolidation payload.", true, schema_object())],
         result = ("call", "Prepared call-function request for joining coin objects.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["transaction"]
     )]
     pub const BUILD_NATIVE_COIN_CONSOLIDATION: &str = "kanari_buildNativeCoinConsolidation";
@@ -226,6 +258,7 @@ pub mod methods {
         description = "Returns aggregate blockchain statistics.",
         params = [],
         result = ("stats", "Blockchain statistics.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["system"]
     )]
     pub const GET_STATS: &str = "kanari_getStats";
@@ -239,6 +272,7 @@ pub mod methods {
             object_schema(&[("audit", schema_boolean())])
         )],
         result = ("status", "Sparse Merkle tree diagnostics.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["system", "debug"]
     )]
     pub const GET_SMT_STATUS: &str = "kanari_getSmtStatus";
@@ -252,6 +286,7 @@ pub mod methods {
             object_schema(&[])
         )],
         result = ("snapshot", "Canonical state snapshot diagnostics.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["system", "debug"]
     )]
     pub const GET_CANONICAL_STATE_SNAPSHOT: &str = "kanari_getCanonicalStateSnapshot";
@@ -265,6 +300,7 @@ pub mod methods {
             object_schema(&[("entries", schema_array(schema_object()))])
         )],
         result = ("diff", "Canonical state divergence diagnostics.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["system", "debug"]
     )]
     pub const COMPARE_CANONICAL_STATE_SNAPSHOT: &str = "kanari_compareCanonicalStateSnapshot";
@@ -274,6 +310,7 @@ pub mod methods {
         description = "Returns runtime health and guard configuration.",
         params = [],
         result = ("health", "Health status payload.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["system"]
     )]
     pub const HEALTH: &str = "kanari_health";
@@ -282,6 +319,7 @@ pub mod methods {
         description = "Returns the active gas policy and both requested and effective default gas prices.",
         params = [],
         result = ("gas", "Active gas policy metadata.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["system"]
     )]
     pub const GET_GAS_INFO: &str = "kanari_getGasInfo";
@@ -290,6 +328,7 @@ pub mod methods {
         description = "Returns the configured validator authority set for this node.",
         params = [],
         result = ("network", "Network authority status payload.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["system"]
     )]
     pub const GET_NETWORK_STATUS: &str = "kanari_getNetworkStatus";
@@ -300,6 +339,7 @@ pub mod methods {
         description = "Publishes Move module bytecode. If the module id already exists, this performs a compatibility-checked upgrade.",
         params = [("module", "Module publication payload.", true, schema_object())],
         result = ("publication", "Publish/upgrade execution or pending status.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["module"]
     )]
     pub const PUBLISH_MODULE: &str = "kanari_publishModule";
@@ -308,6 +348,7 @@ pub mod methods {
         description = "Alias of kanari_publishModule for compatibility-checked module upgrades.",
         params = [("module", "Module upgrade payload.", true, schema_object())],
         result = ("upgrade", "Upgrade execution or pending status.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["module"]
     )]
     pub const UPGRADE_MODULE: &str = "kanari_upgradeModule";
@@ -316,6 +357,7 @@ pub mod methods {
         description = "Resolves gas payment for a module publication or compatibility-checked upgrade and returns a canonical unsigned request.",
         params = [("module", "Unsigned module publication/upgrade payload.", true, schema_object())],
         result = ("module", "Prepared publish/upgrade-module request.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["module"]
     )]
     pub const BUILD_PUBLISH_MODULE: &str = "kanari_buildPublishModule";
@@ -324,6 +366,7 @@ pub mod methods {
         description = "Alias of kanari_buildPublishModule for compatibility-checked module upgrades.",
         params = [("module", "Unsigned module upgrade payload.", true, schema_object())],
         result = ("module", "Prepared upgrade-module request.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["module"]
     )]
     pub const BUILD_UPGRADE_MODULE: &str = "kanari_buildUpgradeModule";
@@ -332,6 +375,7 @@ pub mod methods {
         description = "Publishes multiple Move modules atomically in one package transaction. Existing module ids are compatibility-checked upgrades.",
         params = [("package", "Package publication payload.", true, schema_object())],
         result = ("publication", "Publish/upgrade execution or pending status.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["module"]
     )]
     pub const PUBLISH_PACKAGE: &str = "kanari_publishPackage";
@@ -340,6 +384,7 @@ pub mod methods {
         description = "Alias of kanari_publishPackage for compatibility-checked atomic package upgrades.",
         params = [("package", "Package upgrade payload.", true, schema_object())],
         result = ("upgrade", "Upgrade execution or pending status.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["module"]
     )]
     pub const UPGRADE_PACKAGE: &str = "kanari_upgradePackage";
@@ -348,6 +393,7 @@ pub mod methods {
         description = "Resolves gas payment for an atomic package publication or compatibility-checked upgrade and returns a canonical unsigned request.",
         params = [("package", "Unsigned package publication/upgrade payload.", true, schema_object())],
         result = ("package", "Prepared publish/upgrade-package request.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["module"]
     )]
     pub const BUILD_PUBLISH_PACKAGE: &str = "kanari_buildPublishPackage";
@@ -356,6 +402,7 @@ pub mod methods {
         description = "Alias of kanari_buildPublishPackage for compatibility-checked atomic package upgrades.",
         params = [("package", "Unsigned package upgrade payload.", true, schema_object())],
         result = ("package", "Prepared upgrade-package request.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["module"]
     )]
     pub const BUILD_UPGRADE_PACKAGE: &str = "kanari_buildUpgradePackage";
@@ -369,6 +416,7 @@ pub mod methods {
             object_schema(&[("address", schema_string()), ("name", schema_string())])
         )],
         result = ("module", "Module metadata.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["module"]
     )]
     pub const GET_MODULE: &str = "kanari_getModule";
@@ -377,9 +425,24 @@ pub mod methods {
         description = "Lists all known published modules.",
         params = [],
         result = ("modules", "Module metadata list.", schema_array(schema_object())),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["module"]
     )]
     pub const LIST_MODULES: &str = "kanari_listModules";
+    #[open_rpc_method(
+        summary = "Get account packages",
+        description = "Returns Move packages/modules related to an account address (published modules and package ids referenced by owned objects).",
+        params = [(
+            "request",
+            "Account package lookup payload.",
+            true,
+            object_schema(&[("address", schema_string())])
+        )],
+        result = ("packages", "Account package summary.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
+        tags = ["module", "account"]
+    )]
+    pub const GET_ACCOUNT_PACKAGES: &str = "kanari_getAccountPackages";
     #[open_rpc_method(
         summary = "Verify module bytecode",
         description = "Deserializes module bytes and returns basic verification outcome.",
@@ -390,6 +453,7 @@ pub mod methods {
             object_schema(&[("module_bytes", schema_array(schema_integer()))])
         )],
         result = ("verification", "Verification result.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["module"]
     )]
     pub const VERIFY_MODULE: &str = "kanari_verifyModule";
@@ -400,6 +464,7 @@ pub mod methods {
         description = "Submits or executes a Move entry function transaction.",
         params = [("call", "Function call payload.", true, schema_object())],
         result = ("call_result", "Execution or pending result.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["function"]
     )]
     pub const CALL_FUNCTION: &str = "kanari_callFunction";
@@ -408,6 +473,7 @@ pub mod methods {
         description = "Resolves object inputs and gas payment for a Move entry function call and returns a canonical unsigned request.",
         params = [("call", "Unsigned function call payload.", true, schema_object())],
         result = ("call", "Prepared call-function request.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["function"]
     )]
     pub const BUILD_CALL_FUNCTION: &str = "kanari_buildCallFunction";
@@ -416,6 +482,7 @@ pub mod methods {
         description = "Selects a token coin object, resolves gas, and returns a canonical unsigned Move call for token transfer.",
         params = [("call", "Unsigned token transfer payload.", true, schema_object())],
         result = ("call", "Prepared token-transfer call request.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["function"]
     )]
     pub const BUILD_TOKEN_TRANSFER: &str = "kanari_buildTokenTransfer";
@@ -424,6 +491,7 @@ pub mod methods {
         description = "Resolves the owned NFT object input and gas, and returns a canonical unsigned `0x2::transfer::public_transfer<T>` call.",
         params = [("call", "Unsigned NFT transfer payload.", true, schema_object())],
         result = ("call", "Prepared NFT-transfer call request.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["nft"]
     )]
     pub const BUILD_NFT_TRANSFER: &str = "kanari_buildNftTransfer";
@@ -432,6 +500,7 @@ pub mod methods {
         description = "Resolves the KRC-1155 Balance object inputs and gas, and returns a canonical unsigned `kanari_system::krc_1155::transfer` call. Pass `object_id` to spend one specific Balance object, or `token_type` to have the server select up to three owned Balance objects of that type covering `amount`, using `transfer_two` or `transfer_three` when a single object is short.",
         params = [("call", "Unsigned KRC-1155 transfer payload.", true, schema_object())],
         result = ("call", "Prepared KRC-1155-transfer call request.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["krc1155"]
     )]
     pub const BUILD_KRC1155_TRANSFER: &str = "kanari_buildKrc1155Transfer";
@@ -440,6 +509,7 @@ pub mod methods {
         description = "Mints exactly 100 USD as two 50 USD coin objects to an address, with per-address cooldown. The node sponsor pays gas.",
         params = [("request", "Faucet claim payload.", true, schema_object())],
         result = ("faucet_result", "Faucet claim result.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["faucet"]
     )]
     pub const REQUEST_USD_FAUCET: &str = "kanari_requestUsdFaucet";
@@ -448,6 +518,7 @@ pub mod methods {
         description = "Returns the web faucet configuration and whether it is enabled.",
         params = [("request", "Empty payload.", false, schema_object())],
         result = ("faucet_status", "Faucet status payload.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["faucet"]
     )]
     pub const GET_USD_FAUCET_STATUS: &str = "kanari_getUsdFaucetStatus";
@@ -461,6 +532,7 @@ pub mod methods {
             schema_array(schema_object())
         )],
         result = ("view_result", "Read-only execution result.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["function"]
     )]
     pub const VIEW_FUNCTION: &str = "kanari_viewFunction";
@@ -476,6 +548,7 @@ pub mod methods {
             object_schema(&[("object_id", schema_string())])
         )],
         result = ("object", "Object info payload.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["object"]
     )]
     pub const GET_OBJECT: &str = "kanari_getObject";
@@ -492,6 +565,7 @@ pub mod methods {
             ])
         )],
         result = ("objects", "Owned object list.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["object"]
     )]
     pub const GET_OWNED_OBJECTS: &str = "kanari_getOwnedObjects";
@@ -505,6 +579,7 @@ pub mod methods {
             object_schema(&[("object_type", schema_string())])
         )],
         result = ("objects", "Object list.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["object"]
     )]
     pub const GET_OBJECTS_BY_TYPE: &str = "kanari_getObjectsByType";
@@ -518,6 +593,7 @@ pub mod methods {
             object_schema(&[])
         )],
         result = ("objects", "Filtered object list.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["object"]
     )]
     pub const GET_OBJECTS: &str = "kanari_getObjects";
@@ -531,6 +607,7 @@ pub mod methods {
             object_schema(&[("object_ref", schema_object())])
         )],
         result = ("object", "Exact object ref match payload.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["object"]
     )]
     pub const GET_OBJECT_BY_REF: &str = "kanari_getObjectByRef";
@@ -541,6 +618,7 @@ pub mod methods {
         description = "Returns NFT-like objects owned by one owner.",
         params = [("owner", "Target owner address.", true, schema_string())],
         result = ("nfts", "Owned NFT list.", schema_array(schema_object())),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["nft"]
     )]
     pub const GET_OWNED_NFTS: &str = "kanari_getOwnedNfts";
@@ -551,6 +629,7 @@ pub mod methods {
         description = "Returns indexed NFT collections.",
         params = [],
         result = ("collections", "Collection list.", schema_array(schema_object())),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["nft"]
     )]
     pub const LIST_COLLECTIONS: &str = "kanari_listCollections";
@@ -559,6 +638,7 @@ pub mod methods {
         description = "Returns NFTs that belong to one collection id.",
         params = [("id", "Collection id.", true, schema_string())],
         result = ("nfts", "Collection NFT list.", schema_array(schema_object())),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["nft"]
     )]
     pub const GET_NFTS_BY_COLLECTION: &str = "kanari_getNftsByCollection";
@@ -569,6 +649,7 @@ pub mod methods {
         description = "Returns KRC-1155 Balance objects owned by one owner.",
         params = [("owner", "Target owner address.", true, schema_string())],
         result = ("balances", "Owned KRC-1155 balance list.", schema_array(schema_object())),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["krc1155"]
     )]
     pub const GET_OWNED_KRC1155_BALANCES: &str = "kanari_getOwnedKrc1155Balances";
@@ -577,6 +658,7 @@ pub mod methods {
         description = "Returns a KRC-1155 TokenType object by id.",
         params = [("id", "Token type id.", true, schema_string())],
         result = ("token_type", "KRC-1155 token type.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
         tags = ["krc1155"]
     )]
     pub const GET_KRC1155_TOKEN_TYPE: &str = "kanari_getKrc1155TokenType";

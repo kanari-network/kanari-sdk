@@ -1,3 +1,4 @@
+#![allow(clippy::needless_borrow)]
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -543,7 +544,7 @@ async fn submitted_transaction_hash_is_queryable() {
 
     let transaction = Transaction::new_transfer_with_object_ref_and_gas(
         sender_tagged.clone(),
-        kanari_types::transaction::ObjectRef::new("0xaaaa", Some(1), Some("0xtest".to_string())),
+        kanari_types::transaction::ObjectRef::new("0xaaaa", 1, "0xtest".to_string()),
         recipient_address.clone(),
         1,
         1_000_000,
@@ -610,8 +611,8 @@ async fn transaction_cursor_walks_pages_without_repeats_or_gaps() {
             // Distinct coin objects so the mempool never sees a conflict.
             kanari_types::transaction::ObjectRef::new(
                 format!("0xaaa{object_index}"),
-                Some(1),
-                Some("0xtest".to_string()),
+                1,
+                "0xtest".to_string(),
             ),
             recipient_address.clone(),
             1,
@@ -704,8 +705,8 @@ async fn transaction_count_matches_full_cursor_walk() {
             sender_tagged.clone(),
             kanari_types::transaction::ObjectRef::new(
                 format!("0xaaa{object_index}"),
-                Some(1),
-                Some("0xtest".to_string()),
+                1,
+                "0xtest".to_string(),
             ),
             recipient_address.clone(),
             1,
@@ -800,7 +801,7 @@ async fn submit_transaction_can_execute_immediately() {
     let recipient_address = recipient.address.clone();
     let transaction = Transaction::new_transfer_with_object_ref(
         sender_tagged.clone(),
-        kanari_types::transaction::ObjectRef::new("0xaaaa", Some(1), Some("0xtest".to_string())),
+        kanari_types::transaction::ObjectRef::new("0xaaaa", 1, "0xtest".to_string()),
         recipient_address.clone(),
         1,
     );

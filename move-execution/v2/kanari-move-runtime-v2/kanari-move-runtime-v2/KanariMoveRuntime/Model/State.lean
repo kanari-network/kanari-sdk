@@ -6,50 +6,42 @@ public import KanariMoveRuntime.Model.Treasury
 /-!
 # Kanari Move Runtime v2 — state model
 
-Trusted core: the runtime's cached supply bookkeeping
+Trusted core: the runtime's object-derived supply bookkeeping
 (`crates/kanari-move-runtime-v2/src/state/supply/`, `state/apply/mod.rs`).
 
-`State` captures what `validate_cached_supply_invariants` reads:
+`State` captures what `validate_supply_inventory` reads:
 
-- `tokenSupplies : TokenType → Nat` — wallet-visible supply cache,
-  maintained by `capture_supply_changed` / owner reconciliation.
-- `capTotal : TreasuryCap → Nat` — treasury-cap total supply per cap.
-- `supplyRecord : TreasuryCap → Nat` — the persisted `supply:...` record mirror
-  used by `issued_supply_for_token`.
+- `tokenSupplies : TokenType → Nat` — wallet-visible supply derived from
+  canonical `Coin<T>` / `Balance<T>` objects (`inventory.visible`); no owner
+  ledger is maintained.
+- `capTotal : TreasuryCap → Nat` — treasury-cap total supply per scanned cap.
 
 `capTotal` is authoritative for the check (`totalSupply` in
-`Supply/Statement.lean`); `tokenSupplies` and `supplyRecord` are caches that
-the runtime reconciles before validating. The model keeps them in the state
-so cached and persisted totals are not conflated, but the proven invariant
-only depends on `capTotal` and the coin list.
+`Supply/Statement.lean`); `tokenSupplies` is a derived observation. The proven
+invariant only depends on `capTotal` and the coin list.
 
 The supply invariant (in `Supply/Statement.lean`) is:
 
     ∀ T, wallet_visible_supply(T) ≤ total_supply(T)
 
 where `wallet_visible_supply(T)` is the sum of `Coin` balances and
-`total_supply(T)` is the treasury-cap total. This is what
-`validate_cached_supply_invariants` checks in `validate_token_supply_bound`.
+`total_supply(T)` is the scanned treasury-cap total. This is what
+`validate_supply_inventory` checks in `validate_token_supply_bound`.
 -/
 
 @[expose] public section
 
 namespace KanariMoveRuntime
 
-/-- The runtime's supply bookkeeping state.
-- `tokenSupplies` maps each token type to its wallet-visible supply cache
-  (`global_token_supplies`).
-- `capTotal` maps each treasury cap to its `total_supply` field.
-- `supplyRecord` maps each treasury cap to the persisted `supply:...`
-  record used by `issued_supply_for_token`.
--/
+/-- The runtime's supply-relevant state projection.
+- `tokenSupplies` maps each token type to the object-derived visible supply
+  (`inventory.visible`).
+- `capTotal` maps each treasury cap to its `total_supply` field. -/
 structure State where
-  /-- Wallet-visible supply cache per token type. -/
+  /-- Object-derived wallet-visible supply per token type. -/
   tokenSupplies : TokenType → Nat
   /-- Treasury-cap total supply per cap. -/
   capTotal : TreasuryCap → Nat
-  /-- Persisted `supply:...` record per treasury cap. -/
-  supplyRecord : TreasuryCap → Nat
 
 /-- Overwrite the cached total supply of `cap`. This mirrors replacing the
 `total_supply` field of the shared treasury-cap object. -/

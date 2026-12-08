@@ -1,0 +1,374 @@
+// Copyright (c) KanariNetwork, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Transaction execution wave scheduling and parallel execution helpers for the blockchain engine.
+//! This module provides functionality for executing transactions in parallel using a wave-based scheduling approach.
+//! It includes functions for scheduling transactions into waves based on their access patterns, executing each wave in parallel, and applying the resulting changesets to the blockchain state.
+//! The module also handles error recovery, including retrying failed transactions serially and ensuring that the final state is consistent and valid.
+//! The wave-based execution model allows for efficient parallel processing of transactions while maintaining the correctness and integrity
+//! of the blockchain state.
+
+use super::*;
+
+impl super::BlockchainEngine {
+    pub fn find_pending_transaction(
+        &self,
+        transaction_hash: &[u8],
+    ) -> Option<PendingTransactionRecord> {
+        self.mempool_read()
+            .pending_txs
+            .iter()
+            .find(|record| record.signed_tx.transaction_hash() == transaction_hash)
+            .cloned()
+    }
+
+    /// Filters pending transaction records by a predicate, returning up to `limit` matches.
+    /// Returns the newest `limit` pending transactions matching `predicate`,
+    /// optionally resuming after `cursor_hash`.
+    ///
+    /// The second element reports whether the cursor was passed, and rows are
+    /// then strictly after it. Cursor detection runs before the predicate so
+    /// the cursor row is found even if the filter would reject it. When the
+    /// cursor is still pending the scan skips down to it; when it has already
+    /// committed, the whole pool is newer than it, so nothing is returned and
+    /// the flag stays `false`.
+    pub fn filter_pending_transaction_records<F>(
+        &self,
+        limit: usize,
+        cursor_hash: Option<&[u8]>,
+        mut predicate: F,
+    ) -> (Vec<PendingTransactionRecord>, bool)
+    where
+        F: FnMut(&PendingTransactionRecord) -> bool,
+    {
+        let mut cursor_passed = cursor_hash.is_none();
+        let mut results = Vec::with_capacity(limit.min(MAX_QUERY_RESULTS));
+        let mempool = self.mempool_read();
+        for record in mempool.pending_txs.iter().rev() {
+            if results.len() >= limit {
+                break;
+            }
+            if !cursor_passed {
+                if cursor_hash == Some(record.signed_tx.transaction_hash()) {
+                    cursor_passed = true;
+                }
+                continue;
+            }
+            if predicate(record) {
+                results.push(record.clone());
+            }
+        }
+        (results, cursor_passed)
+    }
+
+    /// Returns a snapshot of all pending signed transactions in the mempool.
+    pub fn pending_transactions_snapshot(&self) -> Vec<SignedTransaction> {
+        self.pending_signed_transactions()
+    }
+
+    pub(super) fn pending_signed_transactions(&self) -> Vec<SignedTransaction> {
+        self.mempool_read().pending_txs.iter().map(|record| record.signed_tx.clone()).collect()
+    }
+
+    /// Selects a conflict-free subset of transactions for parallel execution.
+    pub(crate) fn select_conflict_free_transactions(
+        transactions: Vec<SignedTransaction>,
+    ) -> Vec<SignedTransaction> {
+        let mut selected = Vec::with_capacity(transactions.len());
+        let mut reserved_keys = HashSet::new();
+
+        for signed_tx in transactions {
+            let mut conflict_keys = signed_tx.transaction.get_conflict_keys();
+            conflict_keys.sort();
+            conflict_keys.dedup();
+
+            if conflict_keys.iter().any(|conflict_key| reserved_keys.contains(conflict_key)) {
+                continue;
+            }
+
+            reserved_keys.extend(conflict_keys);
+            selected.push(signed_tx);
+        }
+
+        debug_assert!(
+            {
+                let mut check_keys = HashSet::new();
+                let mut ok = true;
+                for tx in &selected {
+                    let mut keys = tx.transaction.get_conflict_keys();
+                    keys.sort();
+                    keys.dedup();
+                    for k in &keys {
+                        if !check_keys.insert(k.clone()) {
+                            ok = false;
+                        }
+                    }
+                }
+                ok
+            },
+            "select_conflict_free_transactions produced duplicate conflict keys"
+        );
+
+        selected
+    }
+
+    pub(super) fn transaction_lane_rank(tx: &SignedTransaction) -> u8 {
+        let object_inputs = tx.transaction.object_inputs();
+        if object_inputs
+            .iter()
+            .any(|input| matches!(input.owner, Some(ObjectOwnerKind::Shared { .. })))
+        {
+            return 2;
+        }
+        if object_inputs.is_empty() {
+            return 0;
+        }
+        1
+    }
+
+    /// Derives the congestion access key used to throttle transactions per hot object.
+    pub(crate) fn congestion_access_key(tx: &Transaction) -> String {
+        tx.congestion_access_key()
+    }
+
+    pub(super) fn dag_hot_object_tx_cap() -> usize {
+        env_usize_positive(
+            "KANARI_DAG_HOT_OBJECT_TX_CAP",
+            DEFAULT_MAX_DAG_VERTEX_TXS_PER_HOT_OBJECT,
+        )
+    }
+
+    pub(super) fn pending_sort_key(tx: &SignedTransaction) -> (u8, String, String, Vec<u8>) {
+        (
+            Self::transaction_lane_rank(tx),
+            tx.transaction.primary_access_key(),
+            tx.transaction.sender_address().to_string(),
+            tx.transaction_hash().to_vec(),
+        )
+    }
+
+    pub(super) fn dag_lane_aware_selection_enabled() -> bool {
+        env_flag_default_true("KANARI_DAG_LANE_AWARE")
+    }
+
+    pub(super) fn owned_fast_checkpoint_tx_cap() -> usize {
+        env_usize_positive(
+            "KANARI_OWNED_FAST_CHECKPOINT_MAX_TXS",
+            DEFAULT_MAX_OWNED_FAST_CHECKPOINT_TRANSACTIONS,
+        )
+    }
+
+    pub(super) fn owned_fastpath_audit_interval() -> Option<u64> {
+        // Default periodic strict audit for owned-fastpath checkpoints.
+        env_u64_interval(
+            "KANARI_OWNED_FASTPATH_AUDIT_INTERVAL",
+            DEFAULT_OWNED_FASTPATH_AUDIT_INTERVAL,
+        )
+    }
+
+    pub(super) fn owned_fastpath_smt_audit_enabled() -> bool {
+        Self::env_flag_enabled("KANARI_OWNED_FASTPATH_AUDIT_SMT")
+    }
+
+    pub(super) fn is_owned_fast_path_eligible(tx: &SignedTransaction) -> bool {
+        !tx.transaction.has_shared_object_input()
+    }
+
+    /// Returns conflict-free owned-fast-path transactions suitable for single-authority checkpoints.
+    ///
+    /// Sorting and conflict keys were derived once when the transaction was
+    /// admitted, so selection only clones the transactions that are actually
+    /// selected instead of re-deriving metadata for every pending tx.
+    pub fn pending_owned_fast_path_transactions_snapshot(&self) -> Vec<SignedTransaction> {
+        struct DecoratedPendingTx<'a> {
+            primary_access_key: &'a str,
+            sender_address: &'a str,
+            tx_hash: &'a [u8],
+            conflict_keys: &'a [String],
+            record_index: usize,
+        }
+
+        let mempool = self.mempool_read();
+        let mut decorated = mempool
+            .pending_txs
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| Self::is_owned_fast_path_eligible(&record.signed_tx))
+            .map(|(record_index, record)| DecoratedPendingTx {
+                primary_access_key: &record.primary_access_key,
+                sender_address: &record.sender_address,
+                tx_hash: &record.tx_hash,
+                conflict_keys: &record.conflict_keys,
+                record_index,
+            })
+            .collect::<Vec<_>>();
+        if decorated.is_empty() {
+            return Vec::new();
+        }
+
+        decorated.sort_by(|a, b| {
+            a.primary_access_key
+                .cmp(b.primary_access_key)
+                .then_with(|| a.sender_address.cmp(b.sender_address))
+                .then_with(|| a.tx_hash.cmp(b.tx_hash))
+        });
+
+        let cap = Self::owned_fast_checkpoint_tx_cap();
+        let mut reserved_keys: HashSet<&str> = HashSet::new();
+        let mut selected = Vec::with_capacity(decorated.len().min(cap));
+        for candidate in decorated {
+            if candidate.conflict_keys.iter().any(|key| reserved_keys.contains(key.as_str())) {
+                continue;
+            }
+            reserved_keys.extend(candidate.conflict_keys.iter().map(String::as_str));
+            selected.push(mempool.pending_txs[candidate.record_index].signed_tx.clone());
+            if selected.len() >= cap {
+                break;
+            }
+        }
+        selected
+    }
+
+    /// Returns conflict-free transactions with byte and hot-object caps for DAG production.
+    pub fn pending_conflict_free_transactions_snapshot(&self) -> Vec<SignedTransaction> {
+        let mut transactions = self.pending_signed_transactions();
+        if transactions.is_empty() {
+            return Vec::new();
+        }
+        if Self::dag_lane_aware_selection_enabled() {
+            let mut keyed: Vec<(_, SignedTransaction)> =
+                transactions.into_iter().map(|tx| (Self::pending_sort_key(&tx), tx)).collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            transactions = keyed.into_iter().map(|(_, tx)| tx).collect();
+        } else {
+            transactions.sort_by(|a, b| {
+                a.transaction
+                    .primary_access_key()
+                    .cmp(&b.transaction.primary_access_key())
+                    .then_with(|| {
+                        a.transaction.sender_address().cmp(b.transaction.sender_address())
+                    })
+                    .then_with(|| a.transaction_hash().cmp(b.transaction_hash()))
+            });
+        }
+        let selected = Self::select_conflict_free_transactions(transactions);
+        let hot_object_tx_cap = Self::dag_hot_object_tx_cap();
+        let mut hot_object_counts = AHashMap::<String, usize>::new();
+        let mut total_bytes = 0usize;
+        let mut ready = Vec::with_capacity(selected.len().min(MAX_DAG_VERTEX_TRANSACTIONS));
+        for signed_tx in selected {
+            if ready.len() >= MAX_DAG_VERTEX_TRANSACTIONS {
+                break;
+            }
+            let primary_access_key = signed_tx.transaction.primary_access_key();
+            if hot_object_counts.get(&primary_access_key).copied().unwrap_or(0) >= hot_object_tx_cap
+            {
+                continue;
+            }
+            let Ok(size) = bcs::serialized_size(&signed_tx) else {
+                break;
+            };
+            let Some(next_total) = total_bytes.checked_add(size) else {
+                break;
+            };
+            if next_total > MAX_DAG_VERTEX_TRANSACTION_BYTES {
+                break;
+            }
+            total_bytes = next_total;
+            *hot_object_counts.entry(primary_access_key).or_insert(0) += 1;
+            ready.push(signed_tx);
+        }
+        ready
+    }
+
+    /// Returns the current number of pending transactions in the mempool.
+    pub fn pending_transaction_len(&self) -> usize {
+        self.mempool_read().pending_txs.len()
+    }
+
+    /// Record the highest peer height observed by sync.
+    pub fn set_observed_network_height(&self, height: u64) {
+        let mut current = self.observed_network_height.load(Ordering::Relaxed);
+        while height > current {
+            match self.observed_network_height.compare_exchange_weak(
+                current,
+                height,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => current = next,
+            }
+        }
+    }
+
+    /// Highest peer height observed by sync.
+    pub fn observed_network_height(&self) -> u64 {
+        self.observed_network_height.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn sync_admission_lag_threshold() -> u64 {
+        env_u64_positive("KANARI_SYNC_ADMISSION_LAG", DEFAULT_SYNC_ADMISSION_LAG)
+    }
+
+    /// True when this node is far enough behind observed peers that accepting
+    /// new local txs would likely stall on missing DAG/quorum evidence.
+    /// This is an admission gate only; checkpoint/DAG sync paths are unaffected.
+    pub fn is_far_behind_observed_network(&self) -> bool {
+        let observed = self.observed_network_height();
+        if observed == 0 {
+            return false;
+        }
+        let local = match self.blockchain.read() {
+            Ok(chain) => chain.height(),
+            Err(poisoned) => {
+                log::error!("Blockchain lock poisoned in sync admission check, recovering...");
+                poisoned.into_inner().height()
+            }
+        };
+        let lag = Self::sync_admission_lag_threshold();
+        observed > local.saturating_add(lag)
+    }
+
+    pub(super) fn resolve_account_objects(
+        &self,
+        state: &StateManager,
+        owner_addr: &AccountAddress,
+    ) -> Result<Vec<ObjectInfo>> {
+        let mut unique_ids = state
+            .get_owned_objects(owner_addr)
+            .with_context(|| format!("Failed to load owned-object index for {owner_addr:#x}"))?;
+        unique_ids.sort();
+        unique_ids.dedup();
+
+        let mut coins = Vec::new();
+        let mut others = Vec::new();
+
+        for id in unique_ids {
+            let obj = state
+                .get_object(&id)
+                .with_context(|| format!("Failed to load indexed object {id}"))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Owned-object index references missing object {id}")
+                })?;
+            let coin_amount = if CoinModule::is_coin_object_type(&obj.type_) {
+                CoinModule::read_balance(&obj.data)
+            } else {
+                None
+            };
+            let info = Self::object_info_from_created_object(id.clone(), obj);
+
+            if let Some(amount) = coin_amount
+                && amount > 0
+            {
+                coins.push((amount, info));
+                continue;
+            }
+            others.push(info);
+        }
+
+        coins.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        others.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(coins.into_iter().map(|(_, info)| info).chain(others).collect())
+    }
+}

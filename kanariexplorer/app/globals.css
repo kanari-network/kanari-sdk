@@ -760,6 +760,11 @@ h1, h2, h3, p { margin-top: 0; }
 .data-row--tokens { grid-template-columns: minmax(0, 1.35fr) minmax(170px, .55fr) minmax(180px, .75fr); }
 .data-row--account { grid-template-columns: minmax(0, 1fr) minmax(160px, .45fr); }
 .data-row--objects { padding: 28px 34px 32px; grid-template-columns: 1fr; gap: 20px; }
+.data-row--module { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px 28px; }
+.data-row--module .object-main { grid-column: 1 / -1; }
+.data-row--module .object-detail-grid { grid-column: 1 / -1; grid-template-columns: minmax(90px, .35fr) minmax(110px, .35fr) minmax(0, 2fr); gap: 18px 28px; }
+.data-row--module .object-detail-field--wide { grid-column: auto; }
+.data-row--module .module-functions-details { grid-column: auto; min-width: 0; }
 .module-row { padding: 20px 24px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(90px, .25fr) minmax(260px, .65fr); gap: 18px; align-items: center; border-bottom: 1px solid var(--line); }
 .primary-text { min-width: 0; color: var(--ink); font-weight: 900; }
 .muted-text { color: var(--muted); }
@@ -1116,6 +1121,19 @@ html.dark .graph-change-card--mutated > .graph-change-card__top > .graph-change-
   }
   .data-row--objects .object-detail-field--wide {
     grid-column: auto;
+  }
+  .panel > .data-list > .data-row--module {
+    min-height: 0;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .data-row--module .object-detail-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .data-row--module .object-detail-field--wide {
+    grid-column: 1 / -1;
+  }
+  .data-row--module .module-functions-details {
+    grid-column: 1 / -1;
   }
   .status-pill,
   .tag {

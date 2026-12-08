@@ -2,7 +2,7 @@ module james::james {
 
     use kanari_system::coin;
     use kanari_system::coin::{Coin, TreasuryCap};
-    use kanari_system::deny_list::{Self, DenyCap, DenyList};
+    use kanari_system::deny_list::{DenyCap, DenyList};
     use kanari_system::pay;
     use kanari_system::tx_context::{TxContext};
     use std::option;
@@ -68,9 +68,10 @@ module james::james {
         c: &mut coin::Coin<JAMES>,
         amount: u64,
         recipient: address,
+        deny_list: &DenyList,
         ctx: &mut TxContext
     ) {
-        transfer_amount_with_list(c, amount, recipient, deny_list::borrow_singleton(), ctx);
+        transfer_amount_with_list(c, amount, recipient, deny_list, ctx);
     }
 
     /// Same transfer against an explicitly passed list. Used by unit tests,

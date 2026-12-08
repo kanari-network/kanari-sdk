@@ -14,7 +14,7 @@ fn transfer_helper_builds_native_execute_function() {
     );
     let tx = Transaction::new_transfer_with_object_ref(
         "0x1".to_string(),
-        ObjectRef::new(coin_object_id.clone(), Some(1), Some("0xtestdigest".to_string())),
+        ObjectRef::new(coin_object_id.clone(), 1, "0xtestdigest".to_string()),
         "0x2".to_string(),
         42,
     );
@@ -51,7 +51,7 @@ fn transfer_helper_builds_execute_function_with_coin_input() {
     );
     let tx = Transaction::new_transfer_with_object_ref(
         "0x1".to_string(),
-        ObjectRef::new(coin_object_id.clone(), Some(1), Some("0xtestdigest".to_string())),
+        ObjectRef::new(coin_object_id.clone(), 1, "0xtestdigest".to_string()),
         "0x2".to_string(),
         42,
     );
@@ -88,7 +88,7 @@ fn native_transfer_uses_abi_coin_id_not_object_input_order() {
     );
     let mut tx = Transaction::new_transfer_with_object_ref(
         "0x1".to_string(),
-        ObjectRef::new(coin_object_id.clone(), Some(1), Some("0xtestdigest".to_string())),
+        ObjectRef::new(coin_object_id.clone(), 1, "0xtestdigest".to_string()),
         "0x2".to_string(),
         42,
     );
@@ -100,8 +100,8 @@ fn native_transfer_uses_abi_coin_id_not_object_input_order() {
         ObjectInput {
             object_ref: ObjectRef::new(
                 format!("0x{:064x}", 0xbbbbu64),
-                Some(1),
-                Some("0xotherdigest".to_string()),
+                1,
+                "0xotherdigest".to_string(),
             ),
             owner: None,
             mutable: false,
@@ -120,7 +120,7 @@ fn native_transfer_uses_abi_coin_id_not_object_input_order() {
 
 #[test]
 fn transfer_helper_preserves_full_object_ref_metadata() {
-    let object_ref = ObjectRef::new("0xaaaa".to_string(), Some(7), Some("0xdigest".to_string()));
+    let object_ref = ObjectRef::new("0xaaaa".to_string(), 7, "0xdigest".to_string());
     let tx = Transaction::new_transfer_with_object_ref(
         "0x1".to_string(),
         object_ref.clone(),
@@ -165,7 +165,7 @@ fn burn_helper_builds_native_execute_function() {
 #[test]
 fn upgrade_transactions_have_upgrade_type_labels() {
     let gas_payment = GasPayment {
-        payment_objects: vec![ObjectRef::new("0xgas", Some(7), Some("0xdigest".to_string()))],
+        payment_objects: vec![ObjectRef::new("0xgas", 7, "0xdigest".to_string())],
         owner: "0x1".to_string(),
         budget: 100_000,
         price: 1,
@@ -315,7 +315,7 @@ fn verified_transaction_rejects_tampered_signed_payload() {
 
 #[test]
 fn object_access_identity_unifies_read_write_and_gas_roles() {
-    let object_ref = ObjectRef::new("0x42", Some(1), Some("digest".to_string()));
+    let object_ref = ObjectRef::new("0x42", 1, "digest".to_string());
     let tx = Transaction::ExecuteFunction {
         sender: "0x1".to_string(),
         module: "example".to_string(),
@@ -346,8 +346,8 @@ fn object_access_identity_unifies_read_write_and_gas_roles() {
 
 #[test]
 fn access_key_helpers_prefer_mutable_object_then_gas() {
-    let object_ref = ObjectRef::new("0x42", Some(1), Some("digest".to_string()));
-    let gas_ref = ObjectRef::new("0x99", Some(1), Some("gasdigest".to_string()));
+    let object_ref = ObjectRef::new("0x42", 1, "digest".to_string());
+    let gas_ref = ObjectRef::new("0x99", 1, "gasdigest".to_string());
     let tx = Transaction::ExecuteFunction {
         sender: "0x1".to_string(),
         module: "example".to_string(),
@@ -377,10 +377,41 @@ fn access_key_helpers_prefer_mutable_object_then_gas() {
 }
 
 #[test]
-fn bcs_round_trips_optional_object_metadata() {
-    let object_ref = ObjectRef::new("0x42", None, None);
+fn bcs_round_trips_required_object_metadata() {
+    let object_ref = ObjectRef::new("0x42", 1, "digest".to_string());
     let bytes = bcs::to_bytes(&object_ref).unwrap();
     assert_eq!(bcs::from_bytes::<ObjectRef>(&bytes).unwrap(), object_ref);
+}
+
+#[test]
+fn object_owner_kind_supports_object_owned_objects() {
+    let parent = format!("0x{:064x}", 0x1234u64);
+    let owner = ObjectOwnerKind::object_owner(parent.clone());
+
+    assert!(owner.is_object_owned());
+    assert!(!owner.is_address_owned());
+    assert!(owner.is_owned());
+    assert_eq!(owner.owner_object_id(), Some(parent.as_str()));
+    assert_eq!(owner.owner_address(), Some(AccountAddress::from_hex_literal(&parent).unwrap()));
+    // Object owners are not address accounts and must never pass sender checks.
+    assert_eq!(owner.address_account_strict(), None);
+    assert_eq!(owner.address_account_parsed().unwrap(), None);
+}
+
+#[test]
+fn object_owner_kind_bcs_discriminants_are_stable() {
+    // Appending the new variant must not shift existing persisted variants.
+    let address = bcs::to_bytes(&ObjectOwnerKind::AddressOwner("0x1".to_string())).unwrap();
+    assert_eq!(address[0], 0);
+    let shared = bcs::to_bytes(&ObjectOwnerKind::Shared { initial_shared_version: 7 }).unwrap();
+    assert_eq!(shared[0], 1);
+    assert_eq!(
+        bcs::from_bytes::<ObjectOwnerKind>(&shared).unwrap(),
+        ObjectOwnerKind::Shared { initial_shared_version: 7 }
+    );
+    assert_eq!(bcs::to_bytes(&ObjectOwnerKind::Immutable).unwrap(), vec![2]);
+    let object = bcs::to_bytes(&ObjectOwnerKind::ObjectOwner("0x1".to_string())).unwrap();
+    assert_eq!(object[0], 3);
 }
 
 #[test]

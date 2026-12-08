@@ -89,7 +89,7 @@ fuzz_target!(|data: &[u8]| {
                     1 => ObjectOwnerKind::AddressOwner(
                         kanari_types::object::object_id_for_address(&object_id),
                     ),
-                    2 => ObjectOwnerKind::Shared,
+                    2 => ObjectOwnerKind::Shared { initial_shared_version: 1 },
                     _ => ObjectOwnerKind::Immutable,
                 };
 

@@ -22,18 +22,6 @@ pub struct OwnerInfo {
     pub owned_objects: Option<Vec<ObjectInfo>>,
 }
 
-/// Token balance info.
-/// `decimals` is optional: `None` means on-chain metadata unknown —
-/// callers must show unknown, never invent 9/6/0.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TokenBalance {
-    pub token_type: String,
-    pub amount: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decimals: Option<u8>,
-    pub symbol: String,
-}
-
 /// Checkpoint-backed block view response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockInfo {

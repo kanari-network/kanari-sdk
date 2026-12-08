@@ -1,4 +1,5 @@
 module kanari_escrow::usdt {
+
     use kanari_system::coin;
     use kanari_system::coin::{Coin, TreasuryCap};
     use kanari_system::tx_context::{TxContext};
@@ -29,8 +30,12 @@ module kanari_escrow::usdt {
             b"USDT",
             b"USDT Token",
             b"",
-            option::some(url::new_unsafe_from_bytes(b"https://assets.coingecko.com/coins/images/6319/standard/USDT.png?1769615602")),
-            ctx,
+            option::some(
+                url::new_unsafe_from_bytes(
+                    b"https://assets.coingecko.com/coins/images/6319/standard/USDT.png?1769615602"
+                )
+            ),
+            ctx
         );
         let sender = kanari_system::tx_context::sender(ctx);
         transfer::public_transfer(treasury, sender);
@@ -47,7 +52,7 @@ module kanari_escrow::usdt {
         treasury_cap: &mut TreasuryCap<USDT>,
         amount: u64,
         recipient: address,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ) {
         // Mint a new Coin with the specified amount
         let coin = coin::mint<USDT>(treasury_cap, amount, ctx);
@@ -63,7 +68,7 @@ module kanari_escrow::usdt {
         c: &mut coin::Coin<USDT>,
         amount: u64,
         recipient: address,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ) {
         // 1. Check if sender is the same as recipient, if so, do nothing
         let sender = kanari_system::tx_context::sender(ctx);
@@ -84,7 +89,7 @@ module kanari_escrow::usdt {
         treasury_cap: &mut TreasuryCap<USDT>,
         c: &mut Coin<USDT>,
         amount: u64,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ) {
         let to_burn = coin::split(c, amount, ctx);
         let _burned = coin::burn(treasury_cap, to_burn);
@@ -98,7 +103,7 @@ module kanari_escrow::usdt {
     public entry fun update_icon(
         treasury_cap: &TreasuryCap<USDT>,
         metadata: &mut coin::CoinMetadata<USDT>,
-        new_url: vector<u8>,
+        new_url: vector<u8>
     ) {
         let new_url_obj = url::new_unsafe_from_bytes(new_url);
         coin::update_icon_url<USDT>(treasury_cap, metadata, option::some(new_url_obj));
@@ -108,7 +113,7 @@ module kanari_escrow::usdt {
     public entry fun update_name(
         treasury_cap: &TreasuryCap<USDT>,
         metadata: &mut coin::CoinMetadata<USDT>,
-        new_name: vector<u8>,
+        new_name: vector<u8>
     ) {
         let name_str = string::utf8(new_name);
         coin::update_name<USDT>(treasury_cap, metadata, name_str);
@@ -118,7 +123,7 @@ module kanari_escrow::usdt {
     public entry fun update_symbol(
         treasury_cap: &TreasuryCap<USDT>,
         metadata: &mut coin::CoinMetadata<USDT>,
-        new_symbol: vector<u8>,
+        new_symbol: vector<u8>
     ) {
         let symbol_str = ascii::string(new_symbol);
         coin::update_symbol<USDT>(treasury_cap, metadata, symbol_str);
@@ -128,9 +133,10 @@ module kanari_escrow::usdt {
     public entry fun update_description(
         treasury_cap: &TreasuryCap<USDT>,
         metadata: &mut coin::CoinMetadata<USDT>,
-        new_description: vector<u8>,
+        new_description: vector<u8>
     ) {
         let desc_str = string::utf8(new_description);
         coin::update_description<USDT>(treasury_cap, metadata, desc_str);
     }
+
 }

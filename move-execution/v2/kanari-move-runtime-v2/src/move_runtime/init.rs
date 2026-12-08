@@ -112,11 +112,13 @@ impl MoveRuntime {
         let sender_addr = sender.unwrap_or(AccountAddress::ZERO);
         let epoch_timestamp_ms = timestamp.unwrap_or(TxContextModule::DEFAULT_EPOCH_TIMESTAMP_MS);
         let tx_hash = if let Some(raw_tx_hash) = tx_hash {
-            if raw_tx_hash.len() == TxContextModule::TX_HASH_LENGTH as usize {
-                raw_tx_hash.to_vec()
-            } else {
-                blake3(raw_tx_hash).to_vec()
-            }
+            anyhow::ensure!(
+                raw_tx_hash.len() == TxContextModule::TX_HASH_LENGTH as usize,
+                "transaction digest must be {} bytes, got {}",
+                TxContextModule::TX_HASH_LENGTH,
+                raw_tx_hash.len()
+            );
+            raw_tx_hash.to_vec()
         } else {
             let mut input = Vec::new();
             input.extend_from_slice(TxContextModule::TX_HASH_DOMAIN);

@@ -62,7 +62,7 @@ pub(crate) fn transaction_error_response(
     message: impl Into<String>,
 ) -> RpcResponse {
     RpcResponse {
-        jsonrpc: "2.0".into(),
+        jsonrpc: crate::constants::JSONRPC_VERSION.into(),
         result: None,
         error: Some(transaction_error_with_reason(message)),
         id: request_id,

@@ -401,7 +401,7 @@ impl MoveRuntime {
     ) -> Result<ChangeSet> {
         let module_ids = module_ids.into_iter().collect::<Vec<_>>();
         Self::record_package_object(&mut cs, sender, &module_ids)?;
-        self.parse_move_changeset(&move_changeset, &mut cs);
+        self.parse_move_changeset(&move_changeset, &mut cs)?;
         self.parse_move_events(events, &mut cs);
 
         if let Some((gas_limit, gas_price)) = gas_info {
@@ -516,30 +516,16 @@ impl MoveRuntime {
         let SessionNativeOutputs {
             transferred,
             events,
-            saved,
             deleted,
             dynamic_fields,
-            borrowed,
             claimed_witnesses,
-            child_links,
         } = SessionNativeOutputs::drain(session.get_native_extensions());
 
-        self.record_session_metadata_writes(cs, claimed_witnesses, child_links, None)?;
+        self.record_session_metadata_writes(cs, claimed_witnesses, None)?;
 
         self.add_transferred_objects_to_changeset(cs, transferred, false, None)?;
         SessionNativeOutputs::apply_simple_effects(cs, events, deleted, dynamic_fields);
 
-        let empty_mutables: Vec<LoadedMutableObject> = Vec::new();
-        let mut processed_ids = HashSet::new();
-        self.upsert_saved_and_borrowed_objects(
-            cs,
-            &empty_mutables,
-            saved,
-            borrowed,
-            "init-saved",
-            "init-borrowed",
-            &mut processed_ids,
-        )?;
         Ok(())
     }
 

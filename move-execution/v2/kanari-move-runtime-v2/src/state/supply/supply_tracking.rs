@@ -18,7 +18,7 @@ impl StateManager {
         context: &str,
         error: &anyhow::Error,
     ) -> Result<()> {
-        log::error!("[StateManager] Supply invariant check failed {}: {}", context, error);
-        anyhow::bail!("Supply invariant check failed {}: {}", context, error)
+        log::error!("[StateManager] Supply invariant check failed {}: {error:#}", context);
+        anyhow::bail!("Supply invariant check failed {}: {error:#}", context)
     }
 }

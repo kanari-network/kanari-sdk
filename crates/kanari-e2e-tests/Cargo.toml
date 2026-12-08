@@ -31,7 +31,6 @@ kanari-rpc-server.workspace = true
 [dev-dependencies]
 kanari-common.workspace = true
 kanari-auth.workspace = true
-kanari-db-common.workspace = true
 kanari-faucet.workspace = true
 kanari-open-rpc.workspace = true
 kanari-open-rpc-spec.workspace = true

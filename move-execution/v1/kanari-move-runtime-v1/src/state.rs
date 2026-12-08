@@ -1451,7 +1451,7 @@ impl StateManager {
                     ObjectOwnerKind::AddressOwner(_) => {
                         matches!(object.owner_kind, ObjectOwnerKind::AddressOwner(_))
                     }
-                    ObjectOwnerKind::Shared => matches!(object.owner_kind, ObjectOwnerKind::Shared),
+                    ObjectOwnerKind::Shared { .. } => matches!(object.owner_kind, ObjectOwnerKind::Shared { .. }),
                     ObjectOwnerKind::Immutable => {
                         matches!(object.owner_kind, ObjectOwnerKind::Immutable)
                     }
@@ -1618,7 +1618,7 @@ pub(crate) fn default_owner_kind_for_type(
     owner: AccountAddress,
 ) -> ObjectOwnerKind {
     if type_name.contains("::clock::Clock") {
-        ObjectOwnerKind::Shared
+        ObjectOwnerKind::Shared { initial_shared_version: 1 }
     } else if type_name.contains("::coin::CoinMetadata<") {
         ObjectOwnerKind::Immutable
     } else {

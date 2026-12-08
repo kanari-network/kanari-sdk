@@ -41,12 +41,30 @@ A separate correspondence artifact records 21 apply anchors plus 4 batch-burn
 anchors over the supply-relevant parts of `state/apply` and `state/supply`,
 mirrors Rust's derived tracked set and object-decoded locked-value sums, and reduces the
 mirrored phase order to `applyFull_safe`. A drift checker detects shifted or
-deleted anchors. This is a line-anchored Lean mirror, not a proof about Rust
-execution or about code outside the declared ranges.
+deleted anchors. Current Rust derives supply from `Coin<T>`/`Balance<T>`/
+`TreasuryCap<T>` objects and has no scalar supply record or explicit per-owner
+`i128` delta fold; the Lean `ownerDeltas`/`caps` fields are an abstraction of
+those object-derived balances, not a line-by-line mirror of a fold. This is a
+line-anchored Lean correspondence artifact, not a proof about Rust execution or
+about code outside the declared ranges.
+
+A further, independent model covers `MoveRuntime::load_object_by_ref_checked`
+(`src/move_runtime/mod.rs:391-433`). `Runtime.ObjectRefValidation` models the
+lookup-miss path, the shared/non-shared version selector
+(`initial_shared_version` vs stored version), and the digest check, and proves
+`load_ok_iff_valid` plus the error classifications. The digest is tied to the
+object fields (`id`, `version`, `owner_kind`, `type_name`, `data`) via an
+uninterpreted `hashFn`, and `stale_version_digest_rejected` proves that a
+reference minted from an older state cannot be accepted against a newer one —
+conditional on `VersionInjective hashFn`. It also records the `expected 1,
+found 3` regression (`shared_mutated_version_accepted`,
+`buggy_rule_rejects_shared_mutated_version`). This is a model of one function,
+not a refinement proof about Rust execution; 15 object-ref/digest anchors are
+drift-checked by `scripts/CheckObjectRefAnchors.lean`.
 
 Three residual risks have Lean-side artefacts: an executable startup check that
-turns acceptance into `CoverInv` for canonical and legacy raw `supply:<T>`
-caps, a guard that rejects generic Move writes to supply-critical keys, and a
+turns acceptance into `CoverInv` for cap objects, a guard that rejects generic
+Move writes to supply-critical keys, and a
 supply model of the sibling batch-native-burn fast path whose success reduces
 to the existing checked native apply theorem. These are conditional on a
 complete candidate list, a faithful key classifier, and a faithful mirror of
@@ -93,25 +111,24 @@ All items below are `sorry`/`admit`/`axiom`-free and built by Lean
 | Gas object            | `Runtime/FullApplyProof.lean`            | `debitCoin_spec`, `debitCoin_none_of_insufficient`, `applyGas_walletCache_eq_sum`, `applyGas_neg_le`                                                                               |
 | Native bridge         | `Runtime/FullApplyProof.lean`            | `applyNativePhase_gas_bound`, `applyNativePhase_nativeCapAgrees`, `writeNativeTotal_nativeCapAgrees`                                                                               |
 | Locked reconciliation | `Runtime/FullApplyProof.lean`            | `reconcileLocked_bound`, `reconcileAll_preserves_bound` using delta `(issued_after - issued_before) - (visible_after - visible_before)`                                            |
-| Legacy repair         | `Runtime/FullApplyProof.lean`            | `applyLegacyRepair_preserves_bound`                                                                                                                                                |
 | Non-supply writes     | `Runtime/FullApplyProof.lean`            | `applyNonSupply_preserves_bound`                                                                                                                                                   |
 | Composition           | `Runtime/FullApplyProof.lean`            | `applyFullCore_preserves`, `applyFull_eq_repaired_of_bound`, **`applyFull_safe`**                                                                                                  |
 | Scheduler             | `Runtime/SchedulerProof.lean`            | `schedule_flatten`, `schedule_waves_nonempty`, `schedule_wave_size`, `schedule_wave_disjoint` — properties of the model of `src/scheduler.rs` (no runtime concurrency claim)       |
-| Cover                 | `Supply/Cover.lean`                      | `CoverInv`, `coveredCheck_sound`, `coverCheckStartup_sound`, `coverCheckStartup_raw_bound` (legacy raw caps), and preservation under modelled treasury/native/wallet/locked writes |
+| Cover                 | `Supply/Cover.lean`                      | `CoverInv`, `coveredCheck_sound`, `coverCheckStartup_sound`, and preservation under modelled treasury/native/visible/locked writes                                              |
 | Engine loop           | `Runtime/EngineLoop.lean`                | `engineFold_eq_seqFold` — conditional equality of modelled wave execution and serial fold under `EngineOK` and `Nodup` waves                                                       |
 | Rust apply anchors    | `Runtime/RustApplyCorrespondence.lean`   | `rustAnchors_wellFormed`, `batchBurnAnchors_wellFormed`, `rustApplyFull_safe`, `rustApplyFull_safe_derived` — 21 apply + 4 batch-burn line anchors                                 |
+| Object-ref validation | `Runtime/ObjectRefValidation.lean`       | `load_ok_iff_valid`, `load_missing_object`, `load_version_mismatch`, `load_digest_mismatch`, `load_success`, `objectRefValid_digest`, `digest_version_determined`, `stale_version_digest_rejected`, `shared_mutated_version_accepted`, `buggy_rule_rejects_shared_mutated_version`, `objectRefAnchors_wellFormed` — model of `load_object_by_ref_checked` incl. the lookup miss and digest/version binding (digest theorems conditional on `VersionInjective`) |
 | Batch burn            | `Runtime/BatchBurnProof.lean`            | `batchBurnNative_safe`, `batchBurnNative_total_nonincreasing`, `batchBurnNative_net_nonpositive` — modelled fast path reduces to the checked native transition                     |
 | Move-write guard      | `Runtime/ResidualGuards.lean`            | `guardedApplyMoveWrites_no_critical`, `guardedApplyMoveWrites_preserves_bound` — supply-critical key rejection contingent on a faithful classifier                                 |
-| Residual grid         | `scripts/CheckResidualGuards.lean`       | 147 native/batch vectors, 6 guard vectors, 2 startup-cover vectors — Lean-only executable consistency check, not a Rust differential test                                          |
+| Residual grid         | `scripts/CheckResidualGuards.lean`       | 147 native/batch vectors, 7 guard vectors, 2 startup-cover vectors — Lean-only executable consistency check, not a Rust differential test                                          |
 
 `applyFull_safe` is the terminal guarantee: if the validated full pipeline
 returns a state, that state passes the modelled runtime supply check.
 `coveredCheck_sound` is the cover-side guarantee: over the concrete derived
-tracked set, acceptance bounds every token with a persisted cap, provided
+tracked set, acceptance bounds every token with a cap object, provided
 `CoverInv` holds on the startup database and normal writes preserve it.
 `coverCheckStartup_sound` supplies that startup invariant when the enumerated
-candidate list is complete, and `coverCheckStartup_raw_bound` extends the cached
-check to legacy raw `supply:<T>` caps. `batchBurnNative_safe` is conditional on eligibility
+candidate list is complete. `batchBurnNative_safe` is conditional on eligibility
 and on the delta/state mirror; it does not certify Rust's structural checks.
 `guardedApplyMoveWrites_preserves_bound` is conditional on `classify` matching
 Rust's canonical key construction; the guard rejects rather than repairs.
@@ -126,42 +143,50 @@ match the mirror.
 
 The bounded claim holds only together with these conditions:
 
-1. **Cover of persisted caps.** `Supply/Store.lean` still records the legacy
-   opaque predicate
+1. **Cover of capped tokens.** `Supply/Store.lean` still records the opaque
+   predicate
    ```lean
    hcover : ∀ (T : TokenType) (c : TreasuryCap), capOf T = some c → T ∈ tracked
    ```
    for its original checker theorem. `Supply/Cover.lean` replaces it for a
    concrete `TrackedStore` with `CoverInv`, a checkable invariant over the
-   finite inputs Rust unions into `tracked_fungible_token_types`:
-   `treasury_index`, wallet-cache keys, object-locked keys and `GAS_COIN`.
+   finite inputs Rust unions into `tracked_fungible_token_types_from_inventory`:
+   `issuedKeys`, visible keys, object-locked keys and `GAS_COIN`.
    `coveredCheck_sound` needs no opaque cover hypothesis, and
    `writeTreasuryCap_preserves_CoverInv`,
    `writeNativeSupply_preserves_CoverInv`,
-   `addWalletKey_preserves_CoverInv` and `addLockedKey_preserves_CoverInv`
+   `addVisibleKey_preserves_CoverInv` and `addLockedKey_preserves_CoverInv`
    prove preservation under the modelled normal writes.
-   `hasPersistedTreasury` and `coverCheckStartup_sound` add an executable
-   startup check for both canonical and legacy raw `supply:<T>` caps, provided
-   the candidate list enumerates every persisted cap.
+   `hasCapObject` and `coverCheckStartup_sound` add an executable
+   startup check for cap objects, provided the candidate list enumerates every
+   cap object.
    `Runtime.ResidualGuards.guardedApplyMoveWrites` can reject changesets whose
-   generic `move_writes` target `total_supply`, `global_token_supplies`,
-   `supply:<T>` or `treasury:<T>` keys, provided `classify` matches Rust's key
-   construction. Both checks must be wired into the real API by its owner;
-   this library only proves their Lean-side soundness.
-2. **Tracked set contains the gas coin.** `applyLegacyRepair_preserves_bound`
-   and the cached checker assume `gasCoin ∈ tracked`.
+   generic `move_writes` target `total_supply`, `object:` or `object_index`
+   keys, provided `classify` matches Rust's key construction. Both checks must
+   be wired into the real API by its owner; this library only proves their
+   Lean-side soundness.
+2. **Tracked set contains the gas coin.** The cover invariant and the checker
+   assume `gasCoin ∈ tracked`.
 3. **Input plausibility.** The changeset model receives the same supply inputs
-   Rust computes: owner deltas, created cap writes, gas-object change, the
-   canonical candidate-clone index value (`nativeIndexVisible`), and the
-   pre-apply snapshots used for reconciliation.
+   Rust computes: object-derived balance changes, created cap writes,
+   gas-object change, the canonical candidate-clone index value
+   (`nativeIndexVisible`), and the pre-apply snapshots used for reconciliation.
 4. **Checked arithmetic.** Native net deltas fit `i128`; totals, caps, and
    locked amounts fit `u64`; rejected overflow is modeled as `none`.
 5. **Gate correspondence.** `fullGate` models
-   `validate_cached_supply_invariants`; persisted native supply agreement is
-   checked by `validate_persisted_native_supply` in the full Rust path.
+   `validate_supply_inventory`; native cap agreement is enforced by
+   `apply_explicit_native_burn`, which updates the canonical
+   `TreasuryCap<KANARI>` object.
 6. **Supply-field fidelity.** `FullState` encodes the fields that affect the
    bound. Other fields are present to prove write phases supply-neutral, not
    to verify their exact Rust serialization.
+7. **Digest version commitment.** `stale_version_digest_rejected` and
+   `digest_version_determined` in `Runtime.ObjectRefValidation` assume
+   `VersionInjective hashFn`, an abstraction of `object_digest_v1` committing
+   to the object version. The other object-ref theorems (`load_ok_iff_valid`,
+   the error classifications, and the `expected 1, found 3` regression) do not
+   need that hypothesis. The hash itself is uninterpreted; blake3 collision
+   resistance is not formalised.
 
 ## 4. What is modelled inside `KanariMoveRuntime` only
 
@@ -186,7 +211,7 @@ not a proof about real concurrent execution.
 
 `Runtime/RustApplyCorrespondence.lean` is inside `KanariMoveRuntime` only. Its
 anchors cover the supply-relevant ranges of `state/apply` and `state/supply`
-plus four ranges of the sibling batch-burn API (`mod.rs:667-857`); the supply
+plus four ranges of the sibling batch-burn API (`mod.rs:675-855`); the supply
 arithmetic of that API is modelled in `Runtime/BatchBurnProof`. Profiling,
 logging, error-message text, RocksDB/overlay plumbing, Move VM and entry
 loading, serialization beyond the modelled balance/cap extraction,
@@ -194,6 +219,13 @@ object-version and index details, event/NFT/collection/module effects, the
 batch-burn structural eligibility predicates, and all concurrency claims are
 outside the mirror. The drift checker verifies that anchors still point at live
 source ranges, but it cannot prove the initial transcription faithful.
+
+`Runtime/ObjectRefValidation.lean` models a single function,
+`load_object_by_ref_checked`, plus the digest preimage shape. The digest hash is
+uninterpreted and the correspondence is a manual, line-anchored transcription
+(15 drift-checked anchors; see `OBJECT_REF_CORRESPONDENCE.md`). No refinement
+link to Rust execution is claimed. The callers, object-storage backends, Move VM
+entry path and concurrency remain outside the model.
 
 These external boundaries cannot be discharged by more Lean theorems alone: a
 Rust semantics or extractor, a model of the storage engine and VM, and a
@@ -224,7 +256,7 @@ cargo test -p kanari-move-runtime-v2 --no-fail-fast
 including `u64::MAX` overflow cases. The Rust runtime path is unchanged; only
 a test module was added. These 216 vectors cover the per-token check only, not
 the whole apply path. `scripts/CheckResidualGuards.lean` adds 147 native/batch,
-6 Move-write guard and 2 startup-cover vectors inside Lean; those are not
+7 Move-write guard and 2 startup-cover vectors inside Lean; those are not
 cross-checked against Rust and must not be described as a Rust differential
 test.
 
@@ -234,13 +266,19 @@ From this directory (`.../kanari-move-runtime-v2/kanari-move-runtime-v2`):
 
 ```powershell
 lake build
-# Build completed successfully (1239 jobs), 0 errors, 0 warnings
+# Build completed successfully (1241 jobs), 0 errors, 0 warnings
 
 lake env lean --run scripts/CheckRustAnchors.lean
 # Rust anchor check passed: 25 anchors (21 apply, 4 batch-burn)
+# Re-transcribed 2026-12-06 against the object-derived apply/supply layout
+# (mod.rs apply_changeset/apply_changeset_with_options/apply_changeset_core,
+#  apply_created_objects, apply_gas_object_debits; supply_balances/validation/store).
+
+lake env lean --run scripts/CheckObjectRefAnchors.lean
+# Object-ref anchor check passed: 15 anchors
 
 lake env lean --run scripts/CheckResidualGuards.lean
-# Residual guard check passed: 147 native/batch vectors, 6 guard vectors,
+# Residual guard check passed: 147 native/batch vectors, 7 guard vectors,
 # 2 startup cover vectors
 
 lake env lean --run scripts/GenerateVectors.lean
@@ -279,8 +317,11 @@ Use:
 > fast path (`Runtime.BatchBurnProof`), the Move-write supply guard
 > (`Runtime.ResidualGuards`), the `schedule` wave-partition algorithm
 > (`Runtime.SchedulerProof`), and the conditional wave-engine equivalence
-> (`Runtime.EngineLoop`), plus a 216-vector Lean/Rust differential test and a
-> drift-checked 25-anchor Rust apply mirror. The remainder of
+> (`Runtime.EngineLoop`), the checked object-ref load model
+> (`Runtime.ObjectRefValidation`, digest theorems conditional on a
+> version-injective hash), plus a 216-vector Lean/Rust differential test and a
+> drift-checked 25-anchor Rust apply mirror and 15 object-ref/digest anchors.
+> The remainder of
 > `kanari-move-runtime-v2` is covered by the Rust test suite, not formally
 > verified.
 

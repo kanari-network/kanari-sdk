@@ -46,7 +46,7 @@ impl CreatedObject {
 
     /// Constructs an ObjectRef for this object with the given id, version, and digest.
     pub fn object_ref(&self, object_id: &str) -> ObjectRef {
-        ObjectRef::new(object_id.to_string(), Some(self.version), Some(self.digest()))
+        ObjectRef::new(object_id.to_string(), self.version, self.digest())
     }
 }
 
@@ -738,7 +738,7 @@ impl ChangeSet {
                     _ => Some(ObjectRef::new(
                         object_id.clone(),
                         created.version.checked_sub(1),
-                        None,
+                        "0xdigest".to_string(),
                     )),
                 },
                 type_: Some(created.type_.clone()),
@@ -755,7 +755,7 @@ impl ChangeSet {
         for object_id in &self.deleted_objects {
             changes.push(ObjectChange {
                 change_type: ObjectChangeKind::Deleted,
-                object_ref: ObjectRef::new(object_id.clone(), None, None),
+                object_ref: ObjectRef::new(object_id.clone(), 1, "0xdigest".to_string()),
                 previous_object_ref: None,
                 type_: None,
                 owner: None,
@@ -915,7 +915,7 @@ impl ChangeSet {
         self.input_objects = object_inputs.clone();
         self.shared_inputs = object_inputs
             .iter()
-            .filter(|input| matches!(input.owner, Some(ObjectOwnerKind::Shared)))
+            .filter(|input| matches!(input.owner, Some(ObjectOwnerKind::Shared { .. })))
             .map(|input| input.object_ref.clone())
             .collect();
         self.immutable_inputs = object_inputs

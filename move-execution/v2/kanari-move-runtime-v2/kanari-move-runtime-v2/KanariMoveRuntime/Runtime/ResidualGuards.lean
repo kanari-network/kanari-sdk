@@ -10,9 +10,10 @@ This module does not change the Rust runtime. It adds Lean-side, machine-checked
 guards and theorems for two residual paths called out in `VERIFICATION.md`:
 
 * generic Move writes that overwrite supply-critical keys
-  (`apply_phases.rs:241-264`);
+  (`apply_phases.rs:131-157`; the current authority is the canonical
+  `object:<id>` / `object_index` overlay);
 * the sibling batch-native-burn fast path
-  (`state/apply/mod.rs:667-857`), whose supply arithmetic is modelled in
+  (`state/apply/mod.rs:675-855`), whose supply arithmetic is modelled in
   `Runtime/BatchBurnProof.lean`.
 
 The guard over Move writes is deliberately abstract: a caller supplies a
@@ -31,21 +32,22 @@ open KanariMoveRuntime.Supply
 
 /-! ## Supply-critical Move writes -/
 
-/-- Classification of a canonical overlay write key. -/
+/-- Classification of a canonical overlay write key. The runtime keeps supply
+authority in canonical `TreasuryCap<T>` / `Coin<T>` objects, so the `object:`
+prefix and `object_index` are critical. -/
 inductive SupplyWriteClass where
   | totalSupply
-  | globalSupplies
-  | supplyKey
-  | treasuryKey
+  | objectKey
+  | objectIndex
   | other
   deriving DecidableEq
 
-/-- Only these classes can change a supply total or a persisted cap. -/
+/-- Only these classes can change a supply total or the canonical object bytes
+that hold a cap/coin. -/
 def supplyCritical : SupplyWriteClass → Bool
   | .totalSupply => true
-  | .globalSupplies => true
-  | .supplyKey => true
-  | .treasuryKey => true
+  | .objectKey => true
+  | .objectIndex => true
   | .other => false
 
 theorem any_of_mem_of_pred {α : Type} (p : α → Bool) {xs : List α} {x : α}

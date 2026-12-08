@@ -340,7 +340,7 @@ fn identical_system_clock_replay_does_not_increment_object_version() -> Result<(
         clock_id.to_string(),
         CreatedObject {
             owner: AccountAddress::ZERO,
-            owner_kind: ObjectOwnerKind::Shared,
+            owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
             uid: None,
             id: None,
             type_: "0x3::clock::Clock".to_string(),
@@ -1336,7 +1336,7 @@ fn explicit_gas_object_adjusts_its_owner_even_with_multiple_debit_owners() -> Re
     changeset.get_or_create_owner_delta(alice).debit(7);
     changeset.get_or_create_owner_delta(bob).debit(4);
     changeset.collect_gas(gas_collector, 7);
-    changeset.gas_object_refs.push(ObjectRef::new("0xaaaa".to_string(), Some(1), None));
+    changeset.gas_object_refs.push(ObjectRef::new("0xaaaa".to_string(), 1, "0xdigest".to_string()));
     changeset
         .created_objects
         .push(("0xbbbb".to_string(), address_owned_object(bob, coin_type, bob_touched, 2)));

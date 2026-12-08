@@ -4,22 +4,31 @@
 //! Type tag and argument parsers for Move entry functions.
 
 use crate::changeset::ChangeSet;
-use crate::common::ids::object_id_from_bytes;
+use anyhow::{Result, bail};
 use kanari_types::event::Event;
-use log::debug;
 use move_core_types::effects::Op as MoveOp;
 
 impl super::MoveRuntime {
+    /// Parse VM effects into the canonical changeset.
+    ///
+    /// Only module writes are accepted. Kanari state is object-only: a Move
+    /// package that reaches back into address-account global storage
+    /// (`move_to` / `move_from` / `borrow_global`) is rejected here instead of
+    /// being silently persisted as a parallel `resource:` ledger. Framework
+    /// object mutations use by-value and `&mut T` object parameters.
     pub(crate) fn parse_move_changeset(
         &self,
         move_cs: &move_core_types::effects::ChangeSet,
         kanari_cs: &mut ChangeSet,
-    ) {
-        debug!(
-            "[PARSER] parse_move_changeset: owners={}, total_resources={}",
-            move_cs.accounts().len(),
-            move_cs.accounts().values().map(|a| a.resources().len()).sum::<usize>()
-        );
+    ) -> Result<()> {
+        for account_changes in move_cs.accounts().values() {
+            if let Some((struct_tag, _)) = account_changes.resources().iter().next() {
+                bail!(
+                    "Move global storage is not supported: transaction attempted to write {struct_tag}; \
+                     state must be represented as objects"
+                );
+            }
+        }
 
         for (addr, account_changes) in move_cs.accounts() {
             for (module_name, op) in account_changes.modules() {
@@ -31,50 +40,9 @@ impl super::MoveRuntime {
                     MoveOp::Delete => kanari_cs.record_move_write(key, None),
                 }
             }
-
-            for (struct_tag, op) in account_changes.resources() {
-                let resource_key = crate::common::keys::resource_key(addr, struct_tag).into_bytes();
-                match op {
-                    MoveOp::New(bytes) | MoveOp::Modify(bytes) => {
-                        kanari_cs.record_move_write(resource_key, Some(bytes.to_vec()));
-
-                        let Some(object_id) = object_id_from_bytes(bytes) else {
-                            debug!(
-                                "[PARSER] resource has no UID/ID: addr={} type={}",
-                                addr.to_hex_literal(),
-                                struct_tag
-                            );
-                            continue;
-                        };
-
-                        let created = Self::build_created_object(
-                            *addr,
-                            crate::state::default_owner_kind_for_type(
-                                &struct_tag.to_string(),
-                                *addr,
-                            ),
-                            &object_id,
-                            &struct_tag.to_string(),
-                            bytes.to_vec(),
-                            0,
-                        );
-
-                        kanari_cs
-                            .created_objects
-                            .retain(|(existing_id, _)| existing_id != &object_id);
-                        kanari_cs.created_objects.push((object_id, created));
-                    }
-                    MoveOp::Delete => {
-                        kanari_cs.record_move_write(resource_key, None);
-                        debug!(
-                            "[PARSER] resource delete recorded: addr={} type={}",
-                            addr.to_hex_literal(),
-                            struct_tag
-                        );
-                    }
-                }
-            }
         }
+
+        Ok(())
     }
 
     pub(crate) fn parse_move_events(

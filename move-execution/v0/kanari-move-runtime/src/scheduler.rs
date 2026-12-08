@@ -85,7 +85,7 @@ mod tests {
             // Declared object inputs drive conflict detection under the current
             // transaction model (raw args are only scanned for native calls).
             object_inputs.push(ObjectInput {
-                object_ref: ObjectRef::new(format!("0x{obj}"), None, None),
+                object_ref: ObjectRef::new(format!("0x{obj}"), 1, "0xdigest".to_string()),
                 owner: None,
                 mutable: true,
             });

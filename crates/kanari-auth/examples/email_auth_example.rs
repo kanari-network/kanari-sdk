@@ -59,7 +59,7 @@ fn main() -> Result<()> {
 
     let signed_tx = auth.sign_transfer(
         &session,
-        ObjectRef::new("0xaaaa", Some(1), Some("0xexampledigest".to_string())),
+        ObjectRef::new("0xaaaa", 1, "0xexampledigest".to_string()),
         recipient,
         amount_mist,
         Some(100_000), // gas limit

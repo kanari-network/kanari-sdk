@@ -58,15 +58,19 @@ impl super::MoveRuntime {
             )?;
             let next_version =
                 existing.as_ref().map(|existing| existing.version.saturating_add(1)).unwrap_or(1);
-            let owner_kind = existing.map(|existing| existing.owner_kind).unwrap_or_else(|| {
-                if obj.is_frozen {
-                    kanari_types::transaction::ObjectOwnerKind::Immutable
-                } else if obj.is_shared {
-                    kanari_types::transaction::ObjectOwnerKind::Shared
-                } else {
-                    kanari_types::transaction::ObjectOwnerKind::AddressOwner(owner.to_hex_literal())
+            let owner_kind = if obj.is_frozen {
+                kanari_types::transaction::ObjectOwnerKind::Immutable
+            } else if obj.is_shared {
+                let initial_shared_version = existing
+                    .as_ref()
+                    .and_then(|stored| stored.owner_kind.initial_shared_version())
+                    .unwrap_or(next_version);
+                kanari_types::transaction::ObjectOwnerKind::Shared {
+                    initial_shared_version,
                 }
-            });
+            } else {
+                kanari_types::transaction::ObjectOwnerKind::AddressOwner(owner.to_hex_literal())
+            };
 
             if persist_runtime_state {
                 let stored_obj = StoredObject {

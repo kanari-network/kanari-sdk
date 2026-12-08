@@ -12,7 +12,7 @@ use kanari_types::layout::{MOVE_U64_BYTES, MOVE_UID_BYTES};
 use kanari_types::object::{IDRecord, INITIAL_OBJECT_VERSION, UIDRecord, object_id_for_address};
 use kanari_types::transaction::{
     GasPayment, ObjectChange, ObjectChangeKind, ObjectGraphEdge, ObjectGraphEdgeKind, ObjectInput,
-    ObjectOwnerKind, ObjectRef, TransactionEffects,
+    ObjectOwnerKind, TransactionEffects,
 };
 use move_core_types::account_address::AccountAddress;
 
@@ -212,11 +212,7 @@ impl ChangeSet {
                 object_ref: created.object_ref(object_id),
                 previous_object_ref: match change_type {
                     ObjectChangeKind::Created => None,
-                    _ => Some(ObjectRef::new(
-                        object_id.clone(),
-                        created.version.checked_sub(1),
-                        None,
-                    )),
+                    _ => self.previous_object_refs.get(object_id).cloned(),
                 },
                 type_: Some(created.type_.clone()),
                 owner: Some(created.owner_kind()),
@@ -230,16 +226,70 @@ impl ChangeSet {
         }
 
         for object_id in &self.deleted_objects {
+            let Some(previous_object_ref) = self.previous_object_refs.get(object_id).cloned()
+            else {
+                continue;
+            };
             changes.push(ObjectChange {
                 change_type: ObjectChangeKind::Deleted,
-                object_ref: ObjectRef::new(object_id.clone(), None, None),
-                previous_object_ref: None,
+                object_ref: previous_object_ref.clone(),
+                previous_object_ref: Some(previous_object_ref),
                 type_: None,
                 owner: None,
                 previous_owner: None,
                 previous_version: None,
                 amount: None,
             });
+        }
+
+        // Dynamic-field writes are real object-owned `Field<Name, Value>`
+        // objects. Surface them here so transaction effects report the complete
+        // object set even when the engine did not pre-annotate explicit
+        // changes.
+        for field in &self.added_dynamic_fields {
+            let Some((field_id, mut object)) = field.field_object(INITIAL_OBJECT_VERSION) else {
+                continue;
+            };
+            if self.created_objects.iter().any(|(id, _)| id == &field_id) {
+                continue;
+            }
+            let previous = self.previous_object_refs.get(&field_id).cloned();
+            let change_type = if previous.is_some() {
+                ObjectChangeKind::Mutated
+            } else {
+                ObjectChangeKind::Created
+            };
+            if let Some(previous) = &previous {
+                object.version = previous.version.saturating_add(1);
+            }
+            changes.push(ObjectChange {
+                change_type,
+                object_ref: object.object_ref(&field_id),
+                previous_object_ref: previous.clone(),
+                type_: Some(object.type_.clone()),
+                owner: Some(object.owner_kind.clone()),
+                previous_owner: None,
+                previous_version: previous.as_ref().map(|reference| reference.version),
+                amount: None,
+            });
+        }
+
+        for field in &self.removed_dynamic_fields {
+            let Some(field_id) = field.field_object_id() else {
+                continue;
+            };
+            if let Some(previous_object_ref) = self.previous_object_refs.get(&field_id).cloned() {
+                changes.push(ObjectChange {
+                    change_type: ObjectChangeKind::Deleted,
+                    object_ref: previous_object_ref.clone(),
+                    previous_object_ref: Some(previous_object_ref),
+                    type_: None,
+                    owner: None,
+                    previous_owner: None,
+                    previous_version: None,
+                    amount: None,
+                });
+            }
         }
 
         changes
@@ -324,21 +374,10 @@ impl ChangeSet {
         }
 
         for gas_ref in &self.gas_object_refs {
+            // `input_refs` already contains every object input (including shared
+            // and immutable). Iterating shared/immutable lists again would emit
+            // duplicate GasMutate edges.
             for input_ref in &input_refs {
-                causal_edges.push(ObjectGraphEdge {
-                    source_object_ref: gas_ref.clone(),
-                    target_object_ref: input_ref.clone(),
-                    relation: ObjectGraphEdgeKind::GasMutate,
-                });
-            }
-            for input_ref in &self.shared_inputs {
-                causal_edges.push(ObjectGraphEdge {
-                    source_object_ref: gas_ref.clone(),
-                    target_object_ref: input_ref.clone(),
-                    relation: ObjectGraphEdgeKind::GasMutate,
-                });
-            }
-            for input_ref in &self.immutable_inputs {
                 causal_edges.push(ObjectGraphEdge {
                     source_object_ref: gas_ref.clone(),
                     target_object_ref: input_ref.clone(),
@@ -392,7 +431,7 @@ impl ChangeSet {
         self.input_objects = object_inputs.clone();
         self.shared_inputs = object_inputs
             .iter()
-            .filter(|input| matches!(input.owner, Some(ObjectOwnerKind::Shared)))
+            .filter(|input| matches!(input.owner, Some(ObjectOwnerKind::Shared { .. })))
             .map(|input| input.object_ref.clone())
             .collect();
         self.immutable_inputs = object_inputs

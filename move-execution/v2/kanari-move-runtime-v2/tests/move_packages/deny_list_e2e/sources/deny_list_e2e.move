@@ -79,18 +79,16 @@ module tester::deny_list_e2e {
     /// Singleton-based read: resolves the shared list without a declared
     /// object input. Proves the runtime preloads `@0x403` for every
     /// execution (the host-side half of the clean entry API).
-    public fun contains_auto(addr: address): bool {
-        coin::is_denied<TEST_COIN>(addr)
+    public fun contains_explicit(dl: &DenyList, addr: address): bool {
+        coin::is_denied<TEST_COIN>(dl, addr)
     }
 
-    public fun paused_auto(): bool {
-        coin::is_paused<TEST_COIN>()
+    public fun paused_explicit(dl: &DenyList): bool {
+        coin::is_paused<TEST_COIN>(dl)
     }
 
-    /// Singleton-based entry guard: aborts when `addr` is denied. Proves the
-    /// entry (not just view) execution path preloads the singleton.
-    public entry fun assert_not_denied(addr: address) {
-        assert!(!coin::is_denied<TEST_COIN>(addr), 1);
+    public entry fun assert_not_denied(dl: &DenyList, addr: address) {
+        assert!(!coin::is_denied<TEST_COIN>(dl, addr), 1);
     }
 
 }

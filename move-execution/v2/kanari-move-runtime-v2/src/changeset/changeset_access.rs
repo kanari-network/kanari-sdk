@@ -4,6 +4,7 @@
 //! Deterministic access manifests for conflict validation.
 
 use crate::changeset::{ChangeSet, StateAccessSet};
+use kanari_system_natives::dynamic_field::dynamic_field_object_id;
 use kanari_types::coin::CoinModule;
 use kanari_types::collection::CollectionModule;
 
@@ -82,11 +83,19 @@ impl ChangeSet {
         {
             access.write(untraced_dynamic_field_fence());
         }
-        for (object_id, name, _) in &self.added_dynamic_fields {
-            access.writes.extend(Self::dynamic_field_access_key(object_id, name));
+        for field in &self.added_dynamic_fields {
+            access.writes.extend(Self::dynamic_field_access_key(
+                &field.parent_id,
+                &field.name_type,
+                &field.name_bytes,
+            ));
         }
-        for (object_id, name) in &self.removed_dynamic_fields {
-            access.writes.extend(Self::dynamic_field_access_key(object_id, name));
+        for field in &self.removed_dynamic_fields {
+            access.writes.extend(Self::dynamic_field_access_key(
+                &field.parent_id,
+                &field.name_type,
+                &field.name_bytes,
+            ));
         }
         for key in self.move_writes.keys() {
             access.write(key.clone());
@@ -119,29 +128,21 @@ impl ChangeSet {
         format!("object:{}", Self::canonicalize_object_id(object_id))
     }
 
-    /// Deterministic-access key for one dynamic-field record. This is the exact
-    /// storage key used by both the dynamic-field natives and `apply_dynamic_fields`,
-    /// so precise traced reads and writes compare equal.
-    pub(crate) fn dynamic_field_access_key(object_id: &str, name: &[u8]) -> Vec<Vec<u8>> {
-        let mut keys = vec![crate::common::keys::dynamic_field_key(object_id, name)];
-        if let Some(canonical) = Self::canonical_object_id(object_id) {
-            let canonical_key = crate::common::keys::dynamic_field_key(&canonical, name);
-            if canonical_key != keys[0] {
-                keys.push(canonical_key);
-            }
-        }
-        keys
-    }
-
-    fn canonical_object_id(object_id: &str) -> Option<String> {
-        crate::common::ids::canonical_object_id(object_id)
+    /// Deterministic access key for the canonical live dynamic-field object.
+    pub(crate) fn dynamic_field_access_key(
+        parent_id: &str,
+        name_type: &str,
+        name: &[u8],
+    ) -> Vec<Vec<u8>> {
+        let field_id = dynamic_field_object_id(parent_id, name_type, name);
+        vec![Self::object_access_key(&field_id).into_bytes()]
     }
 }
 
 /// Coarse read/write fence used only for executions that cannot trace dynamic-field
 /// reads (publish/init sessions, deserialized metadata).
 pub fn untraced_dynamic_field_fence() -> Vec<u8> {
-    b"df:*".to_vec()
+    b"dynamic_field:*".to_vec()
 }
 
 /// Derive access manifests for a whole batch and add the writer side of the

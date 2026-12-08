@@ -18,7 +18,11 @@ use crate::consensus::Checkpoint;
 use crate::engine::{MAX_PENDING_PER_PRIMARY_ACCESS_LANE, MAX_PENDING_PER_SENDER};
 // anyhow available via crate root if needed
 use kanari_crypto::keys::{CurveType, generate_keypair};
-use kanari_types::transaction::{ObjectRef, SignedTransaction, Transaction};
+use kanari_types::coin::CoinModule;
+use kanari_types::gas_coin::GAS_COIN;
+use kanari_types::transaction::{
+    ObjectOwnerKind, ObjectRef, SignedTransaction, Transaction, object_digest_v1,
+};
 use move_core_types::account_address::AccountAddress;
 use std::sync::Arc;
 
@@ -35,15 +39,20 @@ fn native_coin_data(object_id: &str, balance: u64) -> Vec<u8> {
     data
 }
 
-fn native_coin_object_ref(object_id: &str, balance: u64) -> ObjectRef {
-    ObjectRef::new(
-        object_id.to_string(),
-        Some(1),
-        Some(format!(
-            "0x{}",
-            hex::encode(kanari_crypto::hash_data_blake3(&native_coin_data(object_id, balance)))
-        )),
-    )
+fn native_coin_object_ref(sender_address: &str, object_id: &str, balance: u64) -> ObjectRef {
+    let coin_data = native_coin_data(object_id, balance);
+    let owner_kind = ObjectOwnerKind::AddressOwner(
+        AccountAddress::from_hex_literal(sender_address).unwrap().to_hex_literal(),
+    );
+    let digest =
+        object_digest_v1(object_id, 1, &owner_kind, &CoinModule::coin_type(GAS_COIN), &coin_data);
+    ObjectRef::new(object_id.to_string(), 1, digest)
+}
+
+/// Legacy helper for tests that don't have a clear sender address.
+/// Uses the object_id as the owner (incorrect but matches old test expectations).
+fn native_coin_object_ref_legacy(object_id: &str, balance: u64) -> ObjectRef {
+    native_coin_object_ref(object_id, object_id, balance)
 }
 
 fn fund_sender_with_coin(
@@ -93,7 +102,7 @@ fn signed_transfer_from(sender: &kanari_crypto::keys::KeyPair) -> SignedTransact
     let recipient = generate_keypair(CurveType::Ed25519).unwrap();
     let tx = Transaction::new_transfer_with_object_ref(
         sender.tagged_address(),
-        native_coin_object_ref("0xaaaa", 1_000_000),
+        native_coin_object_ref_legacy("0xaaaa", 1_000_000),
         recipient.address,
         1,
     );
@@ -110,16 +119,18 @@ fn signed_transfer_with_refs(
     gas_object_id: &str,
     gas_balance: u64,
 ) -> SignedTransaction {
+    let sender_addr = &sender.address;
     let mut tx = Transaction::new_transfer_with_object_ref_and_gas(
         sender.tagged_address(),
-        native_coin_object_ref(coin_object_id, coin_balance),
+        native_coin_object_ref(sender_addr, coin_object_id, coin_balance),
         recipient.to_string(),
         1,
         100_000,
         1,
     );
     if let Transaction::ExecuteFunction { gas_payment: Some(gas_payment), .. } = &mut tx {
-        gas_payment.payment_objects = vec![native_coin_object_ref(gas_object_id, gas_balance)];
+        gas_payment.payment_objects =
+            vec![native_coin_object_ref(sender_addr, gas_object_id, gas_balance)];
     }
     let mut signed_tx = SignedTransaction::new(tx);
     signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
@@ -541,7 +552,7 @@ fn attack_custom_gas_coin_rejected_at_admission_shape() {
         args: vec![],
         object_inputs: vec![],
         gas_payment: Some(GasPayment {
-            payment_objects: vec![ObjectRef::new("0xbbbb".to_string(), None, None)],
+            payment_objects: vec![ObjectRef::new("0xbbbb".to_string(), 1, "0xdigest".to_string())],
             owner: sender.address.clone(),
             budget: 100_000,
             price: 5,
@@ -569,12 +580,12 @@ fn attack_non_native_execute_function_requires_full_object_ref() {
         type_args: vec![kanari_types::gas_coin::GAS_COIN.to_string()],
         args: vec![],
         object_inputs: vec![ObjectInput {
-            object_ref: ObjectRef::new("0xaaaa".to_string(), None, None),
+            object_ref: ObjectRef::new("0xaaaa".to_string(), 1, "0xdigest".to_string()),
             owner: Some(ObjectOwnerKind::AddressOwner(sender.address.clone())),
             mutable: true,
         }],
         gas_payment: Some(GasPayment {
-            payment_objects: vec![ObjectRef::new("0xaaaa".to_string(), None, None)],
+            payment_objects: vec![ObjectRef::new("0xaaaa".to_string(), 1, "0xdigest".to_string())],
             owner: sender.address.clone(),
             budget: 100_000,
             price: 1,
@@ -587,7 +598,7 @@ fn attack_non_native_execute_function_requires_full_object_ref() {
     let mut signed_tx = SignedTransaction::new(tx);
     signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
     let err = engine.execute_transaction_immediate(signed_tx).unwrap_err();
-    assert!(err.to_string().contains("must include (object_id, version, digest)"));
+    assert!(err.to_string().contains("digest mismatch"));
 }
 
 #[test]
@@ -604,12 +615,12 @@ fn attack_gas_overlap_with_mutable_input_rejected() {
         type_args: vec![unsupported_coin.to_string()],
         args: vec![],
         object_inputs: vec![ObjectInput {
-            object_ref: native_coin_object_ref("0xaaaa", 1_000_000),
+            object_ref: native_coin_object_ref_legacy("0xaaaa", 1_000_000),
             owner: Some(ObjectOwnerKind::AddressOwner(sender.address.clone())),
             mutable: true,
         }],
         gas_payment: Some(GasPayment {
-            payment_objects: vec![native_coin_object_ref("0xaaaa", 1_000_000)],
+            payment_objects: vec![native_coin_object_ref_legacy("0xaaaa", 1_000_000)],
             owner: sender.address.clone(),
             budget: 100_000,
             price: 1,
@@ -655,7 +666,7 @@ fn attack_republish_existing_module_rejected() {
     let gas_ref = {
         let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
         let stored = state.get_object(gas_id).unwrap().unwrap();
-        ObjectRef::new(gas_id.to_string(), Some(stored.version), Some(stored.digest()))
+        ObjectRef::new(gas_id.to_string(), stored.version, stored.digest(gas_id))
     };
     let tx = Transaction::PublishModule {
         sender: "0x0000000000000000000000000000000000000000000000000000000000000001".to_string(),
@@ -688,7 +699,7 @@ fn attack_republish_existing_module_rejected() {
     let gas_ref2 = {
         let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
         let stored = state.get_object(gas_id).unwrap().unwrap();
-        ObjectRef::new(gas_id.to_string(), Some(stored.version), Some(stored.digest()))
+        ObjectRef::new(gas_id.to_string(), stored.version, stored.digest(gas_id))
     };
     let tx2 = Transaction::PublishModule {
         sender: "0x0000000000000000000000000000000000000000000000000000000000000001".to_string(),
@@ -748,7 +759,7 @@ fn attack_sign_cache_cannot_bypass_sender_verification() {
     let recipient = generate_keypair(CurveType::Ed25519).unwrap();
     let tx = Transaction::new_transfer_with_object_ref(
         sender.tagged_address(),
-        native_coin_object_ref("0xaaaa", 1_000_000),
+        native_coin_object_ref_legacy("0xaaaa", 1_000_000),
         recipient.address,
         1,
     );

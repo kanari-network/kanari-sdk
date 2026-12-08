@@ -27,19 +27,16 @@ module tester::dynamic_object_field_e2e {
     ) {
         let child = new_child(ctx, value);
         dynamic_object_field::add<u64, Child>(&mut host.id, key, child);
-        object::save_object(host);
     }
 
     public entry fun write_child_value(host: &mut Host, key: u64, value: u64) {
         dynamic_object_field::borrow_mut<u64, Child>(&mut host.id, key).value = value;
-        object::save_object(host);
     }
 
     public entry fun remove_child(host: &mut Host, key: u64) {
         let child = dynamic_object_field::remove<u64, Child>(&mut host.id, key);
         let Child { id, value: _ } = child;
         object::delete(id);
-        object::save_object(host);
     }
 
     public fun read_child_value(host: &Host, key: u64): u64 {

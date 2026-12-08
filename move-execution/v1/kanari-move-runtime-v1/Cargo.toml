@@ -32,7 +32,7 @@ move-stdlib-natives = { workspace = true }
 move-vm-profiler = { workspace = true }
 move-package = { workspace = true }
 
-kanari-db-common = { workspace = true }
+kanari-storage = { workspace = true }
 smt = { workspace = true }
 kanari-system-natives = { workspace = true }
 kanari-types = { workspace = true }

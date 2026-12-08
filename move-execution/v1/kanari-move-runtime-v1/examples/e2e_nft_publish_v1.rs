@@ -116,7 +116,7 @@ fn main() {
         let mint_args =
             vec![Vec::new(), arg_name, arg_desc, arg_url, arg_keys, arg_values, arg_number];
         let mint_inputs = vec![ObjectInput {
-            object_ref: ObjectRef::new(nft_id.clone(), None, None),
+            object_ref: ObjectRef::new(nft_id.clone(), 1, "0xdigest".to_string()),
             owner: Some(ObjectOwnerKind::AddressOwner(nftcap_owner.to_hex_literal())),
             mutable: true,
         }];

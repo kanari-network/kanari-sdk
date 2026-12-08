@@ -46,6 +46,14 @@ impl StateManager {
         Ok(self.store.load(key)?)
     }
 
+    /// Existence check without deserializing the stored value.
+    pub(crate) fn exists_internal(&self, key: &[u8]) -> Result<bool> {
+        if let Some(val_opt) = self.overlay.get(key) {
+            return Ok(val_opt.is_some());
+        }
+        self.store.contains(key).map_err(Into::into)
+    }
+
     /// Capture the versions observed by a speculative execution.
     pub fn capture_access_versions(&self, access: &StateAccessSet) -> BTreeMap<Vec<u8>, u64> {
         access
@@ -103,15 +111,15 @@ impl StateManager {
         self.access_epoch = epoch;
 
         for (key, next) in batch.iter_mut() {
-            *next = self
-                .access_versions
-                .get(key)
-                .copied()
-                .unwrap_or(0)
-                .checked_add(1)
-                .context("State access version overflow")?;
+            let current = self.access_versions.get(key.as_slice()).copied().unwrap_or(0);
+            let v = current.checked_add(1).context("State access version overflow")?;
+            *next = v;
+            if let Some(slot) = self.access_versions.get_mut(key.as_slice()) {
+                *slot = v;
+            } else {
+                self.access_versions.insert(key.clone(), v);
+            }
         }
-        self.access_versions.extend(batch.iter().map(|(key, next)| (key.clone(), *next)));
 
         // Persist one ordered delta blob per batch instead of one overlay
         // entry per state key. Restart recovery replays batches in epoch order,

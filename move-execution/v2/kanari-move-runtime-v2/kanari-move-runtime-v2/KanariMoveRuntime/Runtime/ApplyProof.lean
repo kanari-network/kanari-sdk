@@ -6,23 +6,32 @@ public import Mathlib.Algebra.BigOperators.Group.List.Defs
 /-
 # Kanari Move Runtime v2 — a real preservation proof for the apply pipeline
 
-This module fixes the two gaps of `Pipeline.lean`:
+This module fixes the two gaps of `Pipeline.lean` and models an **abstract
+owner-delta view** of the apply pipeline:
 
-1. `applyOwnerDelta` there updated `Ledger.total` through `mint`/`burn` while
-   `nextTotalSupply` also updated the total — a composed pipeline would double
-   count the net delta. Here the owner pass updates **only owner balances**;
-   the total is updated **exactly once** by `nextTotalSupplyRust`, matching
-   `state/apply/mod.rs` (`supply_deltas` → `next_total_supply` → owner deltas).
+The current Rust apply path is object-derived. It has no scalar supply record,
+no literal `supply_deltas` / `next_total_supply` / `validate_owner_debits`
+function, and `owner_deltas` is not a changeset field consumed by
+`state/apply/mod.rs`. The transitions below are an abstraction of the same
+supply-relevant arithmetic (checked `i128` fold, checked `u64` total update,
+covered owner debit), retained because the invariant proofs are reused by
+`FullApplyProof` and `RustApplyCorrespondence`.
+
+1. `applyOwnerDelta` in `Pipeline.lean` updated `Ledger.total` through
+   `mint`/`burn` while `nextTotalSupply` also updated the total — a composed
+   pipeline would double count the net delta. Here the owner pass updates
+   **only owner balances**; the total is updated **exactly once** by
+   `nextTotalSupplyRust`.
 2. `Ledger.Inv` only had `visible ≤ total`. The real runtime check
    `validate_token_supply_bound` requires both
    `wallet ≤ total` and `wallet + object_locked ≤ total`, with `u64::checked_add`.
    The invariant here is expressed directly through `rustTokenBound` from
    `Supply/Store.lean`.
 
-Every fallible runtime operation (`i128` checked fold, `u64::try_from`,
-`checked_add`, `checked_sub` precheck, owner debit cover) is modeled as an
-`Option`. A failed operation leaves no state, so `applyChangesetNative` either
-rejects or returns a state satisfying the full bound, proved below.
+Every fallible operation (`i128` checked fold, `u64::try_from`, `checked_add`,
+`checked_sub` precheck, owner debit cover) is modeled as an `Option`. A failed
+operation leaves no state, so `applyChangesetNative` either rejects or returns a
+state satisfying the full bound, proved below.
 -/
 
 @[expose] public section
@@ -34,7 +43,7 @@ open KanariMoveRuntime.Supply
 
 /-! ## Fallible arithmetic (the runtime's checked operations) -/
 
-/- `i128` bounds used by `supply_deltas`' `checked_add` (`try_fold(0i128, ...)`). -/
+/- `i128` bounds used by the abstract checked owner-delta fold (`checked_add`). -/
 def i128Min : Int := -((2 : Int) ^ 127)
 def i128Max : Int := ((2 : Int) ^ 127) - 1
 
@@ -50,7 +59,7 @@ theorem checkedAddI128_some {a b c : Int} (h : checkedAddI128 a b = some c) : c 
   · exact (Option.some.inj h).symm
   · cases h
 
-/-- The runtime's `supply_deltas` fold, including the `i128` overflow check. -/
+/-- The abstract checked owner-delta fold, including the `i128` overflow check. -/
 def supplyDeltaChecked : List Int → Option Int
   | [] => some 0
   | d :: ds =>
@@ -92,7 +101,7 @@ theorem u64FromInt_spec {z : Int} {n : Nat} (h : u64FromInt z = some n) : (n : I
     exact Int.toNat_of_nonneg hz.1
   · simp [hz] at h
 
-/-- Model of `next_total_supply` in `apply_changeset_with_options`: mint on a
+/-- Model of the abstract native-total update: mint on a
 positive delta (with `u64::try_from` and `checked_add`), prechecked burn on a
 negative delta (`checked_sub`), no write on zero. The result is the *new total*
 on success; `none` means the runtime rejects the change set. -/
@@ -172,12 +181,12 @@ theorem nextTotalSupplyRust_le_u64 {total : Nat} {δ : Int} {t' : Nat}
       cases h
       exact htotal
 
-/-! ## The owner-balance pass (validate_owner_debits + owner deltas) -/
+/-! ## The owner-balance pass (abstract covered owner deltas) -/
 
-/-- One owner delta: a checked credit or a covered debit. This is the native
-balance write in the owner-delta loop plus `validate_owner_debits` in
-`apply_phases.rs` (the runtime uses `max(ledger, object)` as cover; here the
-owner's balance is that cover). -/
+/-- One owner delta: a checked credit or a covered debit. This abstracts the
+object-derived native-balance change: the current Rust derives owner/coin
+balances from canonical objects rather than an explicit per-owner loop, so the
+Lean owner balance is the cover for the same decrease. -/
 def applyBalanceDelta (b : Nat) (δ : Int) : Option Nat :=
   if 0 ≤ δ then
     if b + δ.toNat ≤ u64Max then some (b + δ.toNat) else none
@@ -257,9 +266,9 @@ theorem applyBalances_sum {bs : List Nat} {ds : List Int} {bs' : List Nat}
 
 /-! ## The composed transition and its invariant -/
 
-/-- The native supply state relevant to `apply_changeset`: authoritative total,
-object-locked supply, and the per-owner wallet balances whose sum is the cached
-wallet-visible supply (`global_token_supplies[GAS_COIN]`). -/
+/-- The native supply state relevant to `apply_changeset`: authoritative cap
+total, object-locked supply, and the per-owner wallet balances whose sum is the
+object-derived wallet-visible supply. -/
 structure NativeState where
   total : Nat
   locked : Nat

@@ -94,6 +94,8 @@ pub fn run(scenario: &DynamicFieldScenario) -> Result<()> {
             None,
         )
         .context("create host object")?;
+    state.apply_changeset(&create_host)?;
+    state.commit()?;
 
     let host_type_suffix = format!("::{}::Host", scenario.module_name);
     let host_id = create_host
@@ -105,6 +107,7 @@ pub fn run(scenario: &DynamicFieldScenario) -> Result<()> {
 
     let add_changes = call_with_host(
         &runtime,
+        &state,
         &module_id,
         scenario.add_fn,
         &host_id,
@@ -122,33 +125,48 @@ pub fn run(scenario: &DynamicFieldScenario) -> Result<()> {
 
     let second_runtime =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
-    let read_before_update = read_field(&second_runtime, scenario, &module_id, &host_id)
+    let read_before_update = read_field(&second_runtime, &state, scenario, &module_id, &host_id)
         .context("read persisted field value")?;
     assert_eq!(read_before_update, JsonValue::from(scenario.initial_value));
 
-    // The host child index is persisted separately from the dynamic-field
-    // value, so a fresh runtime must still list the child added above.
+    let field_write = &add_changes.added_dynamic_fields[0];
+    let field_id = kanari_system_natives::dynamic_field::dynamic_field_object_id(
+        &field_write.parent_id,
+        &field_write.name_type,
+        &field_write.name_bytes,
+    );
+    let field_object = state
+        .read_stored_object(&field_id)?
+        .context("dynamic field must be stored as a child object")?;
+    assert_eq!(field_object.owner_kind, ObjectOwnerKind::object_owner(host_id.clone()));
+    assert!(field_object.type_name.starts_with("0x2::dynamic_field::Field<"));
+
+    // Child enumeration must derive from live ObjectOwner records after a
+    // runtime restart, not from a separate persisted link mirror.
     if let Some(children_fn) = scenario.children_fn {
-        let child_count = view_fn(&second_runtime, scenario, &module_id, &host_id, children_fn)
-            .context("count children after add")?;
+        let child_count =
+            view_fn(&second_runtime, &state, scenario, &module_id, &host_id, children_fn)
+                .context("count children after add")?;
         assert_eq!(child_count, JsonValue::from(1u64));
     }
 
     // `exists_with_type` must agree with the untyped check on a fresh boot:
     // true for the exact value type, false (not an abort) for a mismatch.
     if let Some(has_type_fn) = scenario.has_type_fn {
-        let typed = view_fn(&second_runtime, scenario, &module_id, &host_id, has_type_fn)
+        let typed = view_fn(&second_runtime, &state, scenario, &module_id, &host_id, has_type_fn)
             .context("typed field existence after add")?;
         assert_eq!(typed, JsonValue::from(1u64));
     }
     if let Some(mismatched_fn) = scenario.has_mismatched_type_fn {
-        let mismatched = view_fn(&second_runtime, scenario, &module_id, &host_id, mismatched_fn)
-            .context("mismatched typed field existence after add")?;
+        let mismatched =
+            view_fn(&second_runtime, &state, scenario, &module_id, &host_id, mismatched_fn)
+                .context("mismatched typed field existence after add")?;
         assert_eq!(mismatched, JsonValue::from(0u64));
     }
 
     let update_changes = call_with_host(
         &second_runtime,
+        &state,
         &module_id,
         scenario.write_fn,
         &host_id,
@@ -163,23 +181,29 @@ pub fn run(scenario: &DynamicFieldScenario) -> Result<()> {
     assert!(update_changes.removed_dynamic_fields.is_empty());
     state.apply_changeset(&update_changes)?;
     state.commit()?;
+    let updated_field_object = state
+        .read_stored_object(&field_id)?
+        .context("mutated dynamic field must remain a child object")?;
+    assert_eq!(updated_field_object.version, field_object.version + 1);
+    assert_eq!(updated_field_object.owner_kind, ObjectOwnerKind::object_owner(host_id.clone()));
 
     let third_runtime =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
-    let read_after_update = read_field(&third_runtime, scenario, &module_id, &host_id)
+    let read_after_update = read_field(&third_runtime, &state, scenario, &module_id, &host_id)
         .context("read updated field value")?;
     assert_eq!(read_after_update, JsonValue::from(scenario.updated_value));
 
     // Mutating the value must not change its type: the typed check still
     // holds on a fresh runtime.
     if let Some(has_type_fn) = scenario.has_type_fn {
-        let typed = view_fn(&third_runtime, scenario, &module_id, &host_id, has_type_fn)
+        let typed = view_fn(&third_runtime, &state, scenario, &module_id, &host_id, has_type_fn)
             .context("typed field existence after update")?;
         assert_eq!(typed, JsonValue::from(1u64));
     }
 
     let remove_changes = call_with_host(
         &third_runtime,
+        &state,
         &module_id,
         scenario.remove_fn,
         &host_id,
@@ -190,22 +214,24 @@ pub fn run(scenario: &DynamicFieldScenario) -> Result<()> {
     assert_eq!(remove_changes.removed_dynamic_fields.len(), 1);
     state.apply_changeset(&remove_changes)?;
     state.commit()?;
+    assert!(state.read_stored_object(&field_id)?.is_none());
 
     let fourth_runtime =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store)?;
     let exists_after_remove =
-        view(&fourth_runtime, scenario, &module_id, &host_id, scenario.has_fn)
+        view(&fourth_runtime, &state, scenario, &module_id, &host_id, scenario.has_fn)
             .context("check field absence after remove")?;
     assert_eq!(exists_after_remove, JsonValue::from(0u64));
 
     if let Some(children_fn) = scenario.children_fn {
-        let child_count = view_fn(&fourth_runtime, scenario, &module_id, &host_id, children_fn)
-            .context("count children after remove")?;
+        let child_count =
+            view_fn(&fourth_runtime, &state, scenario, &module_id, &host_id, children_fn)
+                .context("count children after remove")?;
         assert_eq!(child_count, JsonValue::from(0u64));
     }
 
     if let Some(has_type_fn) = scenario.has_type_fn {
-        let typed = view_fn(&fourth_runtime, scenario, &module_id, &host_id, has_type_fn)
+        let typed = view_fn(&fourth_runtime, &state, scenario, &module_id, &host_id, has_type_fn)
             .context("typed field existence after remove")?;
         assert_eq!(typed, JsonValue::from(0u64));
     }
@@ -216,6 +242,7 @@ pub fn run(scenario: &DynamicFieldScenario) -> Result<()> {
 /// Invoke an entry function against the host object as a mutable declared input.
 fn call_with_host(
     runtime: &MoveRuntime,
+    state: &StateManager,
     module_id: &ModuleId,
     function: &str,
     host_id: &str,
@@ -227,14 +254,16 @@ fn call_with_host(
         vec![],
         args,
         EntryFunctionObjectContext {
-            object_inputs: vec![host_object_input(host_id, *module_id.address(), true)],
+            object_inputs: vec![host_object_input(state, host_id, *module_id.address(), true)?],
             sender: Some(*module_id.address()),
             gas_info: None,
             timestamp: None,
             tx_hash: Some({
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static C: AtomicU64 = AtomicU64::new(1);
-                C.fetch_add(1, Ordering::Relaxed).to_le_bytes().to_vec()
+                let mut digest = vec![0; 32];
+                digest[..8].copy_from_slice(&C.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+                digest
             }),
             persist_runtime_state: true,
             state_overlay: None,
@@ -245,17 +274,19 @@ fn call_with_host(
 /// Call a view function on the host object as an immutable declared input.
 fn view(
     runtime: &MoveRuntime,
+    state: &StateManager,
     scenario: &DynamicFieldScenario,
     module_id: &ModuleId,
     host_id: &str,
     function: &str,
 ) -> Result<JsonValue> {
-    view_fn(runtime, scenario, module_id, host_id, function)
+    view_fn(runtime, state, scenario, module_id, host_id, function)
 }
 
 /// Call a named view function on the host object as an immutable declared input.
 fn view_fn(
     runtime: &MoveRuntime,
+    state: &StateManager,
     scenario: &DynamicFieldScenario,
     module_id: &ModuleId,
     host_id: &str,
@@ -267,17 +298,18 @@ fn view_fn(
         function,
         &[],
         &[object_arg(host_id)?, bcs::to_bytes(&scenario.key)?],
-        &[host_object_input(host_id, *module_id.address(), false)],
+        &[host_object_input(state, host_id, *module_id.address(), false)?],
     )
 }
 
 fn read_field(
     runtime: &MoveRuntime,
+    state: &StateManager,
     scenario: &DynamicFieldScenario,
     module_id: &ModuleId,
     host_id: &str,
 ) -> Result<JsonValue> {
-    view(runtime, scenario, module_id, host_id, scenario.read_fn)
+    view(runtime, state, scenario, module_id, host_id, scenario.read_fn)
 }
 
 fn create_test_package(scenario: &DynamicFieldScenario) -> Result<PathBuf> {
@@ -317,10 +349,16 @@ fn object_arg(object_id: &str) -> Result<Vec<u8>> {
     hex::decode(clean).context("decode object id argument")
 }
 
-fn host_object_input(host_id: &str, owner: AccountAddress, mutable: bool) -> ObjectInput {
-    ObjectInput {
-        object_ref: ObjectRef::new(host_id.to_string(), None, None),
+fn host_object_input(
+    state: &StateManager,
+    host_id: &str,
+    owner: AccountAddress,
+    mutable: bool,
+) -> Result<ObjectInput> {
+    let object = state.get_object(host_id)?.context("host object must exist")?;
+    Ok(ObjectInput {
+        object_ref: ObjectRef::new(host_id.to_string(), object.version, object.digest(host_id)),
         owner: Some(ObjectOwnerKind::address_owner(&owner)),
         mutable,
-    }
+    })
 }

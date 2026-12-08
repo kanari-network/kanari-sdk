@@ -39,7 +39,7 @@ pub struct SpendableCoinObject {
 pub fn spendable_coin_objects(
     owned_objects: &[ObjectInfo],
     token_type: &str,
-) -> Vec<SpendableCoinObject> {
+) -> Result<Vec<SpendableCoinObject>> {
     let coin_type = CoinModule::coin_type(token_type);
     let mut coins = Vec::new();
 
@@ -55,14 +55,23 @@ pub fn spendable_coin_objects(
             continue;
         }
 
+        let digest = obj
+            .digest
+            .clone()
+            .filter(|digest| !digest.is_empty())
+            .context("coin object is missing its digest")?;
         coins.push(SpendableCoinObject {
             coin_object_id: obj.id.clone(),
-            coin_object_ref: ObjectRef::new(obj.id.clone(), Some(obj.version), obj.digest.clone()),
+            coin_object_ref: ObjectRef::new(
+                obj.id.clone(),
+                obj.owner_kind.ref_version(obj.version),
+                digest,
+            ),
             balance,
         });
     }
 
-    coins
+    Ok(coins)
 }
 
 pub fn select_coin_object(
@@ -70,7 +79,7 @@ pub fn select_coin_object(
     token_type: &str,
     required_amount: u64,
 ) -> Result<SelectedCoinObject> {
-    let coins = spendable_coin_objects(owned_objects, token_type);
+    let coins = spendable_coin_objects(owned_objects, token_type)?;
     let mut total_balance = 0u64;
     let mut smallest_sufficient: Option<(ObjectRef, u64)> = None;
     let mut largest_available: Option<(ObjectRef, u64)> = None;
@@ -280,7 +289,7 @@ pub fn build_gas_payment_auto(
         return Ok((selected.0, selected.1, gas_price));
     }
 
-    let mut candidates = spendable_coin_objects(owned_objects, &coin)
+    let mut candidates = spendable_coin_objects(owned_objects, &coin)?
         .into_iter()
         .filter(|coin_obj| {
             !excluded.contains(&coin_obj.coin_object_id.to_ascii_lowercase())

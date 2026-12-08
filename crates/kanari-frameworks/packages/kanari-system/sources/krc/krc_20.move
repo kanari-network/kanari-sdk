@@ -19,7 +19,6 @@ module kanari_system::krc_20 {
     use kanari_system::url::Url;
 
     /// Sender, recipient, or token type is blocked by its deny-list policy.
-    const E_DENIED_OR_PAUSED: u64 = 0;
 
     /// Emitted when tokens are minted.
     struct Minted has copy, drop {
@@ -132,20 +131,17 @@ module kanari_system::krc_20 {
 
     /// Send an amount by splitting the sender-owned coin object.
     ///
-    /// The canonical KRC-20 path always consults the singleton deny list. For
-    /// ordinary tokens the lookup is empty and has no effect; regulated tokens
-    /// reject a denied sender, a denied recipient, or a global pause.
+    /// The caller supplies the shared deny-list object explicitly. Regulated
+    /// tokens reject denied senders/recipients and globally paused types.
     public entry fun transfer<T>(
         token: &mut Coin<T>,
         amount: u64,
         recipient: address,
+        deny: &DenyList,
         ctx: &mut TxContext
     ) {
         let sender = tx_context::sender(ctx);
-        assert!(!coin::is_denied<T>(sender), E_DENIED_OR_PAUSED);
-        assert!(!coin::is_denied<T>(recipient), E_DENIED_OR_PAUSED);
-        assert!(!coin::is_paused<T>(), E_DENIED_OR_PAUSED);
-        pay::split_and_transfer(token, amount, recipient, ctx);
+        pay::split_and_transfer_checked(token, amount, recipient, deny, ctx);
         event::emit(
             Transferred {
                 sender,

@@ -52,8 +52,8 @@ proposer or garbage-collected by anyone after expiry.
 -  [Function `execute_entry`](#0x2_multisig_execute_entry)
 -  [Function `execute_checked_entry`](#0x2_multisig_execute_checked_entry)
 -  [Function `cancel_entry`](#0x2_multisig_cancel_entry)
--  [Function `execute_borrowed`](#0x2_multisig_execute_borrowed)
--  [Function `cancel_borrowed`](#0x2_multisig_cancel_borrowed)
+-  [Function `execute_with_refs`](#0x2_multisig_execute_with_refs)
+-  [Function `cancel_with_refs`](#0x2_multisig_cancel_with_refs)
 -  [Function `is_owner`](#0x2_multisig_is_owner)
 -  [Function `owner_count`](#0x2_multisig_owner_count)
 -  [Function `get_threshold`](#0x2_multisig_get_threshold)
@@ -81,7 +81,6 @@ proposer or garbage-collected by anyone after expiry.
 <pre><code><b>use</b> <a href="dependencies/move-stdlib/string.md#0x1_string">0x1::string</a>;
 <b>use</b> <a href="dependencies/move-stdlib/vector.md#0x1_vector">0x1::vector</a>;
 <b>use</b> <a href="bcs.md#0x2_bcs">0x2::bcs</a>;
-<b>use</b> <a href="borrow.md#0x2_borrow">0x2::borrow</a>;
 <b>use</b> <a href="coin.md#0x2_coin">0x2::coin</a>;
 <b>use</b> <a href="deny_list.md#0x2_deny_list">0x2::deny_list</a>;
 <b>use</b> <a href="event.md#0x2_event">0x2::event</a>;
@@ -1502,13 +1501,11 @@ Use this entry point whenever the wallet custodies a regulated coin.
 
 ## Function `create_wallet_entry`
 
-Create a wallet funded with <code>amount</code> drawn from a coin object you
-own. The coin stays in your wallet: <code>amount</code> is split off into the
-new multisig wallet, the remainder is saved back. Pass the coin's
-32-byte object ID as <code>funds_id</code> (declared in <code>object_inputs</code>).
+Create a wallet funded with <code>amount</code> drawn from a coin object you own.
+The unspent remainder stays in the source coin.
 
 
-<pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_create_wallet_entry">create_wallet_entry</a>&lt;T&gt;(owners: <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;<b>address</b>&gt;, threshold: u64, funds_id: <b>address</b>, amount: u64, ctx: &<b>mut</b> <a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
+<pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_create_wallet_entry">create_wallet_entry</a>&lt;T&gt;(owners: <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;<b>address</b>&gt;, threshold: u64, source: &<b>mut</b> <a href="coin.md#0x2_coin_Coin">coin::Coin</a>&lt;T&gt;, amount: u64, ctx: &<b>mut</b> <a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
 </code></pre>
 
 
@@ -1520,13 +1517,11 @@ new multisig wallet, the remainder is saved back. Pass the coin's
 <pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_create_wallet_entry">create_wallet_entry</a>&lt;T&gt;(
     owners: <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;<b>address</b>&gt;,
     threshold: u64,
-    funds_id: <b>address</b>,
+    source: &<b>mut</b> Coin&lt;T&gt;,
     amount: u64,
     ctx: &<b>mut</b> TxContext
 ) {
-    <b>let</b> source = <a href="object.md#0x2_object_borrow_global_mut">object::borrow_global_mut</a>&lt;Coin&lt;T&gt;&gt;(funds_id);
     <b>let</b> initial_funds = <a href="coin.md#0x2_coin_split">coin::split</a>(source, amount, ctx);
-    <a href="object.md#0x2_object_save_object">object::save_object</a>(source);
     <b>let</b> wallet = <a href="multisig.md#0x2_multisig_create_wallet">create_wallet</a>(owners, threshold, initial_funds, ctx);
     <a href="transfer.md#0x2_transfer_public_transfer">transfer::public_transfer</a>(wallet, <a href="tx_context.md#0x2_tx_context_sender">tx_context::sender</a>(ctx));
 }
@@ -1543,7 +1538,7 @@ new multisig wallet, the remainder is saved back. Pass the coin's
 Top up the wallet by splitting <code>amount</code> off a coin you own.
 
 
-<pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_deposit_entry">deposit_entry</a>&lt;T&gt;(wallet: &<b>mut</b> <a href="multisig.md#0x2_multisig_MultisigWallet">multisig::MultisigWallet</a>&lt;T&gt;, funds_id: <b>address</b>, amount: u64, ctx: &<b>mut</b> <a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
+<pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_deposit_entry">deposit_entry</a>&lt;T&gt;(wallet: &<b>mut</b> <a href="multisig.md#0x2_multisig_MultisigWallet">multisig::MultisigWallet</a>&lt;T&gt;, source: &<b>mut</b> <a href="coin.md#0x2_coin_Coin">coin::Coin</a>&lt;T&gt;, amount: u64, ctx: &<b>mut</b> <a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
 </code></pre>
 
 
@@ -1554,13 +1549,11 @@ Top up the wallet by splitting <code>amount</code> off a coin you own.
 
 <pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_deposit_entry">deposit_entry</a>&lt;T&gt;(
     wallet: &<b>mut</b> <a href="multisig.md#0x2_multisig_MultisigWallet">MultisigWallet</a>&lt;T&gt;,
-    funds_id: <b>address</b>,
+    source: &<b>mut</b> Coin&lt;T&gt;,
     amount: u64,
     ctx: &<b>mut</b> TxContext
 ) {
-    <b>let</b> source = <a href="object.md#0x2_object_borrow_global_mut">object::borrow_global_mut</a>&lt;Coin&lt;T&gt;&gt;(funds_id);
     <b>let</b> funds = <a href="coin.md#0x2_coin_split">coin::split</a>(source, amount, ctx);
-    <a href="object.md#0x2_object_save_object">object::save_object</a>(source);
     <a href="multisig.md#0x2_multisig_deposit">deposit</a>(wallet, funds, ctx);
 }
 </code></pre>
@@ -1573,14 +1566,10 @@ Top up the wallet by splitting <code>amount</code> off a coin you own.
 
 ## Function `propose_transfer_entry`
 
-Propose a transfer. The proposal object goes to the proposer.
-
-Objects arrive by ID and are borrowed inside (the runtime's escrow
-pattern): entry params that are object refs cannot be bound from raw
-address args, so every entry below takes IDs and borrows.
+Proposals are shared so any wallet owner can submit an approval.
 
 
-<pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_propose_transfer_entry">propose_transfer_entry</a>&lt;T&gt;(wallet_id: <b>address</b>, target_address: <b>address</b>, amount: u64, description: <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, ttl_ms: u64, ctx: &<b>mut</b> <a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
+<pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_propose_transfer_entry">propose_transfer_entry</a>&lt;T&gt;(wallet: &<a href="multisig.md#0x2_multisig_MultisigWallet">multisig::MultisigWallet</a>&lt;T&gt;, target_address: <b>address</b>, amount: u64, description: <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, ttl_ms: u64, ctx: &<b>mut</b> <a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
 </code></pre>
 
 
@@ -1590,14 +1579,13 @@ address args, so every entry below takes IDs and borrows.
 
 
 <pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_propose_transfer_entry">propose_transfer_entry</a>&lt;T&gt;(
-    wallet_id: <b>address</b>,
+    wallet: &<a href="multisig.md#0x2_multisig_MultisigWallet">MultisigWallet</a>&lt;T&gt;,
     target_address: <b>address</b>,
     amount: u64,
     description: <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
     ttl_ms: u64,
     ctx: &<b>mut</b> TxContext
 ) {
-    <b>let</b> wallet = <a href="object.md#0x2_object_borrow_global">object::borrow_global</a>&lt;<a href="multisig.md#0x2_multisig_MultisigWallet">MultisigWallet</a>&lt;T&gt;&gt;(wallet_id);
     <b>let</b> proposal = <a href="multisig.md#0x2_multisig_propose_transfer">propose_transfer</a>(
         wallet,
         target_address,
@@ -1606,7 +1594,7 @@ address args, so every entry below takes IDs and borrows.
         ttl_ms,
         ctx
     );
-    <a href="transfer.md#0x2_transfer_public_transfer">transfer::public_transfer</a>(proposal, <a href="tx_context.md#0x2_tx_context_sender">tx_context::sender</a>(ctx));
+    <a href="transfer.md#0x2_transfer_share_object">transfer::share_object</a>(proposal);
 }
 </code></pre>
 
@@ -1621,7 +1609,7 @@ address args, so every entry below takes IDs and borrows.
 Approve someone else's proposal (proposer auto-approved at creation).
 
 
-<pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_approve_entry">approve_entry</a>&lt;T&gt;(wallet_id: <b>address</b>, proposal_id: <b>address</b>, ctx: &<b>mut</b> <a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
+<pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_approve_entry">approve_entry</a>&lt;T&gt;(wallet: &<a href="multisig.md#0x2_multisig_MultisigWallet">multisig::MultisigWallet</a>&lt;T&gt;, proposal: &<b>mut</b> <a href="multisig.md#0x2_multisig_TransactionProposal">multisig::TransactionProposal</a>, ctx: &<b>mut</b> <a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
 </code></pre>
 
 
@@ -1631,17 +1619,11 @@ Approve someone else's proposal (proposer auto-approved at creation).
 
 
 <pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_approve_entry">approve_entry</a>&lt;T&gt;(
-    wallet_id: <b>address</b>,
-    proposal_id: <b>address</b>,
+    wallet: &<a href="multisig.md#0x2_multisig_MultisigWallet">MultisigWallet</a>&lt;T&gt;,
+    proposal: &<b>mut</b> <a href="multisig.md#0x2_multisig_TransactionProposal">TransactionProposal</a>,
     ctx: &<b>mut</b> TxContext
 ) {
-    <b>let</b> wallet = <a href="borrow.md#0x2_borrow_borrow">borrow::borrow</a>&lt;<a href="multisig.md#0x2_multisig_MultisigWallet">MultisigWallet</a>&lt;T&gt;&gt;(wallet_id);
-    <b>let</b> proposal = <a href="object.md#0x2_object_borrow_global_mut">object::borrow_global_mut</a>&lt;<a href="multisig.md#0x2_multisig_TransactionProposal">TransactionProposal</a>&gt;(proposal_id);
     <a href="multisig.md#0x2_multisig_approve_transaction">approve_transaction</a>(wallet, proposal, ctx);
-    // Persist the new approval: without this the borrowed mutation only
-    // lives in the VM writeback set for tracked borrows and the second
-    // approval is lost on commit.
-    <a href="borrow.md#0x2_borrow_save">borrow::save</a>(proposal);
 }
 </code></pre>
 
@@ -1658,7 +1640,7 @@ Execute a proposal whose threshold is met. Marks the proposal executed
 stored object by value, and the flag blocks any re-execution.
 
 
-<pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_execute_entry">execute_entry</a>&lt;T&gt;(wallet_id: <b>address</b>, proposal_id: <b>address</b>, ctx: &<b>mut</b> <a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
+<pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_execute_entry">execute_entry</a>&lt;T&gt;(wallet: &<b>mut</b> <a href="multisig.md#0x2_multisig_MultisigWallet">multisig::MultisigWallet</a>&lt;T&gt;, proposal: &<b>mut</b> <a href="multisig.md#0x2_multisig_TransactionProposal">multisig::TransactionProposal</a>, ctx: &<b>mut</b> <a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
 </code></pre>
 
 
@@ -1668,16 +1650,11 @@ stored object by value, and the flag blocks any re-execution.
 
 
 <pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_execute_entry">execute_entry</a>&lt;T&gt;(
-    wallet_id: <b>address</b>,
-    proposal_id: <b>address</b>,
+    wallet: &<b>mut</b> <a href="multisig.md#0x2_multisig_MultisigWallet">MultisigWallet</a>&lt;T&gt;,
+    proposal: &<b>mut</b> <a href="multisig.md#0x2_multisig_TransactionProposal">TransactionProposal</a>,
     ctx: &<b>mut</b> TxContext
 ) {
-    <a href="borrow.md#0x2_borrow_assert_distinct">borrow::assert_distinct</a>(wallet_id, proposal_id);
-    <b>let</b> wallet = <a href="object.md#0x2_object_borrow_global_mut">object::borrow_global_mut</a>&lt;<a href="multisig.md#0x2_multisig_MultisigWallet">MultisigWallet</a>&lt;T&gt;&gt;(wallet_id);
-    <b>let</b> proposal = <a href="object.md#0x2_object_borrow_global_mut">object::borrow_global_mut</a>&lt;<a href="multisig.md#0x2_multisig_TransactionProposal">TransactionProposal</a>&gt;(proposal_id);
-    <a href="multisig.md#0x2_multisig_execute_borrowed">execute_borrowed</a>(wallet, proposal, ctx);
-    <a href="borrow.md#0x2_borrow_save">borrow::save</a>(wallet);
-    <a href="borrow.md#0x2_borrow_save">borrow::save</a>(proposal);
+    <a href="multisig.md#0x2_multisig_execute_with_refs">execute_with_refs</a>(wallet, proposal, ctx);
 }
 </code></pre>
 
@@ -1693,11 +1670,11 @@ Regulated <code>execute_entry</code>: like <code>execute_entry</code>, but trans
 proposals additionally abort <code><a href="multisig.md#0x2_multisig_E_DENIED">E_DENIED</a></code> when the recipient is on the
 shared deny list for the wallet's coin type, when the executing
 sender is himself on the list, or when the type is paused. Pass the
-deny-list object ID as <code>deny_id</code>. Non-transfer proposals ignore the
+deny list as an immutable object input. Non-transfer proposals ignore the
 list.
 
 
-<pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_execute_checked_entry">execute_checked_entry</a>&lt;T&gt;(wallet_id: <b>address</b>, proposal_id: <b>address</b>, deny_id: <b>address</b>, ctx: &<b>mut</b> <a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
+<pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_execute_checked_entry">execute_checked_entry</a>&lt;T&gt;(wallet: &<b>mut</b> <a href="multisig.md#0x2_multisig_MultisigWallet">multisig::MultisigWallet</a>&lt;T&gt;, proposal: &<b>mut</b> <a href="multisig.md#0x2_multisig_TransactionProposal">multisig::TransactionProposal</a>, deny: &<a href="deny_list.md#0x2_deny_list_DenyList">deny_list::DenyList</a>, ctx: &<b>mut</b> <a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
 </code></pre>
 
 
@@ -1707,15 +1684,11 @@ list.
 
 
 <pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_execute_checked_entry">execute_checked_entry</a>&lt;T&gt;(
-    wallet_id: <b>address</b>,
-    proposal_id: <b>address</b>,
-    deny_id: <b>address</b>,
+    wallet: &<b>mut</b> <a href="multisig.md#0x2_multisig_MultisigWallet">MultisigWallet</a>&lt;T&gt;,
+    proposal: &<b>mut</b> <a href="multisig.md#0x2_multisig_TransactionProposal">TransactionProposal</a>,
+    deny: &DenyList,
     ctx: &<b>mut</b> TxContext
 ) {
-    <a href="borrow.md#0x2_borrow_assert_distinct">borrow::assert_distinct</a>(wallet_id, proposal_id);
-    <b>let</b> wallet = <a href="object.md#0x2_object_borrow_global_mut">object::borrow_global_mut</a>&lt;<a href="multisig.md#0x2_multisig_MultisigWallet">MultisigWallet</a>&lt;T&gt;&gt;(wallet_id);
-    <b>let</b> proposal = <a href="object.md#0x2_object_borrow_global_mut">object::borrow_global_mut</a>&lt;<a href="multisig.md#0x2_multisig_TransactionProposal">TransactionProposal</a>&gt;(proposal_id);
-    <b>let</b> deny = <a href="object.md#0x2_object_borrow_global">object::borrow_global</a>&lt;DenyList&gt;(deny_id);
     <b>if</b> (proposal.tx_type == <a href="multisig.md#0x2_multisig_TX_TYPE_TRANSFER">TX_TYPE_TRANSFER</a>) {
         <b>assert</b>!(
             !<a href="coin.md#0x2_coin_deny_list_contains">coin::deny_list_contains</a>&lt;T&gt;(deny, <a href="tx_context.md#0x2_tx_context_sender">tx_context::sender</a>(ctx)),
@@ -1727,9 +1700,7 @@ list.
         );
         <b>assert</b>!(!<a href="coin.md#0x2_coin_deny_list_paused">coin::deny_list_paused</a>&lt;T&gt;(deny), <a href="multisig.md#0x2_multisig_E_DENIED">E_DENIED</a>);
     };
-    <a href="multisig.md#0x2_multisig_execute_borrowed">execute_borrowed</a>(wallet, proposal, ctx);
-    <a href="borrow.md#0x2_borrow_save">borrow::save</a>(wallet);
-    <a href="borrow.md#0x2_borrow_save">borrow::save</a>(proposal);
+    <a href="multisig.md#0x2_multisig_execute_with_refs">execute_with_refs</a>(wallet, proposal, ctx);
 }
 </code></pre>
 
@@ -1744,7 +1715,7 @@ list.
 Cancel your own live proposal. Tombstones like <code>execute_entry</code>.
 
 
-<pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_cancel_entry">cancel_entry</a>&lt;T&gt;(wallet_id: <b>address</b>, proposal_id: <b>address</b>, ctx: &<a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
+<pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_cancel_entry">cancel_entry</a>&lt;T&gt;(wallet: &<a href="multisig.md#0x2_multisig_MultisigWallet">multisig::MultisigWallet</a>&lt;T&gt;, proposal: &<b>mut</b> <a href="multisig.md#0x2_multisig_TransactionProposal">multisig::TransactionProposal</a>, ctx: &<a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
 </code></pre>
 
 
@@ -1754,14 +1725,11 @@ Cancel your own live proposal. Tombstones like <code>execute_entry</code>.
 
 
 <pre><code><b>public</b> entry <b>fun</b> <a href="multisig.md#0x2_multisig_cancel_entry">cancel_entry</a>&lt;T&gt;(
-    wallet_id: <b>address</b>,
-    proposal_id: <b>address</b>,
+    wallet: &<a href="multisig.md#0x2_multisig_MultisigWallet">MultisigWallet</a>&lt;T&gt;,
+    proposal: &<b>mut</b> <a href="multisig.md#0x2_multisig_TransactionProposal">TransactionProposal</a>,
     ctx: &TxContext
 ) {
-    <b>let</b> wallet = <a href="borrow.md#0x2_borrow_borrow">borrow::borrow</a>&lt;<a href="multisig.md#0x2_multisig_MultisigWallet">MultisigWallet</a>&lt;T&gt;&gt;(wallet_id);
-    <b>let</b> proposal = <a href="object.md#0x2_object_borrow_global_mut">object::borrow_global_mut</a>&lt;<a href="multisig.md#0x2_multisig_TransactionProposal">TransactionProposal</a>&gt;(proposal_id);
-    <a href="multisig.md#0x2_multisig_cancel_borrowed">cancel_borrowed</a>(wallet, proposal, ctx);
-    <a href="borrow.md#0x2_borrow_save">borrow::save</a>(proposal);
+    <a href="multisig.md#0x2_multisig_cancel_with_refs">cancel_with_refs</a>(wallet, proposal, ctx);
 }
 </code></pre>
 
@@ -1769,15 +1737,15 @@ Cancel your own live proposal. Tombstones like <code>execute_entry</code>.
 
 </details>
 
-<a name="0x2_multisig_execute_borrowed"></a>
+<a name="0x2_multisig_execute_with_refs"></a>
 
-## Function `execute_borrowed`
+## Function `execute_with_refs`
 
-Borrowed-ref variant of <code>execute_transaction</code> for entry calls.
+Mutable-reference variant of <code>execute_transaction</code> for entry calls.
 Same checks and effects; tombstones instead of deleting.
 
 
-<pre><code><b>fun</b> <a href="multisig.md#0x2_multisig_execute_borrowed">execute_borrowed</a>&lt;T&gt;(wallet: &<b>mut</b> <a href="multisig.md#0x2_multisig_MultisigWallet">multisig::MultisigWallet</a>&lt;T&gt;, proposal: &<b>mut</b> <a href="multisig.md#0x2_multisig_TransactionProposal">multisig::TransactionProposal</a>, ctx: &<b>mut</b> <a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
+<pre><code><b>fun</b> <a href="multisig.md#0x2_multisig_execute_with_refs">execute_with_refs</a>&lt;T&gt;(wallet: &<b>mut</b> <a href="multisig.md#0x2_multisig_MultisigWallet">multisig::MultisigWallet</a>&lt;T&gt;, proposal: &<b>mut</b> <a href="multisig.md#0x2_multisig_TransactionProposal">multisig::TransactionProposal</a>, ctx: &<b>mut</b> <a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
 </code></pre>
 
 
@@ -1786,7 +1754,7 @@ Same checks and effects; tombstones instead of deleting.
 <summary>Implementation</summary>
 
 
-<pre><code><b>fun</b> <a href="multisig.md#0x2_multisig_execute_borrowed">execute_borrowed</a>&lt;T&gt;(
+<pre><code><b>fun</b> <a href="multisig.md#0x2_multisig_execute_with_refs">execute_with_refs</a>&lt;T&gt;(
     wallet: &<b>mut</b> <a href="multisig.md#0x2_multisig_MultisigWallet">MultisigWallet</a>&lt;T&gt;,
     proposal: &<b>mut</b> <a href="multisig.md#0x2_multisig_TransactionProposal">TransactionProposal</a>,
     ctx: &<b>mut</b> TxContext
@@ -1864,14 +1832,14 @@ Same checks and effects; tombstones instead of deleting.
 
 </details>
 
-<a name="0x2_multisig_cancel_borrowed"></a>
+<a name="0x2_multisig_cancel_with_refs"></a>
 
-## Function `cancel_borrowed`
+## Function `cancel_with_refs`
 
-Borrowed-ref variant of <code>cancel_proposal</code> for entry calls.
+Mutable-reference variant of <code>cancel_proposal</code> for entry calls.
 
 
-<pre><code><b>fun</b> <a href="multisig.md#0x2_multisig_cancel_borrowed">cancel_borrowed</a>&lt;T&gt;(wallet: &<a href="multisig.md#0x2_multisig_MultisigWallet">multisig::MultisigWallet</a>&lt;T&gt;, proposal: &<b>mut</b> <a href="multisig.md#0x2_multisig_TransactionProposal">multisig::TransactionProposal</a>, ctx: &<a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
+<pre><code><b>fun</b> <a href="multisig.md#0x2_multisig_cancel_with_refs">cancel_with_refs</a>&lt;T&gt;(wallet: &<a href="multisig.md#0x2_multisig_MultisigWallet">multisig::MultisigWallet</a>&lt;T&gt;, proposal: &<b>mut</b> <a href="multisig.md#0x2_multisig_TransactionProposal">multisig::TransactionProposal</a>, ctx: &<a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
 </code></pre>
 
 
@@ -1880,7 +1848,7 @@ Borrowed-ref variant of <code>cancel_proposal</code> for entry calls.
 <summary>Implementation</summary>
 
 
-<pre><code><b>fun</b> <a href="multisig.md#0x2_multisig_cancel_borrowed">cancel_borrowed</a>&lt;T&gt;(
+<pre><code><b>fun</b> <a href="multisig.md#0x2_multisig_cancel_with_refs">cancel_with_refs</a>&lt;T&gt;(
     wallet: &<a href="multisig.md#0x2_multisig_MultisigWallet">MultisigWallet</a>&lt;T&gt;,
     proposal: &<b>mut</b> <a href="multisig.md#0x2_multisig_TransactionProposal">TransactionProposal</a>,
     ctx: &TxContext

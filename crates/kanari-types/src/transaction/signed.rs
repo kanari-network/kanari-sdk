@@ -61,6 +61,17 @@ impl SignedTransaction {
         self.cached_transaction_hash.get_or_init(|| self.transaction.hash()).as_slice()
     }
 
+    /// Cache a transaction hash that the caller derived from the exact
+    /// serialized bytes of `self.transaction`.
+    ///
+    /// The hash is public data (not a verification capability), so caching it
+    /// cannot bypass any signature check. Admission paths use this after a
+    /// batched signature verification pass so downstream checkpoint code does
+    /// not re-serialize and re-hash the same transaction.
+    pub fn cache_transaction_hash(&mut self, tx_hash: Vec<u8>) {
+        let _ = self.cached_transaction_hash.set(tx_hash);
+    }
+
     pub fn verify_signature_for_hash(&self, tx_hash: &[u8]) -> Result<bool> {
         if self.signature.is_empty() {
             anyhow::bail!("Transaction not signed");

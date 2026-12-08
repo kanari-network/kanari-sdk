@@ -72,16 +72,63 @@ impl GasParameters {
 
 #[derive(Clone, Debug)]
 pub enum DynamicFieldOp {
-    Add { object_id: String, name_bytes: Vec<u8>, value_bytes: Vec<u8> },
-    Remove { object_id: String, name_bytes: Vec<u8> },
+    Add {
+        object_id: String,
+        name_bytes: Vec<u8>,
+        name_type: String,
+        value_type: String,
+        value_bytes: Vec<u8>,
+    },
+    Remove {
+        object_id: String,
+        name_bytes: Vec<u8>,
+        name_type: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedDynamicField {
+    pub value_type: String,
+    pub value_bytes: Vec<u8>,
 }
 
 pub trait DynamicFieldResolver: Send + Sync {
     fn get_dynamic_field(
         &self,
         object_id: &str,
+        name_type: &str,
         name_bytes: &[u8],
-    ) -> Result<Option<Vec<u8>>, String>;
+    ) -> Result<Option<ResolvedDynamicField>, String>;
+}
+
+/// Derive the canonical object id of the Field object that backs a dynamic
+/// field.
+///
+/// The name **type** is part of the commitment. BCS payloads alone are not
+/// injective across types (`u64(1)` and `vector<u8>[1]` share the same bytes),
+/// so hashing only the payload would let two different Move-visible fields
+/// collide on one object id.
+pub fn dynamic_field_object_id(parent_id: &str, name_type: &str, name_bytes: &[u8]) -> String {
+    let parent_bytes = AccountAddress::from_hex_literal(parent_id)
+        .map(|parent| parent.to_vec())
+        .unwrap_or_else(|_| parent_id.as_bytes().to_vec());
+    let parent_len = (parent_bytes.len() as u64).to_le_bytes();
+    let name_type_len = (name_type.len() as u64).to_le_bytes();
+    let name_len = (name_bytes.len() as u64).to_le_bytes();
+    let digest = kanari_crypto::hash_data_blake3_chunks_array(&[
+        b"kanari::dynamic-field::object-id::v2",
+        &parent_len,
+        &parent_bytes,
+        &name_type_len,
+        name_type.as_bytes(),
+        &name_len,
+        name_bytes,
+    ]);
+    format!("0x{}", hex::encode(digest))
+}
+
+pub fn dynamic_field_type_name(name_type: &str, value_type: &str) -> String {
+    format!("0x2::dynamic_field::Field<{name_type}, {value_type}>")
 }
 
 #[derive(Tid, Clone, Default)]
@@ -97,10 +144,11 @@ impl DynamicFieldStorageExt {
     fn get_dynamic_field(
         &self,
         object_id: &str,
+        name_type: &str,
         name_bytes: &[u8],
-    ) -> Result<Option<Vec<u8>>, String> {
+    ) -> Result<Option<ResolvedDynamicField>, String> {
         match &self.resolver {
-            Some(resolver) => resolver.get_dynamic_field(object_id, name_bytes),
+            Some(resolver) => resolver.get_dynamic_field(object_id, name_type, name_bytes),
             None => Ok(None),
         }
     }
@@ -110,6 +158,7 @@ impl DynamicFieldStorageExt {
 struct FieldLocation {
     object_id: String,
     name_bytes: Vec<u8>,
+    name_type: String,
 }
 
 #[derive(Clone, Debug)]
@@ -244,6 +293,7 @@ impl DynamicFieldsExt {
                         ops.push(DynamicFieldOp::Remove {
                             object_id: entry.location.object_id,
                             name_bytes: entry.location.name_bytes,
+                            name_type: entry.location.name_type,
                         });
                     }
                 }
@@ -252,6 +302,8 @@ impl DynamicFieldsExt {
                         ops.push(DynamicFieldOp::Add {
                             object_id: entry.location.object_id,
                             name_bytes: entry.location.name_bytes,
+                            name_type: entry.location.name_type,
+                            value_type: entry.value_spec.type_name,
                             value_bytes,
                         });
                     }
@@ -309,7 +361,8 @@ fn parse_field_location(
     let object_id = object_id_from_uid_ref(uid_ref)?;
     let name_layout = type_layout(context, name_ty)?;
     let name_bytes = serialize_arg_with_layout(&name, &name_layout)?;
-    Ok(FieldLocation { object_id, name_bytes })
+    let name_type = type_string(context, name_ty)?;
+    Ok(FieldLocation { object_id, name_bytes, name_type })
 }
 
 fn parse_value_spec(context: &mut NativeContext, value_ty: &Type) -> PartialVMResult<ValueSpec> {
@@ -346,9 +399,9 @@ fn parse_exists_location(
 fn load_from_resolver(
     context: &mut NativeContext,
     location: &FieldLocation,
-) -> PartialVMResult<Option<Vec<u8>>> {
+) -> PartialVMResult<Option<ResolvedDynamicField>> {
     crate::native_ext::with_ext_mut_or_default::<DynamicFieldStorageExt, _>(context, |ext| {
-        ext.get_dynamic_field(&location.object_id, &location.name_bytes)
+        ext.get_dynamic_field(&location.object_id, &location.name_type, &location.name_bytes)
     })
     .unwrap_or(Ok(None))
     .map_err(|error| {
@@ -382,10 +435,13 @@ fn ensure_field_loaded(
         return Ok(exists);
     }
 
-    let Some(value_bytes) = load_from_resolver(context, location)? else {
+    let Some(field) = load_from_resolver(context, location)? else {
         return Ok(false);
     };
-    let Some(value) = Value::simple_deserialize(&value_bytes, &value_spec.layout) else {
+    if field.value_type != value_spec.type_name {
+        return Ok(false);
+    }
+    let Some(value) = Value::simple_deserialize(&field.value_bytes, &value_spec.layout) else {
         return Ok(false);
     };
 
@@ -394,7 +450,7 @@ fn ensure_field_loaded(
             location.clone(),
             value_spec.clone(),
             value,
-            value_bytes,
+            field.value_bytes,
             true,
             DynamicFieldState::Clean,
         ));
@@ -654,12 +710,8 @@ fn native_exists_with_type(
     let matched = match cached {
         Some(Some(type_name)) => type_name == value_spec.type_name,
         Some(None) => false,
-        None => match load_from_resolver(context, &location)? {
-            Some(value_bytes) => {
-                Value::simple_deserialize(&value_bytes, &value_spec.layout).is_some()
-            }
-            None => false,
-        },
+        None => load_from_resolver(context, &location)?
+            .is_some_and(|field| field.value_type == value_spec.type_name),
     };
 
     Ok(NR::ok(context.gas_used(), smallvec![Value::bool(matched)]))
@@ -689,7 +741,7 @@ fn native_field_id(
     });
     let value_bytes = match cached {
         Some(cached_bytes) => cached_bytes,
-        None => load_from_resolver(context, &location)?,
+        None => load_from_resolver(context, &location)?.map(|field| field.value_bytes),
     };
 
     match value_bytes {
@@ -708,5 +760,41 @@ fn native_field_id(
             Ok(NR::ok(context.gas_used(), smallvec![Value::address(addr)]))
         }
         None => Ok(NR::err(context.gas_used(), E_FIELD_DOES_NOT_EXIST)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PARENT: &str = "0x0000000000000000000000000000000000000000000000000000000000000403";
+
+    #[test]
+    fn field_id_commits_to_name_type_not_just_payload() {
+        // `u64(1)` and `vector<u8>[1]` serialize to the same bytes; the field
+        // id must still differ or two Move-visible fields would alias.
+        let payload = [1u8];
+        let by_u64 = dynamic_field_object_id(PARENT, "u64", &payload);
+        let by_bytes = dynamic_field_object_id(PARENT, "vector<u8>", &payload);
+        assert_ne!(by_u64, by_bytes, "name type must participate in the derived field id");
+    }
+
+    #[test]
+    fn field_id_is_deterministic_and_parent_scoped() {
+        let a = dynamic_field_object_id(PARENT, "u64", &[7, 0, 0, 0, 0, 0, 0, 0]);
+        let b = dynamic_field_object_id(PARENT, "u64", &[7, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(a, b);
+
+        let other_parent = "0x0000000000000000000000000000000000000000000000000000000000000404";
+        let c = dynamic_field_object_id(other_parent, "u64", &[7, 0, 0, 0, 0, 0, 0, 0]);
+        assert_ne!(a, c, "the same field on another parent must not alias");
+    }
+
+    #[test]
+    fn field_type_name_preserves_both_type_arguments() {
+        assert_eq!(
+            dynamic_field_type_name("u64", "0x2::coin::Coin<0x2::kanari::KANARI>"),
+            "0x2::dynamic_field::Field<u64, 0x2::coin::Coin<0x2::kanari::KANARI>>"
+        );
     }
 }

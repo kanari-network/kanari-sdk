@@ -9,8 +9,8 @@ use kanari_types::address::Address as KanariAddress;
 use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::GAS_COIN;
 use kanari_types::transaction::{
-    ObjectChange, ObjectChangeKind, ObjectGraphEdge, ObjectGraphEdgeKind, ObjectRef,
-    SignedTransaction, Transaction,
+    ObjectChange, ObjectChangeKind, ObjectGraphEdge, ObjectGraphEdgeKind, ObjectOwnerKind,
+    ObjectRef, SignedTransaction, Transaction, object_digest_v1,
 };
 use std::path::PathBuf;
 
@@ -19,12 +19,19 @@ fn signed_transfer() -> SignedTransaction {
     let recipient = generate_keypair(CurveType::Ed25519).unwrap();
     let mut coin_data = vec![0u8; 40];
     coin_data[32..40].copy_from_slice(&1_000_000u64.to_le_bytes());
+    let owner_kind = ObjectOwnerKind::AddressOwner(sender.address.clone());
     let tx = Transaction::new_transfer_with_object_ref(
         sender.tagged_address(),
         ObjectRef::new(
             "0xaaaa",
-            Some(1),
-            Some(format!("0x{}", hex::encode(kanari_crypto::hash_data_blake3(&coin_data)))),
+            1,
+            object_digest_v1(
+                "0xaaaa",
+                1,
+                &owner_kind,
+                &CoinModule::coin_type(GAS_COIN),
+                &coin_data,
+            ),
         ),
         recipient.address,
         1,
@@ -172,13 +179,19 @@ fn genesis_manifest_file_is_portable_json() {
 fn pinned_genesis_manifests_use_canonical_object_root() {
     let canonical_root = hex::encode(crate::canonical_genesis_root());
     let canonical_hash = hex::encode(Checkpoint::genesis().hash().unwrap());
+    let engine = BlockchainEngine::new_in_memory().unwrap();
     let genesis_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join("genesis");
     for network in ["devnet", "testnet", "mainnet"] {
         let path = genesis_dir.join(format!("{network}-genesis.json"));
         let manifest = BlockchainEngine::read_genesis_manifest(&path).unwrap();
+        engine.validate_genesis_manifest(&manifest, network).unwrap();
         assert_eq!(
             manifest.genesis_state_root, canonical_root,
             "{network}: genesis state root must be the canonical object root"
+        );
+        assert_eq!(
+            manifest.state_schema_version, STATE_SCHEMA_VERSION,
+            "{network}: genesis manifest must pin the current state schema"
         );
         assert_eq!(
             manifest.genesis_checkpoint_hash, canonical_hash,
@@ -356,7 +369,7 @@ fn block_queries_include_checkpoint_object_changes() {
     let checkpoint = Checkpoint::new(1, vec![], vec![], vec![9u8; 32], 42, prev_hash)
         .with_object_changes(vec![ObjectChange {
             change_type: ObjectChangeKind::Created,
-            object_ref: ObjectRef::new("0x1", Some(1), Some("0xabc".to_string())),
+            object_ref: ObjectRef::new("0x1", 1, "0xabc".to_string()),
             previous_object_ref: None,
             type_: Some("0x2::test::Thing".to_string()),
             owner: None,
@@ -367,10 +380,10 @@ fn block_queries_include_checkpoint_object_changes() {
         .with_object_graph_edges(vec![ObjectGraphEdge {
             source_object_ref: ObjectRef::new(
                 "0x00000000000000000000000000000000000000000000000000000000000000ab",
-                Some(1),
-                Some("0xdef".to_string()),
+                1,
+                "0xdef".to_string(),
             ),
-            target_object_ref: ObjectRef::new("0x1", Some(1), Some("0xabc".to_string())),
+            target_object_ref: ObjectRef::new("0x1", 1, "0xabc".to_string()),
             relation: ObjectGraphEdgeKind::GasCreate,
         }]);
 

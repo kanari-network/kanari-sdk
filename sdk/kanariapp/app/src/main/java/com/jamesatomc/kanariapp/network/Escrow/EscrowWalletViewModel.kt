@@ -5,7 +5,6 @@ package com.jamesatomc.kanariapp.network.escrow
 
 import com.jamesatomc.kanariapp.network.callViewFunction
 import com.jamesatomc.kanariapp.network.activeWalletOrError
-import com.jamesatomc.kanariapp.network.buildObjectInput
 import com.jamesatomc.kanariapp.network.settleWalletTransaction
 import com.jamesatomc.kanariapp.network.submitWalletTransaction
 import com.jamesatomc.kanariapp.network.toViewAddress
@@ -85,21 +84,13 @@ suspend fun WalletViewModel.getEscrowDealState(
     coinType: String
 ): Int = withContext(Dispatchers.IO) {
     try {
-        // Reference-based view call (kanari_pay parity): the address-based
-        // `get_state` aborts in this runtime, so resolve the object first
-        // and call `get_state_ref` through object_inputs.
         val obj = client.getObject(dealObjectId)
         val effectiveCoin = extractCoinType(obj.getEffectiveType()) ?: coinType
-        val objectInput = client.buildObjectInput(
-            obj = obj,
-            mutable = false,
-            includeEmptyDigest = true
-        )
+        // Rely on view RPC arg inference (server resolves object IDs from args).
         client.callViewFunction(
-            environment.value.escrow.packageId, ESCROW_MODULE, "get_state_ref",
+            environment.value.escrow.packageId, ESCROW_MODULE, "get_state",
             listOf(effectiveCoin),
-            emptyList(),
-            listOf(objectInput)
+            listOf(JsonPrimitive(client.normalizeAddress(dealObjectId)))
         )?.toViewULong()?.toInt() ?: -1
     } catch (_: Exception) {
         -1
@@ -245,24 +236,23 @@ suspend fun WalletViewModel.getAllEscrowDeals(): List<Map<String, Any>> {
     val proofObjects = objects.filter { isEscrowProofType(it.getEffectiveType()) }
     val result = mutableListOf<Map<String, Any>>()
     for (obj in dealObjects) {
-        val coinType = extractCoinType(obj.getEffectiveType()) ?: continue
+        val coinType = extractCoinType(obj.getEffectiveType()).orEmpty().ifBlank {
+            try { extractCoinType(client.getObject(obj.id).getEffectiveType()).orEmpty() } catch (_: Exception) { "" }
+        }
         // Fetch current on-chain details through the reference-based getter.
         // EscrowDeal is shared, so the global index can contain other wallets'
         // objects; only display records where this wallet is a participant.
-        val details = try {
-            getEscrowDealDetails(obj.id, coinType)
-        } catch (_: Exception) {
-            null
-        } ?: continue
-        val (buyer, seller, amount) = details
-        if (normalizedWallet != canonicalEscrowAddress(buyer) &&
+        val details = if (coinType.isNotBlank()) {
+            try { getEscrowDealDetails(obj.id, coinType) } catch (_: Exception) { null }
+        } else null
+        val (buyer, seller, amount) = details ?: Triple("", "", 0UL)
+        if (details != null &&
+            normalizedWallet != canonicalEscrowAddress(buyer) &&
             normalizedWallet != canonicalEscrowAddress(seller)
         ) continue
-        val state = try {
-            getEscrowDealState(obj.id, coinType)
-        } catch (_: Exception) {
-            -1
-        }
+        val state = if (coinType.isNotBlank()) {
+            try { getEscrowDealState(obj.id, coinType) } catch (_: Exception) { -1 }
+        } else -1
         // Match the proof by the deal label stored inside the object data (kanari_pay parity).
         val dealLabel = decodeObjectDealLabel(obj)
         val proofId = (proofObjects.firstOrNull { decodeObjectDealLabel(it) == dealLabel && dealLabel != null }
@@ -286,17 +276,15 @@ private suspend fun WalletViewModel.getEscrowDealDetails(
     dealObjectId: String,
     coinType: String
 ): Triple<String, String, ULong>? {
-    val objectInput = client.buildObjectInput(
-        objectId = dealObjectId,
-        mutable = false,
-        includeEmptyDigest = true
-    )
+    val obj = client.getObject(dealObjectId)
+    val effectiveCoin = extractCoinType(obj.getEffectiveType()) ?: coinType
+    // Rely on view RPC arg inference (server resolves object IDs from args).
     val result = client.callViewFunction(
         environment.value.escrow.packageId,
         ESCROW_MODULE,
-        "get_deal_details_ref",
-        listOf(coinType),
-        objectInputs = listOf(objectInput)
+        "get_deal_details",
+        listOf(effectiveCoin),
+        listOf(JsonPrimitive(client.normalizeAddress(dealObjectId)))
     ) as? kotlinx.serialization.json.JsonArray ?: return null
     if (result.size < 4) return null
     val buyer = result[1].toViewAddress() ?: return null

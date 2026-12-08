@@ -1,4 +1,4 @@
-# Kanari Move Runtime v1: Object and State Management
+# Kanari Move Runtime v2: Object-Only State Management
 
 This document describes the current implementation in this crate. It replaces the older “object management improvements” note, which described an intermediate preload/borrow design and contained stale test counts and method locations.
 
@@ -30,6 +30,16 @@ Signed transaction
 ```
 
 `ChangeSet` is the canonical boundary between VM execution and state mutation. A VM success is not a commit: the state manager still validates references, duplicate mutable inputs, ownership, gas overlap, arithmetic, and persistence invariants.
+
+## Object-only state guarantee
+
+Application state is represented by canonical `object:<id>` records, including
+dynamic-field values stored as child `Field<Name, Value>` objects with
+`ObjectOwner(parent)`. Move global-storage writes are rejected before state
+application; the VM's required `ResourceResolver` interface returns no values.
+Legacy `resource:` and `df:` records are neither read nor included in the
+canonical state root. Move modules and system metadata remain separate
+canonical records and are not application objects.
 
 ## Object representation
 

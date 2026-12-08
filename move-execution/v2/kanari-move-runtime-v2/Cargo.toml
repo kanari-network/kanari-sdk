@@ -19,7 +19,6 @@ anyhow = { workspace = true }
 bcs = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-rocksdb = { workspace = true }
 hex = { workspace = true }
 sha3 = { workspace = true }
 
@@ -33,9 +32,9 @@ move-stdlib-natives = { workspace = true }
 move-vm-profiler = { workspace = true }
 move-package = { workspace = true }
 
-kanari-db-common = { workspace = true }
 smt = { workspace = true }
 kanari-system-natives = { workspace = true }
+kanari-storage = { workspace = true }
 kanari-types = { workspace = true }
 kanari-crypto = { workspace = true }
 rayon = { workspace = true }
@@ -43,6 +42,7 @@ log = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+blake2 = { workspace = true }
 kanari-frameworks = { workspace = true }
 tempfile = { workspace = true }
 kanari-types = { workspace = true }

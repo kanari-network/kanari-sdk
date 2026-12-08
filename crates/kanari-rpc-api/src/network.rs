@@ -34,3 +34,15 @@ pub struct NetworkStatus {
     pub authority_count: usize,
     pub authorities: Vec<NetworkAuthorityStatus>,
 }
+
+/// Gas model and pricing info.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GasInfoResponse {
+    pub model: String,
+    pub requested_gas_price: u64,
+    pub effective_gas_price: u64,
+    pub minimum_gas_price: u64,
+    pub gas_limit: u64,
+    pub storage_price_per_byte: u64,
+    pub storage_rebate_rate: u8,
+}

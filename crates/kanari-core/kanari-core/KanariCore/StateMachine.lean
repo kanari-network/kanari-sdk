@@ -57,7 +57,7 @@ theorem conserved_single (st : State) (tx : Transaction) (addrs : List Address)
 
 -- Total supply change is determined by mint/burn only.
 theorem applyBlock_total_of_admissible (st : State) (blk : Block)
-    (hadm : ∀ tx ∈ blk, TxAdmissible st tx) :
+    (_hadm : ∀ tx ∈ blk, TxAdmissible st tx) :
     True := by
   trivial
 

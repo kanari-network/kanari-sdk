@@ -333,12 +333,10 @@ module kanari_system::royalty_rule {
     use std::option;
 
     #[test_only]
-    /// The asset the royalty settles in (never instantiated as a value; it
-    /// only exists because `pay` requires `Asset: key + store` and a mintable
-    /// coin needs a witness).
-    struct ASSET has key, store, drop {
-        id: object::UID
-    }
+    /// The asset the royalty settles in. It serves both as the coin witness
+    /// (`drop`) and as the `Asset: key + store` type bound by `pay`, but it is
+    /// only ever passed as a zero-sized witness, never stored as an object.
+    struct ASSET has key, store, drop {}
 
     // vec_set::insert aborts its duplicate with code 0 (`EKeyAlreadyExists`
     // is not importable across modules), which is exactly what a second
@@ -354,9 +352,7 @@ module kanari_system::royalty_rule {
         add<ROYALTY_RULE>(&mut policy, &cap, 500, 0, @0xB0B);
 
         let (treasury, denycap, metadata) = coin::create_regulated_currency<ASSET>(
-            ASSET {
-                id: object::new(&mut ctx)
-            },
+            ASSET {},
             2,
             b"USD",
             b"Test Asset",
@@ -401,9 +397,7 @@ module kanari_system::royalty_rule {
         add<ROYALTY_RULE>(&mut policy, &cap, 500, 0, @0xB0B);
 
         let (treasury, denycap, metadata) = coin::create_regulated_currency<ASSET>(
-            ASSET {
-                id: object::new(&mut ctx)
-            },
+            ASSET {},
             2,
             b"USD",
             b"Test Asset",

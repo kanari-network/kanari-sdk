@@ -86,9 +86,7 @@ Raised by the native; never referenced in Move, like the codes below.
 
 ## Function `record_child`
 
-Record a <code>(parent, name) -&gt; child</code> link in the host child index.
-The link is metadata only; the value itself still flows through the
-regular dynamic-field path.
+Make a pending dynamic-field child visible to <code>children</code> in this session.
 
 
 <pre><code><b>fun</b> <a href="../../dependencies/kanari-system/dynamic_object_field.md#0x2_dynamic_object_field_record_child">record_child</a>&lt;Name: <b>copy</b>, drop, store, Value: store, key&gt;(<a href="../../dependencies/kanari-system/object.md#0x2_object">object</a>: &<b>mut</b> <a href="../../dependencies/kanari-system/object.md#0x2_object_UID">object::UID</a>, name: Name, child: &Value)
@@ -115,7 +113,7 @@ regular dynamic-field path.
 
 ## Function `unrecord_child`
 
-Drop the <code>(parent, name)</code> link from the host child index.
+Hide a pending dynamic-field child from <code>children</code> in this session.
 
 
 <pre><code><b>fun</b> <a href="../../dependencies/kanari-system/dynamic_object_field.md#0x2_dynamic_object_field_unrecord_child">unrecord_child</a>&lt;Name: <b>copy</b>, drop, store&gt;(<a href="../../dependencies/kanari-system/object.md#0x2_object">object</a>: &<b>mut</b> <a href="../../dependencies/kanari-system/object.md#0x2_object_UID">object::UID</a>, name: Name)
@@ -141,8 +139,8 @@ Drop the <code>(parent, name)</code> link from the host child index.
 
 ## Function `list_children`
 
-Enumerate the live children of <code><a href="../../dependencies/kanari-system/object.md#0x2_object">object</a></code> in insertion order, merging
-this transaction's pending writes over durable state.
+Enumerate live object-owned children, merging this session's pending
+dynamic-field operations over durable objects.
 
 
 <pre><code><b>fun</b> <a href="../../dependencies/kanari-system/dynamic_object_field.md#0x2_dynamic_object_field_list_children">list_children</a>(<a href="../../dependencies/kanari-system/object.md#0x2_object">object</a>: &<a href="../../dependencies/kanari-system/object.md#0x2_object_UID">object::UID</a>): <a href="../../dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;<b>address</b>&gt;
