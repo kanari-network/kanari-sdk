@@ -238,13 +238,23 @@ impl StateManager {
                 coin_blobs.iter().any(|blob| contains_bytes(&object.data, blob));
             let has_embedded_balance =
                 balance_values.iter().any(|value| contains_bytes(&object.data, value));
-            let decoded = self.decode_locked_values(
-                object_id,
-                &object.type_name,
-                &object.data,
-                &holder_types,
-                &mut module_cache,
-            );
+            let decoded = if Self::is_dynamic_field_type(&object.type_name) {
+                self.decode_dynamic_field_locked_values(
+                    object_id,
+                    &object.type_name,
+                    &object.data,
+                    &holder_types,
+                    &mut module_cache,
+                )
+            } else {
+                self.decode_locked_values(
+                    object_id,
+                    &object.type_name,
+                    &object.data,
+                    &holder_types,
+                    &mut module_cache,
+                )
+            };
             match decoded {
                 Ok(values) => locked_values.extend(values),
                 Err(error)
@@ -365,6 +375,49 @@ impl StateManager {
         Ok(values)
     }
 
+    fn is_dynamic_field_type(type_name: &str) -> bool {
+        StructTag::from_str(type_name).is_ok_and(|tag| {
+            tag.address.to_hex_literal() == "0x2"
+                && tag.module.as_str() == "dynamic_field"
+                && tag.name.as_str() == "Field"
+                && tag.type_params.len() == 2
+        })
+    }
+
+    fn decode_dynamic_field_locked_values(
+        &self,
+        object_id: &str,
+        type_name: &str,
+        data: &[u8],
+        holder_types: &BTreeSet<String>,
+        cache: &mut ModuleCache,
+    ) -> Result<Vec<LockedValue>> {
+        let struct_tag = StructTag::from_str(type_name).context("Malformed dynamic-field type")?;
+        ensure!(
+            struct_tag.type_params.len() == 2,
+            "Dynamic-field Field expects two type parameters"
+        );
+        let name_layout = self.resolve_type_tag(&struct_tag.type_params[0], cache, 0)?;
+        let value_layout = self.resolve_type_tag(&struct_tag.type_params[1], cache, 0)?;
+        let mut values = Vec::new();
+        let name_start = read_fixed(data, 0, MOVE_UID_BYTES)?;
+        let value_start = self.read_layout(&name_layout, data, name_start, &mut values)?;
+        let consumed = self.read_layout(&value_layout, data, value_start, &mut values)?;
+        ensure!(
+            consumed == data.len(),
+            "Dynamic-field object {object_id} has {} trailing bytes after layout decode",
+            data.len() - consumed
+        );
+        for value in &values {
+            ensure!(
+                holder_types.is_empty() || holder_types.contains(&value.token_type),
+                "Dynamic-field object {object_id} ({type_name}) cannot hold token {}",
+                value.token_type
+            );
+        }
+        Ok(values)
+    }
+
     fn resolve_type_tag(
         &self,
         tag: &TypeTag,
@@ -387,17 +440,41 @@ impl StateManager {
                 depth + 1,
             )?))),
             TypeTag::Struct(struct_tag) => {
-                // Type parameters are phantom markers in the canonical
-                // `Coin<T>`/`Balance<T>` layouts. They have no BCS layout of
-                // their own, so resolving them as structs would demand the
-                // token module to be published and would misread a token
-                // marker as storable data.
+                let compiled =
+                    self.load_module(struct_tag.address, struct_tag.module.as_str(), cache)?;
+                let definition = compiled
+                    .struct_defs()
+                    .iter()
+                    .find(|definition| {
+                        let handle = compiled.struct_handle_at(definition.struct_handle);
+                        compiled.identifier_at(handle.name).as_str() == struct_tag.name.as_str()
+                    })
+                    .with_context(|| {
+                        format!(
+                            "Struct {}::{}::{} is not published",
+                            struct_tag.address, struct_tag.module, struct_tag.name
+                        )
+                    })?;
+                let handle = compiled.struct_handle_at(definition.struct_handle);
+                ensure!(
+                    handle.type_parameters.len() == struct_tag.type_params.len(),
+                    "Struct {}::{}::{} has an unexpected number of type parameters",
+                    struct_tag.address,
+                    struct_tag.module,
+                    struct_tag.name
+                );
                 let params = struct_tag
                     .type_params
                     .iter()
-                    .cloned()
-                    .map(ResolvedType::Opaque)
-                    .collect::<Vec<_>>();
+                    .zip(&handle.type_parameters)
+                    .map(|(tag, parameter)| {
+                        if parameter.is_phantom {
+                            Ok(ResolvedType::Opaque(tag.clone()))
+                        } else {
+                            self.resolve_type_tag(tag, cache, depth + 1)
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 self.resolve_struct_type(
                     struct_tag.address,
                     struct_tag.module.as_str(),

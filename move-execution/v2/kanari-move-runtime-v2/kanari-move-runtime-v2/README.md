@@ -1,7 +1,7 @@
 # kanari-move-runtime-v2 — Lean 4 supply-invariant proof
 
 Machine-checked Lean 4 model and proof of the supply invariant enforced by
-`validate_cached_supply_invariants`
+`validate_supply_inventory`
 (`crates/kanari-move-runtime-v2/src/state/supply/supply_validation.rs`,
 called from `state/apply/mod.rs`).
 
@@ -28,22 +28,24 @@ apply-pipeline module uses Mathlib's `List.sum` big operator and
 | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `KanariMoveRuntime.Model.Balance`                   | `Address`, `TokenType`, `Coin`, `gasCoin`                                                                                                                                           |
 | `KanariMoveRuntime.Model.Treasury`                  | `TreasuryCap` and its `mint` / `burn` field updates                                                                                                                                 |
-| `KanariMoveRuntime.Model.State`                     | cached supply state, `State.mintCap` / `burnCap`                                                                                                                                    |
-| `KanariMoveRuntime.Supply.Statement`                | `walletVisibleSupply`, `totalSupply`, `SupplyInvariant`, executable `cachedSupplyCheck`                                                                                             |
+| `KanariMoveRuntime.Model.State`                     | object-derived supply state, `State.mintCap` / `burnCap`                                                                                                                            |
+| `KanariMoveRuntime.Supply.Statement`                | `walletVisibleSupply`, `totalSupply`, `SupplyInvariant`, executable `supplyCheck`                                                                                                   |
 | `KanariMoveRuntime.Supply.Proof`                    | coin-sum lemmas, `mint_preserves`, checker soundness/completeness                                                                                                                   |
 | `KanariMoveRuntime.Supply.Trace`                    | abstract ledger, trace induction, negative result for out-of-treasury funding                                                                                                       |
 | `KanariMoveRuntime.Supply.Counterexample`           | the `usd_shared_cap_mint_pays_out_twice_to_any_recipient` instance                                                                                                                  |
 | `KanariMoveRuntime.Supply.Store`                    | faithful `issued_supply_for_token` / `u64::checked_add` model and its checker theorems                                                                                              |
-| `KanariMoveRuntime.Supply.Cover`                    | concrete startup `CoverInv` over treasury index / wallet keys / locked keys / gas, preservation under modelled normal writes, and an executable startup check for legacy raw caps   |
+| `KanariMoveRuntime.Supply.Cover`                    | concrete startup `CoverInv` over issued / visible / locked keys / gas, preservation under modelled normal writes, and an executable startup check                                   |
 | `KanariMoveRuntime.Runtime.Pipeline`                | component-level apply-pipeline model (`applyOwnerDelta` / `applyOwnerDeltas`, `supplyDelta`, `nextTotalSupply`) with Mathlib `List.sum` / `Multiset.foldl_induction` demonstrations |
 | `KanariMoveRuntime.Runtime.ApplyProof`              | compositional native apply proof: checked `i128` net delta, one checked `u64` total update, covered owner debits, full runtime bound, and validate-and-reject wrapper               |
 | `KanariMoveRuntime.Runtime.FullApplyProof`          | supply-relevant full apply-pipeline model: treasury cap write-back, gas-object adjustment, owner recompute, object-locked reconciliation, non-supply writes, and the validate gate  |
 | `KanariMoveRuntime.Runtime.BatchBurnProof`          | supply model of `try_apply_owned_native_burn_batch_without_supply_validation`: eligibility gates, positive-delta rejection, checked burn, and reuse of the native apply theorem     |
-| `KanariMoveRuntime.Runtime.ResidualGuards`          | guard rejecting generic Move writes to `total_supply`, `global_token_supplies`, `supply:<T>` and `treasury:<T>` keys; successful writes are supply-neutral                          |
+| `KanariMoveRuntime.Runtime.ResidualGuards`          | guard rejecting generic Move writes to `total_supply`, `object:` and `object_index` keys; successful writes are supply-neutral                                                      |
 | `KanariMoveRuntime.Runtime.SchedulerProof`          | machine-checked model of `src/scheduler.rs`: waves partition the input in order, are non-empty, respect `MAX_SPECULATIVE_WAVE_SIZE`, and never group conflicting keys               |
 | `KanariMoveRuntime.Runtime.EngineLoop`              | conditional wave-engine model: `EngineOK` plus distinct entries imply equality with the strict serial fold                                                                          |
-| `KanariMoveRuntime.Runtime.RustApplyCorrespondence` | line-anchored supply-relevant mirror of the Rust apply ranges; named anchors, derived tracked set, object-decoded locked-value sums, and a terminal reduction to `applyFull_safe` |
+| `KanariMoveRuntime.Runtime.RustApplyCorrespondence` | line-anchored supply-relevant mirror of the Rust apply ranges; named anchors, derived tracked set, object-decoded locked-value sums, and a terminal reduction to `applyFull_safe`   |
+| `KanariMoveRuntime.Runtime.ObjectRefValidation`     | line-anchored model of `load_object_by_ref_checked`: lookup-miss path, shared vs non-shared version selector, digest-to-version binding, and the `expected 1, found 3` regression   |
 | `scripts/CheckRustAnchors.lean`                     | drift check that all 25 declared Rust anchors still exist and contain their markers                                                                                                 |
+| `scripts/CheckObjectRefAnchors.lean`                | drift check that all 15 declared object-ref/digest Rust anchors still exist and contain their markers                                                                               |
 | `scripts/CheckResidualGuards.lean`                  | Lean-only consistency grid for native/batch apply, the Move-write guard and the startup cover check (not a Rust differential test)                                                  |
 | `scripts/GenerateVectors.lean`                      | emits `testdata/token_bound_vectors.tsv` for the Rust differential test                                                                                                             |
 
@@ -57,8 +59,7 @@ wallet_visible_supply(T) <= total_supply(T)
 ```
 
 for every tracked token type `T`. `Statement.lean` mirrors both conjuncts in
-`tokenBoundHolds`, and `cachedSupplyCheck` mirrors the loop over tracked
-tokens.
+`tokenBoundHolds`, and `supplyCheck` mirrors the loop over tracked tokens.
 
 The check is **not** a theorem about arbitrary states. A state can hold wallet
 coins that were never minted through the treasury cap; `Counterexample.lean`
@@ -80,8 +81,8 @@ proves such a state exists and that the check rejects it. What is proved is:
    supply-relevant phases of
    `StateManager::apply_changeset`: created treasury-cap write-back, explicit
    gas-object debit and owner recompute, object-locked coin reconciliation,
-   the candidate-clone legacy wallet repair, and the final
-   `validate_cached_supply_invariants` gate. The signed
+   the object-derived visible projection, and the final
+   `validate_supply_inventory` gate. The signed
    reconciliation delta is `(issued_after - issued_before) -
 (visible_after - visible_before)`; `reconcileLocked_bound` proves that a
    prestate bound is preserved when that delta is applied with checked
@@ -93,9 +94,9 @@ proves such a state exists and that the check rejects it. What is proved is:
    mint / burn / transfer steps is invariant
    (`Supply.reachable_invariant`).
 5. **Checker soundness / completeness.** Accepting a state implies the
-   invariant (`Supply.cachedSupplyCheck_sound`, surfaced as `Supply.holds`);
+   invariant (`Supply.supplyCheck_sound`, surfaced as `Supply.holds`);
    satisfying the accounted bound implies acceptance
-   (`Supply.cachedSupplyCheck_complete`).
+   (`Supply.supplyCheck_complete`).
 6. **The bug is caught.** Funding a wallet outside the treasury cap breaks
    the invariant (`Supply.Ledger.fundOutside_breaks`) and the concrete USD
    instance is rejected (`Counterexample.check_rejects`).
@@ -110,14 +111,13 @@ proves such a state exists and that the check rejects it. What is proved is:
    of concurrency/linearizability at runtime.
 8. **Concrete cover invariant.** `Supply.Cover` replaces the opaque
    `hcover` predicate with `CoverInv` over the finite inputs that Rust unions
-   into `tracked`: treasury index, wallet-cache keys, object-locked keys and
+   into `tracked`: issued cap keys, visible keys, object-locked keys and
    the gas coin. `coveredCheck_sound` needs no opaque cover hypothesis, and
    the four preservation lemmas show that `CoverInv` survives the modelled
-   treasury-cap, native-supply, wallet-key and locked-key writes.
+   treasury-cap, native-supply, visible-key and locked-key writes.
    `coverCheckStartup_sound` turns acceptance of an executable startup check
-   into `CoverInv`, and `coverCheckStartup_raw_bound` bounds legacy raw
-   `supply:<T>` caps forced into the derived tracked set. Generic `move_writes`
-   supply writes remain an API risk and need the guard below.
+   into `CoverInv`. Generic `move_writes` supply writes remain an API risk and
+   need the guard below.
 9. **Conditional wave-engine equivalence.** `Runtime.EngineLoop` models the
    commit-or-replay consumer of the waves. `engineFold_eq_seqFold` proves that,
    under `EngineOK` (exec stability on declared reads and write-manifest
@@ -141,10 +141,20 @@ proves such a state exists and that the check rejects it. What is proved is:
     preserve the full bound. Both depend on faithful models/classifiers and do
     not verify Rust object bytes, versions or indexes.
 12. **Residual-guard consistency grid.** `scripts/CheckResidualGuards.lean`
-    evaluates 147 native/batch vectors, 6 guard vectors and 2 startup-cover
+    evaluates 147 native/batch vectors, 7 guard vectors and 2 startup-cover
     vectors inside Lean. This is a self-consistency check, not a Lean/Rust
-    differential test; only the 216 per-token vectors are cross-checked with
+    differential test; only the per-token vectors are cross-checked with
     Rust.
+13. **Checked object-ref load model.** `Runtime.ObjectRefValidation` models
+    `load_object_by_ref_checked` (`src/move_runtime/mod.rs:391-433`) including
+    the lookup-miss path and the shared/non-shared version selector. The digest
+    is tied to the object fields (`id`, `version`, `owner_kind`, `type_name`,
+    `data`) via an uninterpreted hash; under `VersionInjective hashFn`,
+    `stale_version_digest_rejected` shows a reference minted from an older
+    state cannot be accepted for a newer one. It also records the
+    `expected 1, found 3` shared-object regression in both the fixed and buggy
+    rules. This is a model of one function, not a refinement proof about Rust
+    execution; `scripts/CheckObjectRefAnchors.lean` drift-checks 15 anchors.
 
 ## Deviations from the previous draft
 
@@ -158,8 +168,8 @@ for an unconstrained `st`. That statement is false (see above), so it could
 not be proved without `sorry`. This version:
 
 - drops the redundant `caps`, `isGas` and `nativeTotal` parameters — the gas
-  coin's total is the persisted `TreasuryCap` in `capOf`, matching
-  `validate_persisted_native_supply`;
+  coin's total is the scanned `TreasuryCap<KANARI>` total, matching
+  `issued_supply_for_token`;
 - makes the invariant a _validated-state_ property and proves preservation,
   checker soundness, trace induction, and the rejection of the bug state;
 - keeps mathlib as a pinned dependency (`[[require]] mathlib` in
@@ -177,38 +187,34 @@ lookup is `issued_supply_for_token`
 (`src/state/supply/supply_store.rs`):
 
 ```text
-GAS_COIN                                  -> state.total_supply
-supply:<normalized> TreasuryCap           -> cap.total_supply
-supply:<normalized> u64                   -> that u64
-supply:<raw> TreasuryCap / u64            -> same, for the raw spelling
-otherwise                                 -> global_token_supplies[T]
+GAS_COIN                    -> state.total_supply
+TreasuryCap<T> object       -> cap.total_supply
+no cap object               -> 0
 ```
 
-`Supply.Store` models that precedence, plus `u64::checked_add` (the overflow
-guard in `validate_token_supply_bound`) and the `tracked_fungible_token_types`
-loop. It proves:
+`Supply.Store` models that lookup, plus `u64::checked_add` (the overflow
+guard in `validate_token_supply_bound`) and the
+`tracked_fungible_token_types_from_inventory` loop. It proves:
 
-- `rustCachedSupplyCheck_sound` — acceptance implies
+- `rustSupplyCheck_sound` — acceptance implies
   `walletCache T ≤ issuedSupply T` and `walletCache T + locked T ≤ issuedSupply T`;
-- `rustCachedSupplyCheck_no_overflow` — acceptance rules out accounted-supply
+- `rustSupplyCheck_no_overflow` — acceptance rules out accounted-supply
   overflow for a `u64` total;
 - `reconciled_bound` — under the cache/canonical reconciliation performed by
   `validate_supply_invariants`, the bound applies to the canonical coin scan;
-- `fallback_check_accepts` — a generic proof-library fallback, **not** a runtime
-  supply source: with no persisted record, `issuedSupply T = walletCache T` in
-  the model. The v2 runtime returns `0` for a missing `TreasuryCap<T>`;
+- `no_cap_check_zero` — a token with no `TreasuryCap<T>` object can only pass
+  when both its visible and locked supply are zero, matching Rust's
+  `issued.get(...).unwrap_or(0)`;
 - `ofState_check_sound` — acceptance by the faithful checker implies
-  `SupplyInvariant` for states whose cap totals agree with the persisted caps.
+  `SupplyInvariant` for states whose cap totals agree with the scanned caps.
 
 `Store.lean` still records the original opaque modelling assumption `hcover`:
-every token reachable through `supply:...` must be tracked. Rust derives the
-set from the `treasury_index`, the wallet cache, the gas coin and all
-object-decoded locked token types; a treasury entry absent from all of those
-escapes the loop. `Supply/Cover.lean` turns that risk into a concrete startup
-invariant, `CoverInv`, and proves it preserved by the modelled normal write
-paths. Legacy databases with unindexed caps or generic `move_writes` writes of
-`supply:` keys are rejected at startup by `validate_no_lost_tokens()`; there is
-no repair path.
+every token reachable through a cap object must be tracked. Rust derives the
+set from `inventory.issued`, `inventory.visible`, all object-decoded locked
+token types and `GAS_COIN`. `Supply/Cover.lean` turns that risk into a concrete
+startup invariant, `CoverInv`, and proves it preserved by the modelled normal
+write paths. Generic `move_writes` writes of `object:` / `object_index` keys
+remain the escape hatch and are handled by `Runtime.ResidualGuards`.
 
 The full precondition list, the explicit non-claims, and the reproduction
 commands are recorded in [VERIFICATION.md](VERIFICATION.md).

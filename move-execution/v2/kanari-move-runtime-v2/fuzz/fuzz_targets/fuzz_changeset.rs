@@ -40,7 +40,9 @@ impl From<ArbitraryObjectOwnerKind> for ObjectOwnerKind {
                     &default_owner_address(),
                 ))
             }
-            ArbitraryObjectOwnerKind::Shared => ObjectOwnerKind::Shared,
+            ArbitraryObjectOwnerKind::Shared => {
+                ObjectOwnerKind::Shared { initial_shared_version: 1 }
+            }
             ArbitraryObjectOwnerKind::Immutable => ObjectOwnerKind::Immutable,
         }
     }
@@ -108,11 +110,11 @@ fuzz_target!(|data: &[u8]| {
 
     // Object invariants: digest and object_ref stay consistent with the payload.
     for (object_id, created) in &cs.created_objects {
-        let digest = created.digest();
+        let digest = created.digest(object_id);
         assert!(!digest.is_empty(), "digest must never be empty");
         let object_ref = created.object_ref(object_id);
         assert_eq!(object_ref.object_id, *object_id);
-        assert_eq!(object_ref.version, Some(created.version));
+        assert_eq!(object_ref.version, created.version);
         assert_eq!(object_ref.digest.as_ref(), Some(&digest));
     }
 

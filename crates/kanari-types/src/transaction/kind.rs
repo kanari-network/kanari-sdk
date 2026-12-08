@@ -215,7 +215,7 @@ impl Transaction {
         match self {
             Transaction::ExecuteFunction { object_inputs, .. } => object_inputs
                 .iter()
-                .any(|input| matches!(input.owner, Some(ObjectOwnerKind::Shared))),
+                .any(|input| matches!(input.owner, Some(ObjectOwnerKind::Shared { .. }))),
             _ => false,
         }
     }
@@ -366,13 +366,13 @@ impl Transaction {
     }
 
     /// Create an object-input KANARI Move transfer transaction with default gas settings.
-    pub fn new_transfer(from: String, coin_object_id: String, to: String, amount: u64) -> Self {
-        Self::new_transfer_with_gas(from, coin_object_id, to, amount, 100_000, 1000)
+    pub fn new_transfer(from: String, coin_object_ref: ObjectRef, to: String, amount: u64) -> Self {
+        Self::new_transfer_with_gas(from, coin_object_ref, to, amount, 100_000, 1000)
     }
 
     pub fn new_transfer_with_gas(
         from: String,
-        coin_object_id: String,
+        coin_object_ref: ObjectRef,
         to: String,
         amount: u64,
         gas_limit: u64,
@@ -380,7 +380,7 @@ impl Transaction {
     ) -> Self {
         Self::new_transfer_with_object_ref_and_gas(
             from,
-            ObjectRef::new(coin_object_id, None, None),
+            coin_object_ref,
             to,
             amount,
             gas_limit,

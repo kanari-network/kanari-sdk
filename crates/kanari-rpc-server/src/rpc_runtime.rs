@@ -1,14 +1,21 @@
+#![allow(clippy::items_after_test_module)]
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 use kanari_rpc_api::methods;
 use std::future::Future;
 
+use crate::constants::{
+    RPC_DISPATCH_CAPACITY_ERROR, RPC_DISPATCH_PERMIT_LIMIT, VM_RPC_PERMIT_LIMIT,
+};
+
 // VM-backed RPCs are bounded separately from ordinary reads. The outer router
 // limit protects connections, while this permit prevents a caller from
 // occupying all executor workers with verification/execution work at once.
-pub(super) static VM_RPC_PERMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-static RPC_DISPATCH_PERMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+pub(super) static VM_RPC_PERMIT: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(VM_RPC_PERMIT_LIMIT);
+static RPC_DISPATCH_PERMIT: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(RPC_DISPATCH_PERMIT_LIMIT);
 
 /// Poll handlers on the blocking pool. RPC handlers include synchronous state,
 /// database, and VM operations, so polling them on Tokio workers can starve
@@ -18,9 +25,8 @@ where
     T: Send + 'static,
     F: Future<Output = T> + Send + 'static,
 {
-    let permit = RPC_DISPATCH_PERMIT
-        .try_acquire()
-        .map_err(|_| "RPC execution capacity is temporarily exhausted".to_string())?;
+    let permit =
+        RPC_DISPATCH_PERMIT.try_acquire().map_err(|_| RPC_DISPATCH_CAPACITY_ERROR.to_string())?;
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;

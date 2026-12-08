@@ -1,8 +1,6 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Committing the overlay to persistent storage with SMT updates.
-
 use super::*;
 
 impl StateManager {
@@ -19,8 +17,6 @@ impl StateManager {
                 || key == PACKAGE_INDEX_KEY
                 || key.starts_with(b"object:")
                 || key.starts_with(b"module:")
-                || key.starts_with(b"resource:")
-                || key.starts_with(b"df:")
                 || key.starts_with(b"system:")
         }
         updates.iter().any(|(key, _)| supply_key(key)) || deletes.iter().any(|key| supply_key(key))
@@ -63,43 +59,15 @@ impl StateManager {
         verified_root: Option<[u8; 32]>,
         precomputed_smt_changes: Option<PrecomputedSmtChanges>,
     ) -> Result<()> {
+        let _ = (verified_root, precomputed_smt_changes);
         if Self::raw_changes_affect_supply_inventory(&updates, &deletes) {
             self.invalidate_supply_inventory_cache();
         }
         // Batched derived-index writes must reach the overlay before any root or
         // durability work observes it.
         self.flush_index_updates()?;
-        // Derive SMT deltas before writing the overlay so index transitions can
-        // compare old persisted membership with the new overlay membership.
-        let smt_changes = if self.smt.is_some() {
-            match precomputed_smt_changes {
-                Some(changes) => Some(changes),
-                None => {
-                    let (updates, deletes) = self.smt_changes_from_overlay()?;
-                    let node_overlay = if let Some(smt) = &self.smt {
-                        if let Some(root) = verified_root {
-                            let (computed_root, overlay) =
-                                smt.root_hash_with_changes_and_overlay(&updates, &deletes)?;
-                            ensure!(
-                                computed_root == root,
-                                "verified SMT root mismatch while precomputing node overlay"
-                            );
-                            overlay
-                        } else {
-                            Vec::new()
-                        }
-                    } else {
-                        Vec::new()
-                    };
-                    Some((updates, deletes, node_overlay))
-                }
-            }
-        } else {
-            None
-        };
 
-        // Move the overlay into the write batch. All derived views above have
-        // already inspected it, so cloning 100k values here is unnecessary.
+        // Move the overlay into the write batch.
         for (key, val_opt) in std::mem::take(std::sync::Arc::make_mut(&mut self.overlay)) {
             if let Some(val) = val_opt {
                 updates.push((key, val));
@@ -108,62 +76,7 @@ impl StateManager {
             }
         }
 
-        // Update SMT if available
-        if let (Some(smt), Some((smt_updates, smt_deletes, node_overlay))) =
-            (&self.smt, smt_changes)
-        {
-            if let (Some(root), Some(db)) = (verified_root, self.store.get_db())
-                && !node_overlay.is_empty()
-            {
-                let mut batch = WriteBatch::default();
-                self.store.stage_raw_changes_in_batch(&mut batch, &updates, &deletes)?;
-                smt.stage_changes_with_precomputed_overlay(
-                    &mut batch,
-                    &smt_updates,
-                    &smt_deletes,
-                    root,
-                    &node_overlay,
-                )?;
-                db.write(batch)?;
-                smt.apply_precomputed_node_overlay(node_overlay);
-                std::sync::Arc::make_mut(&mut self.overlay).clear();
-                return Ok(());
-            }
-
-            self.store.apply_raw_changes_owned(updates, deletes)?;
-            let update_result = (|| -> Result<()> {
-                if let Some(root) = verified_root {
-                    if node_overlay.is_empty() {
-                        smt.apply_changes_with_root(&smt_updates, &smt_deletes, root)?;
-                    } else {
-                        smt.apply_changes_with_precomputed_overlay(
-                            &smt_updates,
-                            &smt_deletes,
-                            root,
-                            node_overlay,
-                        )?;
-                    }
-                } else if !smt_deletes.is_empty() {
-                    smt.delete(&smt_deletes)?;
-                    if !smt_updates.is_empty() {
-                        smt.insert(&smt_updates)?;
-                    }
-                } else if !smt_updates.is_empty() {
-                    smt.insert(&smt_updates)?;
-                }
-                Ok(())
-            })();
-            if let Err(update_error) = update_result {
-                // Canonical state has already committed. Rebuild the SMT from
-                // canonical leaves so callers never observe a split-brain root.
-                self.sync_persisted_smt().with_context(|| {
-                    format!("SMT delta update failed ({update_error}); full rebuild also failed")
-                })?;
-            }
-        } else {
-            self.store.apply_raw_changes_owned(updates, deletes)?;
-        }
-
+        self.store.apply_raw_changes_owned(updates, deletes)?;
         std::sync::Arc::make_mut(&mut self.overlay).clear();
         Ok(())
     }

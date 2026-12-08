@@ -16,6 +16,57 @@ fn serialize_move_arg<T: serde::Serialize>(
     })
 }
 
+fn token_transfer_needs_deny_list(
+    state: &RpcServerState,
+    package: &str,
+    module_name: &str,
+    function: &str,
+) -> bool {
+    let Some(bytes) = state.engine.get_module_bytecode(package, module_name) else {
+        return false;
+    };
+    let Ok(compiled) = move_binary_format::CompiledModule::deserialize_with_defaults(&bytes) else {
+        return false;
+    };
+    let Some(func_def) = compiled.function_defs.iter().find(|def| {
+        let handle = compiled.function_handle_at(def.function);
+        compiled.identifier_at(handle.name).as_str() == function
+    }) else {
+        return false;
+    };
+    let handle = compiled.function_handle_at(func_def.function);
+    let sig = compiled.signature_at(handle.parameters);
+    sig.0.iter().any(|tok| signature_token_mentions_deny_list(&compiled, tok))
+}
+
+fn signature_token_mentions_deny_list(
+    module: &move_binary_format::CompiledModule,
+    token: &move_binary_format::file_format::SignatureToken,
+) -> bool {
+    use move_binary_format::file_format::SignatureToken as T;
+    match token {
+        T::Reference(inner) | T::MutableReference(inner) | T::Vector(inner) => {
+            signature_token_mentions_deny_list(module, inner)
+        }
+        T::Struct(idx) => {
+            let handle = module.struct_handle_at(*idx);
+            let name = module.identifier_at(handle.name).as_str();
+            let module_handle = module.module_handle_at(handle.module);
+            let module_name = module.identifier_at(module_handle.name).as_str();
+            name == "DenyList" && module_name == "deny_list"
+        }
+        T::StructInstantiation(idx) => {
+            let (struct_idx, _type_args) = idx.as_ref();
+            let handle = module.struct_handle_at(*struct_idx);
+            let name = module.identifier_at(handle.name).as_str();
+            let module_handle = module.module_handle_at(handle.module);
+            let module_name = module.identifier_at(module_handle.name).as_str();
+            name == "DenyList" && module_name == "deny_list"
+        }
+        _ => false,
+    }
+}
+
 /// Maximum number of native coins one consolidation call may join.
 /// This is an RPC-side transport cap only; the Move contract stays generic.
 pub(crate) const MAX_JOIN_VECTOR_COINS: usize = 256;
@@ -525,6 +576,54 @@ pub async fn handle_build_token_transfer(
         Err(response) => return *response,
     };
 
+    let mut args = vec![coin_object_id, amount, recipient];
+    let mut object_inputs = vec![object_input];
+
+    // Some token modules (e.g. James-style deny-list tokens) expose
+    // `transfer_amount(&mut Coin<T>, u64, address, &DenyList, &mut TxContext)`.
+    // The RPC builder must pass the shared DenyList object in that case.
+    let needs_deny_list = token_transfer_needs_deny_list(
+        state,
+        module_parts[0],
+        module_parts[1],
+        UsdModule::function_names().transfer_amount,
+    );
+    if needs_deny_list {
+        let deny_list_id = match kanari_types::deny_list::DenyListModule::deny_list_object_id() {
+            Ok(id) => id,
+            Err(e) => return internal_error_response(request.id, e.to_string()),
+        };
+        let deny_list_id_str = kanari_types::object::canonical_object_id(&format!(
+            "0x{}",
+            hex::encode(deny_list_id.as_ref())
+        ))
+        .unwrap_or_else(|| format!("0x{}", hex::encode(deny_list_id.as_ref())));
+        let deny_obj = match state.engine.get_objects_by_type("0x2::deny_list::DenyList") {
+            Ok(objects) => objects.into_iter().find(|obj| {
+                kanari_types::object::canonical_object_id(&obj.id).as_deref()
+                    == Some(deny_list_id_str.as_str())
+            }),
+            Err(e) => return internal_error_response(request.id, e.to_string()),
+        };
+        let Some(deny_obj) = deny_obj else {
+            return transaction_error_response(
+                request.id,
+                format!("DenyList singleton {} not found", deny_list_id_str),
+            );
+        };
+        let deny_input = match build_object_input(&deny_obj, &build_data.sender) {
+            Ok(input) => input,
+            Err(e) => return transaction_error_response(request.id, e.to_string()),
+        };
+        let deny_arg = match parse_hex_address(request.id, &deny_list_id_str, "deny list object id")
+        {
+            Ok(address) => address.to_vec(),
+            Err(response) => return *response,
+        };
+        args.push(deny_arg);
+        object_inputs.push(deny_input);
+    }
+
     respond_with_serialize(
         request.id,
         CallFunctionRequest {
@@ -536,8 +635,8 @@ pub async fn handle_build_token_transfer(
             // passing only the canonical Move call to the client.
             function: UsdModule::function_names().transfer_amount.to_string(),
             type_args: vec![],
-            args: vec![coin_object_id, amount, recipient],
-            object_inputs: Some(vec![object_input]),
+            args,
+            object_inputs: Some(object_inputs),
             gas_limit: build_data.gas_limit,
             gas_price: effective_gas_price_value,
             gas_payment: Some(gas_payment),
@@ -930,7 +1029,7 @@ mod tests {
     #[test]
     fn token_join_selection_uses_a_separate_usd_coin_for_gas() {
         let usd = kanari_types::usd_coin::USD_COIN;
-        let gas_limit = 100_000;
+        let gas_limit = crate::constants::DEFAULT_GAS_LIMIT;
         let gas_quote =
             GasPriceTable::from_env_or_default().quote_in_token(gas_limit, usd).unwrap();
         let required_amount = 500_000;

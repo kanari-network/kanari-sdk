@@ -126,14 +126,14 @@ fn main() {
             vec![Vec::new(), Vec::new(), arg_name, arg_desc, arg_url, arg_keys, arg_values];
         let mint_inputs = vec![
             ObjectInput {
-                object_ref: ObjectRef::new(nft_id.clone(), None, None),
+                object_ref: ObjectRef::new(nft_id.clone(), 1, "0xdigest".to_string()),
                 owner: Some(ObjectOwnerKind::AddressOwner(
                     kanari_types::object::object_id_for_address(&nftcap_owner),
                 )),
                 mutable: true,
             },
             ObjectInput {
-                object_ref: ObjectRef::new(coll_id.clone(), None, None),
+                object_ref: ObjectRef::new(coll_id.clone(), 1, "0xdigest".to_string()),
                 owner: Some(ObjectOwnerKind::AddressOwner(
                     kanari_types::object::object_id_for_address(&coll_owner),
                 )),

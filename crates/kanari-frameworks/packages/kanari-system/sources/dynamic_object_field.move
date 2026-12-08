@@ -27,23 +27,21 @@ module kanari_system::dynamic_object_field {
         name: Name
     }
 
-    /// Record a `(parent, name) -> child` link in the host child index.
-    /// The link is metadata only; the value itself still flows through the
-    /// regular dynamic-field path.
+    /// Make a pending dynamic-field child visible to `children` in this session.
     native fun record_child<Name: copy + drop + store, Value: key + store>(
         object: &mut UID,
         name: Name,
         child: &Value
     );
 
-    /// Drop the `(parent, name)` link from the host child index.
+    /// Hide a pending dynamic-field child from `children` in this session.
     native fun unrecord_child<Name: copy + drop + store>(
         object: &mut UID,
         name: Name
     );
 
-    /// Enumerate the live children of `object` in insertion order, merging
-    /// this transaction's pending writes over durable state.
+    /// Enumerate live object-owned children, merging this session's pending
+    /// dynamic-field operations over durable objects.
     native fun list_children(object: &UID): vector<address>;
 
     /// Address of the child object bound under `name`. Aborts with the

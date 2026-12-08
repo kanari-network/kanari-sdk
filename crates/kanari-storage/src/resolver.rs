@@ -1,0 +1,96 @@
+// Copyright (c) KanariNetwork, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Module and function resolver for the Move VM.
+
+use crate::move_vm_state::MoveVMState;
+use crate::object_storage::ObjectStore;
+use anyhow::Result;
+use move_core_types::account_address::AccountAddress;
+use move_core_types::language_storage::{ModuleId, StructTag};
+use move_core_types::resolver::{LinkageResolver, ModuleResolver, ResourceResolver};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+
+/// A resolver that fetches modules and objects from canonical storage without
+/// pre-loading everything into memory.
+#[derive(Clone)]
+pub struct KanariMoveResolver {
+    pub state: MoveVMState,
+    /// Keeps the backing object store alive for the lifetime of this resolver.
+    pub object_storage: Arc<dyn ObjectStore>,
+    read_trace: Option<Arc<Mutex<BTreeSet<Vec<u8>>>>>,
+}
+
+impl KanariMoveResolver {
+    pub fn without_trace(state: MoveVMState, object_storage: Arc<dyn ObjectStore>) -> Self {
+        Self { state, object_storage, read_trace: None }
+    }
+
+    pub fn tracing_clone_with_overlay(
+        &self,
+        overlay: Option<crate::StateOverlay>,
+    ) -> (Self, Arc<Mutex<BTreeSet<Vec<u8>>>>) {
+        let trace = Arc::new(Mutex::new(BTreeSet::new()));
+        let resolver = self.tracing_clone_with_overlay_and_trace(overlay, trace.clone());
+        (resolver, trace)
+    }
+
+    /// Clone with an externally owned read trace. Entry execution and its
+    /// consensus policy gates share one trace so every dynamic-field read made
+    /// on behalf of a transaction lands in the same ChangeSet manifest.
+    pub fn tracing_clone_with_overlay_and_trace(
+        &self,
+        overlay: Option<crate::StateOverlay>,
+        trace: Arc<Mutex<BTreeSet<Vec<u8>>>>,
+    ) -> Self {
+        Self {
+            state: self.state.with_overlay(overlay),
+            object_storage: self.object_storage.clone(),
+            read_trace: Some(trace),
+        }
+    }
+
+    fn record_read(&self, key: Vec<u8>) {
+        if let Some(trace) = &self.read_trace {
+            match trace.lock() {
+                Ok(mut reads) => {
+                    reads.insert(key);
+                }
+                Err(poisoned) => {
+                    poisoned.into_inner().insert(key);
+                }
+            }
+        }
+    }
+}
+
+impl LinkageResolver for KanariMoveResolver {
+    type Error = anyhow::Error;
+}
+
+impl ModuleResolver for KanariMoveResolver {
+    type Error = anyhow::Error;
+
+    fn get_module(&self, id: &ModuleId) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.record_read(crate::keys::module_key(id.address(), id.name().as_str()).into_bytes());
+        // Fetch module directly from RocksDB via MoveVMState
+        self.state.try_get_module(id)
+    }
+}
+
+impl ResourceResolver for KanariMoveResolver {
+    type Error = anyhow::Error;
+
+    fn get_resource(
+        &self,
+        _address: &AccountAddress,
+        _tag: &StructTag,
+    ) -> Result<Option<Vec<u8>>, Self::Error> {
+        // Object-only state: there is no address-account global storage to
+        // resolve. Move code reads and mutates objects through object
+        // parameters or the `kanari_system::object` natives, never through
+        // legacy global resource operations.
+        Ok(None)
+    }
+}

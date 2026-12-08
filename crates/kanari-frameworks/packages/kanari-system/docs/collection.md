@@ -390,17 +390,11 @@ Returns the maximum supply of the collection.
 
 ## Function `update_metadata`
 
-Updates collection display metadata. Only the original collection creator
-may perform this mutation; supply and ownership are intentionally unchanged.
-
-The write goes through <code>borrow_global_mut</code> on the collection's own
-address. A <code>&<b>mut</b> <a href="collection.md#0x2_collection_Collection">Collection</a></code> reference cannot persist anything here:
-the caller holds the value, so mutating through the reference would
-only change the caller's copy and the mutation would silently vanish.
-Taking the shared object by address is what makes it durable.
+Updates collection display metadata through an explicit mutable object
+input. Only the original collection creator may mutate it.
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="collection.md#0x2_collection_update_metadata">update_metadata</a>(c: &<a href="collection.md#0x2_collection_Collection">collection::Collection</a>, banner_url: <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, website_url: <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, ctx: &<a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
+<pre><code><b>public</b> entry <b>fun</b> <a href="collection.md#0x2_collection_update_metadata">update_metadata</a>(c: &<b>mut</b> <a href="collection.md#0x2_collection_Collection">collection::Collection</a>, banner_url: <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, website_url: <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, ctx: &<a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>)
 </code></pre>
 
 
@@ -409,18 +403,15 @@ Taking the shared object by address is what makes it durable.
 <summary>Implementation</summary>
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="collection.md#0x2_collection_update_metadata">update_metadata</a>(
-    c: &<a href="collection.md#0x2_collection_Collection">Collection</a>,
+<pre><code><b>public</b> entry <b>fun</b> <a href="collection.md#0x2_collection_update_metadata">update_metadata</a>(
+    c: &<b>mut</b> <a href="collection.md#0x2_collection_Collection">Collection</a>,
     banner_url: <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
     website_url: <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
     ctx: &TxContext
 ) {
     <b>assert</b>!(<a href="tx_context.md#0x2_tx_context_sender">tx_context::sender</a>(ctx) == c.creator, <a href="collection.md#0x2_collection_E_NOT_COLLECTION_CREATOR">E_NOT_COLLECTION_CREATOR</a>);
-    <b>let</b> addr = <a href="object.md#0x2_object_uid_address">object::uid_address</a>(&c.id);
-    <b>let</b> c_mut = <a href="object.md#0x2_object_borrow_global_mut">object::borrow_global_mut</a>&lt;<a href="collection.md#0x2_collection_Collection">Collection</a>&gt;(addr);
-    c_mut.banner_url = kanari_system::url::new_unsafe_from_bytes(banner_url);
-    c_mut.website_url = kanari_system::url::new_unsafe_from_bytes(website_url);
-    <a href="object.md#0x2_object_save_object">object::save_object</a>(c_mut);
+    c.banner_url = kanari_system::url::new_unsafe_from_bytes(banner_url);
+    c.website_url = kanari_system::url::new_unsafe_from_bytes(website_url);
 }
 </code></pre>
 
@@ -513,7 +504,6 @@ from its collection cannot mint against a different supply pool.
     <b>assert</b>!(cap.remaining &gt; 0, <a href="collection.md#0x2_collection_E_NO_SUPPLY">E_NO_SUPPLY</a>);
     cap.issued_counter = cap.issued_counter + 1;
     cap.remaining = cap.remaining - 1;
-    <a href="object.md#0x2_object_save_object">object::save_object</a>(cap);
 }
 </code></pre>
 
@@ -549,7 +539,6 @@ mint allowance past the collection cap.
     cap.remaining = cap.remaining + 1;
     // Note: issued_counter is intentionally not decremented; it records how many
     // items have been minted historically.
-    <a href="object.md#0x2_object_save_object">object::save_object</a>(cap);
 }
 </code></pre>
 

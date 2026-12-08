@@ -1,9 +1,9 @@
 {
-  "openrpc": "1.3.2",
+  "openrpc": "1.3.3",
   "info": {
     "title": "Kanari JSON-RPC",
     "description": "Kanari JSON-RPC API for interaction with kanari server.",
-    "version": "0.4.1",
+    "version": "0.4.2",
     "contact": {
       "name": "Kanari Network",
       "url": "https://kanarinetwork.site",
@@ -37,6 +37,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "owner"
@@ -81,6 +97,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "owner"
@@ -121,6 +153,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "owner"
@@ -146,6 +194,22 @@
           "type": "array"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "balance"
@@ -183,6 +247,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "asset"
@@ -258,6 +338,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "asset"
@@ -319,6 +415,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "asset"
@@ -351,6 +463,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "block"
@@ -380,6 +508,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "block"
@@ -400,6 +544,22 @@
           "type": "integer"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "block"
@@ -428,6 +588,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "transaction"
@@ -494,6 +670,22 @@
           "type": "array"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "transaction"
@@ -537,6 +729,22 @@
           "type": "integer"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "transaction"
@@ -565,6 +773,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "transaction"
@@ -593,6 +817,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "transaction"
@@ -621,6 +861,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "transaction"
@@ -640,6 +896,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "system"
@@ -677,6 +949,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "system"
@@ -711,6 +999,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "system"
@@ -754,6 +1058,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "system"
@@ -776,6 +1096,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "system"
@@ -795,6 +1131,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "system"
@@ -814,6 +1166,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "system"
@@ -842,6 +1210,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "module"
@@ -870,6 +1254,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "module"
@@ -898,6 +1298,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "module"
@@ -926,6 +1342,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "module"
@@ -954,6 +1386,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "module"
@@ -982,6 +1430,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "module"
@@ -1010,6 +1474,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "module"
@@ -1038,6 +1518,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "module"
@@ -1079,6 +1575,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "module"
@@ -1101,9 +1613,81 @@
           "type": "array"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "module"
+        }
+      ]
+    },
+    {
+      "name": "kanari_getAccountPackages",
+      "summary": "Get account packages",
+      "description": "Returns Move packages/modules related to an account address (published modules and package ids referenced by owned objects).",
+      "params": [
+        {
+          "name": "request",
+          "description": "Account package lookup payload.",
+          "required": true,
+          "schema": {
+            "additionalProperties": false,
+            "properties": {
+              "address": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "address"
+            ],
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "packages",
+        "description": "Account package summary.",
+        "required": true,
+        "schema": {
+          "type": "object"
+        }
+      },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
+      "tags": [
+        {
+          "name": "module"
+        },
+        {
+          "name": "account"
         }
       ]
     },
@@ -1142,6 +1726,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "module"
@@ -1170,6 +1770,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "function"
@@ -1198,6 +1814,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "function"
@@ -1226,6 +1858,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "function"
@@ -1254,6 +1902,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "nft"
@@ -1282,6 +1946,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "krc1155"
@@ -1310,6 +1990,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "faucet"
@@ -1338,6 +2034,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "faucet"
@@ -1369,6 +2081,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "function"
@@ -1406,6 +2134,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "object"
@@ -1453,6 +2197,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "object"
@@ -1490,6 +2250,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "object"
@@ -1521,6 +2297,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "object"
@@ -1558,6 +2350,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "object"
@@ -1589,6 +2397,22 @@
           "type": "array"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "nft"
@@ -1611,6 +2435,22 @@
           "type": "array"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "nft"
@@ -1642,6 +2482,22 @@
           "type": "array"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "nft"
@@ -1673,6 +2529,22 @@
           "type": "array"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "krc1155"
@@ -1701,6 +2573,22 @@
           "type": "object"
         }
       },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
       "tags": [
         {
           "name": "krc1155"

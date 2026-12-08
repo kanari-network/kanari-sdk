@@ -84,7 +84,7 @@ pub async fn handle_get_full_block(state: &RpcServerState, request: &RpcRequest)
 pub async fn handle_get_block_height(state: &RpcServerState, request: &RpcRequest) -> RpcResponse {
     let stats = state.engine.get_stats();
     RpcResponse {
-        jsonrpc: "2.0".to_string(),
+        jsonrpc: crate::constants::JSONRPC_VERSION.to_string(),
         result: Some(serde_json::json!(stats.height)),
         error: None,
         id: request.id,

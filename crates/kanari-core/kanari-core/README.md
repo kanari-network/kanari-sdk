@@ -1,12 +1,11 @@
-# kanari-core (Lean model)
+# kanari-core (Lean 4 model)
 
-Lean 4 model of the Kanari blockchain engine for bug finding and machine-checked
-safety facts.
+Lean 4 model of the Kanari Core state machine for machine-checked safety properties.
+The model is abstract and principled (definitions + theorems), not a code-comparison note.
 
 ## What is proved
 
-`KanariCore/Safety.lean`, `KanariCore/MempoolSafety.lean` contain no `axiom`
-and no `sorry`.
+`KanariCore/Safety.lean` and `KanariCore/MempoolSafety.lean` contain no `axiom` and no `sorry`.
 
 - Checkpoint monotonicity and isolation:
   `makeCheckpoint_seq`, `makeCheckpoint_increases`,
@@ -32,9 +31,13 @@ and no `sorry`.
 - Admissibility helpers: `TxAdmissible`, `execTx_total_of_admissible`,
   `execBurn_noop_of_not_admissible`
 - Mempool admission (`KanariCore/Mempool.lean` + `MempoolSafety.lean`):
-  `Admissible`, `admissible_hash_not_pending`, `admissible_sender_cap`,
+  `Admissible` (replay guard + sender cap + primary/congestion lane caps +
+  size/byte caps), `admissible_hash_not_pending`, `admissible_sender_cap`,
   `admissible_primary_cap`, `admissible_congestion_cap`,
+  `admissible_size_cap`, `admissible_byte_cap`,
   `admit_increases_size`, `admit_increases_bytes`,
+  `admit_sender_count_le_max`, `admit_primary_count_le_max`,
+  `admit_congestion_count_le_max`, `admit_size_le_max`, `admit_bytes_le_max`,
   `emptyMempool_inv`
 - Checkpoint validation (`KanariCore/Checkpoint.lean`):
   `CheckpointValid`, `genesis_valid_on_empty`, `genesis_sequence`
@@ -57,15 +60,12 @@ and no `sorry`.
   `increment`, `decrement`, `increment_count`, `increment_decrement`,
   `decrement_saturates`, `removeAll_zero`
 
-## Scope / not claimed
+## Scope
 
-This is an abstract model, not a proof of the Rust Kanari engine. It does not
-model Move VM semantics, RocksDB internals, real concurrency/linearizability,
-signature crypto, or the full Rust execution pipeline. Conservation theorems
-are scoped to a finite, duplicate-free address view supplied by the caller.
-The new modules (Mempool, Checkpoint, Dag, Supply, Gas, Persistence,
-Concurrency) model the _rules_ of those layers as abstract state transitions;
-they are not proofs that the Rust implementation follows them.
+This is an abstract state-machine model for safety reasoning. Conservation
+theorems are scoped to a finite, duplicate-free address view supplied by the
+caller. The mempool/checkpoint/DAG/supply/gas/persistence/concurrency modules
+model rules and invariants at the same abstract level.
 
 ## Build
 

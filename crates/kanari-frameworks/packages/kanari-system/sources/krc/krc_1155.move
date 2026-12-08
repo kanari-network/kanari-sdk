@@ -122,9 +122,6 @@ module kanari_system::krc_1155 {
         assert!(next_supply >= token.total_supply, E_SUPPLY_OVERFLOW);
         assert!(next_supply <= token.max_supply, E_SUPPLY_CAP_EXCEEDED);
         token.total_supply = next_supply;
-        // Kanari runtime requires explicit save for borrowed objects
-        // that are modified but not returned.
-        object::save_object(token);
         let balance = Balance {
             id: object::new(ctx),
             token_type,
@@ -208,7 +205,6 @@ module kanari_system::krc_1155 {
         if (option::is_some(&image_url)) {
             token.image_url = option::extract(&mut image_url);
         };
-        object::save_object(token);
     }
 
     /// Split a holder balance. The returned object has `amount`; the original
@@ -217,7 +213,6 @@ module kanari_system::krc_1155 {
         assert!(amount > 0, E_ZERO_AMOUNT);
         assert!(balance.amount >= amount, E_INSUFFICIENT_BALANCE);
         balance.amount = balance.amount - amount;
-        object::save_object(balance);
         Balance {
             id: object::new(ctx),
             token_type: balance.token_type,
@@ -304,23 +299,6 @@ module kanari_system::krc_1155 {
         transfer_split(balance, amount, recipient, ctx);
     }
 
-    /// Canonical production transfer. The runtime-created deny-list singleton
-    /// is read automatically, so callers do not need to supply it as input.
-    public fun transfer_with_global_deny(
-        balance: &mut Balance,
-        amount: u64,
-        recipient: address,
-        ctx: &mut TxContext
-    ) {
-        let token_type = balance.token_type;
-        let sender = tx_context::sender(ctx);
-        let deny = deny_list::borrow_singleton();
-        assert!(!is_denied(deny, token_type, sender), E_SENDER_DENIED);
-        assert!(!is_denied(deny, token_type, recipient), E_RECIPIENT_DENIED);
-        assert!(!is_paused(deny, token_type), E_COLLECTION_PAUSED);
-        transfer_split(balance, amount, recipient, ctx);
-    }
-
     /// Merge two balances of the same token type.
     public fun join(balance: &mut Balance, other: Balance) {
         let Balance { id, token_type, amount } = other;
@@ -328,7 +306,6 @@ module kanari_system::krc_1155 {
         let next_amount = balance.amount + amount;
         assert!(next_amount >= balance.amount, E_SUPPLY_OVERFLOW);
         balance.amount = next_amount;
-        object::save_object(balance);
         object::delete(id);
     }
 
@@ -339,7 +316,6 @@ module kanari_system::krc_1155 {
         assert!(object::uid_address(&token.id) == token_type, E_TOKEN_CAP_MISMATCH);
         assert!(token.total_supply >= amount, E_SUPPLY_OVERFLOW);
         token.total_supply = token.total_supply - amount;
-        object::save_object(token);
         event::emit(
             Burned {
                 token_type,

@@ -21,8 +21,8 @@ exceed the treasury-capped total supply:
 
     wallet_visible_supply(T) ≤ total_supply(T)
 
-This is the invariant enforced by `validate_cached_supply_invariants` in
-`state/apply/mod.rs` and the one that caught
+This is the invariant enforced by `validate_supply_inventory` in
+`state/supply/supply_validation.rs` and the one that caught
 `usd_shared_cap_mint_pays_out_twice_to_any_recipient` when the shared
 treasury cap's total was not updated to reflect pre-funded gas supply.
 -/

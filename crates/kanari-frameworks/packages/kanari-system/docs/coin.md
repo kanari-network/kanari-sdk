@@ -733,12 +733,10 @@ transfer paths reject paused types alongside denied addresses.
 
 ## Function `is_denied`
 
-Singleton-based deny read: like <code>deny_list_contains</code>, but resolves
-the shared list itself, so entry functions need no <code>&DenyList</code>
-parameter. Aborts when the genesis singleton is absent.
+Read the deny list through an explicit shared-object input.
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="coin.md#0x2_coin_is_denied">is_denied</a>&lt;T&gt;(addr: <b>address</b>): bool
+<pre><code><b>public</b> <b>fun</b> <a href="coin.md#0x2_coin_is_denied">is_denied</a>&lt;T&gt;(<a href="deny_list.md#0x2_deny_list">deny_list</a>: &<a href="deny_list.md#0x2_deny_list_DenyList">deny_list::DenyList</a>, addr: <b>address</b>): bool
 </code></pre>
 
 
@@ -747,9 +745,9 @@ parameter. Aborts when the genesis singleton is absent.
 <summary>Implementation</summary>
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="coin.md#0x2_coin_is_denied">is_denied</a>&lt;T&gt;(addr: <b>address</b>): bool {
+<pre><code><b>public</b> <b>fun</b> <a href="coin.md#0x2_coin_is_denied">is_denied</a>&lt;T&gt;(<a href="deny_list.md#0x2_deny_list">deny_list</a>: &DenyList, addr: <b>address</b>): bool {
     <a href="deny_list.md#0x2_deny_list_v1_contains">deny_list::v1_contains</a>(
-        <a href="deny_list.md#0x2_deny_list_borrow_singleton">deny_list::borrow_singleton</a>(),
+        <a href="deny_list.md#0x2_deny_list">deny_list</a>,
         <a href="deny_list.md#0x2_deny_list_coin_index">deny_list::coin_index</a>(),
         <a href="coin.md#0x2_coin_deny_type_key">deny_type_key</a>&lt;T&gt;(),
         addr
@@ -765,11 +763,10 @@ parameter. Aborts when the genesis singleton is absent.
 
 ## Function `is_paused`
 
-Singleton-based pause read: like <code>deny_list_paused</code>, but resolves
-the shared list itself.
+Read the pause flag through an explicit shared-object input.
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="coin.md#0x2_coin_is_paused">is_paused</a>&lt;T&gt;(): bool
+<pre><code><b>public</b> <b>fun</b> <a href="coin.md#0x2_coin_is_paused">is_paused</a>&lt;T&gt;(<a href="deny_list.md#0x2_deny_list">deny_list</a>: &<a href="deny_list.md#0x2_deny_list_DenyList">deny_list::DenyList</a>): bool
 </code></pre>
 
 
@@ -778,9 +775,9 @@ the shared list itself.
 <summary>Implementation</summary>
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="coin.md#0x2_coin_is_paused">is_paused</a>&lt;T&gt;(): bool {
+<pre><code><b>public</b> <b>fun</b> <a href="coin.md#0x2_coin_is_paused">is_paused</a>&lt;T&gt;(<a href="deny_list.md#0x2_deny_list">deny_list</a>: &DenyList): bool {
     <a href="deny_list.md#0x2_deny_list_v2_is_global_pause_enabled">deny_list::v2_is_global_pause_enabled</a>(
-        <a href="deny_list.md#0x2_deny_list_borrow_singleton">deny_list::borrow_singleton</a>(),
+        <a href="deny_list.md#0x2_deny_list">deny_list</a>,
         <a href="deny_list.md#0x2_deny_list_coin_index">deny_list::coin_index</a>(),
         <a href="coin.md#0x2_coin_deny_type_key">deny_type_key</a>&lt;T&gt;()
     )
@@ -1079,7 +1076,6 @@ Mint new coins using TreasuryCap
     <b>let</b> new_total = cap.total_supply + amount;
     <b>assert</b>!(new_total &gt;= cap.total_supply, <a href="coin.md#0x2_coin_EOVERFLOW">EOVERFLOW</a>);
     cap.total_supply = new_total;
-    <a href="object.md#0x2_object_save_object">object::save_object</a>(cap);
     <a href="coin.md#0x2_coin_Coin">Coin</a> {
         id: <a href="object.md#0x2_object_new">object::new</a>(ctx),
         <a href="balance.md#0x2_balance">balance</a>: kanari_system::balance::create&lt;T&gt;(amount)
@@ -1144,7 +1140,6 @@ Burn coins, decreasing total supply
     <b>assert</b>!(value &gt; 0, <a href="coin.md#0x2_coin_EZERO_AMOUNT">EZERO_AMOUNT</a>);
     <b>assert</b>!(cap.total_supply &gt;= value, <a href="coin.md#0x2_coin_EUNDERFLOW">EUNDERFLOW</a>);
     cap.total_supply = cap.total_supply - value;
-    <a href="object.md#0x2_object_save_object">object::save_object</a>(cap);
     <a href="object.md#0x2_object_delete">object::delete</a>(id);
     value
 }
@@ -1308,7 +1303,6 @@ Split a coin into two. Returns the new coin with the specified amount.
     <b>assert</b>!(<a href="coin.md#0x2_coin_value">value</a>(<a href="coin.md#0x2_coin">coin</a>) &gt;= amount, <a href="coin.md#0x2_coin_ENotEnough">ENotEnough</a>);
 
     <b>let</b> new_balance = kanari_system::balance::split(&<b>mut</b> <a href="coin.md#0x2_coin">coin</a>.<a href="balance.md#0x2_balance">balance</a>, amount);
-    <a href="object.md#0x2_object_save_object">object::save_object</a>(<a href="coin.md#0x2_coin">coin</a>);
     <a href="coin.md#0x2_coin_Coin">Coin</a> {
         id: <a href="object.md#0x2_object_new">object::new</a>(ctx),
         <a href="balance.md#0x2_balance">balance</a>: new_balance
@@ -1339,7 +1333,6 @@ Join two coins together (adds the balance of 'other' into 'coin').
 <pre><code><b>public</b> <b>fun</b> <a href="coin.md#0x2_coin_join">join</a>&lt;T&gt;(<a href="coin.md#0x2_coin">coin</a>: &<b>mut</b> <a href="coin.md#0x2_coin_Coin">Coin</a>&lt;T&gt;, other: <a href="coin.md#0x2_coin_Coin">Coin</a>&lt;T&gt;) {
     <b>let</b> <a href="coin.md#0x2_coin_Coin">Coin</a> { id, <a href="balance.md#0x2_balance">balance</a> } = other;
     kanari_system::balance::merge(&<b>mut</b> <a href="coin.md#0x2_coin">coin</a>.<a href="balance.md#0x2_balance">balance</a>, <a href="balance.md#0x2_balance">balance</a>);
-    <a href="object.md#0x2_object_save_object">object::save_object</a>(<a href="coin.md#0x2_coin">coin</a>);
     <a href="object.md#0x2_object_delete">object::delete</a>(id);
 }
 </code></pre>

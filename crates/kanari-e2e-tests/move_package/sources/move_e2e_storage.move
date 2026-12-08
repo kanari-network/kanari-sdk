@@ -1,4 +1,5 @@
 module kanari_e2e_tests::move_e2e_storage {
+
     use std::string::{Self, String};
     use kanari_system::object::{Self, UID};
     use kanari_system::transfer;
@@ -12,7 +13,7 @@ module kanari_e2e_tests::move_e2e_storage {
         id: UID,
         owner: address,
         keys: vector<String>,
-        values: vector<vector<u8>>,
+        values: vector<vector<u8>>
     }
 
     /// Versioned blob with a caller-supplied content hash.
@@ -20,7 +21,7 @@ module kanari_e2e_tests::move_e2e_storage {
         id: UID,
         data: vector<u8>,
         hash: vector<u8>,
-        version: u64,
+        version: u64
     }
 
     public fun create_store(ctx: &mut TxContext): address {
@@ -35,7 +36,7 @@ module kanari_e2e_tests::move_e2e_storage {
         store: &mut KeyValueStore,
         key: vector<u8>,
         value: vector<u8>,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ) {
         assert!(store.owner == tx_context::sender(ctx), E_NOT_OWNER);
         let key_str = string::utf8(key);
@@ -66,7 +67,9 @@ module kanari_e2e_tests::move_e2e_storage {
 
     /// Owner-only delete; no-op when the key is absent.
     public entry fun remove_value(
-        store: &mut KeyValueStore, key: vector<u8>, ctx: &mut TxContext
+        store: &mut KeyValueStore,
+        key: vector<u8>,
+        ctx: &mut TxContext
     ) {
         assert!(store.owner == tx_context::sender(ctx), E_NOT_OWNER);
         let key_str = string::utf8(key);
@@ -88,7 +91,7 @@ module kanari_e2e_tests::move_e2e_storage {
     public fun create_blob(
         data: vector<u8>,
         hash: vector<u8>,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ): address {
         let blob = e2e_new_blob(data, hash, ctx);
         let addr = object::uid_address(&blob.id);
@@ -100,7 +103,7 @@ module kanari_e2e_tests::move_e2e_storage {
     public entry fun update_blob(
         blob: &mut DataBlob,
         data: vector<u8>,
-        hash: vector<u8>,
+        hash: vector<u8>
     ) {
         blob.data = data;
         blob.hash = hash;
@@ -125,19 +128,21 @@ module kanari_e2e_tests::move_e2e_storage {
             id: object::new(ctx),
             owner: tx_context::sender(ctx),
             keys: vector::empty<String>(),
-            values: vector::empty<vector<u8>>(),
+            values: vector::empty<vector<u8>>()
         }
     }
 
     /// Builds an unshared version-1 blob.
     fun e2e_new_blob(
-        data: vector<u8>, hash: vector<u8>, ctx: &mut TxContext
+        data: vector<u8>,
+        hash: vector<u8>,
+        ctx: &mut TxContext
     ): DataBlob {
         DataBlob {
             id: object::new(ctx),
             data,
             hash,
-            version: 1,
+            version: 1
         }
     }
 
@@ -148,7 +153,9 @@ module kanari_e2e_tests::move_e2e_storage {
 
     /// Entry wrapper for `create_blob`.
     public entry fun e2e_create_blob(
-        data: vector<u8>, hash: vector<u8>, ctx: &mut TxContext
+        data: vector<u8>,
+        hash: vector<u8>,
+        ctx: &mut TxContext
     ) {
         create_blob(data, hash, ctx);
     }
@@ -160,7 +167,9 @@ module kanari_e2e_tests::move_e2e_storage {
 
     /// Entry wrapper asserting a stored value.
     public entry fun e2e_check_get_value(
-        store: &KeyValueStore, key: vector<u8>, expected: vector<u8>
+        store: &KeyValueStore,
+        key: vector<u8>,
+        expected: vector<u8>
     ) {
         let mut found = get_value(store, key);
         assert!(option::is_some(&found), E_BAD_VALUE);
@@ -170,7 +179,8 @@ module kanari_e2e_tests::move_e2e_storage {
 
     /// Entry wrapper asserting that a key is absent.
     public entry fun e2e_check_get_value_absent(
-        store: &KeyValueStore, key: vector<u8>
+        store: &KeyValueStore,
+        key: vector<u8>
     ) {
         assert!(option::is_none(&get_value(store, key)), E_BAD_VALUE);
     }
@@ -224,4 +234,5 @@ module kanari_e2e_tests::move_e2e_storage {
         let store = e2e_new_store(ctx);
         transfer::share_object(store);
     }
+
 }

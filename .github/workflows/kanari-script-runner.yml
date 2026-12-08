@@ -85,6 +85,12 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install PowerShell on Ubuntu
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y powershell
+
       - name: Install cargo-audit
         if: ${{ inputs.install_cargo_audit }}
         uses: taiki-e/install-action@cargo-audit
@@ -192,7 +198,7 @@ jobs:
           KANARI_SCRIPT_ARGS_JSON: ${{ inputs.args_json }}
         run: |
           $json = $env:KANARI_SCRIPT_ARGS_JSON
-          $scriptArgs = @()
+          $scriptArgs = @{}
           if (-not [string]::IsNullOrWhiteSpace($json)) {
             try {
               $parsed = $json | ConvertFrom-Json
@@ -200,11 +206,47 @@ jobs:
             catch {
               throw "Invalid args_json: $($_.Exception.Message)"
             }
+
             if ($null -ne $parsed) {
-              $scriptArgs = @($parsed)
+              if ($parsed -is [System.Collections.IList]) {
+                # Supports ["-Hours","4","-Cases","8192"] and named-value pairs.
+                $i = 0
+                while ($i -lt $parsed.Count) {
+                  $token = [string]$parsed[$i]
+                  if ($token.StartsWith('-')) {
+                    $name = $token.TrimStart('-')
+                    $hasNext = ($i + 1) -lt $parsed.Count
+                    $next = if ($hasNext) { [string]$parsed[$i + 1] } else { $null }
+                    if ($hasNext -and -not $next.StartsWith('-')) {
+                      $scriptArgs[$name] = $parsed[$i + 1]
+                      $i += 2
+                    } else {
+                      $scriptArgs[$name] = $true
+                      $i += 1
+                    }
+                  } else {
+                    throw "Unexpected args_json array token at index ${i}: '$token' (expected -ParameterName)"
+                  }
+                }
+              }
+              elseif ($parsed -is [System.Collections.IDictionary]) {
+                foreach ($key in $parsed.Keys) {
+                  $scriptArgs[[string]$key] = $parsed[$key]
+                }
+              }
+              elseif ($parsed.PSObject -and $parsed.PSObject.Properties.Count -gt 0) {
+                foreach ($prop in $parsed.PSObject.Properties) {
+                  $scriptArgs[$prop.Name] = $prop.Value
+                }
+              }
+              else {
+                throw "args_json must be a JSON array or object"
+              }
             }
           }
-          Write-Host "Running $env:KANARI_SCRIPT_RESOLVED"
+
+          $argJson = $scriptArgs | ConvertTo-Json -Compress
+          Write-Host "Running $env:KANARI_SCRIPT_RESOLVED with args: $argJson"
           & $env:KANARI_SCRIPT_RESOLVED @scriptArgs
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE

@@ -117,7 +117,12 @@ pub fn execute_immediate(
                     executed += 1;
                 } else {
                     if failure_samples.len() < 3 {
-                        failure_samples.push(Some("changeset marked failed".to_string()));
+                        failure_samples.push(Some(
+                            changeset
+                                .error_message
+                                .clone()
+                                .unwrap_or_else(|| "changeset marked failed".to_string()),
+                        ));
                     }
                     failed += 1;
                 }

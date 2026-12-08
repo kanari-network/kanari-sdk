@@ -1,7 +1,6 @@
 module escrow::escrow {
 
     use std::string::{Self, String};
-    use kanari_system::borrow;
     use kanari_system::coin::{Self, Coin};
     use kanari_system::event;
     use kanari_system::tx_context::{Self, TxContext};
@@ -199,33 +198,8 @@ module escrow::escrow {
 
     // ─── Entry Functions ────────────────────────────────────────────
 
-    // Step 1: Buyer creates deal and locks crypto
-    // For CLI usage: Uses borrow_global_mut to load Coin object from storage by Object ID
+    // Step 1: Buyer creates a deal using an authenticated mutable coin input.
     public entry fun create_deal<CoinType>(
-        deal_id: String,
-        seller: address,
-        amount: u64,
-        description: String,
-        buyer_coin_id: address,
-        // Object ID of the Coin to use
-        ctx: &mut TxContext
-    ) {
-        // Load Coin object from storage by ID
-        let buyer_coin = borrow::borrow_mut<Coin<CoinType>>(buyer_coin_id);
-
-        // Delegate to internal function
-        create_deal_internal(
-            deal_id,
-            seller,
-            amount,
-            description,
-            buyer_coin,
-            ctx
-        );
-    }
-
-    // API-first entry: buyer coin is an authenticated mutable object input.
-    public entry fun create_deal_ref<CoinType>(
         deal_id: String,
         seller: address,
         amount: u64,
@@ -289,60 +263,8 @@ module escrow::escrow {
         assert!(deal.deal_id == proof.deal_id, E_PROOF_DEAL_MISMATCH);
     }
 
-    // Step 2: Seller confirms delivery
-    // For CLI usage: Uses borrow_global_mut to load objects from storage by Object ID
+    // Step 2: Seller confirms delivery using authenticated mutable object inputs.
     public entry fun confirm_delivery<CoinType>(
-        deal_id: address,
-        // Object ID of EscrowDeal
-        proof_id: address,
-        // Object ID of EscrowProof
-        ctx: &mut TxContext
-    ) {
-        // Load both objects by ID; they must be distinct or Move cannot
-        // hold two `&mut` at once.
-        borrow::assert_distinct(deal_id, proof_id);
-        let deal = borrow::borrow_mut<EscrowDeal<CoinType>>(deal_id);
-        let proof = borrow::borrow_mut<EscrowProof>(proof_id);
-
-        let seller_addr = tx_context::sender(ctx);
-
-        assert!(deal.seller == seller_addr, E_NOT_SELLER);
-        assert!(deal.state == STATE_LOCKED, E_WRONG_STATE);
-        assert_proof_matches_deal(deal, proof);
-
-        let now = tx_context::epoch_timestamp_ms(ctx);
-        let old_state = deal.state;
-        deal.state = STATE_DELIVERED;
-        deal.delivered_at = now;
-        let deal_id_str = get_deal_id(deal);
-
-        // Append proof entry
-        let entry = ProofEntry {
-            state: STATE_DELIVERED,
-            actor: seller_addr,
-            timestamp: now,
-            note: string::utf8(b"Seller confirmed delivery")
-        };
-        vector::push_back(&mut proof.entries, entry);
-
-        // Save updated objects (exactly once per mutated borrow)
-        borrow::save(deal);
-        borrow::save(proof);
-
-        // Emit event
-        event::emit(
-            DealStateChanged {
-                deal_id: deal_id_str,
-                old_state,
-                new_state: STATE_DELIVERED,
-                actor: seller_addr,
-                timestamp: now
-            }
-        );
-    }
-
-    // API-first entry: deal and proof are authenticated mutable object inputs.
-    public entry fun confirm_delivery_ref<CoinType>(
         deal: &mut EscrowDeal<CoinType>,
         proof: &mut EscrowProof,
         ctx: &mut TxContext
@@ -367,8 +289,6 @@ module escrow::escrow {
         };
         vector::push_back(&mut proof.entries, entry);
 
-        borrow::save(deal);
-        borrow::save(proof);
 
         event::emit(
             DealStateChanged {
@@ -382,7 +302,7 @@ module escrow::escrow {
     }
 
     // API-first entry: deal and proof are authenticated mutable object inputs.
-    public entry fun release_funds_ref<CoinType>(
+    public entry fun release_funds<CoinType>(
         deal: &mut EscrowDeal<CoinType>,
         proof: &mut EscrowProof,
         ctx: &mut TxContext
@@ -431,8 +351,6 @@ module escrow::escrow {
         };
         vector::push_back(&mut proof.entries, entry);
 
-        borrow::save(deal);
-        borrow::save(proof);
 
         event::emit(
             DealStateChanged {
@@ -446,7 +364,7 @@ module escrow::escrow {
     }
 
     // API-first entry: deal and proof are authenticated mutable object inputs.
-    public entry fun raise_dispute_ref<CoinType>(
+    public entry fun raise_dispute<CoinType>(
         deal: &mut EscrowDeal<CoinType>,
         proof: &mut EscrowProof,
         reason: String,
@@ -495,8 +413,6 @@ module escrow::escrow {
         };
         vector::push_back(&mut proof.entries, entry);
 
-        borrow::save(deal);
-        borrow::save(proof);
 
         event::emit(
             DealStateChanged {
@@ -537,9 +453,7 @@ module escrow::escrow {
         };
         vector::push_back(&mut proof.entries, entry);
 
-        // Save updated objects
-        borrow::save(deal);
-        borrow::save(proof);
+
 
         // Emit event
         event::emit(
@@ -553,83 +467,7 @@ module escrow::escrow {
         );
     }
 
-    // Step 3: Buyer releases funds to seller
-    // For CLI usage: Uses borrow_global_mut to load objects from storage by Object ID
-    public entry fun release_funds<CoinType>(
-        deal_id: address,
-        // Object ID of EscrowDeal
-        proof_id: address,
-        // Object ID of EscrowProof
-        ctx: &mut TxContext
-    ) {
-        // Load both objects by ID; they must be distinct or Move cannot
-        // hold two `&mut` at once.
-        borrow::assert_distinct(deal_id, proof_id);
-        let deal = borrow::borrow_mut<EscrowDeal<CoinType>>(deal_id);
-        let proof = borrow::borrow_mut<EscrowProof>(proof_id);
-
-        let buyer_addr = tx_context::sender(ctx);
-
-        assert!(deal.buyer == buyer_addr, E_NOT_BUYER);
-        assert!(deal.state == STATE_DELIVERED, E_WRONG_STATE);
-        assert_proof_matches_deal(deal, proof);
-
-        let now = tx_context::epoch_timestamp_ms(ctx);
-        let old_state = deal.state;
-        deal.state = STATE_COMPLETED;
-        deal.completed_at = now;
-        let deal_id_str = get_deal_id(deal);
-
-        // Transfer funds to seller
-        let funds = option::extract(&mut deal.funds);
-        transfer::public_transfer(funds, deal.seller);
-        event::emit(
-            EscrowFundsEvent {
-                deal_id: deal_id_str,
-                action: 2,
-                amount: deal.amount,
-                buyer: deal.buyer,
-                seller: deal.seller,
-                actor: buyer_addr,
-                recipient: deal.seller,
-                timestamp: now
-            }
-        );
-        event::emit(
-            ObjectLockedSupplyChanged<CoinType> {
-                object_id: object::uid_address(&deal.id),
-                amount: deal.amount,
-                action: 2,
-                actor: buyer_addr,
-                timestamp: now
-            }
-        );
-
-        // Append proof entry
-        let entry = ProofEntry {
-            state: STATE_COMPLETED,
-            actor: buyer_addr,
-            timestamp: now,
-            note: string::utf8(b"Buyer released funds to seller")
-        };
-        vector::push_back(&mut proof.entries, entry);
-
-        // Save updated objects
-        borrow::save(deal);
-        borrow::save(proof);
-
-        // Emit event
-        event::emit(
-            DealStateChanged {
-                deal_id: deal_id_str,
-                old_state,
-                new_state: STATE_COMPLETED,
-                actor: buyer_addr,
-                timestamp: now
-            }
-        );
-    }
-
+    // Step 3: Buyer releases funds to seller.
     // Internal helper for testing with object references
     #[test_only]
     public fun release_funds_internal<CoinType>(
@@ -661,9 +499,7 @@ module escrow::escrow {
         };
         vector::push_back(&mut proof.entries, entry);
 
-        // Save updated objects
-        borrow::save(deal);
-        borrow::save(proof);
+
 
         // Emit event
         event::emit(
@@ -677,88 +513,7 @@ module escrow::escrow {
         );
     }
 
-    // Raise dispute - refunds buyer immediately
-    // For CLI usage: Uses borrow_global_mut to load objects from storage by Object ID
-    public entry fun raise_dispute<CoinType>(
-        deal_id: address,
-        // Object ID of EscrowDeal
-        proof_id: address,
-        // Object ID of EscrowProof
-        reason: String,
-        ctx: &mut TxContext
-    ) {
-        // Load both objects by ID; they must be distinct or Move cannot
-        // hold two `&mut` at once.
-        borrow::assert_distinct(deal_id, proof_id);
-        let deal = borrow::borrow_mut<EscrowDeal<CoinType>>(deal_id);
-        let proof = borrow::borrow_mut<EscrowProof>(proof_id);
-
-        let caller = tx_context::sender(ctx);
-
-        assert!(caller == deal.buyer || caller == deal.seller, E_NOT_AUTHORIZED);
-
-        // ✅ Only allow dispute in LOCKED (1) or DELIVERED (2) states
-        assert!(deal.state == STATE_LOCKED || deal.state == STATE_DELIVERED, E_WRONG_STATE);
-        assert_proof_matches_deal(deal, proof);
-
-        //  Cannot dispute if deal is already COMPLETED (3) or DISPUTED (4)
-        // This prevents refunding after deal completion
-
-        let now = tx_context::epoch_timestamp_ms(ctx);
-        let old_state = deal.state;
-        deal.state = STATE_DISPUTED;
-        let deal_id_str = get_deal_id(deal);
-
-        // 🔥 Refund funds to buyer immediately
-        let funds = option::extract(&mut deal.funds);
-        transfer::public_transfer(funds, deal.buyer);
-        event::emit(
-            EscrowFundsEvent {
-                deal_id: deal_id_str,
-                action: 3,
-                amount: deal.amount,
-                buyer: deal.buyer,
-                seller: deal.seller,
-                actor: caller,
-                recipient: deal.buyer,
-                timestamp: now
-            }
-        );
-        event::emit(
-            ObjectLockedSupplyChanged<CoinType> {
-                object_id: object::uid_address(&deal.id),
-                amount: deal.amount,
-                action: 3,
-                actor: caller,
-                timestamp: now
-            }
-        );
-
-        // Append proof entry with dispute reason
-        let entry = ProofEntry {
-            state: STATE_DISPUTED,
-            actor: caller,
-            timestamp: now,
-            note: reason
-        };
-        vector::push_back(&mut proof.entries, entry);
-
-        // Save updated objects
-        borrow::save(deal);
-        borrow::save(proof);
-
-        // Emit event
-        event::emit(
-            DealStateChanged {
-                deal_id: deal_id_str,
-                old_state,
-                new_state: STATE_DISPUTED,
-                actor: caller,
-                timestamp: now
-            }
-        );
-    }
-
+    // Raise dispute and refund the buyer immediately.
     // Internal helper for testing with object references
     #[test_only]
     public fun raise_dispute_internal<CoinType>(
@@ -795,10 +550,6 @@ module escrow::escrow {
         };
         vector::push_back(&mut proof.entries, entry);
 
-        // Save updated objects
-        borrow::save(deal);
-        borrow::save(proof);
-
         // Emit event
         event::emit(
             DealStateChanged {
@@ -813,46 +564,21 @@ module escrow::escrow {
 
     // ─── View Functions (for RPC/Dart queries) ──────────────────────
 
-    /// Get current deal state by Object ID
     /// Returns the state of the deal (1=LOCKED, 2=DELIVERED, 3=COMPLETED, 4=DISPUTED)
-    public fun get_state<CoinType>(
-        deal_id: address
-    ): u8 {
-        borrow::borrow<EscrowDeal<CoinType>>(deal_id).state
-    }
-
     /// Get current deal state from an authenticated object input.
-    public fun get_state_ref<CoinType>(
+    public fun get_state<CoinType>(
         deal: &EscrowDeal<CoinType>
     ): u8 {
         deal.state
     }
 
-    /// Get proof entry count by Object ID
     /// Returns the number of proof entries in the EscrowProof
-    public fun get_proof_count(
-        proof_id: address
-    ): u64 {
-        (vector::length(&borrow::borrow<EscrowProof>(proof_id).entries) as u64)
-    }
-
-    /// Get full deal details by Object ID
-    /// Read all deal details without modifying
-    public fun get_deal_details<CoinType>(
-        deal_id: address
-    ): (address, address, address, u64) {
-        let deal = borrow::borrow<EscrowDeal<CoinType>>(deal_id);
-
-        (
-            deal_id,  // Use deal_id passed in directly (already an address)
-            deal.buyer,
-            deal.seller,
-            deal.amount,
-        )
+    public fun get_proof_count(proof: &EscrowProof): u64 {
+        vector::length(&proof.entries) as u64
     }
 
     /// Get full deal details from an authenticated object input.
-    public fun get_deal_details_ref<CoinType>(
+    public fun get_deal_details<CoinType>(
         deal: &EscrowDeal<CoinType>
     ): (address, address, address, u64) {
         (
@@ -866,10 +592,10 @@ module escrow::escrow {
     /// Check if deal is in specific state
     /// Check if deal is in the specified state
     public fun check_deal_state<CoinType>(
-        deal_id: address,
+        deal: &EscrowDeal<CoinType>,
         expected_state: u8
     ): bool {
-        borrow::borrow<EscrowDeal<CoinType>>(deal_id).state == expected_state
+        deal.state == expected_state
     }
 
 }

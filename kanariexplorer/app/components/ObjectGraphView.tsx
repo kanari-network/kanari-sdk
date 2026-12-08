@@ -41,6 +41,16 @@ function readOwnerLabel(value: unknown) {
   if (typeof ownerKind === "string" && ownerKind) {
     return ownerKind.replace(/_/g, " ");
   }
+  // Current nodes serialize owner_kind as an externally tagged enum object,
+  // e.g. {"Shared":{"initial_shared_version":7}} or {"ObjectOwner":"0x..."}.
+  if (ownerKind && typeof ownerKind === "object" && !Array.isArray(ownerKind)) {
+    const ownerRecord = asRecord(ownerKind);
+    if ("AddressOwner" in ownerRecord) return "address owner";
+    if ("Shared" in ownerRecord) return "shared";
+    if ("Immutable" in ownerRecord) return "immutable";
+    const objectOwner = ownerRecord.ObjectOwner;
+    if (typeof objectOwner === "string") return `owned by object ${shortHash(objectOwner, 10, 6)}`;
+  }
 
   if (directOwner && typeof directOwner === "object" && !Array.isArray(directOwner)) {
     const ownerRecord = asRecord(directOwner);
@@ -48,6 +58,8 @@ function readOwnerLabel(value: unknown) {
     if (typeof addressOwner === "string") return `owned by ${shortHash(addressOwner, 10, 6)}`;
     if ("Shared" in ownerRecord) return "shared";
     if ("Immutable" in ownerRecord) return "immutable";
+    const objectOwner = ownerRecord.ObjectOwner;
+    if (typeof objectOwner === "string") return `owned by object ${shortHash(objectOwner, 10, 6)}`;
   }
 
   return "";
@@ -174,6 +186,13 @@ function GraphRefCard({ value }: { value: unknown }) {
   );
 }
 
+function shortMoveType(typeName: string) {
+  if (!typeName) return "";
+  const main = typeName.split("<")[0] ?? typeName;
+  const parts = main.split("::");
+  return parts.length >= 2 ? parts.slice(-2).join("::") : main;
+}
+
 function GraphChangeCard({ value }: { value: unknown }) {
   const record = asRecord(value);
   const nextRef = readObjectRef(record.object_ref ?? record);
@@ -183,6 +202,7 @@ function GraphChangeCard({ value }: { value: unknown }) {
   const typeName = readString(record, "type_", readString(record, "type", ""));
   const previousVersion = readString(record, "previous_version", "");
   const changeType = readChangeType(record);
+  const shortType = shortMoveType(typeName);
 
   return (
     <article className={`graph-change-card graph-change-card--${changeType}`}>
@@ -193,7 +213,8 @@ function GraphChangeCard({ value }: { value: unknown }) {
         </span>
       </div>
       <strong className="mono break-anywhere">{nextRef.objectId}</strong>
-      {typeName ? <span className="graph-change-card__type break-anywhere">{typeName}</span> : null}
+      {shortType ? <span className="graph-change-card__type break-anywhere">{shortType}</span> : null}
+      {typeName && typeName !== shortType ? <span className="graph-change-card__meta break-anywhere">{typeName}</span> : null}
       {prevRef ? (
         <span className="graph-change-card__meta">
           prev v{prevRef.version || "-"}

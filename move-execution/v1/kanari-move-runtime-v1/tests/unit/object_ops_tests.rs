@@ -50,7 +50,7 @@ fn transferred_object_version_and_owner_kind_are_read_from_speculative_overlay()
     let existing = StoredObject {
         id: object_id.clone(),
         owner: old_owner,
-        owner_kind: ObjectOwnerKind::Shared,
+        owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
         type_name: "0x2::test::Object".to_string(),
         data: vec![1],
         version: 9,
@@ -83,7 +83,7 @@ fn transferred_object_version_and_owner_kind_are_read_from_speculative_overlay()
 
     let (_, created) = changeset.created_objects.first().invariant("created object");
     assert_eq!(created.version, 10);
-    assert_eq!(created.owner_kind, ObjectOwnerKind::Shared);
+    assert_eq!(created.owner_kind, ObjectOwnerKind::Shared { initial_shared_version: 1 });
     assert_eq!(created.owner, new_owner);
 }
 

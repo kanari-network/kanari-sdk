@@ -38,6 +38,7 @@ module kanari_system::deny_list_tests {
         assert!(kanari_system::coin::deny_list_contains<u64>(&denylist, A1), 0);
         assert!(!kanari_system::coin::deny_list_contains<u64>(&denylist, A2), 1);
         kanari_system::transfer::public_freeze_object(denylist);
+        kanari_system::transfer::public_freeze_object(cap);
     }
 
     // Test: Adding multiple addresses
@@ -55,6 +56,7 @@ module kanari_system::deny_list_tests {
         assert!(kanari_system::coin::deny_list_contains<u64>(&denylist, A2), 1);
         assert!(kanari_system::coin::deny_list_contains<u64>(&denylist, A3), 2);
         kanari_system::transfer::public_freeze_object(denylist);
+        kanari_system::transfer::public_freeze_object(cap);
     }
 
     // Test: Removing an existing address
@@ -74,6 +76,7 @@ module kanari_system::deny_list_tests {
         assert!(!kanari_system::coin::deny_list_contains<u64>(&denylist, A2), 1);
         assert!(kanari_system::coin::deny_list_contains<u64>(&denylist, A3), 2);
         kanari_system::transfer::public_freeze_object(denylist);
+        kanari_system::transfer::public_freeze_object(cap);
     }
 
     // Test: Removing the first address
@@ -91,6 +94,7 @@ module kanari_system::deny_list_tests {
         assert!(!kanari_system::coin::deny_list_contains<u64>(&denylist, A1), 0);
         assert!(kanari_system::coin::deny_list_contains<u64>(&denylist, A2), 1);
         kanari_system::transfer::public_freeze_object(denylist);
+        kanari_system::transfer::public_freeze_object(cap);
     }
 
     // Test: Removing the last address
@@ -108,6 +112,7 @@ module kanari_system::deny_list_tests {
         assert!(kanari_system::coin::deny_list_contains<u64>(&denylist, A1), 0);
         assert!(!kanari_system::coin::deny_list_contains<u64>(&denylist, A2), 1);
         kanari_system::transfer::public_freeze_object(denylist);
+        kanari_system::transfer::public_freeze_object(cap);
     }
 
     // =================================================================
@@ -128,6 +133,7 @@ module kanari_system::deny_list_tests {
         kanari_system::coin::deny_list_remove<u64>(&mut denylist, &cap, A1, ctx);
         assert!(!kanari_system::coin::deny_list_contains<u64>(&denylist, A1), 1);
         kanari_system::transfer::public_freeze_object(denylist);
+        kanari_system::transfer::public_freeze_object(cap);
     }
 
     // Test: Multiple duplicate additions with other addresses
@@ -147,6 +153,7 @@ module kanari_system::deny_list_tests {
         assert!(kanari_system::coin::deny_list_contains<u64>(&denylist, A2), 1);
         assert!(kanari_system::coin::deny_list_contains<u64>(&denylist, A3), 2);
         kanari_system::transfer::public_freeze_object(denylist);
+        kanari_system::transfer::public_freeze_object(cap);
     }
 
     // =================================================================
@@ -163,6 +170,7 @@ module kanari_system::deny_list_tests {
 
         kanari_system::coin::deny_list_remove<u64>(&mut denylist, &cap, A1, ctx);
         kanari_system::transfer::public_freeze_object(denylist);
+        kanari_system::transfer::public_freeze_object(cap);
     }
 
     // Test: Removing a non-existent address aborts `ENotDenied`
@@ -176,6 +184,7 @@ module kanari_system::deny_list_tests {
         kanari_system::coin::deny_list_add<u64>(&mut denylist, &cap, A1, ctx);
         kanari_system::coin::deny_list_remove<u64>(&mut denylist, &cap, A2, ctx);
         kanari_system::transfer::public_freeze_object(denylist);
+        kanari_system::transfer::public_freeze_object(cap);
     }
 
     // Test: Add and remove same address multiple times
@@ -194,6 +203,7 @@ module kanari_system::deny_list_tests {
         kanari_system::coin::deny_list_add<u64>(&mut denylist, &cap, A1, ctx);
         assert!(kanari_system::coin::deny_list_contains<u64>(&denylist, A1), 2);
         kanari_system::transfer::public_freeze_object(denylist);
+        kanari_system::transfer::public_freeze_object(cap);
     }
 
     // Test: Remove all addresses one by one
@@ -216,6 +226,7 @@ module kanari_system::deny_list_tests {
         kanari_system::coin::deny_list_remove<u64>(&mut denylist, &cap, A1, ctx);
         assert!(!kanari_system::coin::deny_list_contains<u64>(&denylist, A1), 2);
         kanari_system::transfer::public_freeze_object(denylist);
+        kanari_system::transfer::public_freeze_object(cap);
     }
 
     // =================================================================
@@ -234,6 +245,7 @@ module kanari_system::deny_list_tests {
         assert!(kanari_system::coin::deny_list_contains<u64>(&denylist, A1), 0);
         assert!(!kanari_system::coin::deny_list_contains<u64>(&denylist, A2), 1);
         kanari_system::transfer::public_freeze_object(denylist);
+        kanari_system::transfer::public_freeze_object(cap);
     }
 
     // Test: contains returns false after removal
@@ -249,6 +261,7 @@ module kanari_system::deny_list_tests {
         kanari_system::coin::deny_list_remove<u64>(&mut denylist, &cap, A1, ctx);
         assert!(!kanari_system::coin::deny_list_contains<u64>(&denylist, A1), 1);
         kanari_system::transfer::public_freeze_object(denylist);
+        kanari_system::transfer::public_freeze_object(cap);
     }
 
     // =================================================================
@@ -271,6 +284,7 @@ module kanari_system::deny_list_tests {
         assert!(kanari_system::coin::deny_list_contains<u64>(&denylist, addr1), 0);
         assert!(kanari_system::coin::deny_list_contains<u64>(&denylist, addr2), 1);
         kanari_system::transfer::public_freeze_object(denylist);
+        kanari_system::transfer::public_freeze_object(cap);
     }
 
     // =================================================================
@@ -287,6 +301,7 @@ module kanari_system::deny_list_tests {
 
         kanari_system::coin::deny_list_add<u64>(&mut denylist, &cap, @0x2, ctx);
         kanari_system::transfer::public_freeze_object(denylist);
+        kanari_system::transfer::public_freeze_object(cap);
     }
 
     // Test: Reserved addresses are never reported as denied

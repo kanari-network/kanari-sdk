@@ -1778,7 +1778,7 @@ impl MoveRuntime {
             addr.to_hex_literal(),
             crate::changeset::CreatedObject {
                 owner: AccountAddress::ZERO,
-                owner_kind: kanari_types::transaction::ObjectOwnerKind::Shared,
+                owner_kind: kanari_types::transaction::ObjectOwnerKind::Shared { initial_shared_version: 1 },
                 uid: Some(clock.id.clone()),
                 id: None,
                 type_: clock_type,

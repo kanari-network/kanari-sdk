@@ -50,7 +50,7 @@ fn transferred_object_version_uses_speculative_overlay_and_transfer_updates_owne
     let existing = StoredObject {
         id: object_id.clone(),
         owner: old_owner,
-        owner_kind: ObjectOwnerKind::Shared,
+        owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
         type_name: "0x2::test::Object".to_string(),
         data: vec![1],
         version: 9,
@@ -88,9 +88,62 @@ fn transferred_object_version_uses_speculative_overlay_and_transfer_updates_owne
 }
 
 #[test]
-fn preload_resolves_zero_stripped_object_ids() {
-    use kanari_system_natives::object::LoadedObjectsExt;
+fn shared_initial_version_is_assigned_on_share_and_preserved_afterward() {
+    let runtime = MoveRuntime::new_with_natives_in_memory(vec![]).invariant("runtime init");
+    let owner = AccountAddress::from_hex_literal("0x1111").invariant("owner");
+    let recipient = AccountAddress::from_hex_literal("0x2222").invariant("recipient");
+    let object_type = "0x2::test::Object".to_string();
 
+    for (object_id, existing_owner_kind, expected_initial_version) in [
+        ("0x10", ObjectOwnerKind::address_owner(&owner), 10),
+        ("0x11", ObjectOwnerKind::Shared { initial_shared_version: 4 }, 4),
+    ] {
+        let object_id = canonical_object_id(object_id).invariant("canonical object id");
+        let existing = StoredObject {
+            id: object_id.clone(),
+            owner,
+            owner_kind: existing_owner_kind,
+            type_name: object_type.clone(),
+            data: vec![1],
+            version: 9,
+        };
+        let mut overlay = BTreeMap::new();
+        overlay.insert(
+            crate::common::keys::object_key(&object_id),
+            Some(bcs::to_bytes(&existing).invariant("serialize overlay object")),
+        );
+        let overlay = Arc::new(overlay);
+        let transferred = TransferredObject {
+            object_id: object_id.clone(),
+            object_type: object_type.clone(),
+            recipient,
+            data: vec![2],
+            should_persist: true,
+            is_frozen: false,
+            is_shared: true,
+        };
+
+        let mut changeset = ChangeSet::new();
+        runtime
+            .add_transferred_objects_to_changeset(
+                &mut changeset,
+                vec![transferred],
+                false,
+                Some(&overlay),
+            )
+            .unwrap();
+
+        let (_, created) = changeset.created_objects.first().invariant("shared object change");
+        assert_eq!(created.version, 10);
+        assert_eq!(
+            created.owner_kind,
+            ObjectOwnerKind::Shared { initial_shared_version: expected_initial_version }
+        );
+    }
+}
+
+#[test]
+fn preload_resolves_zero_stripped_object_ids() {
     let runtime = MoveRuntime::new_with_natives_in_memory(vec![]).invariant("runtime init");
     let owner = AccountAddress::from_hex_literal("0x1234").invariant("valid owner address");
     // Canonical id with leading zero bytes; its display form strips them.
@@ -104,12 +157,9 @@ fn preload_resolves_zero_stripped_object_ids() {
         .invariant("decode stripped id");
     assert_eq!(stripped.len(), 31);
 
-    let vm_guard = runtime.read_vm();
-    let mut session = runtime.create_session_with_storage_ext(&vm_guard);
-    runtime
-        .preload_object_ids_from_args(&mut session, &[stripped], &[], Some(owner), None)
-        .invariant("preload succeeds");
-
-    let loaded = session.get_native_extensions().get_mut::<LoadedObjectsExt>();
-    assert!(loaded.get(canonical_id).is_some(), "stripped id must resolve to the stored object");
+    let snapshots =
+        runtime.preload_object_ids_from_args(&[stripped], &[], None).invariant("preload succeeds");
+    assert_eq!(snapshots.len(), 1, "stripped id must resolve to the stored object");
+    assert_eq!(snapshots[0].type_name, "0x2::test::Object");
+    assert_eq!(snapshots[0].data, vec![0u8; 40]);
 }

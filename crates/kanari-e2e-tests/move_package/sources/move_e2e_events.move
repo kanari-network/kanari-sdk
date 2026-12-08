@@ -1,4 +1,5 @@
 module kanari_e2e_tests::move_e2e_events {
+
     use kanari_system::event;
     use kanari_system::tx_context::{Self, TxContext};
 
@@ -35,7 +36,12 @@ module kanari_e2e_tests::move_e2e_events {
 
     /// Emit a counter event.
     public entry fun bump_counter(counter: u64, tag: vector<u8>) {
-        event::emit(CounterEvent { counter, tag });
+        event::emit(
+            CounterEvent {
+                counter,
+                tag
+            }
+        );
     }
 
     /// Emit three events from a single call to exercise batch emission.
@@ -50,5 +56,5 @@ module kanari_e2e_tests::move_e2e_events {
             }
         );
     }
-}
 
+}

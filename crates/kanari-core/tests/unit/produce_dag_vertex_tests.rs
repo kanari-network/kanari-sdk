@@ -6,7 +6,9 @@ use kanari_crypto::keys::{CurveType, generate_keypair};
 use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
 use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::GAS_COIN;
-use kanari_types::transaction::{ObjectRef, SignedTransaction, Transaction};
+use kanari_types::transaction::{
+    ObjectOwnerKind, ObjectRef, SignedTransaction, Transaction, object_digest_v1,
+};
 use move_core_types::account_address::AccountAddress;
 use proptest::prelude::*;
 
@@ -38,7 +40,7 @@ fn signed_transfer() -> SignedTransaction {
     let recipient = generate_keypair(CurveType::Ed25519).unwrap();
     let tx = Transaction::new_transfer_with_object_ref(
         sender.tagged_address(),
-        ObjectRef::new("0xaaaa", Some(1), Some("0xtestdigest".to_string())),
+        ObjectRef::new("0xaaaa", 1, "0xtestdigest".to_string()),
         recipient.address,
         1,
     );
@@ -114,12 +116,21 @@ fn signed_transfer_with_refs(
     let mut gas_data = vec![0u8; 40];
     gas_data[32..40].copy_from_slice(&gas_balance.to_le_bytes());
 
+    let coin_owner_kind = ObjectOwnerKind::AddressOwner(sender.address.clone());
+    let gas_owner_kind = ObjectOwnerKind::AddressOwner(sender.address.clone());
+
     let mut tx = Transaction::new_transfer_with_object_ref_and_gas(
         sender.tagged_address(),
         ObjectRef::new(
             coin_object_id,
-            Some(1),
-            Some(format!("0x{}", hex::encode(kanari_crypto::hash_data_blake3(&coin_data)))),
+            1,
+            object_digest_v1(
+                coin_object_id,
+                1,
+                &coin_owner_kind,
+                &CoinModule::coin_type(GAS_COIN),
+                &coin_data,
+            ),
         ),
         recipient.to_string(),
         1,
@@ -129,8 +140,14 @@ fn signed_transfer_with_refs(
     if let Transaction::ExecuteFunction { gas_payment: Some(gas_payment), .. } = &mut tx {
         gas_payment.payment_objects = vec![ObjectRef::new(
             gas_object_id,
-            Some(1),
-            Some(format!("0x{}", hex::encode(kanari_crypto::hash_data_blake3(&gas_data)))),
+            1,
+            object_digest_v1(
+                gas_object_id,
+                1,
+                &gas_owner_kind,
+                &CoinModule::coin_type(GAS_COIN),
+                &gas_data,
+            ),
         )];
     }
     let mut signed_tx = SignedTransaction::new(tx);

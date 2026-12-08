@@ -95,10 +95,10 @@ fn test_changeset_module_publish_uses_canonical_writes() {
     cs.record_move_write(b"module:0x2:kanari".to_vec(), Some(vec![1, 2, 3]));
 
     let access = cs.deterministic_access_set();
-    assert!(access.writes.contains(&b"module:0x2:kanari".to_vec()));
+    assert!(access.writes.contains(b"module:0x2:kanari".as_slice()));
     // Two publishes by the same publisher still conflict, but the fence is
     // derived from the canonical module write, not an account metadata row.
-    assert!(access.writes.contains(&b"owner:0x2".to_vec()));
+    assert!(access.writes.contains(b"owner:0x2".as_slice()));
 }
 
 #[test]
@@ -109,17 +109,17 @@ fn effects_bucket_object_changes_and_preserve_input_refs() {
     cs.set_transaction_context(
         vec![
             ObjectInput {
-                object_ref: ObjectRef::new("0x1", Some(7), Some("0xaaa".to_string())),
+                object_ref: ObjectRef::new("0x1", 7, "0xaaa".to_string()),
                 owner: Some(ObjectOwnerKind::address_owner(&owner)),
                 mutable: true,
             },
             ObjectInput {
-                object_ref: ObjectRef::new("0x2", Some(3), Some("0xbbb".to_string())),
-                owner: Some(ObjectOwnerKind::Shared),
+                object_ref: ObjectRef::new("0x2", 3, "0xbbb".to_string()),
+                owner: Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }),
                 mutable: false,
             },
             ObjectInput {
-                object_ref: ObjectRef::new("0x3", Some(9), Some("0xccc".to_string())),
+                object_ref: ObjectRef::new("0x3", 9, "0xccc".to_string()),
                 owner: Some(ObjectOwnerKind::Immutable),
                 mutable: false,
             },
@@ -127,8 +127,8 @@ fn effects_bucket_object_changes_and_preserve_input_refs() {
         Some(GasPayment {
             payment_objects: vec![ObjectRef::new(
                 "0x00000000000000000000000000000000000000000000000000000000000000ab",
-                Some(1),
-                Some("0xddd".to_string()),
+                1,
+                "0xddd".to_string(),
             )],
             owner: owner.to_hex_literal(),
             budget: 100,
@@ -140,7 +140,7 @@ fn effects_bucket_object_changes_and_preserve_input_refs() {
     cs.set_explicit_object_changes(vec![
         ObjectChange {
             change_type: ObjectChangeKind::Created,
-            object_ref: ObjectRef::new("0xc", Some(1), Some("0x1".to_string())),
+            object_ref: ObjectRef::new("0xc", 1, "0x1".to_string()),
             previous_object_ref: None,
             type_: Some("0x2::test::Created".to_string()),
             owner: Some(ObjectOwnerKind::address_owner(&owner)),
@@ -152,17 +152,17 @@ fn effects_bucket_object_changes_and_preserve_input_refs() {
             change_type: ObjectChangeKind::Transferred,
             object_ref: ObjectRef::new(
                 "0x0000000000000000000000000000000000000000000000000000000000000074",
-                Some(2),
-                Some("0x2".to_string()),
+                2,
+                "0x2".to_string(),
             ),
             previous_object_ref: Some(ObjectRef::new(
                 "0x0000000000000000000000000000000000000000000000000000000000000074",
-                Some(1),
-                Some("0xold".to_string()),
+                1,
+                "0xold".to_string(),
             )),
             type_: Some("0x2::test::Transferred".to_string()),
             owner: Some(ObjectOwnerKind::address_owner(&owner)),
-            previous_owner: Some(ObjectOwnerKind::Shared),
+            previous_owner: Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }),
             previous_version: Some(1),
             amount: None,
         },
@@ -199,13 +199,13 @@ fn effects_bucket_object_changes_and_preserve_input_refs() {
             .as_ref()
             .invariant("previous ref should exist")
             .version,
-        Some(1)
+        1
     );
 }
 
 #[test]
 fn deterministic_access_sets_detect_read_write_but_allow_read_read() {
-    let key = b"resource:0x2::test::Shared".to_vec();
+    let key = b"system:0x2::test::Shared".to_vec();
     let mut reader_a = ChangeSet::new();
     reader_a.record_resolver_reads([key.clone()]);
     let mut reader_b = ChangeSet::new();
@@ -252,8 +252,8 @@ fn merge_and_merge_from_produce_identical_changesets() {
         event_data: b"v".to_vec(),
     });
     right.add_deleted_object("0x9".to_string());
-    right.record_move_write(b"resource:0x2::t::S".to_vec(), Some(vec![1]));
-    right.record_move_write(b"resource:0x2::t::D".to_vec(), None);
+    right.record_move_write(b"system:0x2::t::S".to_vec(), Some(vec![1]));
+    right.record_move_write(b"system:0x2::t::D".to_vec(), None);
     right.record_resolver_reads([b"module:0x2:t".to_vec()]);
     right.gas_used = 5;
     right.success = false;
@@ -274,7 +274,13 @@ fn merge_and_merge_from_produce_identical_changesets() {
 fn dynamic_field_write_conflicts_with_conservative_read_fence() {
     let reader = ChangeSet::new().deterministic_access_set();
     let mut writer = ChangeSet::new();
-    writer.added_dynamic_fields.push(("0x1".to_string(), vec![7], vec![9]));
+    writer.added_dynamic_fields.push(crate::changeset::DynamicFieldWrite {
+        parent_id: "0x1".to_string(),
+        name_bytes: vec![7],
+        name_type: "u8".to_string(),
+        value_type: "u8".to_string(),
+        value_bytes: vec![9],
+    });
 
     assert!(reader.conflicts_with(&writer.deterministic_access_set()));
 }
@@ -283,16 +289,33 @@ fn dynamic_field_write_conflicts_with_conservative_read_fence() {
 fn traced_dynamic_field_reads_conflict_only_with_the_same_field() {
     let mut reader = ChangeSet::new();
     reader.dynamic_field_reads_traced = true;
-    let read_key = crate::common::keys::dynamic_field_key("0x1", b"alpha");
+    let field_id = kanari_system_natives::dynamic_field::dynamic_field_object_id(
+        "0x1",
+        "vector<u8>",
+        b"alpha",
+    );
+    let read_key = format!("object:{field_id}").into_bytes();
     reader.record_resolver_reads([read_key]);
 
     let mut unrelated_writer = ChangeSet::new();
     unrelated_writer.dynamic_field_reads_traced = true;
-    unrelated_writer.added_dynamic_fields.push(("0x1".to_string(), b"beta".to_vec(), vec![9]));
+    unrelated_writer.added_dynamic_fields.push(crate::changeset::DynamicFieldWrite {
+        parent_id: "0x1".to_string(),
+        name_bytes: b"beta".to_vec(),
+        name_type: "vector<u8>".to_string(),
+        value_type: "u8".to_string(),
+        value_bytes: vec![9],
+    });
 
     let mut same_field_writer = ChangeSet::new();
     same_field_writer.dynamic_field_reads_traced = true;
-    same_field_writer.added_dynamic_fields.push(("0x1".to_string(), b"alpha".to_vec(), vec![9]));
+    same_field_writer.added_dynamic_fields.push(crate::changeset::DynamicFieldWrite {
+        parent_id: "0x1".to_string(),
+        name_bytes: b"alpha".to_vec(),
+        name_type: "vector<u8>".to_string(),
+        value_type: "u8".to_string(),
+        value_bytes: vec![9],
+    });
 
     let disjoint = deterministic_access_sets([&reader, &unrelated_writer]);
     assert!(!disjoint[0].conflicts_with(&disjoint[1]));
@@ -306,7 +329,13 @@ fn untraced_reader_still_conflicts_with_traced_writer_in_a_batch() {
     let reader = ChangeSet::new(); // untraced: blanket `df:*` reader
     let mut writer = ChangeSet::new();
     writer.dynamic_field_reads_traced = true;
-    writer.added_dynamic_fields.push(("0x1".to_string(), b"alpha".to_vec(), vec![9]));
+    writer.added_dynamic_fields.push(crate::changeset::DynamicFieldWrite {
+        parent_id: "0x1".to_string(),
+        name_bytes: b"alpha".to_vec(),
+        name_type: "vector<u8>".to_string(),
+        value_type: "u8".to_string(),
+        value_bytes: vec![9],
+    });
 
     let sets = deterministic_access_sets([&reader, &writer]);
     assert!(sets[0].conflicts_with(&sets[1]));
@@ -316,9 +345,9 @@ fn untraced_reader_still_conflicts_with_traced_writer_in_a_batch() {
 fn df_trace_flag_is_execution_metadata_only() {
     let mut traced = ChangeSet::new();
     traced.dynamic_field_reads_traced = true;
-    traced.record_resolver_reads([b"df:probe".to_vec()]);
+    traced.record_resolver_reads([b"object:probe".to_vec()]);
     let mut plain = ChangeSet::new();
-    plain.record_resolver_reads([b"df:probe".to_vec()]);
+    plain.record_resolver_reads([b"object:probe".to_vec()]);
 
     let traced_bytes = bcs::to_bytes(&traced).invariant("serialize traced changeset");
     assert_eq!(
@@ -339,25 +368,25 @@ fn object_backed_native_gas_debits_do_not_lock_entire_owner() {
     let owner = AccountAddress::from_hex_literal("0x42").unwrap();
     let mut left = ChangeSet::new();
     left.gas_payment = Some(GasPayment {
-        payment_objects: vec![ObjectRef::new("0x100".to_string(), Some(1), None)],
+        payment_objects: vec![ObjectRef::new("0x100".to_string(), 1, "0xdigest".to_string())],
         owner: owner.to_hex_literal(),
         budget: 10,
         price: 1,
         coin_type: None,
         price_version: None,
     });
-    left.gas_object_refs.push(ObjectRef::new("0x100".to_string(), Some(1), None));
+    left.gas_object_refs.push(ObjectRef::new("0x100".to_string(), 1, "0xdigest".to_string()));
 
     let mut right = ChangeSet::new();
     right.gas_payment = Some(GasPayment {
-        payment_objects: vec![ObjectRef::new("0x101".to_string(), Some(1), None)],
+        payment_objects: vec![ObjectRef::new("0x101".to_string(), 1, "0xdigest".to_string())],
         owner: owner.to_hex_literal(),
         budget: 10,
         price: 1,
         coin_type: None,
         price_version: None,
     });
-    right.gas_object_refs.push(ObjectRef::new("0x101".to_string(), Some(1), None));
+    right.gas_object_refs.push(ObjectRef::new("0x101".to_string(), 1, "0xdigest".to_string()));
 
     let left_access = left.deterministic_access_set();
     let right_access = right.deterministic_access_set();
@@ -421,4 +450,118 @@ fn failed_effects_use_canonical_failed_status() {
     let effects = changeset.effects(None);
     assert_eq!(effects.status, "failed");
     assert_eq!(effects.error_message.as_deref(), Some("expected test failure"));
+}
+
+#[test]
+fn effects_causal_edges_have_no_duplicates_for_shared_mutations() {
+    let owner = AccountAddress::from_hex_literal("0x1").unwrap();
+    let shared_a = ObjectRef::new(
+        "0x00000000000000000000000000000000000000000000000000000000000000a1",
+        1,
+        "0xaaa1".to_string(),
+    );
+    let shared_b = ObjectRef::new(
+        "0x00000000000000000000000000000000000000000000000000000000000000b2",
+        1,
+        "0xbbb1".to_string(),
+    );
+    let gas = ObjectRef::new(
+        "0x00000000000000000000000000000000000000000000000000000000000000c3",
+        1,
+        "0xccc1".to_string(),
+    );
+
+    let mut cs = ChangeSet::new();
+    cs.set_transaction_context(
+        vec![
+            ObjectInput {
+                object_ref: shared_a.clone(),
+                owner: Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }),
+                mutable: true,
+            },
+            ObjectInput {
+                object_ref: shared_b.clone(),
+                owner: Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }),
+                mutable: true,
+            },
+        ],
+        Some(GasPayment {
+            payment_objects: vec![gas.clone()],
+            owner: "0x1".to_string(),
+            budget: 100,
+            price: 1,
+            coin_type: None,
+            price_version: None,
+        }),
+    );
+
+    cs.created_objects.push((
+        "0x00000000000000000000000000000000000000000000000000000000000000d4".to_string(),
+        CreatedObject {
+            owner,
+            owner_kind: ObjectOwnerKind::AddressOwner("0x1".to_string()),
+            uid: None,
+            id: None,
+            type_: "0x2::coin::Coin<0x2::kanari::KANARI>".to_string(),
+            data: vec![0u8; 40],
+            version: 1,
+        },
+    ));
+    cs.created_objects.push((
+        "0x00000000000000000000000000000000000000000000000000000000000000a1".to_string(),
+        CreatedObject {
+            owner,
+            owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
+            uid: None,
+            id: None,
+            type_: "0x2::escrow::EscrowDeal<0x2::james::JAMES>".to_string(),
+            data: vec![1u8; 8],
+            version: 2,
+        },
+    ));
+    cs.created_objects.push((
+        "0x00000000000000000000000000000000000000000000000000000000000000b2".to_string(),
+        CreatedObject {
+            owner,
+            owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
+            uid: None,
+            id: None,
+            type_: "0x2::escrow::EscrowProof".to_string(),
+            data: vec![2u8; 8],
+            version: 2,
+        },
+    ));
+    cs.previous_object_refs.insert(
+        "0x00000000000000000000000000000000000000000000000000000000000000a1".to_string(),
+        shared_a.clone(),
+    );
+    cs.previous_object_refs.insert(
+        "0x00000000000000000000000000000000000000000000000000000000000000b2".to_string(),
+        shared_b.clone(),
+    );
+
+    let effects = cs.effects(Some(GasPayment {
+        payment_objects: vec![gas.clone()],
+        owner: "0x1".to_string(),
+        budget: 100,
+        price: 1,
+        coin_type: None,
+        price_version: None,
+    }));
+
+    let mut seen = std::collections::HashSet::new();
+    for edge in &effects.causal_edges {
+        let key = format!(
+            "{:?}|{}:{}:{}|{}:{}:{}",
+            edge.relation,
+            edge.source_object_ref.object_id,
+            edge.source_object_ref.version,
+            edge.source_object_ref.digest,
+            edge.target_object_ref.object_id,
+            edge.target_object_ref.version,
+            edge.target_object_ref.digest,
+        );
+        assert!(seen.insert(key.clone()), "duplicate causal edge: {key}");
+    }
+    assert!(!effects.causal_edges.is_empty());
 }

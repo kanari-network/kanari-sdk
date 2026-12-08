@@ -4,6 +4,14 @@ module kanari_system::dynamic_field {
 
     use kanari_system::object::UID;
 
+    #[allow(unused_field)]
+    /// A dynamic field is a key-value pair associated with an object.
+    struct Field<Name: copy + drop + store, Value: store> has key, store {
+        id: UID,
+        name: Name,
+        value: Value
+    }
+
     #[allow(unused_const)]
     /// Error codes
     const EFieldAlreadyExists: u64 = 1;

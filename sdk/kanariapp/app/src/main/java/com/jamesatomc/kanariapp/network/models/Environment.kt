@@ -2,7 +2,7 @@ package com.jamesatomc.kanariapp.network.models
 
 private val defaultDeepbookDeployment = DeepbookDeployment(
     packageId = "0x3ba63b92aac5f2bff87e580e820b61faf1c5fe9ae12f0bc8addd931a340b3146",
-    registryId = "0x34f0a788bb281fee00cb4c2b7eb54d563293b1b96d7adeea1e80678196ce7c81",
+    registryId = "0x967fb8557a5ca65cd1ee4d9057ded6a5e1f1bb7ce363608ec1c2e86146d10d0e",
     nativeTokenType = "0x2::kanari::KANARI",
     // Must match the place_bid/place_ask parameter order in deepbook.move.
     tradeArgumentOrder = DeepbookTradeArgumentOrder.PRICE_THEN_QUANTITY,

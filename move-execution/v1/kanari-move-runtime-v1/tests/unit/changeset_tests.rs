@@ -66,23 +66,23 @@ fn effects_bucket_object_changes_and_preserve_input_refs() {
     cs.set_transaction_context(
         vec![
             ObjectInput {
-                object_ref: ObjectRef::new("0x1", Some(7), Some("0xaaa".to_string())),
+                object_ref: ObjectRef::new("0x1", 7, "0xaaa".to_string()),
                 owner: Some(ObjectOwnerKind::AddressOwner(owner.to_hex_literal())),
                 mutable: true,
             },
             ObjectInput {
-                object_ref: ObjectRef::new("0x2", Some(3), Some("0xbbb".to_string())),
-                owner: Some(ObjectOwnerKind::Shared),
+                object_ref: ObjectRef::new("0x2", 3, "0xbbb".to_string()),
+                owner: Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }),
                 mutable: false,
             },
             ObjectInput {
-                object_ref: ObjectRef::new("0x3", Some(9), Some("0xccc".to_string())),
+                object_ref: ObjectRef::new("0x3", 9, "0xccc".to_string()),
                 owner: Some(ObjectOwnerKind::Immutable),
                 mutable: false,
             },
         ],
         Some(GasPayment {
-            payment_objects: vec![ObjectRef::new("0xgas", Some(1), Some("0xddd".to_string()))],
+            payment_objects: vec![ObjectRef::new("0xgas", 1, "0xddd".to_string())],
             owner: owner.to_hex_literal(),
             budget: 100,
             price: 1,
@@ -93,7 +93,7 @@ fn effects_bucket_object_changes_and_preserve_input_refs() {
     cs.set_explicit_object_changes(vec![
         ObjectChange {
             change_type: ObjectChangeKind::Created,
-            object_ref: ObjectRef::new("0xc", Some(1), Some("0x1".to_string())),
+            object_ref: ObjectRef::new("0xc", 1, "0x1".to_string()),
             previous_object_ref: None,
             type_: Some("0x2::test::Created".to_string()),
             owner: Some(ObjectOwnerKind::AddressOwner(owner.to_hex_literal())),
@@ -103,11 +103,11 @@ fn effects_bucket_object_changes_and_preserve_input_refs() {
         },
         ObjectChange {
             change_type: ObjectChangeKind::Transferred,
-            object_ref: ObjectRef::new("0xt", Some(2), Some("0x2".to_string())),
-            previous_object_ref: Some(ObjectRef::new("0xt", Some(1), Some("0xold".to_string()))),
+            object_ref: ObjectRef::new("0xt", 2, "0x2".to_string()),
+            previous_object_ref: Some(ObjectRef::new("0xt", 1, "0xold".to_string())),
             type_: Some("0x2::test::Transferred".to_string()),
             owner: Some(ObjectOwnerKind::AddressOwner(owner.to_hex_literal())),
-            previous_owner: Some(ObjectOwnerKind::Shared),
+            previous_owner: Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }),
             previous_version: Some(1),
             amount: None,
         },
@@ -231,26 +231,26 @@ fn object_backed_native_gas_debits_do_not_lock_entire_owner() {
     let mut left = ChangeSet::new();
     left.burn(owner, 10);
     left.gas_payment = Some(GasPayment {
-        payment_objects: vec![ObjectRef::new("0x100".to_string(), Some(1), None)],
+        payment_objects: vec![ObjectRef::new("0x100".to_string(), 1, "0xdigest".to_string())],
         owner: owner.to_hex_literal(),
         budget: 10,
         price: 1,
         coin_type: None,
         price_version: None,
     });
-    left.gas_object_refs.push(ObjectRef::new("0x100".to_string(), Some(1), None));
+    left.gas_object_refs.push(ObjectRef::new("0x100".to_string(), 1, "0xdigest".to_string()));
 
     let mut right = ChangeSet::new();
     right.burn(owner, 10);
     right.gas_payment = Some(GasPayment {
-        payment_objects: vec![ObjectRef::new("0x101".to_string(), Some(1), None)],
+        payment_objects: vec![ObjectRef::new("0x101".to_string(), 1, "0xdigest".to_string())],
         owner: owner.to_hex_literal(),
         budget: 10,
         price: 1,
         coin_type: None,
         price_version: None,
     });
-    right.gas_object_refs.push(ObjectRef::new("0x101".to_string(), Some(1), None));
+    right.gas_object_refs.push(ObjectRef::new("0x101".to_string(), 1, "0xdigest".to_string()));
 
     let left_access = left.deterministic_access_set();
     let right_access = right.deterministic_access_set();

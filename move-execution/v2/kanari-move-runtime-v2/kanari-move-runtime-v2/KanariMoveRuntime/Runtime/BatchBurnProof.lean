@@ -7,15 +7,18 @@ public import KanariMoveRuntime.Runtime.ApplyProof
 
 This module mirrors the supply arithmetic of
 `StateManager::try_apply_owned_native_burn_batch_without_supply_validation`
-(`src/state/apply/mod.rs:667-857`) inside `KanariMoveRuntime`.
+(`src/state/apply/mod.rs:675-855`) inside `KanariMoveRuntime`.
 
 The Rust function is an eligibility-gated fast path: if any changed object,
 gas reference, owner delta, or metadata field fails a structural predicate it
-returns `Ok(false)` and the normal validated apply path must be used. For an
-eligible batch it folds the owner deltas with checked `i128`, rejects a positive
-net supply delta, burns once with a checked `u64` subtraction from the native
-total and from `global_token_supplies[GAS_COIN]`, debits owner balances with
-checked `u64`, writes the gas-coin objects, and advances access versions.
+returns `Ok(false)` and the normal validated apply path must be used. The
+current implementation derives each burn from the before/after
+`Coin<KANARI>` object bytes; the Lean `List Int` deltas are an abstraction of
+those object-derived decreases, not a literal Rust `i128` fold. For an eligible
+batch it rejects a positive net delta, burns once with a checked `u64`
+subtraction from the native `TreasuryCap<KANARI>` object, lowers a validated
+cached object-supply inventory by the same amount, writes the gas-coin objects,
+and advances access versions.
 
 Only supply-relevant state is represented here. The theorems are about this
 Lean model; they do not prove the Rust byte layout, object versions, indexes,

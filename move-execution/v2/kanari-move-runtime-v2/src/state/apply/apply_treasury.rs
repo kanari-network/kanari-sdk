@@ -44,10 +44,13 @@ impl StateManager {
     pub(crate) fn remove_owned_object_index_variants(
         &mut self,
         owner: AccountAddress,
+        owner_kind: &ObjectOwnerKind,
         object_id: &str,
         stored_id: Option<&str>,
     ) -> Result<()> {
-        let owner_key = owned_objects_key(&owner);
+        let Some(owner_key) = owned_index_key(&owner, owner_kind) else {
+            return Ok(());
+        };
         let canonical_id = Self::canonical_owned_object_id(object_id);
         self.remove_from_index_list(&owner_key, &canonical_id)?;
         if let Some(stored_id) = stored_id {
@@ -56,20 +59,50 @@ impl StateManager {
                 self.remove_from_index_list(&owner_key, &stored_canonical)?;
             }
         }
+        // An address is an owner only while it owns at least one address-owned
+        // object. Dropping the last membership must also drop the owner entry,
+        // otherwise incremental state diverges from a rebuild and
+        // `owner_addresses()` reports an address that owns nothing.
+        if matches!(owner_kind, ObjectOwnerKind::AddressOwner(_))
+            && self.load_index_set_cached(&owner_key)?.is_empty()
+        {
+            self.remove_from_index_list(OWNER_INDEX_KEY, &owner.to_hex_literal())?;
+        }
         Ok(())
+    }
+
+    pub(crate) fn add_owned_object_index(
+        &mut self,
+        owner: AccountAddress,
+        owner_kind: &ObjectOwnerKind,
+        object_id: &str,
+    ) -> Result<()> {
+        let Some(owner_key) = owned_index_key(&owner, owner_kind) else {
+            return Ok(());
+        };
+        self.add_to_index_list(&owner_key, Self::canonical_owned_object_id(object_id))
     }
 
     pub(crate) fn refresh_owned_object_index(
         &mut self,
         owner: AccountAddress,
+        previous_owner: Option<AccountAddress>,
+        previous_owner_kind: Option<&ObjectOwnerKind>,
+        owner_kind: &ObjectOwnerKind,
         object_id: &str,
         stored_id: Option<&str>,
     ) -> Result<()> {
-        self.remove_owned_object_index_variants(owner, object_id, stored_id)?;
-        self.add_to_index_list(
-            &owned_objects_key(&owner),
-            Self::canonical_owned_object_id(object_id),
-        )
+        if let (Some(previous_owner), Some(previous_owner_kind)) =
+            (previous_owner, previous_owner_kind)
+        {
+            self.remove_owned_object_index_variants(
+                previous_owner,
+                previous_owner_kind,
+                object_id,
+                stored_id,
+            )?;
+        }
+        self.add_owned_object_index(owner, owner_kind, object_id)
     }
 
     pub(crate) fn add_many_owned_object_index(

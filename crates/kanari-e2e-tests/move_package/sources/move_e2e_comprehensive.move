@@ -1,4 +1,5 @@
 module kanari_e2e_tests::move_e2e_comprehensive {
+
     use std::string::{Self, String};
     use kanari_system::balance::{Self, Balance};
     use kanari_system::coin::{Self, Coin, CoinMetadata};
@@ -57,7 +58,9 @@ module kanari_e2e_tests::move_e2e_comprehensive {
 
     /// Deposit coins into the vault and emit a deposit event.
     public entry fun deposit(
-        vault: &mut Vault, payment: Coin<COMP_COIN>, ctx: &mut TxContext
+        vault: &mut Vault,
+        payment: Coin<COMP_COIN>,
+        ctx: &mut TxContext
     ) {
         let amount = coin::value(&payment);
         balance::merge(&mut vault.balance, coin::into_balance(payment));
@@ -71,8 +74,7 @@ module kanari_e2e_tests::move_e2e_comprehensive {
     }
 
     /// Owner-only withdrawal that emits a withdraw event.
-    public fun withdraw(vault: &mut Vault, amount: u64, ctx: &mut TxContext)
-        : Coin<COMP_COIN> {
+    public fun withdraw(vault: &mut Vault, amount: u64, ctx: &mut TxContext): Coin<COMP_COIN> {
         let sender = tx_context::sender(ctx);
         assert!(vault.owner == sender, E_NOT_OWNER);
         assert!(balance::value(&vault.balance) >= amount, E_INSUFFICIENT);
@@ -129,7 +131,9 @@ module kanari_e2e_tests::move_e2e_comprehensive {
 
     /// Entry wrapper for `withdraw` that forwards the coin to the sender.
     public entry fun e2e_withdraw(
-        vault: &mut Vault, amount: u64, ctx: &mut TxContext
+        vault: &mut Vault,
+        amount: u64,
+        ctx: &mut TxContext
     ) {
         let sender = tx_context::sender(ctx);
         let taken = withdraw(vault, amount, ctx);
@@ -180,4 +184,5 @@ module kanari_e2e_tests::move_e2e_comprehensive {
         transfer::public_transfer(taken, sender);
         transfer::public_transfer(rest, sender);
     }
+
 }

@@ -112,9 +112,11 @@ fn tx_context_arg_at(sender: MoveAccountAddress, epoch: u64, timestamp_ms: u64) 
     // constant hash would hand every transaction the same first object id and
     // let one transaction's object silently overwrite another's.
     let mut tx_hash = [0u8; 32];
-    tx_hash[..8].copy_from_slice(
-        &TX_CONTEXT_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_le_bytes(),
-    );
+    let nonce = TX_CONTEXT_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Fill the first 8 bytes with nonce, rest with a deterministic pattern
+    // so the full 32-byte digest is used.
+    tx_hash[..8].copy_from_slice(&nonce.to_le_bytes());
+    tx_hash[8..].copy_from_slice(&[0x42u8; 24]); // Fixed pattern for remaining bytes
     let ctx = kanari_types::tx_context::TxContextRecord::from_address(
         sender,
         tx_hash.to_vec(),
@@ -187,8 +189,14 @@ fn exec(
             Slot::Obj { id, mutable } => {
                 args.push(Vec::new());
                 object_inputs.push(kanari_types::transaction::ObjectInput {
-                    object_ref: kanari_types::transaction::ObjectRef::new(id.clone(), None, None),
-                    owner: Some(kanari_types::transaction::ObjectOwnerKind::Shared),
+                    object_ref: kanari_types::transaction::ObjectRef::new(
+                        id.clone(),
+                        1,
+                        "0xdigest".to_string(),
+                    ),
+                    owner: Some(kanari_types::transaction::ObjectOwnerKind::Shared {
+                        initial_shared_version: 1,
+                    }),
                     mutable,
                 });
             }
@@ -209,7 +217,11 @@ fn exec(
                 tx_hash: Some({
                     use std::sync::atomic::{AtomicU64, Ordering};
                     static C: AtomicU64 = AtomicU64::new(1);
-                    C.fetch_add(1, Ordering::Relaxed).to_le_bytes().to_vec()
+                    let mut tx_hash = [0u8; 32];
+                    let nonce = C.fetch_add(1, Ordering::Relaxed);
+                    tx_hash[..8].copy_from_slice(&nonce.to_le_bytes());
+                    tx_hash[8..].copy_from_slice(&[0x42u8; 24]);
+                    tx_hash.to_vec()
                 }),
                 persist_runtime_state: true,
                 state_overlay: None,

@@ -4,7 +4,8 @@
 //! Object reads: balance codecs, id lookup, and object queries.
 
 use super::*;
-use rayon::prelude::*;
+
+type CanonicalEntryKeepSets = (ahash::AHashSet<Vec<u8>>, ahash::AHashSet<Vec<u8>>);
 
 impl StateManager {
     pub(crate) fn write_balance_to_object_bytes(
@@ -49,6 +50,15 @@ impl StateManager {
         Ok(None)
     }
 
+    /// Read durable tombstone for a deleted object id.
+    pub fn deleted_object_record(
+        &self,
+        object_id: &str,
+    ) -> Result<Option<crate::state::DeletedObjectRecord>> {
+        let canonical = Self::canonical_owned_object_id(object_id);
+        self.load_internal(&crate::state::deleted_object_key(&canonical))
+    }
+
     /// Read a canonical object without rebuilding the RPC-facing `CreatedObject`
     /// view (UID/ID parsing, owner normalization). Hot execution paths that only
     /// need the stored type and payload use this to avoid per-object parsing.
@@ -58,82 +68,83 @@ impl StateManager {
 
     pub(crate) fn is_canonical_state_root_key(key: &[u8]) -> bool {
         key != GENESIS_INITIALIZED_KEY
-            && (key.starts_with(b"resource:")
-                || key.starts_with(b"df:")
-                || key.starts_with(b"system:"))
+            && (key.starts_with(b"object:") || key.starts_with(b"system:"))
+    }
+
+    fn canonical_entry_keep_sets(items: &[(&Vec<u8>, &Vec<u8>)]) -> Result<CanonicalEntryKeepSets> {
+        use rayon::prelude::*;
+        let mut canonical_module_keys = ahash::AHashSet::new();
+        let mut module_index: Option<Result<ahash::AHashSet<Vec<u8>>>> = None;
+        let mut object_items = Vec::with_capacity(items.len());
+        for (key, value) in items.iter().copied() {
+            if key.as_slice() == b"module_index" {
+                module_index = Some((|| {
+                    let module_ids = bcs::from_bytes::<Vec<String>>(value)
+                        .context("Malformed canonical module index")?;
+                    Ok(module_ids
+                        .into_iter()
+                        .filter(|id| id.starts_with("module:"))
+                        .map(String::into_bytes)
+                        .collect::<ahash::AHashSet<Vec<u8>>>())
+                })());
+            } else if key.starts_with(b"object:") {
+                object_items.push((key, value));
+            }
+        }
+        if let Some(result) = module_index {
+            canonical_module_keys = result?;
+        }
+        let object_results: Vec<Result<Option<Vec<u8>>>> = object_items
+            .par_iter()
+            .map(|(key, value)| {
+                let raw_id = key
+                    .strip_prefix(b"object:")
+                    .ok_or_else(|| anyhow::anyhow!("Invalid object key prefix"))?;
+                let id = std::str::from_utf8(raw_id)
+                    .context("Canonical object key contains a non-UTF-8 id")?;
+                let canonical_id = canonical_object_id(id)
+                    .ok_or_else(|| anyhow::anyhow!("Invalid canonical object id {id}"))?;
+                ensure!(canonical_id == id, "Non-canonical object key {id}");
+                let object = bcs::from_bytes::<StoredObject>(value)
+                    .with_context(|| format!("Malformed object record {id}"))?;
+                ensure!(
+                    canonical_object_id(&object.id).as_deref() == Some(id),
+                    "Object key {id} does not match stored object id {}",
+                    object.id
+                );
+                Ok(Some((*key).clone()))
+            })
+            .collect();
+        let mut canonical_object_keys = ahash::AHashSet::with_capacity(object_results.len());
+        for result in object_results {
+            if let Some(key) = result? {
+                canonical_object_keys.insert(key);
+            }
+        }
+        Ok((canonical_module_keys, canonical_object_keys))
     }
 
     pub(crate) fn retain_canonical_state_root_entries(
         entries: &mut BTreeMap<Vec<u8>, Vec<u8>>,
     ) -> Result<()> {
-        let mut canonical_object_keys = ahash::AHashSet::new();
-        let mut canonical_module_keys = ahash::AHashSet::new();
-        let mut package_object_ids: Vec<String> = Vec::new();
-        let mut owned_object_ids: Vec<String> = Vec::new();
-
-        for (key, value) in entries.iter() {
-            if key == b"module_index" {
-                let module_ids = bcs::from_bytes::<Vec<String>>(value)
-                    .context("Malformed canonical module index")?;
-                canonical_module_keys.extend(
-                    module_ids
-                        .into_iter()
-                        .filter(|id| id.starts_with("module:"))
-                        .map(String::into_bytes),
-                );
-            } else if key == PACKAGE_INDEX_KEY {
-                package_object_ids = bcs::from_bytes::<Vec<String>>(value)
-                    .context("Malformed canonical package index")?;
-            } else if key.starts_with(b"owned_objects:") {
-                owned_object_ids.extend(bcs::from_bytes::<Vec<String>>(value).with_context(
-                    || format!("Malformed owned-object index {:?}", String::from_utf8_lossy(key)),
-                )?);
-            }
-        }
-
-        // Canonicalizing ~40k index ids is the largest serial part of the root
-        // filter. Rayon's indexed collect keeps error order deterministic while
-        // the exact same canonical spelling feeds the same object keys.
-        canonical_object_keys.extend(
-            package_object_ids
-                .into_par_iter()
-                .map(|id| -> Result<Vec<u8>> {
-                    let canonical = canonical_object_id(&id).ok_or_else(|| {
-                        anyhow::anyhow!("Invalid object id in package index: {id}")
-                    })?;
-                    Ok(object_key(&canonical))
-                })
-                .collect::<Result<Vec<_>>>()?,
-        );
-        let canonical_object_refs = owned_object_ids
-            .into_par_iter()
-            .map(|id| -> Result<(String, Vec<u8>)> {
-                let canonical = canonical_object_id(&id).ok_or_else(|| {
-                    anyhow::anyhow!("Invalid object id in owned-object index: {id}")
-                })?;
-                Ok((canonical.clone(), object_key(&canonical)))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        // Every referenced object must still be present and well-formed. The
-        // records are independent, so decode them in parallel while collecting
-        // by original index order to keep the first reported error deterministic.
-        let validated_object_keys = canonical_object_refs
-            .into_par_iter()
-            .map(|(id, object_key)| -> Result<Vec<u8>> {
-                let bytes = entries.get(&object_key).ok_or_else(|| {
-                    anyhow::anyhow!("Owned-object index references missing object {id}")
-                })?;
-                bcs::from_bytes::<StoredObject>(bytes)
-                    .with_context(|| format!("Malformed object record {id}"))?;
-                Ok(object_key)
-            })
-            .collect::<Vec<_>>();
-        for key in validated_object_keys {
-            canonical_object_keys.insert(key?);
-        }
-
+        let items: Vec<(&Vec<u8>, &Vec<u8>)> = entries.iter().collect();
+        let (canonical_module_keys, canonical_object_keys) =
+            Self::canonical_entry_keep_sets(&items)?;
         entries.retain(|key, _| {
+            Self::is_canonical_state_root_key(key)
+                || canonical_module_keys.contains(key)
+                || canonical_object_keys.contains(key)
+        });
+        Ok(())
+    }
+
+    pub(crate) fn retain_canonical_state_root_entries_vec(
+        entries: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<()> {
+        let items: Vec<(&Vec<u8>, &Vec<u8>)> = entries.iter().map(|(k, v)| (k, v)).collect();
+        let (canonical_module_keys, canonical_object_keys) =
+            Self::canonical_entry_keep_sets(&items)?;
+        entries.retain(|(key, _)| {
             Self::is_canonical_state_root_key(key)
                 || canonical_module_keys.contains(key)
                 || canonical_object_keys.contains(key)
@@ -151,13 +162,76 @@ impl StateManager {
         Some((CoinModule::normalize_token_type(&token_type), amount))
     }
 
-    /// Get all object IDs owned by an address
+    /// Get all object IDs owned directly by an address account.
+    ///
+    /// Object-owned children live under a separate index and are intentionally
+    /// excluded: a child's parent id is a 32-byte address-shaped value, but it
+    /// is not an account owner.
     pub fn get_owned_objects(&self, owner: &AccountAddress) -> Result<Vec<String>> {
         let owner_key = owned_objects_key(owner);
         let mut clean: Vec<String> = self.load_internal(&owner_key)?.unwrap_or_default();
         clean.sort();
         clean.dedup();
         Ok(clean)
+    }
+
+    /// Get all object IDs owned by another object.
+    pub fn get_owned_objects_by_object(&self, parent: &AccountAddress) -> Result<Vec<String>> {
+        let parent_key = object_owned_objects_key(parent);
+        let mut clean: Vec<String> = self.load_internal(&parent_key)?.unwrap_or_default();
+        clean.sort();
+        clean.dedup();
+        Ok(clean)
+    }
+
+    /// Collect every object transitively owned by `object_id` through
+    /// `ObjectOwner` edges.
+    ///
+    /// The owned-object index is keyed by the parent object id as an address,
+    /// so a breadth-first walk over that index finds the whole subtree. Each
+    /// candidate is re-checked against its stored `owner_kind` to keep a stale
+    /// or malformed index entry from claiming an unrelated object. The result is
+    /// canonical, sorted and free of duplicates so cascade deletion is
+    /// deterministic across validators.
+    pub(crate) fn object_descendants(&self, object_id: &str) -> Result<Vec<String>> {
+        let Some(root) = canonical_object_id(object_id) else {
+            return Ok(Vec::new());
+        };
+
+        let mut descendants = Vec::new();
+        let mut visited = std::collections::BTreeSet::new();
+        let mut queue = std::collections::VecDeque::from([root]);
+
+        while let Some(parent) = queue.pop_front() {
+            let Ok(parent_address) = AccountAddress::from_hex_literal(&parent) else {
+                continue;
+            };
+            // Read through the index cache so a cascade inside a buffered batch
+            // sees children whose index row has not been flushed yet.
+            for child in self.load_index_list(&object_owned_objects_key(&parent_address))? {
+                let Some(child) = canonical_object_id(&child) else {
+                    continue;
+                };
+                if !visited.insert(child.clone()) {
+                    continue;
+                }
+                let Some(stored) = self.read_stored_object(&child)? else {
+                    continue;
+                };
+                let is_child = matches!(
+                    &stored.owner_kind,
+                    ObjectOwnerKind::ObjectOwner(owner)
+                        if canonical_object_id(owner).as_deref() == Some(parent.as_str())
+                );
+                if is_child {
+                    descendants.push(child.clone());
+                    queue.push_back(child);
+                }
+            }
+        }
+
+        descendants.sort();
+        Ok(descendants)
     }
 
     /// Get a specific object by ID
@@ -187,6 +261,7 @@ impl StateManager {
     }
 
     /// Query objects by owner, type, and version range.
+    /// Query objects with optional filters
     pub fn query_objects(
         &self,
         owner: Option<AccountAddress>,
@@ -212,7 +287,12 @@ impl StateManager {
                     ObjectOwnerKind::AddressOwner(_) => {
                         matches!(object.owner_kind, ObjectOwnerKind::AddressOwner(_))
                     }
-                    ObjectOwnerKind::Shared => matches!(object.owner_kind, ObjectOwnerKind::Shared),
+                    ObjectOwnerKind::ObjectOwner(_) => {
+                        matches!(object.owner_kind, ObjectOwnerKind::ObjectOwner(_))
+                    }
+                    ObjectOwnerKind::Shared { .. } => {
+                        matches!(object.owner_kind, ObjectOwnerKind::Shared { .. })
+                    }
                     ObjectOwnerKind::Immutable => {
                         matches!(object.owner_kind, ObjectOwnerKind::Immutable)
                     }

@@ -4,16 +4,16 @@
 //! Internal helper functions for Move execution.
 
 use super::PolicyObjectSnapshot;
-use kanari_system_natives::child::{ChildIndexExt, ChildIndexResolver, ChildLinks, children_key};
-use kanari_system_natives::dynamic_field::{DynamicFieldResolver, DynamicFieldStorageExt};
-use kanari_system_natives::object::LoadedObjectsExt;
+use kanari_system_natives::child::{ChildIndexExt, ChildIndexResolver};
+use kanari_system_natives::dynamic_field::{
+    DynamicFieldResolver, DynamicFieldStorageExt, ResolvedDynamicField, dynamic_field_object_id,
+};
 use kanari_system_natives::types::{
     CLAIMED_WITNESSES_KEY, ClaimedWitnessesExt, WitnessClaimResolver,
 };
 use kanari_types::coin::CoinModule;
-use kanari_types::transaction::{ObjectInput, ObjectOwnerKind};
+use kanari_types::transaction::ObjectInput;
 
-use move_core_types::account_address::AccountAddress;
 use move_core_types::language_storage::StructTag;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -25,10 +25,6 @@ struct RuntimeDynamicFieldResolver {
 }
 
 impl RuntimeDynamicFieldResolver {
-    fn dynamic_field_key(object_id: &str, name_bytes: &[u8]) -> Vec<u8> {
-        crate::common::keys::dynamic_field_key(object_id, name_bytes)
-    }
-
     fn record_read(&self, key: Vec<u8>) {
         if let Some(trace) = &self.read_trace {
             match trace.lock() {
@@ -47,28 +43,69 @@ impl DynamicFieldResolver for RuntimeDynamicFieldResolver {
     fn get_dynamic_field(
         &self,
         object_id: &str,
+        name_type: &str,
         name_bytes: &[u8],
-    ) -> Result<Option<Vec<u8>>, String> {
-        let key = Self::dynamic_field_key(object_id, name_bytes);
-        // Record before the overlay lookup: cache/overlay hits are still reads
-        // that must conflict with another transaction writing the same field.
-        // Emit both the raw storage spelling and the canonical spelling so a
-        // read and a write cannot miss each other through ID aliasing.
+    ) -> Result<Option<ResolvedDynamicField>, String> {
+        let parent_id = crate::common::ids::canonical_object_id(object_id)
+            .ok_or_else(|| format!("invalid dynamic-field parent id {object_id}"))?;
+        let field_id = dynamic_field_object_id(&parent_id, name_type, name_bytes);
+        let key = crate::common::keys::object_key(&field_id);
         self.record_read(key.clone());
-        if let Some(canonical) = crate::common::ids::canonical_object_id(object_id) {
-            self.record_read(Self::dynamic_field_key(&canonical, name_bytes));
-        }
-        if let Some(value) = self.overlay.as_ref().and_then(|overlay| overlay.get(&key)) {
-            return match value {
-                Some(bytes) => bcs::from_bytes(bytes)
-                    .map(Some)
-                    .map_err(|error| format!("overlay dynamic-field decode failed: {error}")),
-                None => Ok(None),
+        let object =
+            if let Some(value) = self.overlay.as_ref().and_then(|overlay| overlay.get(&key)) {
+                match value {
+                    Some(bytes) => Some(
+                        bcs::from_bytes::<crate::storage::object_storage::StoredObject>(bytes)
+                            .map_err(|error| {
+                                format!("overlay dynamic-field object decode failed: {error}")
+                            })?,
+                    ),
+                    None => None,
+                }
+            } else {
+                self.store.load::<crate::storage::object_storage::StoredObject>(&key).map_err(
+                    |error| format!("persistent dynamic-field object read failed: {error}"),
+                )?
             };
+        let Some(object) = object else {
+            return Ok(None);
+        };
+        if object.id != field_id
+            || object.owner_kind
+                != kanari_types::transaction::ObjectOwnerKind::object_owner(parent_id.clone())
+        {
+            return Err(format!(
+                "dynamic-field object {field_id} has inconsistent identity or owner"
+            ));
         }
-        self.store
-            .load::<Vec<u8>>(&key)
-            .map_err(|error| format!("persistent dynamic-field read failed: {error}"))
+        let name_start = move_core_types::account_address::AccountAddress::LENGTH;
+        let value_start = name_start + name_bytes.len();
+        if object.data.len() < value_start
+            || object.data.get(name_start..value_start) != Some(name_bytes)
+        {
+            return Err(format!(
+                "dynamic-field object {field_id} has malformed name or value data"
+            ));
+        }
+        let field_address =
+            move_core_types::account_address::AccountAddress::from_hex_literal(&field_id)
+                .map_err(|error| format!("invalid dynamic-field object id {field_id}: {error}"))?;
+        if object.data.get(..name_start) != Some(field_address.as_ref()) {
+            return Err(format!("dynamic-field object {field_id} has a mismatched UID"));
+        }
+        let tag = object.type_name.parse::<StructTag>().map_err(|error| {
+            format!("dynamic-field object {field_id} has malformed type: {error}")
+        })?;
+        if tag.module.as_str() != "dynamic_field"
+            || tag.name.as_str() != "Field"
+            || tag.type_params.len() != 2
+        {
+            return Err(format!("object {field_id} is not a dynamic-field Field object"));
+        }
+        Ok(Some(ResolvedDynamicField {
+            value_type: tag.type_params[1].to_string(),
+            value_bytes: object.data[value_start..].to_vec(),
+        }))
     }
 }
 
@@ -109,18 +146,54 @@ impl WitnessClaimResolver for RuntimeWitnessClaimResolver {
     }
 }
 
-/// Host view of the persisted child-object link index.
+/// Host view of live object-owned children.
 struct RuntimeChildIndexResolver {
     store: Arc<crate::storage::persistent_store::PersistentStore>,
     overlay: Option<crate::StateOverlay>,
 }
 
 impl ChildIndexResolver for RuntimeChildIndexResolver {
-    fn child_links(&self, parent_hex: &str) -> Result<ChildLinks, String> {
-        let key = children_key(parent_hex);
-        load_metadata::<ChildLinks>(&self.store, self.overlay.as_deref(), &key)
-            .map(|links| links.unwrap_or_default())
-            .map_err(|error| format!("persistent child-index read failed: {error}"))
+    fn child_ids(&self, parent_id: &str) -> Result<Vec<String>, String> {
+        let parent_id = crate::common::ids::canonical_object_id(parent_id)
+            .ok_or_else(|| format!("invalid child parent id {parent_id}"))?;
+        let object_ids = match self
+            .overlay
+            .as_deref()
+            .and_then(|overlay| overlay.get(b"object_index".as_slice()))
+        {
+            Some(Some(bytes)) => bcs::from_bytes::<Vec<String>>(bytes)
+                .map_err(|error| format!("overlay object index decode failed: {error}"))?,
+            Some(None) => Vec::new(),
+            None => self
+                .store
+                .load::<Vec<String>>(b"object_index")
+                .map_err(|error| format!("persistent object index read failed: {error}"))?
+                .unwrap_or_default(),
+        };
+        let mut children = BTreeSet::new();
+        for id in object_ids {
+            let Some(id) = crate::common::ids::canonical_object_id(&id) else {
+                continue;
+            };
+            let key = crate::common::keys::object_key(&id);
+            let object = match self.overlay.as_deref().and_then(|overlay| overlay.get(&key)) {
+                Some(Some(bytes)) => Some(
+                    bcs::from_bytes::<crate::storage::object_storage::StoredObject>(bytes)
+                        .map_err(|error| format!("overlay child object decode failed: {error}"))?,
+                ),
+                Some(None) => None,
+                None => self
+                    .store
+                    .load::<crate::storage::object_storage::StoredObject>(&key)
+                    .map_err(|error| format!("persistent child object read failed: {error}"))?,
+            };
+            if object.is_some_and(|object| {
+                object.owner_kind.owner_object_id() == Some(parent_id.as_str())
+            }) {
+                children.insert(id);
+            }
+        }
+        Ok(children.into_iter().collect())
     }
 }
 
@@ -150,7 +223,7 @@ impl super::MoveRuntime {
     }
 
     /// Extension giving `kanari_system::dynamic_object_field` natives read
-    /// access to the durable child-object link index.
+    /// access to the live object-owned child set.
     pub(crate) fn child_index_ext(&self, overlay: Option<crate::StateOverlay>) -> ChildIndexExt {
         ChildIndexExt::new(Arc::new(RuntimeChildIndexResolver {
             store: self.state.store(),
@@ -158,16 +231,11 @@ impl super::MoveRuntime {
         }))
     }
 
-    /// Translate this transaction's drained witness-claim and child-link
-    /// mutations into canonical storage writes (`ChangeSet::move_writes`), so
-    /// they commit with the rest of the changeset exactly once. Base state is
-    /// read from the overlay (shadowing the store) so a replayed transaction
-    /// merges against the state it observed.
+    /// Translate drained witness claims into canonical storage writes.
     pub(crate) fn record_session_metadata_writes(
         &self,
         cs: &mut crate::changeset::ChangeSet,
         claimed_witnesses: BTreeSet<String>,
-        child_links: Vec<(String, Vec<u8>, Option<Vec<u8>>)>,
         overlay: Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
     ) -> anyhow::Result<()> {
         let store = self.state.store();
@@ -181,29 +249,6 @@ impl super::MoveRuntime {
             claimed.extend(claimed_witnesses);
             let rendered: Vec<String> = claimed.into_iter().collect();
             cs.record_move_write(CLAIMED_WITNESSES_KEY.to_vec(), Some(bcs::to_bytes(&rendered)?));
-        }
-
-        // Apply each parent's ops in call order over its durable base, then
-        // write the merged list once per parent.
-        let mut parents: Vec<String> = Vec::new();
-        for (parent, _, _) in &child_links {
-            if !parents.iter().any(|existing| existing == parent) {
-                parents.push(parent.clone());
-            }
-        }
-        for parent in parents {
-            let key = children_key(&parent);
-            let mut links: ChildLinks =
-                load_metadata::<ChildLinks>(&store, overlay, &key)?.unwrap_or_default();
-            for (_, name, child) in
-                child_links.iter().filter(|(op_parent, _, _)| op_parent == &parent)
-            {
-                links.retain(|(existing, _)| existing != name);
-                if let Some(child) = child {
-                    links.push((name.clone(), child.clone()));
-                }
-            }
-            cs.record_move_write(key, Some(bcs::to_bytes(&links)?));
         }
 
         Ok(())
@@ -258,106 +303,18 @@ impl super::MoveRuntime {
         Ok(None)
     }
 
-    /// Resolve one object id and preload it into the session's
-    /// `LoadedObjectsExt`, so `borrow_global` natives can see the object
-    /// without the transaction declaring it as an object input.
-    ///
-    /// `object_id` is used verbatim as the extension's lookup key, so each
-    /// caller keeps the form its later lookups expect (`input.object_ref.object_id`,
-    /// zero-padded full hex, ...). Ids the resolver cannot find are skipped —
-    /// the borrow then fails in-VM against undeclared state, as before
-    /// preloading existed.
-    fn preload_object_entry_keys(
-        &self,
-        loaded: &mut LoadedObjectsExt,
-        lookup_id: &str,
-        insert_ids: &[String],
-        requested_mutable: bool,
-        sender: Option<AccountAddress>,
-        overlay: Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
-        origin: &str,
-    ) -> anyhow::Result<Option<PolicyObjectSnapshot>> {
-        let Some(stored_obj) = self.get_object_for_execution(lookup_id, overlay)? else {
-            return Ok(None);
-        };
-        let can_mutably_borrow = Self::can_mutably_borrow_preloaded_object(
-            requested_mutable,
-            &stored_obj.type_name,
-            &stored_obj.owner_kind,
-            stored_obj.owner,
-            sender,
-        );
-        let snapshot =
-            PolicyObjectSnapshot { type_name: stored_obj.type_name, data: stored_obj.data };
-        for insert_id in insert_ids {
-            loaded.insert(
-                insert_id.clone(),
-                snapshot.type_name.clone(),
-                snapshot.data.clone(),
-                can_mutably_borrow,
-            );
-        }
-        log::debug!("[RUNTIME] Preloaded {origin} {lookup_id} into LoadedObjectsExt");
-        Ok(Some(snapshot))
-    }
-
-    fn preload_object_entry(
-        &self,
-        loaded: &mut LoadedObjectsExt,
-        object_id: &str,
-        requested_mutable: bool,
-        sender: Option<AccountAddress>,
-        overlay: Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
-        origin: &str,
-    ) -> anyhow::Result<Option<PolicyObjectSnapshot>> {
-        self.preload_object_entry_keys(
-            loaded,
-            object_id,
-            &[object_id.to_string()],
-            requested_mutable,
-            sender,
-            overlay,
-            origin,
-        )
-    }
-
-    /// Preload potential object arguments into LoadedObjectsExt before execution
-    /// This enables native_borrow_global and borrow_global_mut to resolve objects during VM execution
+    /// Load declared object snapshots for protocol-level input policy checks.
     pub(crate) fn preload_objects_for_execution(
         &self,
-        session: &mut move_vm_runtime::session::Session<
-            crate::storage::resolver::KanariMoveResolver,
-        >,
         object_inputs: &[ObjectInput],
-        sender: Option<AccountAddress>,
         overlay: Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
     ) -> anyhow::Result<Vec<PolicyObjectSnapshot>> {
-        let loaded = session.get_native_extensions().get_mut::<LoadedObjectsExt>();
         let mut snapshots = Vec::with_capacity(object_inputs.len());
-
-        // Runs first, on the freshly created session, so declared object
-        // inputs always take precedence over the raw-address and well-known
-        // singleton preloads that follow.
         for input in object_inputs {
             let raw_id = &input.object_ref.object_id;
-            let canonical_id = crate::common::ids::canonical_object_id_invariant(raw_id);
-            // Native borrows use the id spelling supplied by the caller; arg
-            // preloads and policy checks use the canonical spelling. Inserting
-            // both from one storage read avoids a second load of the same object.
-            let insert_ids = if canonical_id == *raw_id {
-                vec![canonical_id]
-            } else {
-                vec![raw_id.clone(), canonical_id]
-            };
-            if let Some(snapshot) = self.preload_object_entry_keys(
-                loaded,
-                raw_id,
-                &insert_ids,
-                input.mutable,
-                sender,
-                overlay,
-                "explicit object input",
-            )? {
+            if let Some(stored_obj) = self.get_object_for_execution(raw_id, overlay)? {
+                let snapshot =
+                    PolicyObjectSnapshot { type_name: stored_obj.type_name, data: stored_obj.data };
                 snapshots.push(snapshot);
             }
         }
@@ -365,10 +322,7 @@ impl super::MoveRuntime {
         Ok(snapshots)
     }
 
-    /// Preload object IDs passed as raw address arguments. Raw address args are
-    /// allowed to mutably borrow only sender-owned or shared objects; cross-owner
-    /// mutable app-object access must be declared through explicit object_inputs
-    /// so validation and scheduling can observe the dependency.
+    /// Load object IDs passed as raw address arguments for protocol policy.
     ///
     /// Parameters known to be scalar primitives (bool/u8/.../u256) are skipped
     /// because their BCS bytes are never object ids. Object and `address`
@@ -376,15 +330,10 @@ impl super::MoveRuntime {
     /// forms continue to resolve.
     pub(crate) fn preload_object_ids_from_args(
         &self,
-        session: &mut move_vm_runtime::session::Session<
-            crate::storage::resolver::KanariMoveResolver,
-        >,
         args: &[Vec<u8>],
         scalar_primitive_args: &[bool],
-        sender: Option<AccountAddress>,
         overlay: Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
     ) -> anyhow::Result<Vec<PolicyObjectSnapshot>> {
-        let loaded = session.get_native_extensions().get_mut::<LoadedObjectsExt>();
         let mut snapshots = Vec::with_capacity(args.len());
         for (index, arg) in args.iter().enumerate() {
             // Scalar BCS bytes are left untouched by `preprocess_entry_args`.
@@ -408,85 +357,37 @@ impl super::MoveRuntime {
             else {
                 continue;
             };
-            if loaded.get(&object_id).is_some() {
-                continue;
-            }
-
-            if let Some(snapshot) = self.preload_object_entry(
-                loaded,
-                &object_id,
-                true,
-                sender,
-                overlay,
-                "address-based object argument",
-            )? {
-                snapshots.push(snapshot);
+            if let Some(stored_obj) = self.get_object_for_execution(&object_id, overlay)? {
+                snapshots.push(PolicyObjectSnapshot {
+                    type_name: stored_obj.type_name,
+                    data: stored_obj.data,
+                });
             }
         }
 
         Ok(snapshots)
     }
 
-    pub(crate) fn can_mutably_borrow_preloaded_object(
-        requested_mutable: bool,
-        object_type: &str,
-        owner_kind: &ObjectOwnerKind,
-        owner: AccountAddress,
-        sender: Option<AccountAddress>,
-    ) -> bool {
-        if !requested_mutable || matches!(owner_kind, ObjectOwnerKind::Immutable) {
-            return false;
-        }
-        if matches!(owner_kind, ObjectOwnerKind::Shared) {
-            return true;
-        }
-        if sender == Some(owner) {
-            return true;
-        }
-
-        let _ = object_type;
-        false
-    }
-
-    /// Canonical full-hex object id of the deny-list singleton, matching
-    /// native borrow key construction (`0x` + 64 hex digits).
+    /// Canonical full-hex object id of the deny-list singleton.
     pub(crate) fn deny_list_singleton_full_id() -> String {
         let addr = kanari_types::deny_list::DenyListModule::deny_list_object_id()
             .expect("deny-list singleton object id from kanari-types is valid");
         kanari_types::object::object_id_for_address(&addr)
     }
 
-    /// Preload well-known system singletons so framework code can borrow them
-    /// without the transaction declaring them (e.g.
-    /// `kanari_system::deny_list::borrow_singleton()`).
-    ///
-    /// Read-only: entries are inserted with `requested_mutable = false` and
-    /// never overwrite an explicitly declared input, so writes still require
-    /// a declared object input. Missing singletons (stores predating genesis
-    /// support) are skipped silently; the borrow then fails in-VM as before.
+    /// Load the deny-list snapshot used by host-enforced protocol policy.
     pub(crate) fn preload_well_known_singletons(
         &self,
-        session: &mut move_vm_runtime::session::Session<
-            crate::storage::resolver::KanariMoveResolver,
-        >,
         overlay: Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
     ) -> anyhow::Result<Option<PolicyObjectSnapshot>> {
         let object_id = Self::deny_list_singleton_full_id();
-        let loaded = session.get_native_extensions().get_mut::<LoadedObjectsExt>();
-        if loaded.get(&object_id).is_some() {
-            // The singleton was already declared as an input. Read its
-            // pre-state once so policy still has an authoritative snapshot.
-            let stored = self.get_object_for_execution(&object_id, overlay)?;
-            return Ok(stored.map(|stored| PolicyObjectSnapshot {
-                type_name: stored.type_name,
-                data: stored.data,
-            }));
-        }
-        self.preload_object_entry(loaded, &object_id, false, None, overlay, "well-known singleton")
+        Ok(self
+            .get_object_for_execution(&object_id, overlay)?
+            .map(|stored| PolicyObjectSnapshot { type_name: stored.type_name, data: stored.data }))
     }
 
-    /// Check if struct tag represents a treasury resource
-    pub(crate) fn is_treasury_resource(&self, struct_tag: &StructTag) -> bool {
+    /// Check if a struct tag represents a TreasuryCap object.
+    pub(crate) fn is_treasury_cap_object(&self, struct_tag: &StructTag) -> bool {
         struct_tag.name.as_str() == CoinModule::TREASURY_CAP_STRUCT
     }
 

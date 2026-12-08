@@ -29,9 +29,3 @@ pub(crate) fn canonical_object_id_invariant(id: &str) -> String {
         "object id must be a valid hex address",
     )
 }
-
-/// Canonical object id from raw bytes, or `None` for short or all-zero
-/// sequences, which never name an object.
-pub(crate) fn object_id_from_bytes(bytes: &[u8]) -> Option<String> {
-    object_ids::object_id_from_bytes(bytes)
-}

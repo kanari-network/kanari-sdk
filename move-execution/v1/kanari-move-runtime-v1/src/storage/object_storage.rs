@@ -74,7 +74,7 @@ impl StoredObject {
     pub fn owner_address(&self) -> Option<AccountAddress> {
         match self.owner_kind {
             ObjectOwnerKind::AddressOwner(_) => Some(self.owner),
-            ObjectOwnerKind::Shared | ObjectOwnerKind::Immutable => None,
+            ObjectOwnerKind::Shared { .. } | ObjectOwnerKind::Immutable => None,
         }
     }
 }

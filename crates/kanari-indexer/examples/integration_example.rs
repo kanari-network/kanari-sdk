@@ -37,8 +37,8 @@ fn main() -> Result<()> {
         "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef".to_string(),
         ObjectRef::new(
             "0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
-            Some(1),
-            Some("0xexampledigest".to_string()),
+            1,
+            "0xexampledigest".to_string(),
         ),
         "0x9999999999999999999999999999999999999999999999999999999999999999".to_string(),
         1000,

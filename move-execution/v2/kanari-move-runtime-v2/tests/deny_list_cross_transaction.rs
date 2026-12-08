@@ -62,7 +62,7 @@ fn deny_list_singleton_persists_across_runtime_instances() -> Result<()> {
         "unexpected deny-list type: {}",
         deny_obj.type_
     );
-    assert!(matches!(deny_obj.owner_kind, ObjectOwnerKind::Shared));
+    assert!(matches!(deny_obj.owner_kind, ObjectOwnerKind::Shared { .. }));
 
     let _ = runtime
         .publish_module(module_bytes, *module_id.address(), None, None)
@@ -100,6 +100,7 @@ fn deny_list_singleton_persists_across_runtime_instances() -> Result<()> {
     // --- add ------------------------------------------------------------
     let add_changes = call_entry(
         &runtime,
+        &state,
         &module_id,
         "add",
         vec![object_arg(DENY_LIST_ID)?, object_arg(&cap_id)?, bcs::to_bytes(&subject)?],
@@ -113,31 +114,26 @@ fn deny_list_singleton_persists_across_runtime_instances() -> Result<()> {
     let rt_read =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
     assert_eq!(
-        read_contains(&rt_read, &subject)?,
+        read_contains(&rt_read, &state, &subject)?,
         JsonValue::from(1u64),
         "denied address should read back as contained after a fresh boot"
     );
 
-    // --- singleton auto-borrow (no declared object input) -----------------
-    // The runtime preloads `@0x403` for every execution, so framework code
-    // borrowing the singleton must observe the same state.
-    assert_eq!(
-        view_auto(&rt_read, "contains_auto", vec![bcs::to_bytes(&subject)?],)?,
-        JsonValue::from(1u64),
-        "singleton borrow should see the denied address without an object input"
-    );
-    call_entry_no_objects(
+    call_entry(
         &rt_read,
+        &state,
         &module_id,
         "assert_not_denied",
-        vec![bcs::to_bytes(&subject)?],
+        vec![object_arg(DENY_LIST_ID)?, bcs::to_bytes(&subject)?],
+        vec![],
     )
     .err()
-    .context("singleton entry guard should abort for a denied address")?;
+    .context("explicit deny-list entry guard should abort for a denied address")?;
 
     // --- remove ---------------------------------------------------------
     let remove_changes = call_entry(
         &rt_read,
+        &state,
         &module_id,
         "remove",
         vec![object_arg(DENY_LIST_ID)?, object_arg(&cap_id)?, bcs::to_bytes(&subject)?],
@@ -150,28 +146,26 @@ fn deny_list_singleton_persists_across_runtime_instances() -> Result<()> {
     let rt_after_remove =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
     assert_eq!(
-        read_contains(&rt_after_remove, &subject)?,
+        read_contains(&rt_after_remove, &state, &subject)?,
         JsonValue::from(0u64),
         "removed address should no longer be contained"
     );
-    assert_eq!(
-        view_auto(&rt_after_remove, "contains_auto", vec![bcs::to_bytes(&subject)?],)?,
-        JsonValue::from(0u64),
-        "singleton borrow should see the removal without an object input"
-    );
-    let guard_changes = call_entry_no_objects(
+    let guard_changes = call_entry(
         &rt_after_remove,
+        &state,
         &module_id,
         "assert_not_denied",
-        vec![bcs::to_bytes(&subject)?],
+        vec![object_arg(DENY_LIST_ID)?, bcs::to_bytes(&subject)?],
+        vec![],
     )
-    .context("singleton entry guard should pass for a removed address")?;
+    .context("explicit deny-list entry guard should pass for a removed address")?;
     state.apply_changeset(&guard_changes)?;
     state.commit()?;
 
     // --- pause ----------------------------------------------------------
     let pause_changes = call_entry(
         &rt_after_remove,
+        &state,
         &module_id,
         "pause",
         vec![object_arg(DENY_LIST_ID)?, object_arg(&cap_id)?],
@@ -184,19 +178,15 @@ fn deny_list_singleton_persists_across_runtime_instances() -> Result<()> {
     let rt_paused =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
     assert_eq!(
-        read_paused(&rt_paused)?,
+        read_paused(&rt_paused, &state)?,
         JsonValue::from(1u64),
         "paused type should read back as paused after a fresh boot"
-    );
-    assert_eq!(
-        view_auto(&rt_paused, "paused_auto", vec![])?,
-        JsonValue::from(1u64),
-        "singleton borrow should see the pause without an object input"
     );
 
     // --- unpause --------------------------------------------------------
     let unpause_changes = call_entry(
         &rt_paused,
+        &state,
         &module_id,
         "unpause",
         vec![object_arg(DENY_LIST_ID)?, object_arg(&cap_id)?],
@@ -209,14 +199,9 @@ fn deny_list_singleton_persists_across_runtime_instances() -> Result<()> {
     let rt_unpaused =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store)?;
     assert_eq!(
-        read_paused(&rt_unpaused)?,
+        read_paused(&rt_unpaused, &state)?,
         JsonValue::from(0u64),
         "unpaused type should read back as not paused"
-    );
-    assert_eq!(
-        view_auto(&rt_unpaused, "paused_auto", vec![])?,
-        JsonValue::from(0u64),
-        "singleton borrow should see the unpause without an object input"
     );
 
     Ok(())
@@ -312,12 +297,13 @@ fn is_child(sentinel: &str) -> bool {
 /// friend-only, so the shared list plus the `DenyCap` are both supplied.
 fn call_entry(
     runtime: &MoveRuntime,
+    state: &StateManager,
     module_id: &ModuleId,
     function: &str,
     args: Vec<Vec<u8>>,
     extra_inputs: Vec<ObjectInput>,
 ) -> Result<ChangeSet> {
-    let mut object_inputs = vec![shared_object_input(DENY_LIST_ID, true)];
+    let mut object_inputs = vec![shared_object_input(state, DENY_LIST_ID, true)?];
     object_inputs.extend(extra_inputs);
     runtime.execute_entry_function_with_object_context_and_persistence(
         module_id,
@@ -332,7 +318,9 @@ fn call_entry(
             tx_hash: Some({
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static C: AtomicU64 = AtomicU64::new(1);
-                C.fetch_add(1, Ordering::Relaxed).to_le_bytes().to_vec()
+                let mut digest = vec![0; 32];
+                digest[..8].copy_from_slice(&C.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+                digest
             }),
             persist_runtime_state: true,
             state_overlay: None,
@@ -340,25 +328,29 @@ fn call_entry(
     )
 }
 
-fn read_contains(runtime: &MoveRuntime, subject: &AccountAddress) -> Result<JsonValue> {
+fn read_contains(
+    runtime: &MoveRuntime,
+    state: &StateManager,
+    subject: &AccountAddress,
+) -> Result<JsonValue> {
     runtime.execute_view_function(
         TESTER_ADDR,
         MODULE_NAME,
         "contains",
         &[],
         &[object_arg(DENY_LIST_ID)?, bcs::to_bytes(subject)?],
-        &[shared_object_input(DENY_LIST_ID, false)],
+        &[shared_object_input(state, DENY_LIST_ID, false)?],
     )
 }
 
-fn read_paused(runtime: &MoveRuntime) -> Result<JsonValue> {
+fn read_paused(runtime: &MoveRuntime, state: &StateManager) -> Result<JsonValue> {
     runtime.execute_view_function(
         TESTER_ADDR,
         MODULE_NAME,
         "paused",
         &[],
         &[object_arg(DENY_LIST_ID)?],
-        &[shared_object_input(DENY_LIST_ID, false)],
+        &[shared_object_input(state, DENY_LIST_ID, false)?],
     )
 }
 
@@ -382,17 +374,14 @@ fn call_entry_no_objects(
             tx_hash: Some({
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static C: AtomicU64 = AtomicU64::new(1);
-                C.fetch_add(1, Ordering::Relaxed).to_le_bytes().to_vec()
+                let mut digest = vec![0; 32];
+                digest[..8].copy_from_slice(&C.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+                digest
             }),
             persist_runtime_state: true,
             state_overlay: None,
         },
     )
-}
-
-/// Call a singleton-borrowing view function with no declared object inputs.
-fn view_auto(runtime: &MoveRuntime, function: &str, args: Vec<Vec<u8>>) -> Result<JsonValue> {
-    runtime.execute_view_function(TESTER_ADDR, MODULE_NAME, function, &[], &args, &[])
 }
 
 fn create_test_package() -> Result<PathBuf> {
@@ -430,10 +419,19 @@ fn object_arg(object_id: &str) -> Result<Vec<u8>> {
     Ok(AccountAddress::from_hex_literal(object_id)?.to_vec())
 }
 
-fn shared_object_input(object_id: &str, mutable: bool) -> ObjectInput {
-    ObjectInput {
-        object_ref: ObjectRef::new(object_id.to_string(), None, None),
-        owner: Some(ObjectOwnerKind::Shared),
+fn shared_object_input(
+    state: &StateManager,
+    object_id: &str,
+    mutable: bool,
+) -> Result<ObjectInput> {
+    let object = state.get_object(object_id)?.context("shared object input must exist")?;
+    // Shared refs carry `initial_shared_version`, not the latest version, paired
+    // with the digest of the current object state (see
+    // `MoveRuntime::load_object_by_ref_checked` and the RPC validation layer).
+    let version = object.owner_kind.initial_shared_version().unwrap_or(object.version);
+    Ok(ObjectInput {
+        object_ref: ObjectRef::new(object_id.to_string(), version, object.digest(object_id)),
+        owner: Some(object.owner_kind),
         mutable,
-    }
+    })
 }

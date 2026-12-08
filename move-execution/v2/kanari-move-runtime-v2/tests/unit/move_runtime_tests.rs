@@ -18,6 +18,28 @@ struct SerializedTxContext {
 }
 
 #[test]
+fn parse_move_changeset_rejects_global_storage_writes() -> Result<()> {
+    let runtime = MoveRuntime::new_with_natives_in_memory(vec![])?;
+    let mut move_cs = move_core_types::effects::ChangeSet::new();
+    move_cs.add_resource_op(
+        AccountAddress::from_hex_literal("0x1")?,
+        StructTag::from_str("0x1::legacy::Resource")?,
+        move_core_types::effects::Op::New(vec![1, 2, 3]),
+    )?;
+
+    let mut cs = ChangeSet::new();
+    let error = runtime
+        .parse_move_changeset(&move_cs, &mut cs)
+        .expect_err("resource writes must be rejected");
+    assert!(
+        error.to_string().contains("Move global storage is not supported"),
+        "unexpected error: {error}"
+    );
+    assert!(cs.move_writes.is_empty(), "a rejected changeset must not record any writes");
+    Ok(())
+}
+
+#[test]
 fn refresh_committed_modules_rebuilds_runtime_module_index() -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
     let committed: HashSet<_> = runtime.state.get_all_module_ids()?.into_iter().collect();
@@ -64,6 +86,17 @@ fn tx_context_uses_canonical_timestamp_and_hash() -> Result<()> {
     assert_eq!(ctx.tx_hash, tx_hash);
     assert_eq!(ctx.epoch_timestamp_ms, 42);
 
+    Ok(())
+}
+
+#[test]
+fn tx_context_rejects_non_digest_length() -> Result<()> {
+    let runtime = MoveRuntime::new_with_natives_in_memory(vec![])?;
+    let error = runtime
+        .build_tx_context_bytes(None, None, Some(&[7; 31]))
+        .expect_err("Sui transaction digests are 32 bytes");
+
+    assert!(error.to_string().contains("transaction digest must be 32 bytes"));
     Ok(())
 }
 
@@ -116,33 +149,6 @@ fn native_event_emit_can_trigger_out_of_gas_end_to_end() -> Result<()> {
             None,
         )
         .expect_err("metered event native should exceed the provided gas limit");
-
-    assert_out_of_gas(err);
-    Ok(())
-}
-
-#[test]
-fn native_save_object_can_trigger_out_of_gas_end_to_end() -> Result<()> {
-    let runtime = new_runtime_with_metered_save_object_native()?;
-    let package_dir = save_object_test_package_dir()?;
-    let (module_id, module_bytes) = compile_test_module(&package_dir)?;
-
-    runtime.load_system_modules()?;
-    let _ = runtime
-        .publish_module(module_bytes, *module_id.address(), None, None)
-        .context("publish save_object meter test module")?;
-
-    let err = runtime
-        .execute_entry_function(
-            &module_id,
-            "save_blob",
-            vec![],
-            vec![bcs::to_bytes(&vec![9u8; 48])?],
-            Some(*module_id.address()),
-            Some((20, 1)),
-            None,
-        )
-        .expect_err("metered save_object native should exceed the provided gas limit");
 
     assert_out_of_gas(err);
     Ok(())
@@ -228,31 +234,6 @@ fn production_runtime_event_native_can_trigger_out_of_gas() -> Result<()> {
 }
 
 #[test]
-fn production_runtime_save_object_native_can_trigger_out_of_gas() -> Result<()> {
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
-    let package_dir = save_object_test_package_dir()?;
-    let (module_id, module_bytes) = compile_test_module(&package_dir)?;
-
-    let _ = runtime
-        .publish_module(module_bytes, *module_id.address(), None, None)
-        .context("publish production save_object meter test module")?;
-
-    let err = runtime
-        .execute_entry_function(
-            &module_id,
-            "save_blob",
-            vec![],
-            vec![bcs::to_bytes(&vec![9u8; 48])?],
-            Some(*module_id.address()),
-            Some((20, 1)),
-            None,
-        )
-        .expect_err("production runtime save_object native should exceed the provided gas limit");
-
-    assert_out_of_gas(err);
-    Ok(())
-}
-#[test]
 fn production_runtime_transfer_native_can_trigger_out_of_gas() -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
     let package_dir = transfer_test_package_dir()?;
@@ -321,8 +302,8 @@ fn kanari_transfer_keeps_distinct_sender_gas_coin_objects() -> Result<()> {
             object_inputs: vec![ObjectInput {
                 object_ref: ObjectRef::new(
                     transfer_coin.id.clone(),
-                    Some(transfer_coin.version),
-                    None,
+                    transfer_coin.version,
+                    "0xdigest".to_string(),
                 ),
                 owner: Some(ObjectOwnerKind::address_owner(&sender)),
                 mutable: true,
@@ -367,7 +348,7 @@ fn kanari_transfer_keeps_distinct_sender_gas_coin_objects() -> Result<()> {
 }
 
 #[test]
-fn entry_can_borrow_coin_id_after_string_address_and_u64_args() -> Result<()> {
+fn entry_binds_mutable_coin_from_declared_object_input() -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
     seed_deny_singleton(&runtime)?;
     let package_dir = escrow_like_test_package_dir()?;
@@ -402,10 +383,13 @@ fn entry_can_borrow_coin_id_after_string_address_and_u64_args() -> Result<()> {
             bcs::to_bytes(&seller)?,
             bcs::to_bytes(&100u64)?,
             bcs::to_bytes("escrow description")?,
-            bcs::to_bytes(&AccountAddress::from_hex_literal(coin.id.as_str())?)?,
         ],
         EntryFunctionObjectContext {
-            object_inputs: vec![],
+            object_inputs: vec![ObjectInput {
+                object_ref: ObjectRef::new(coin.id.clone(), coin.version, coin.digest()),
+                owner: Some(coin.owner_kind.clone()),
+                mutable: true,
+            }],
             sender: Some(sender),
             gas_info: Some((100_000, 1)),
             timestamp: Some(1_785_475_231_485),
@@ -447,7 +431,7 @@ fn entry_can_borrow_coin_id_after_string_address_and_u64_args() -> Result<()> {
 }
 
 #[test]
-fn entry_cannot_mutably_borrow_address_owned_coin_from_other_owner() -> Result<()> {
+fn entry_requires_declared_object_input_for_mutable_coin() -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
     seed_deny_singleton(&runtime)?;
     let package_dir = escrow_like_test_package_dir()?;
@@ -485,7 +469,6 @@ fn entry_cannot_mutably_borrow_address_owned_coin_from_other_owner() -> Result<(
                 bcs::to_bytes(&seller)?,
                 bcs::to_bytes(&100u64)?,
                 bcs::to_bytes("escrow description")?,
-                bcs::to_bytes(&AccountAddress::from_hex_literal(coin_id)?)?,
             ],
             EntryFunctionObjectContext {
                 object_inputs: vec![],
@@ -500,10 +483,7 @@ fn entry_cannot_mutably_borrow_address_owned_coin_from_other_owner() -> Result<(
         .expect_err("sender must not mutably borrow another owner's owned coin");
 
     let message = format!("{err:?}");
-    assert!(
-        message.contains("9005") || message.contains("E_OBJECT_NOT_MUTABLY_BORROWABLE"),
-        "expected mutable borrow authorization failure, got: {message}"
-    );
+    assert!(message.contains("object_inputs count mismatch"), "unexpected error: {message}");
 
     Ok(())
 }
@@ -534,7 +514,7 @@ fn run_gas_transfer(
             vec![vec![], bcs::to_bytes(&100_000_000u64)?, bcs::to_bytes(&recipient)?],
             EntryFunctionObjectContext {
                 object_inputs: vec![ObjectInput {
-                    object_ref: ObjectRef::new(coin_id.to_string(), Some(1), None),
+                    object_ref: ObjectRef::new(coin_id.to_string(), 1, "0xdigest".to_string()),
                     owner: Some(ObjectOwnerKind::address_owner(&sender)),
                     mutable: true,
                 }],
@@ -585,7 +565,7 @@ fn deny_policy_rejects_corrupt_singleton() -> Result<()> {
     runtime.object_storage.store_object(StoredObject {
         id: kanari_types::object::object_id_for_address(&deny_addr),
         owner: AccountAddress::ZERO,
-        owner_kind: ObjectOwnerKind::Shared,
+        owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
         type_name: kanari_types::deny_list::DenyListModule::type_path(),
         data: vec![0xABu8; 71],
         version: 1,
@@ -622,7 +602,7 @@ fn raw_address_arg_cannot_mutably_borrow_non_coin_object_from_other_owner() -> R
         "0x8e8bbedac8598c9cb45e92f48c61c9671aa474c199e5d113a5e76cd9e154aa74",
     )?;
     let marker_id = "0x35fd69ee1ac3b3e43b0348b5c59202059404f529a23d4c054d56841193fdb45a";
-    runtime.object_storage.store_object(StoredObject {
+    let marker = StoredObject {
         id: marker_id.to_string(),
         owner: other_owner,
         owner_kind: ObjectOwnerKind::address_owner(&other_owner),
@@ -632,14 +612,15 @@ fn raw_address_arg_cannot_mutably_borrow_non_coin_object_from_other_owner() -> R
         ),
         data: AccountAddress::from_hex_literal(marker_id)?.to_vec(),
         version: 1,
-    })?;
+    };
+    runtime.object_storage.store_object(marker.clone())?;
 
     let err = runtime
         .execute_entry_function_with_object_context_and_persistence(
             &module_id,
             "touch_marker",
             vec![],
-            vec![bcs::to_bytes(&AccountAddress::from_hex_literal(marker_id)?)?],
+            vec![],
             EntryFunctionObjectContext {
                 object_inputs: vec![],
                 sender: Some(sender),
@@ -653,10 +634,7 @@ fn raw_address_arg_cannot_mutably_borrow_non_coin_object_from_other_owner() -> R
         .expect_err("raw address args must not mutably borrow another owner's object");
 
     let message = format!("{err:?}");
-    assert!(
-        message.contains("9005") || message.contains("E_OBJECT_NOT_MUTABLY_BORROWABLE"),
-        "expected explicit object input requirement failure, got: {message}"
-    );
+    assert!(message.contains("object_inputs count mismatch"), "unexpected error: {message}");
 
     Ok(())
 }
@@ -677,7 +655,7 @@ fn explicit_object_input_cannot_mutably_borrow_address_owned_defi_object_from_ot
         "0x8e8bbedac8598c9cb45e92f48c61c9671aa474c199e5d113a5e76cd9e154aa74",
     )?;
     let marker_id = "0x45fd69ee1ac3b3e43b0348b5c59202059404f529a23d4c054d56841193fdb45a";
-    runtime.object_storage.store_object(StoredObject {
+    let marker = StoredObject {
         id: marker_id.to_string(),
         owner: other_owner,
         owner_kind: ObjectOwnerKind::address_owner(&other_owner),
@@ -687,17 +665,22 @@ fn explicit_object_input_cannot_mutably_borrow_address_owned_defi_object_from_ot
         ),
         data: AccountAddress::from_hex_literal(marker_id)?.to_vec(),
         version: 1,
-    })?;
+    };
+    runtime.object_storage.store_object(marker.clone())?;
 
     let err = runtime
         .execute_entry_function_with_object_context_and_persistence(
             &module_id,
             "touch_marker",
             vec![],
-            vec![bcs::to_bytes(&AccountAddress::from_hex_literal(marker_id)?)?],
+            vec![],
             EntryFunctionObjectContext {
                 object_inputs: vec![ObjectInput {
-                    object_ref: ObjectRef::new(marker_id.to_string(), Some(1), None),
+                    object_ref: ObjectRef::new(
+                        marker_id.to_string(),
+                        marker.version,
+                        marker.digest(),
+                    ),
                     owner: Some(ObjectOwnerKind::address_owner(&other_owner)),
                     mutable: true,
                 }],
@@ -711,10 +694,7 @@ fn explicit_object_input_cannot_mutably_borrow_address_owned_defi_object_from_ot
         )
         .expect_err("address-owned app objects must require sender ownership or shared ownership");
     let message = format!("{err:?}");
-    assert!(
-        message.contains("9005") || message.contains("E_OBJECT_NOT_MUTABLY_BORROWABLE"),
-        "expected sender-only mutable access failure, got: {message}"
-    );
+    assert!(message.contains("not transaction sender"), "unexpected error: {message}");
 
     Ok(())
 }
@@ -748,7 +728,7 @@ fn seed_deny_singleton(runtime: &MoveRuntime) -> Result<()> {
     runtime.object_storage.store_object(StoredObject {
         id: kanari_types::object::object_id_for_address(&deny_addr),
         owner: AccountAddress::ZERO,
-        owner_kind: ObjectOwnerKind::Shared,
+        owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
         type_name: kanari_types::deny_list::DenyListModule::type_path(),
         data,
         version: 1,
@@ -797,25 +777,6 @@ fn new_runtime_with_metered_event_native() -> Result<MoveRuntime> {
     MoveRuntime::new_with_natives_in_memory(natives)
 }
 
-fn new_runtime_with_metered_save_object_native() -> Result<MoveRuntime> {
-    let mut system_gas = kanari_system_natives::GasParameters::zeros();
-    system_gas.object.save_object.base = 8.into();
-    system_gas.object.save_object.per_byte_serialized = 1.into();
-
-    let natives = vec![
-        move_stdlib_natives::all_natives(
-            KanariAddress::std_account_address(),
-            move_stdlib_natives::GasParameters::zeros(),
-        ),
-        kanari_system_natives::all_natives(
-            KanariAddress::kanari_system_account_address(),
-            system_gas,
-        ),
-    ];
-
-    MoveRuntime::new_with_natives_in_memory(natives)
-}
-
 fn new_runtime_with_metered_transfer_native() -> Result<MoveRuntime> {
     let mut system_gas = kanari_system_natives::GasParameters::zeros();
     system_gas.transfer.transfer_with_uid.base = 8.into();
@@ -841,10 +802,6 @@ fn hash_test_package_dir() -> Result<PathBuf> {
 
 fn event_test_package_dir() -> Result<PathBuf> {
     test_move_package_dir("gas_meter_event_e2e")
-}
-
-fn save_object_test_package_dir() -> Result<PathBuf> {
-    test_move_package_dir("gas_meter_save_object_e2e")
 }
 
 fn transfer_test_package_dir() -> Result<PathBuf> {

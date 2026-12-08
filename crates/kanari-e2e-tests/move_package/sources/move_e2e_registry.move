@@ -1,4 +1,5 @@
 module kanari_e2e_tests::move_e2e_registry {
+
     use std::string::{Self, String};
     use kanari_system::object::{Self, UID};
     use kanari_system::transfer;
@@ -12,7 +13,7 @@ module kanari_e2e_tests::move_e2e_registry {
         id: UID,
         owner: address,
         names: vector<String>,
-        addresses: vector<address>,
+        addresses: vector<address>
     }
 
     /// Shared registry entry with an opaque payload.
@@ -20,7 +21,7 @@ module kanari_e2e_tests::move_e2e_registry {
         id: UID,
         name: String,
         value: vector<u8>,
-        owner: address,
+        owner: address
     }
 
     /// Create a shared registry and return its address.
@@ -36,7 +37,7 @@ module kanari_e2e_tests::move_e2e_registry {
         registry: &mut Registry,
         name: vector<u8>,
         addr: address,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ) {
         assert!(registry.owner == tx_context::sender(ctx), E_NOT_OWNER);
         let name_str = string::utf8(name);
@@ -69,7 +70,7 @@ module kanari_e2e_tests::move_e2e_registry {
     public fun create_entry(
         name: vector<u8>,
         value: vector<u8>,
-        ctx: &mut TxContext,
+        ctx: &mut TxContext
     ): address {
         let entry = e2e_new_entry(name, value, ctx);
         let addr = object::uid_address(&entry.id);
@@ -79,7 +80,9 @@ module kanari_e2e_tests::move_e2e_registry {
 
     /// Owner-only payload update.
     public entry fun update_entry(
-        entry: &mut Entry, value: vector<u8>, ctx: &mut TxContext
+        entry: &mut Entry,
+        value: vector<u8>,
+        ctx: &mut TxContext
     ) {
         assert!(entry.owner == tx_context::sender(ctx), E_NOT_OWNER);
         entry.value = value;
@@ -103,19 +106,21 @@ module kanari_e2e_tests::move_e2e_registry {
             id: object::new(ctx),
             owner: tx_context::sender(ctx),
             names: vector::empty<String>(),
-            addresses: vector::empty<address>(),
+            addresses: vector::empty<address>()
         }
     }
 
     /// Builds an unshared entry owned by the sender.
     fun e2e_new_entry(
-        name: vector<u8>, value: vector<u8>, ctx: &mut TxContext
+        name: vector<u8>,
+        value: vector<u8>,
+        ctx: &mut TxContext
     ): Entry {
         Entry {
             id: object::new(ctx),
             name: string::utf8(name),
             value,
-            owner: tx_context::sender(ctx),
+            owner: tx_context::sender(ctx)
         }
     }
 
@@ -126,7 +131,9 @@ module kanari_e2e_tests::move_e2e_registry {
 
     /// Entry wrapper for `create_entry`.
     public entry fun e2e_create_entry(
-        name: vector<u8>, value: vector<u8>, ctx: &mut TxContext
+        name: vector<u8>,
+        value: vector<u8>,
+        ctx: &mut TxContext
     ) {
         create_entry(name, value, ctx);
     }
@@ -138,7 +145,9 @@ module kanari_e2e_tests::move_e2e_registry {
 
     /// Entry wrapper asserting that a name resolves to an address.
     public entry fun e2e_check_lookup(
-        registry: &Registry, name: vector<u8>, expected: address
+        registry: &Registry,
+        name: vector<u8>,
+        expected: address
     ) {
         let mut found = lookup(registry, name);
         assert!(option::is_some(&found), E_BAD_LOOKUP);
@@ -190,4 +199,5 @@ module kanari_e2e_tests::move_e2e_registry {
         let registry = e2e_new_registry(ctx);
         transfer::share_object(registry);
     }
+
 }

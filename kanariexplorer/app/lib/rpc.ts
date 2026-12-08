@@ -62,6 +62,7 @@ export const RPC_METHODS = {
   GET_NFTS_BY_COLLECTION: "kanari_getNftsByCollection",
   REQUEST_USD_FAUCET: "kanari_requestUsdFaucet",
   GET_USD_FAUCET_STATUS: "kanari_getUsdFaucetStatus",
+  GET_ACCOUNT_PACKAGES: "kanari_getAccountPackages",
 } as const;
 
 export type RpcEndpoint = {
@@ -185,19 +186,19 @@ function parseRpcEndpoints(): RpcEndpoint[] {
   const configured = process.env.NEXT_PUBLIC_RPC_ENDPOINTS;
   const endpoints = configured
     ? configured
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean)
-      .map((item, index) => {
-        const separatorIndex = item.indexOf("=");
-        if (separatorIndex > 0) {
-          return {
-            name: item.slice(0, separatorIndex).trim(),
-            url: item.slice(separatorIndex + 1).trim(),
-          };
-        }
-        return { name: `Node ${index + 1}`, url: item };
-      })
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean)
+        .map((item, index) => {
+          const separatorIndex = item.indexOf("=");
+          if (separatorIndex > 0) {
+            return {
+              name: item.slice(0, separatorIndex).trim(),
+              url: item.slice(separatorIndex + 1).trim(),
+            };
+          }
+          return { name: `Node ${index + 1}`, url: item };
+        })
     : [{ name: "Node 1", url: RPC_URL }];
 
   return endpoints.filter((endpoint) => endpoint.url.length > 0);
@@ -209,12 +210,12 @@ export const RPC_ENDPOINTS = parseRpcEndpoints();
  * included too, so an operator-provided NEXT_PUBLIC_RPC_URL remains available. */
 export const RPC_PRESETS: RpcEndpoint[] = [
   { name: "Local", url: "http://127.0.0.1:6767" },
-  { name: "devnet", url: "http://192.168.1.101:19001" },
-  { name: "testnet", url: "1" },
-  { name: "mainnet", url: "2" },
+  { name: "devnet", url: "http://192.168.1.100:19001" },
   ...RPC_ENDPOINTS,
-].filter((endpoint, index, endpoints) =>
-  endpoints.findIndex((candidate) => candidate.url === endpoint.url) === index
+].filter(
+  (endpoint, index, endpoints) =>
+    endpoints.findIndex((candidate) => candidate.url === endpoint.url) ===
+    index,
 );
 
 function replacePort(url: string, port: number): string {
@@ -229,7 +230,7 @@ function replacePort(url: string, port: number): string {
 
 export function deriveAuthorityRpcEndpoints(
   baseUrl: string,
-  networkStatus: NetworkStatus
+  networkStatus: NetworkStatus,
 ): RpcEndpoint[] {
   const basePort = (() => {
     try {
@@ -251,7 +252,7 @@ export async function callRpc(
   method: string,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   params: any = [],
-  rpcUrl?: string
+  rpcUrl?: string,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
   const targetRpcUrl = rpcUrl || getActiveRpcUrl();
@@ -278,7 +279,9 @@ export async function callRpc(
     // 🚨 FIX 1: ดักจับ Error ให้พิมพ์ชื่อ Method ออกมาด้วย จะได้รู้ว่าตัวไหนพัง
     if (data.error) {
       console.warn(`[RPC Alert] Method: ${method} failed.`, data.error.message);
-      throw new Error(`[${method}] ${data.error.message || "Unknown RPC Error"}`);
+      throw new Error(
+        `[${method}] ${data.error.message || "Unknown RPC Error"}`,
+      );
     }
 
     return data.result ?? data;
@@ -297,7 +300,10 @@ export async function getAllBalances(address: string) {
 }
 
 export async function getAccount(address: string) {
-  return normalizeAccount(address, await callRpc(RPC_METHODS.GET_ACCOUNT, address));
+  return normalizeAccount(
+    address,
+    await callRpc(RPC_METHODS.GET_ACCOUNT, address),
+  );
 }
 
 export async function getTokens() {
@@ -319,11 +325,13 @@ export type FungibleAssetHoldersPage = {
 };
 
 function readHolderCursor(value: unknown): FungibleAssetHolderCursor | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return null;
   const record = value as Record<string, unknown>;
   const owner = typeof record.owner === "string" ? record.owner : "";
   const balance = record.balance;
-  if (!owner || (typeof balance !== "number" && typeof balance !== "string")) return null;
+  if (!owner || (typeof balance !== "number" && typeof balance !== "string"))
+    return null;
   return { balance, owner };
 }
 
@@ -339,13 +347,25 @@ export async function getFungibleAssetHolders(
   });
   const rawHolders = readField(response, "holders");
   const holders = Array.isArray(rawHolders) ? rawHolders : asArray(response);
-  return { holders, nextCursor: readHolderCursor(readField(response, "next_cursor")) };
+  return {
+    holders,
+    nextCursor: readHolderCursor(readField(response, "next_cursor")),
+  };
 }
 
-export async function getFungibleAssetTransactions(token_type: string, limit: number = 50, owner?: string) {
-  const response = await callRpc(RPC_METHODS.GET_FUNGIBLE_ASSET_TRANSACTIONS, { token_type, limit, owner: owner || null });
+export async function getFungibleAssetTransactions(
+  token_type: string,
+  limit: number = 50,
+  owner?: string,
+) {
+  const response = await callRpc(RPC_METHODS.GET_FUNGIBLE_ASSET_TRANSACTIONS, {
+    token_type,
+    limit,
+    owner: owner || null,
+  });
   const transactions = readField(response, "transactions");
-  if (Array.isArray(transactions)) return dedupeTransactions(transactions.map(normalizeTransaction));
+  if (Array.isArray(transactions))
+    return dedupeTransactions(transactions.map(normalizeTransaction));
   return asArray(response).map(normalizeTransaction);
 }
 
@@ -353,8 +373,15 @@ export async function getStats(rpcUrl?: string) {
   return callRpc(RPC_METHODS.GET_STATS, [], rpcUrl);
 }
 
-export async function getSmtStatus(audit = false, rpcUrl?: string): Promise<SmtStatus> {
-  return callRpc(RPC_METHODS.GET_SMT_STATUS, audit ? { audit: true } : {}, rpcUrl);
+export async function getSmtStatus(
+  audit = false,
+  rpcUrl?: string,
+): Promise<SmtStatus> {
+  return callRpc(
+    RPC_METHODS.GET_SMT_STATUS,
+    audit ? { audit: true } : {},
+    rpcUrl,
+  );
 }
 
 export async function getHealth(rpcUrl?: string) {
@@ -369,11 +396,15 @@ export async function getGasInfo(rpcUrl?: string): Promise<GasInfo | null> {
   }
 }
 
-export async function getNetworkStatus(rpcUrl?: string): Promise<NetworkStatus> {
+export async function getNetworkStatus(
+  rpcUrl?: string,
+): Promise<NetworkStatus> {
   return callRpc(RPC_METHODS.GET_NETWORK_STATUS, [], rpcUrl);
 }
 
-export async function getNodeHealth(endpoint: RpcEndpoint): Promise<NodeHealth> {
+export async function getNodeHealth(
+  endpoint: RpcEndpoint,
+): Promise<NodeHealth> {
   const startedAt = performance.now();
   try {
     const [stats, health] = await Promise.all([
@@ -385,10 +416,19 @@ export async function getNodeHealth(endpoint: RpcEndpoint): Promise<NodeHealth> 
       online: true,
       status: String(readField(health, "status") ?? "ok"),
       height: Number(readField(stats, "height") ?? 0),
-      stateRoot: String(readField(stats, "state_root") ?? readField(stats, "stateRoot") ?? "") || null,
+      stateRoot:
+        String(
+          readField(stats, "state_root") ?? readField(stats, "stateRoot") ?? "",
+        ) || null,
       totalTransactions: Number(readField(stats, "total_transactions") ?? 0),
-      totalAccounts: Number(readField(stats, "total_accounts") ?? readField(stats, "total_owners") ?? 0),
-      pendingTransactions: Number(readField(stats, "pending_transactions") ?? 0),
+      totalAccounts: Number(
+        readField(stats, "total_accounts") ??
+          readField(stats, "total_owners") ??
+          0,
+      ),
+      pendingTransactions: Number(
+        readField(stats, "pending_transactions") ?? 0,
+      ),
       latencyMs: Math.round(performance.now() - startedAt),
     };
   } catch (err) {
@@ -422,16 +462,21 @@ export async function getBlock(height: number, rpcUrl?: string) {
 }
 
 export async function getFullBlock(height: number, rpcUrl?: string) {
-  return normalizeBlock(await callRpc(RPC_METHODS.GET_FULL_BLOCK, height, rpcUrl));
+  return normalizeBlock(
+    await callRpc(RPC_METHODS.GET_FULL_BLOCK, height, rpcUrl),
+  );
 }
 
 function readField(value: unknown, field: string): unknown {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return undefined;
   return (value as Record<string, unknown>)[field];
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
 }
 
 function asBalanceArray(value: unknown) {
@@ -442,25 +487,41 @@ function asBalanceArray(value: unknown) {
   if (account.balances && typeof account.balances === "object") {
     // No fallback: legacy map shape carries no decimals — leave null
     // so UI shows explicit unknown instead of inventing 9.
-    return Object.entries(account.balances as Record<string, unknown>).map(([token_type, balance]) => ({
-      balance: typeof balance === "number" || typeof balance === "string" ? balance : 0,
-      amount: typeof balance === "number" || typeof balance === "string" ? balance : 0,
-      decimals: null,
-      symbol: token_type.split("::").slice(-1)[0] || token_type,
-      token_type,
-    }));
+    return Object.entries(account.balances as Record<string, unknown>).map(
+      ([token_type, balance]) => ({
+        balance:
+          typeof balance === "number" || typeof balance === "string"
+            ? balance
+            : 0,
+        amount:
+          typeof balance === "number" || typeof balance === "string"
+            ? balance
+            : 0,
+        decimals: null,
+        symbol: token_type.split("::").slice(-1)[0] || token_type,
+        token_type,
+      }),
+    );
   }
 
   if (Array.isArray(record.balances)) return record.balances;
 
   if (record.balances && typeof record.balances === "object") {
-    return Object.entries(record.balances as Record<string, unknown>).map(([token_type, balance]) => ({
-      balance: typeof balance === "number" || typeof balance === "string" ? balance : 0,
-      amount: typeof balance === "number" || typeof balance === "string" ? balance : 0,
-      decimals: null,
-      symbol: token_type.split("::").slice(-1)[0] || token_type,
-      token_type,
-    }));
+    return Object.entries(record.balances as Record<string, unknown>).map(
+      ([token_type, balance]) => ({
+        balance:
+          typeof balance === "number" || typeof balance === "string"
+            ? balance
+            : 0,
+        amount:
+          typeof balance === "number" || typeof balance === "string"
+            ? balance
+            : 0,
+        decimals: null,
+        symbol: token_type.split("::").slice(-1)[0] || token_type,
+        token_type,
+      }),
+    );
   }
 
   return [];
@@ -475,25 +536,43 @@ function normalizeAccount(address: string, value: unknown) {
     ...source,
     balances: record.balances ?? source.balances ?? [],
     owned_objects: asObjectArray(source.owned_objects ?? record.owned_objects),
-    owned_object_count: source.owned_object_count ?? record.owned_object_count ?? asObjectArray(source.owned_objects ?? record.owned_objects).length,
-    address: String(source.owner ?? source.address ?? record.owner ?? record.address ?? address),
+    owned_object_count:
+      source.owned_object_count ??
+      record.owned_object_count ??
+      asObjectArray(source.owned_objects ?? record.owned_objects).length,
+    address: String(
+      source.owner ??
+        source.address ??
+        record.owner ??
+        record.address ??
+        address,
+    ),
   };
 }
 
 function asObjectArray(value: unknown): unknown[] {
   if (Array.isArray(value)) return value.map(normalizeObjectInfo);
   const record = asRecord(value);
-  if (Array.isArray(record.objects)) return record.objects.map(normalizeObjectInfo);
-  if (Array.isArray(record.owned_objects)) return record.owned_objects.map(normalizeObjectInfo);
+  if (Array.isArray(record.objects))
+    return record.objects.map(normalizeObjectInfo);
+  if (Array.isArray(record.owned_objects))
+    return record.owned_objects.map(normalizeObjectInfo);
   const account = asRecord(record.account);
-  if (Array.isArray(account.owned_objects)) return account.owned_objects.map(normalizeObjectInfo);
+  if (Array.isArray(account.owned_objects))
+    return account.owned_objects.map(normalizeObjectInfo);
   return [];
 }
 
 function normalizeObjectInfo(value: unknown) {
   const record = asRecord(value);
   const id = String(record.id ?? record.object_id ?? record.objectId ?? "");
-  const type = String(record.type_ ?? record.type ?? record.object_type ?? record.objectType ?? "");
+  const type = String(
+    record.type_ ??
+      record.type ??
+      record.object_type ??
+      record.objectType ??
+      "",
+  );
   return {
     ...record,
     id: id || record.id,
@@ -511,12 +590,24 @@ function normalizeTransaction(value: unknown) {
   const success =
     typeof record.success === "boolean"
       ? record.success
-      : ["success", "executed", "committed", "simulated_pending", "pending"].includes(normalizedStatus);
-  const previewed = typeof record.previewed === "boolean" ? record.previewed : normalizedStatus.includes("preview");
+      : [
+          "success",
+          "executed",
+          "committed",
+          "simulated_pending",
+          "pending",
+        ].includes(normalizedStatus);
+  const previewed =
+    typeof record.previewed === "boolean"
+      ? record.previewed
+      : normalizedStatus.includes("preview");
   const submitted =
     typeof record.submitted === "boolean"
       ? record.submitted
-      : previewed || normalizedStatus === "pending" || normalizedStatus === "submitted" || normalizedStatus === "executed";
+      : previewed ||
+        normalizedStatus === "pending" ||
+        normalizedStatus === "submitted" ||
+        normalizedStatus === "executed";
   const committed =
     typeof record.committed === "boolean"
       ? record.committed
@@ -530,7 +621,9 @@ function normalizeTransaction(value: unknown) {
     checkpoint_height: record.block_height ?? record.checkpoint_height ?? null,
     block_height: record.block_height ?? record.checkpoint_height ?? null,
     sender_address: record.sender_address ?? record.sender ?? null,
-    object_inputs: Array.isArray(record.object_inputs) ? record.object_inputs : [],
+    object_inputs: Array.isArray(record.object_inputs)
+      ? record.object_inputs
+      : [],
     gas_payment: record.gas_payment ?? null,
     effects: record.effects ?? null,
   };
@@ -541,9 +634,15 @@ function normalizeBlock(value: unknown) {
   return {
     ...record,
     checkpoint_height: record.height ?? record.block_height ?? null,
-    transaction_effects: Array.isArray(record.transaction_effects) ? record.transaction_effects : [],
-    object_changes: Array.isArray(record.object_changes) ? record.object_changes : [],
-    object_graph_edges: Array.isArray(record.object_graph_edges) ? record.object_graph_edges : [],
+    transaction_effects: Array.isArray(record.transaction_effects)
+      ? record.transaction_effects
+      : [],
+    object_changes: Array.isArray(record.object_changes)
+      ? record.object_changes
+      : [],
+    object_graph_edges: Array.isArray(record.object_graph_edges)
+      ? record.object_graph_edges
+      : [],
   };
 }
 
@@ -561,27 +660,37 @@ function dedupeTransactions<T>(transactions: T[]): T[] {
 }
 
 // ดึงประวัติธุรกรรมทั้งหมด (รองรับ Limit, การกรองด้วย Account และ cursor ของหน้าก่อนหน้า)
-export async function getAllTransactions(limit: number = 50, account?: string, cursor?: string) {
+export async function getAllTransactions(
+  limit: number = 50,
+  account?: string,
+  cursor?: string,
+) {
   const params: { limit: number; owner?: string; cursor?: string } = { limit };
   if (account) params.owner = account;
   if (cursor) params.cursor = cursor;
   const response = await callRpc(RPC_METHODS.GET_ALL_TRANSACTIONS, params);
-  if (Array.isArray(response)) return dedupeTransactions(response.map(normalizeTransaction));
+  if (Array.isArray(response))
+    return dedupeTransactions(response.map(normalizeTransaction));
 
   const result = readField(response, "result");
-  if (Array.isArray(result)) return dedupeTransactions(result.map(normalizeTransaction));
+  if (Array.isArray(result))
+    return dedupeTransactions(result.map(normalizeTransaction));
 
   const transactions = readField(response, "transactions");
-  if (Array.isArray(transactions)) return dedupeTransactions(transactions.map(normalizeTransaction));
+  if (Array.isArray(transactions))
+    return dedupeTransactions(transactions.map(normalizeTransaction));
 
   const data = readField(response, "data");
-  if (Array.isArray(data)) return dedupeTransactions(data.map(normalizeTransaction));
+  if (Array.isArray(data))
+    return dedupeTransactions(data.map(normalizeTransaction));
 
   return normalizeTransaction(response);
 }
 
 // นับจำนวนธุรกรรมที่ filter ตรง (ใช้คำนวณจำนวนหน้า) — เดิน history ทั้งหมดฝั่ง server
-export async function countTransactions(owner?: string): Promise<number | null> {
+export async function countTransactions(
+  owner?: string,
+): Promise<number | null> {
   const params: { owner?: string } = {};
   if (owner) params.owner = owner;
   try {
@@ -609,7 +718,9 @@ export async function countAllTransactions(): Promise<number | null> {
 
 // ค้นหาธุรกรรมแบบเจาะจงด้วย Hash
 export async function getTransaction(hash: string) {
-  return normalizeTransaction(await callRpc(RPC_METHODS.GET_TRANSACTION, { hash }));
+  return normalizeTransaction(
+    await callRpc(RPC_METHODS.GET_TRANSACTION, { hash }),
+  );
 }
 
 export async function submitTransaction(transaction: SignedTransactionPayload) {
@@ -669,7 +780,10 @@ export async function getObjects(request: GetObjectsRequest = {}) {
   return asObjectArray(response);
 }
 
-export async function getOwnedObjects(owner: string, options: GetOwnedObjectsOptions = {}) {
+export async function getOwnedObjects(
+  owner: string,
+  options: GetOwnedObjectsOptions = {},
+) {
   const response = await callRpc(RPC_METHODS.GET_OWNED_OBJECTS, {
     owner,
     object_type: options.object_type ?? null,
@@ -695,4 +809,8 @@ export async function getCollections() {
 
 export async function getNftsByCollection(collectionId: string) {
   return callRpc(RPC_METHODS.GET_NFTS_BY_COLLECTION, collectionId);
+}
+
+export async function getAccountPackages(address: string) {
+  return callRpc(RPC_METHODS.GET_ACCOUNT_PACKAGES, [{ address }]);
 }

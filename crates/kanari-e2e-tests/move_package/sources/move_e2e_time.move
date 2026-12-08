@@ -1,4 +1,5 @@
 module kanari_e2e_tests::move_e2e_time {
+
     use kanari_system::clock;
     use kanari_system::object::{Self, UID};
     use kanari_system::transfer;
@@ -37,20 +38,24 @@ module kanari_e2e_tests::move_e2e_time {
 
     /// Owner-only refresh of the `last_updated` field from an explicit clock value.
     public entry fun update_record(
-        record: &mut TimestampRecord, now_ms: u64, ctx: &mut TxContext
+        record: &mut TimestampRecord,
+        now_ms: u64,
+        ctx: &mut TxContext
     ) {
         assert!(record.owner == tx_context::sender(ctx), E_NOT_OWNER);
         record.last_updated = now_ms;
     }
 
     /// Read the protocol clock through its shared address.
-    public fun now_ms(): u64 {
-        clock::timestamp_ms_by_address(clock_address())
+    public fun now_ms(clock: &clock::Clock): u64 {
+        clock::timestamp_ms(clock)
     }
 
     /// True when the record was refreshed within `threshold_ms`.
     public fun is_fresh(
-        record: &TimestampRecord, now_ms: u64, threshold_ms: u64
+        record: &TimestampRecord,
+        now_ms: u64,
+        threshold_ms: u64
     ): bool {
         now_ms >= record.last_updated && now_ms - record.last_updated <= threshold_ms
     }
@@ -75,21 +80,26 @@ module kanari_e2e_tests::move_e2e_time {
 
     /// Entry wrapper asserting the last-updated timestamp.
     public entry fun e2e_check_last_updated(
-        record: &TimestampRecord, expected: u64
+        record: &TimestampRecord,
+        expected: u64
     ) {
         assert!(last_updated(record) == expected, E_BAD_TIME);
     }
 
     /// Entry wrapper asserting the creation timestamp.
     public entry fun e2e_check_created_at(
-        record: &TimestampRecord, expected: u64
+        record: &TimestampRecord,
+        expected: u64
     ) {
         assert!(created_at(record) == expected, E_BAD_TIME);
     }
 
     /// Entry wrapper asserting the freshness predicate.
     public entry fun e2e_check_is_fresh(
-        record: &TimestampRecord, now_ms: u64, threshold_ms: u64, expected: bool
+        record: &TimestampRecord,
+        now_ms: u64,
+        threshold_ms: u64,
+        expected: bool
     ) {
         assert!(
             is_fresh(record, now_ms, threshold_ms) == expected,
@@ -97,4 +107,3 @@ module kanari_e2e_tests::move_e2e_time {
         );
     }
 }
-

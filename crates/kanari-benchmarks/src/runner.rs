@@ -32,7 +32,10 @@ pub fn run_harness(config: &HarnessConfig) -> Result<HarnessReport> {
 
     let sender_count = configured_sender_count(config);
     eprintln!("Deriving {sender_count} deterministic benchmark senders...");
-    eprintln!("Using funded owned-object `Coin<KANARI>` workload for every benchmark mode.");
+    eprintln!(
+        "Using funded owned-object `Coin<KANARI>` workload for every benchmark mode (workload={}).",
+        config.workload.as_str()
+    );
     eprintln!("Signing transactions...");
     let signed_txs = build_funded_owned_fastpath_workload(engine, config, sender_count)?;
 
@@ -251,6 +254,8 @@ fn tps_summary(reports: &[HarnessReport]) -> (f64, f64, f64) {
 
 #[cfg(test)]
 mod tests {
+    use crate::config::WorkloadKind;
+
     use super::*;
     use kanari_core::CheckpointProductionInfo;
 
@@ -303,6 +308,7 @@ mod tests {
             runs: 1,
             json: true,
             mode: HarnessMode::Production,
+            workload: WorkloadKind::Split,
             target_tps: Some(min_tps),
         };
         let mut runs = 0usize;

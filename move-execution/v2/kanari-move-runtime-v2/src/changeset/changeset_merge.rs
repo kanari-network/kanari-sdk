@@ -27,6 +27,7 @@ impl ChangeSet {
 
         self.created_objects.extend(other.created_objects);
         self.deleted_objects.extend(other.deleted_objects);
+        self.previous_object_refs.extend(other.previous_object_refs);
         self.explicit_object_changes.append(&mut other.explicit_object_changes);
         self.added_dynamic_fields.append(&mut other.added_dynamic_fields);
         self.removed_dynamic_fields.append(&mut other.removed_dynamic_fields);
@@ -58,6 +59,7 @@ impl ChangeSet {
         self.gas_object_refs.reserve(other.gas_object_refs.len());
         self.created_objects.reserve(other.created_objects.len());
         self.deleted_objects.reserve(other.deleted_objects.len());
+        self.previous_object_refs.extend(other.previous_object_refs.clone());
         self.explicit_object_changes.reserve(other.explicit_object_changes.len());
         self.added_dynamic_fields.reserve(other.added_dynamic_fields.len());
         self.removed_dynamic_fields.reserve(other.removed_dynamic_fields.len());

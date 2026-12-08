@@ -5,8 +5,13 @@
 
 use super::*;
 
-fn object_ref(object: &kanari_rpc_api::ObjectInfo) -> ObjectRef {
-    ObjectRef::new(object.id.clone(), Some(object.version), object.digest.clone())
+fn object_ref(object: &kanari_rpc_api::ObjectInfo) -> anyhow::Result<ObjectRef> {
+    let digest = object
+        .digest
+        .clone()
+        .filter(|digest| !digest.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Object {} is missing its digest", object.id))?;
+    Ok(ObjectRef::new(object.id.clone(), object.version, digest))
 }
 
 fn gas_payment(
@@ -33,7 +38,7 @@ fn select_smallest_sufficient_coin(
     excluded: &HashSet<String>,
     pending_access_keys: &HashSet<String>,
     is_coin: impl Fn(&kanari_rpc_api::ObjectInfo) -> bool,
-) -> Option<(ObjectRef, u64)> {
+) -> anyhow::Result<Option<(ObjectRef, u64)>> {
     let mut best: Option<(ObjectRef, u64)> = None;
     for object in owned_objects {
         if excluded.contains(&normalize_addr(&object.id))
@@ -51,9 +56,9 @@ fn select_smallest_sufficient_coin(
         if best.as_ref().is_some_and(|(_, current)| *current <= balance) {
             continue;
         }
-        best = Some((object_ref(object), balance));
+        best = Some((object_ref(object)?, balance));
     }
-    best
+    Ok(best)
 }
 
 pub(crate) fn select_native_gas_payment(
@@ -73,7 +78,7 @@ pub(crate) fn select_native_gas_payment(
         &excluded,
         pending_access_keys,
         |object| object.type_ == native_coin_type,
-    )
+    )?
     .ok_or_else(|| {
         anyhow::anyhow!(
             "No spendable native gas coin object found with required balance {}",
@@ -181,7 +186,7 @@ pub(crate) fn select_gas_payment_with_table(
                 CoinModule::token_type_of_coin_object(&object.type_)
                     .is_some_and(|token| CoinModule::normalize_token_type(&token) == usd_coin)
             },
-        ) {
+        )? {
             let gas_units = gas_limit.max(1);
             let unit_price = if usd_quote >= gas_units { usd_quote / gas_units } else { 1 };
             return Ok((
@@ -246,16 +251,18 @@ pub(crate) fn select_native_transfer_and_gas_payment(
 ) -> anyhow::Result<(ObjectRef, GasPayment)> {
     let native_coin_type = CoinModule::coin_type(GAS_COIN);
     let required_gas = gas_limit.saturating_mul(effective_gas_price(gas_price));
-    let mut native_coins: Vec<(ObjectRef, u64)> = owned_objects
+    let mut native_coins: Vec<(ObjectRef, u64)> = Vec::new();
+    for object in owned_objects
         .iter()
         .filter(|object| object.type_ == native_coin_type)
         .filter(|object| !excluded_object_ids.contains(&object.id))
         .filter(|object| !pending_access_keys.contains(&format!("mut:object:{}", object.id)))
         .filter(|object| !pending_access_keys.contains(&format!("mut:gas:{}", object.id)))
-        .filter_map(|object| {
-            CoinModule::read_balance(&object.data).map(|balance| (object_ref(object), balance))
-        })
-        .collect();
+    {
+        if let Some(balance) = CoinModule::read_balance(&object.data) {
+            native_coins.push((object_ref(object)?, balance));
+        }
+    }
 
     native_coins.sort_by_key(|(_, balance)| *balance);
 
@@ -359,7 +366,7 @@ pub(crate) fn select_coin_object_for_token(
         let Some(balance) = CoinModule::read_balance(&object.data) else {
             continue;
         };
-        let object_ref = object_ref(object);
+        let object_ref = object_ref(object)?;
         if balance >= required_amount {
             match &best {
                 Some((_, current)) if *current <= balance => {}

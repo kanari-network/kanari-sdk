@@ -253,7 +253,7 @@ fn object_arg(object_id: &str) -> Result<Vec<u8>> {
 
 fn host_object_input(host_id: &str, owner: AccountAddress, mutable: bool) -> ObjectInput {
     ObjectInput {
-        object_ref: ObjectRef::new(host_id.to_string(), None, None),
+        object_ref: ObjectRef::new(host_id.to_string(), 1, "0xdigest".to_string()),
         owner: Some(ObjectOwnerKind::AddressOwner(owner.to_hex_literal())),
         mutable,
     }

@@ -10,6 +10,7 @@
 //! enter committed state.
 
 use super::*;
+use kanari_system_natives::types::CLAIMED_WITNESSES_KEY;
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::clock::ClockModule;
 use kanari_types::coin::CoinModule;
@@ -17,7 +18,7 @@ use kanari_types::collection::CollectionModule;
 use kanari_types::env::env_flag;
 use kanari_types::layout::MOVE_UID_BYTES;
 use kanari_types::object::{INITIAL_OBJECT_VERSION, NEW_OBJECT_VERSION_PLACEHOLDER};
-use kanari_types::transaction::ObjectOwnerKind;
+use kanari_types::transaction::{ObjectOwnerKind, ObjectRef};
 
 mod apply_clock;
 mod apply_phases;
@@ -81,10 +82,23 @@ impl StateManager {
             .created_objects
             .iter()
             .any(|(_, object)| CoinModule::treasury_cap_token_type(&object.type_).is_some());
-        if !has_treasury_cap_object
-            && self.indexed_wallet_supply(GAS_COIN)? > self.issued_supply_for_token(GAS_COIN)?
-        {
-            self.validate_supply_invariants()?;
+        if !has_treasury_cap_object {
+            let precheck = (|| -> Result<bool> {
+                Ok(self.indexed_wallet_supply(GAS_COIN)?
+                    > self.issued_supply_for_token(GAS_COIN)?)
+            })();
+            let over_issue = match precheck {
+                Ok(v) => v,
+                Err(e) if format!("{e:#}").contains("Object index references missing object") => {
+                    self.prune_stale_object_index()?;
+                    self.indexed_wallet_supply(GAS_COIN)?
+                        > self.issued_supply_for_token(GAS_COIN)?
+                }
+                Err(e) => return Err(e),
+            };
+            if over_issue {
+                self.validate_supply_invariants()?;
+            }
         }
         let mut changeset = changeset.clone();
         self.apply_changeset_with_options(&mut changeset, true)
@@ -177,6 +191,20 @@ impl StateManager {
             let mut candidate_changeset = changeset.clone();
             candidate.apply_changeset_with_options(&mut candidate_changeset, false)?;
             if let Err(error) = candidate.validate_no_lost_tokens() {
+                let msg = format!("{error:#}");
+                if msg.contains("Object index references missing object") {
+                    // Rare dual-persist desync: repair stale index then retry once.
+                    self.prune_stale_object_index()?;
+                    let mut retry_candidate = self.clone();
+                    let mut retry_changeset = changeset.clone();
+                    retry_candidate.apply_changeset_with_options(&mut retry_changeset, false)?;
+                    retry_candidate.validate_no_lost_tokens().inspect_err(|e| {
+                        Self::report_supply_invariant_violation("after apply_changeset", e).ok();
+                    })?;
+                    *self = retry_candidate;
+                    *changeset = retry_changeset;
+                    return Ok(());
+                }
                 Self::report_supply_invariant_violation("after apply_changeset", &error)?;
                 return Err(error);
             }
@@ -203,6 +231,16 @@ impl StateManager {
         profile_apply: bool,
         apply_started_at: std::time::Instant,
     ) -> Result<()> {
+        for key in changeset.move_writes.keys() {
+            ensure!(
+                key.starts_with(b"module:")
+                    || key.starts_with(b"system:")
+                    || key.as_slice() == CLAIMED_WITNESSES_KEY,
+                "Unsupported Move write key in object-only state: {}",
+                String::from_utf8_lossy(key)
+            );
+        }
+
         // Resolve gas context from gas objects and DAO fee coin objects.
         // Fee coin objects are materialized by the engine; there is no fee ledger.
         let gas_debit_total = changeset.gas_fee_total();
@@ -236,9 +274,19 @@ impl StateManager {
         let mut object_index_additions = Vec::with_capacity(
             changeset.created_objects.len().saturating_add(changeset.gas_object_refs.len()),
         );
-        let mut owned_object_index_additions: BTreeMap<AccountAddress, Vec<String>> =
-            BTreeMap::new();
+        let mut owned_object_index_additions: BTreeMap<Vec<u8>, Vec<String>> = BTreeMap::new();
         let bookkeeping_at = std::time::Instant::now();
+
+        for (object_id, _) in &changeset.created_objects {
+            if !changeset.previous_object_refs.contains_key(object_id)
+                && let Some((stored_id, existing)) = self.load_stored_object_by_any_id(object_id)?
+            {
+                changeset.previous_object_refs.insert(
+                    object_id.clone(),
+                    ObjectRef::new(stored_id, existing.version, existing.digest()),
+                );
+            }
+        }
 
         // Delete objects and refresh the collection membership index.
         self.apply_deleted_objects(changeset)?;
@@ -270,8 +318,8 @@ impl StateManager {
         let gas_objects_at = std::time::Instant::now();
 
         // Refresh the derived owner/object indexes.
-        for (owner, object_ids) in owned_object_index_additions {
-            self.add_many_owned_object_index(owner, object_ids)?;
+        for (index_key, object_ids) in owned_object_index_additions {
+            self.add_many_to_index_list(&index_key, object_ids)?;
         }
         self.add_many_to_index_list(b"object_index", object_index_additions)?;
         owner_index_additions.extend(object_owner_index_additions);
@@ -357,15 +405,27 @@ impl StateManager {
         gas_debit_ctx: GasDebitContext,
         object_index_additions: &mut Vec<String>,
         object_owner_index_additions: &mut Vec<String>,
-        owned_object_index_additions: &mut BTreeMap<AccountAddress, Vec<String>>,
+        owned_object_index_additions: &mut BTreeMap<Vec<u8>, Vec<String>>,
     ) -> Result<()> {
         for (obj_id, created) in &changeset.created_objects {
             let mut new_obj = created.clone();
             let existing_obj = self.load_stored_object_by_any_id(obj_id)?;
             let existing_stored_id = existing_obj.as_ref().map(|(stored_id, _)| stored_id.clone());
             let existing_owner = existing_obj.as_ref().map(|(_, existing)| existing.owner);
+            let existing_owner_kind =
+                existing_obj.as_ref().map(|(_, existing)| existing.owner_kind.clone());
             let canonical_obj_id = Self::canonical_owned_object_id(obj_id);
             let obj_key = object_key(&canonical_obj_id);
+
+            if existing_obj.is_none()
+                && let Some(tombstone) = self.deleted_object_record(&canonical_obj_id)?
+            {
+                anyhow::bail!(
+                    "Object {} was deleted at version {} and cannot be recreated",
+                    canonical_obj_id,
+                    tombstone.version
+                );
+            }
 
             if let Some((stored_id, existing)) = existing_obj {
                 // Canonical object versions come from the visible state snapshot
@@ -381,8 +441,20 @@ impl StateManager {
                     && existing.data == new_obj.data
                     && existing.owner == new_obj.owner
                     && existing.owner_kind == new_obj.owner_kind;
-                new_obj.version =
-                    if identical_clock_replay { existing.version } else { existing.version + 1 };
+                // Immutable objects reject any later write (only an identical
+                // clock replay is a no-op).
+                if matches!(existing.owner_kind, ObjectOwnerKind::Immutable)
+                    && !identical_clock_replay
+                {
+                    anyhow::bail!("immutable object {canonical_obj_id} cannot be mutated");
+                }
+                new_obj.version = if identical_clock_replay {
+                    existing.version
+                } else {
+                    existing.version.checked_add(1).ok_or_else(|| {
+                        anyhow::anyhow!("object {canonical_obj_id} version overflow")
+                    })?
+                };
                 if crate::common::ids::object_id_for_address(&new_obj.owner) == *obj_id {
                     new_obj.owner = existing.owner;
                 }
@@ -436,11 +508,12 @@ impl StateManager {
                     }
                 }
 
-                if existing.owner != new_obj.owner
-                    && matches!(existing.owner_kind, ObjectOwnerKind::AddressOwner(_))
+                if (existing.owner != new_obj.owner || existing.owner_kind != new_obj.owner_kind)
+                    && existing.owner_kind.is_owned()
                 {
                     self.remove_owned_object_index_variants(
                         existing.owner,
+                        &existing.owner_kind,
                         obj_id,
                         Some(&stored_id),
                     )?;
@@ -470,18 +543,26 @@ impl StateManager {
                 self.add_to_index_list(PACKAGE_INDEX_KEY, canonical_obj_id.clone())?;
             }
 
-            if matches!(new_obj.owner_kind, ObjectOwnerKind::AddressOwner(_)) {
-                object_owner_index_additions.push(new_obj.owner.to_hex_literal());
+            if let Some(index_key) = owned_index_key(&new_obj.owner, &new_obj.owner_kind) {
+                // owner_index lists addresses owning at least one address-owned
+                // object; object-owned children are tracked in owned_* indexes.
+                if matches!(new_obj.owner_kind, ObjectOwnerKind::AddressOwner(_)) {
+                    object_owner_index_additions.push(new_obj.owner.to_hex_literal());
+                }
                 if existing_stored_id.is_none() {
                     owned_object_index_additions
-                        .entry(new_obj.owner)
+                        .entry(index_key)
                         .or_default()
                         .push(canonical_obj_id.clone());
                 } else if existing_stored_id.as_deref() != Some(canonical_obj_id.as_str())
                     || existing_owner.is_some_and(|owner| owner != new_obj.owner)
+                    || existing_owner_kind.as_ref() != Some(&new_obj.owner_kind)
                 {
                     self.refresh_owned_object_index(
                         new_obj.owner,
+                        existing_owner,
+                        existing_owner_kind.as_ref(),
+                        &new_obj.owner_kind,
                         obj_id,
                         existing_stored_id.as_deref(),
                     )?;
@@ -579,6 +660,9 @@ impl StateManager {
                 object_owner_index_additions.push(next_object.owner.to_hex_literal());
                 self.refresh_owned_object_index(
                     next_object.owner,
+                    Some(existing.owner),
+                    Some(&existing.owner_kind),
+                    &next_object.owner_kind,
                     &gas_ref.object_id,
                     Some(&stored_id),
                 )?;
@@ -822,7 +906,6 @@ impl StateManager {
             owner_hexes: [String; 4],
             new_owned: [(AccountAddress, String); 2],
         }
-        type ExistingStates = (Option<(StoredObject, StoredObject)>, Vec<bool>);
 
         // Read the pre-state once, before any overlay write. Applying happens
         // only after every changeset has been validated, so all transactions in
@@ -833,14 +916,14 @@ impl StateManager {
         // than serially issuing 5N object lookups on the apply critical path.
         let existing_states = changesets
             .par_iter()
-            .map(|changeset| -> Result<ExistingStates> {
+            .map(|changeset| -> Result<(Option<(StoredObject, StoredObject)>, bool)> {
                 if changeset.input_objects.len() != 1 || changeset.gas_object_refs.len() != 1 {
-                    return Ok((None, Vec::new()));
+                    return Ok((None, false));
                 }
                 let Some(source_id) = crate::common::ids::canonical_object_id(
                     &changeset.input_objects[0].object_ref.object_id,
                 ) else {
-                    return Ok((None, Vec::new()));
+                    return Ok((None, false));
                 };
                 let source = self.load_stored_object_by_any_id(&source_id)?;
                 let gas =
@@ -848,26 +931,28 @@ impl StateManager {
                 // A newly created recipient/fee coin must not overwrite an
                 // existing object: that would invalidate the balance
                 // conservation proof without changing the canonical supply cap.
-                let created_presence = changeset
-                    .created_objects
-                    .iter()
-                    .map(|(object_id, _)| -> Result<bool> {
-                        let Some(canonical_id) = crate::common::ids::canonical_object_id(object_id)
-                        else {
-                            return Ok(true);
-                        };
-                        if canonical_id == source_id {
-                            return Ok(false);
-                        }
-                        Ok(self.load_stored_object_by_any_id(&canonical_id)?.is_some())
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let mut created_conflict = false;
+                for (object_id, _) in &changeset.created_objects {
+                    let Some(canonical_id) = crate::common::ids::canonical_object_id(object_id)
+                    else {
+                        created_conflict = true;
+                        break;
+                    };
+                    if canonical_id == source_id {
+                        // Source is expected to exist and is validated separately.
+                        continue;
+                    }
+                    if self.exists_internal(&crate::common::keys::object_key(&canonical_id))? {
+                        created_conflict = true;
+                        break;
+                    }
+                }
                 Ok((
                     match (source, gas) {
                         (Some((_, source)), Some((_, gas))) => Some((source, gas)),
                         _ => None,
                     },
-                    created_presence,
+                    created_conflict,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -877,13 +962,13 @@ impl StateManager {
         let prepared = changesets
             .par_iter()
             .zip(existing_states.into_par_iter())
-            .map(|(changeset, (existing_states, created_presence))| -> Result<Option<PaySplitUpdate>> {
+            .map(|(changeset, (existing_states, created_conflict))| -> Result<Option<PaySplitUpdate>> {
                 let (Some((source_existing, gas_existing)), true) =
                     (existing_states, changeset.success)
                 else {
                     return Ok(None);
                 };
-                if created_presence.iter().any(|exists| *exists) {
+                if created_conflict {
                     return Ok(None);
                 }
                 if !changeset.events.is_empty()
@@ -1104,11 +1189,10 @@ impl StateManager {
             })
             .collect::<Vec<_>>();
 
-        let mut object_writes = Vec::with_capacity(prepared.len() * 4);
         let mut object_index_additions = Vec::with_capacity(prepared.len() * 4);
         let mut owner_index_additions = Vec::with_capacity(prepared.len() * 4);
         let mut owned_by_owner: BTreeMap<AccountAddress, Vec<String>> = BTreeMap::new();
-        let mut written_ids = BTreeSet::new();
+        let mut written_ids = ahash::AHashSet::with_capacity(prepared.len() * 4);
 
         for entry in prepared {
             let Some(update) = entry? else {
@@ -1121,17 +1205,13 @@ impl StateManager {
                 return Ok(false);
             }
             for (key, bytes) in update.object_keys.into_iter().zip(update.object_bytes) {
-                object_writes.push((key, bytes));
+                std::sync::Arc::make_mut(&mut self.overlay).insert(key, Some(bytes));
             }
-            object_index_additions.extend(update.object_ids.iter().cloned());
+            object_index_additions.extend(update.object_ids);
             owner_index_additions.extend(update.owner_hexes);
             for (owner, id) in update.new_owned {
                 owned_by_owner.entry(owner).or_default().push(id);
             }
-        }
-
-        for (key, bytes) in object_writes {
-            std::sync::Arc::make_mut(&mut self.overlay).insert(key, Some(bytes));
         }
 
         self.begin_index_batch();

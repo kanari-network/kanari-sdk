@@ -1,0 +1,81 @@
+// Copyright (c) KanariNetwork, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Storage key definitions and helpers for the blockchain engine.
+//! This module defines the storage keys used by the blockchain engine for persisting and retrieving data from the underlying storage.
+//! It also provides helper functions for constructing and manipulating these keys, ensuring consistency and correctness in key usage across the engine.
+//! The keys defined in this module are used for various purposes, including storing blockchain metadata, transaction payloads, and other critical data structures.
+//! The helper functions facilitate the creation of prefixed keys for transactions and other entities, allowing for efficient storage and retrieval operations.
+use super::*;
+
+impl super::BlockchainEngine {
+    pub(crate) fn blockchain_json_key() -> &'static [u8] {
+        BLOCKCHAIN_JSON_KEY
+    }
+
+    /// Storage key for the pending checkpoint commit marker.
+    pub(crate) fn pending_checkpoint_commit_key() -> &'static [u8] {
+        PENDING_CHECKPOINT_COMMIT_KEY
+    }
+
+    pub(super) fn prefixed_tx_key(prefix: &[u8], tx_hash: &[u8]) -> Vec<u8> {
+        let mut key = prefix.to_vec();
+        key.extend_from_slice(hex::encode(tx_hash).as_bytes());
+        key
+    }
+
+    pub(super) fn transaction_payload_key(tx_hash: &[u8]) -> Vec<u8> {
+        Self::prefixed_tx_key(TX_PAYLOAD_KEY_PREFIX, tx_hash)
+    }
+
+    pub(super) fn transaction_index_key(tx_hash: &[u8]) -> Vec<u8> {
+        Self::prefixed_tx_key(TX_INDEX_KEY_PREFIX, tx_hash)
+    }
+
+    pub(super) fn recent_transaction_hashes_key() -> &'static [u8] {
+        RECENT_TRANSACTION_HASHES_KEY
+    }
+
+    pub(super) fn history_pruned_through_key() -> &'static [u8] {
+        HISTORY_PRUNED_THROUGH_KEY
+    }
+
+    pub(super) fn history_persisted_through_key() -> &'static [u8] {
+        HISTORY_PERSISTED_THROUGH_KEY
+    }
+
+    pub(super) fn history_retention_checkpoints() -> Option<u64> {
+        env_u64_positive_opt("KANARI_HISTORY_RETENTION_CHECKPOINTS")
+    }
+
+    /// Reads a boolean feature flag from the environment. Only the explicit
+    /// truthy spellings count; anything else (including unset) is false.
+    pub(crate) fn env_flag_enabled(var: &str) -> bool {
+        env_flag(var)
+    }
+
+    pub(super) fn persist_transaction_hash_index_enabled(store: &PersistentStore) -> bool {
+        if std::env::var("KANARI_PERSIST_TX_HASH_INDEX").is_ok() {
+            return env_flag("KANARI_PERSIST_TX_HASH_INDEX");
+        }
+
+        // Retention/pruning deletes checkpoint transaction payloads, so keep the
+        // permanent hash index when pruning is configured. In-memory tests also
+        // retain the old behavior. RocksDB production without pruning can use
+        // checkpoint transaction batches plus the in-memory blockchain index on
+        // restart, avoiding 1 write per transaction in the checkpoint critical path.
+        Self::history_retention_checkpoints().is_some() || store.get_db().is_none()
+    }
+
+    pub(super) fn persist_blockchain_json_snapshot_enabled(store: &PersistentStore) -> bool {
+        if std::env::var("KANARI_PERSIST_BLOCKCHAIN_JSON").is_ok() {
+            return env_flag("KANARI_PERSIST_BLOCKCHAIN_JSON");
+        }
+
+        // RocksDB production already persists per-checkpoint metadata and tx
+        // batches. Rewriting the whole retained chain snapshot every checkpoint
+        // duplicates large effect/object metadata on the hot path. In-memory
+        // stores keep the full snapshot behavior for unit tests and embedding.
+        store.get_db().is_none()
+    }
+}

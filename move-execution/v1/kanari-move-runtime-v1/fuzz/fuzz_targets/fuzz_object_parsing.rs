@@ -60,7 +60,7 @@ fuzz_target!(|data: &[u8]| {
         assert!(!digest.is_empty(), "digest must never be empty");
         let object_ref = created.object_ref("0xtest");
         assert_eq!(object_ref.object_id, "0xtest");
-        assert_eq!(object_ref.version, Some(created.version));
+        assert_eq!(object_ref.version, created.version);
         assert_eq!(object_ref.digest.as_ref(), Some(&digest));
 
         // The same payload without UID/ID must produce the same digest.
@@ -128,7 +128,7 @@ fuzz_target!(|data: &[u8]| {
     let owner_hex = sample_owner_address().to_hex_literal();
     for kind in [
         ObjectOwnerKind::AddressOwner(owner_hex.clone()),
-        ObjectOwnerKind::Shared,
+        ObjectOwnerKind::Shared { initial_shared_version: 1 },
         ObjectOwnerKind::Immutable,
     ] {
         if let Ok(json) = serde_json::to_string(&kind) {

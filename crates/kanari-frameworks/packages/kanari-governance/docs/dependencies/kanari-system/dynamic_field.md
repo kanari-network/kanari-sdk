@@ -5,6 +5,7 @@
 
 
 
+-  [Resource `Field`](#0x2_dynamic_field_Field)
 -  [Constants](#@Constants_0)
 -  [Function `add`](#0x2_dynamic_field_add)
 -  [Function `borrow_mut`](#0x2_dynamic_field_borrow_mut)
@@ -18,6 +19,46 @@
 </code></pre>
 
 
+
+<a name="0x2_dynamic_field_Field"></a>
+
+## Resource `Field`
+
+A dynamic field is a key-value pair associated with an object.
+
+
+<pre><code><b>struct</b> <a href="../../dependencies/kanari-system/dynamic_field.md#0x2_dynamic_field_Field">Field</a>&lt;Name: <b>copy</b>, drop, store, Value: store&gt; <b>has</b> store, key
+</code></pre>
+
+
+
+<details>
+<summary>Fields</summary>
+
+
+<dl>
+<dt>
+<code>id: <a href="../../dependencies/kanari-system/object.md#0x2_object_UID">object::UID</a></code>
+</dt>
+<dd>
+
+</dd>
+<dt>
+<code>name: Name</code>
+</dt>
+<dd>
+
+</dd>
+<dt>
+<code>value: Value</code>
+</dt>
+<dd>
+
+</dd>
+</dl>
+
+
+</details>
 
 <a name="@Constants_0"></a>
 

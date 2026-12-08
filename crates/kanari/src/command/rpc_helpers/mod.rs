@@ -315,12 +315,27 @@ pub fn object_input_from_info(
             }
             Some(ObjectOwnerKind::AddressOwner(address.clone()))
         }
-        ObjectOwnerKind::Shared => Some(ObjectOwnerKind::Shared),
+        ObjectOwnerKind::ObjectOwner(object_id) => {
+            Some(ObjectOwnerKind::ObjectOwner(object_id.clone()))
+        }
+        ObjectOwnerKind::Shared { initial_shared_version } => {
+            Some(ObjectOwnerKind::Shared { initial_shared_version: *initial_shared_version })
+        }
         ObjectOwnerKind::Immutable => Some(ObjectOwnerKind::Immutable),
     };
 
+    let digest = object
+        .digest
+        .clone()
+        .filter(|digest| !digest.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Object input {} is missing its digest", object.id))?;
+    // Shared refs name the stable initial version while committing to the
+    // current object digest (the RPC boundary and runtime both enforce this).
+    let version = object.owner_kind.ref_version(object.version);
+    let object_ref = ObjectRef::new(object.id.clone(), version, digest);
+
     Ok(ObjectInput {
-        object_ref: ObjectRef::new(object.id.clone(), Some(object.version), object.digest.clone()),
+        object_ref,
         owner,
         mutable: !matches!(object.owner_kind, ObjectOwnerKind::Immutable),
     })
