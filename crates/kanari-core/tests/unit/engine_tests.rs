@@ -2992,14 +2992,21 @@ fn mvcc_lite_intra_group_created_object_dependency_replays_to_strict_serial() {
         signed_transfer_with_refs(&sender_e, &middle.address, coin_e, 1_000_000, gas_e, 1_000_000);
 
     // Discover the coin tx_create mints to `middle` by executing it once on
-    // the live engine state (execution only; the changeset is not applied).
+    // a throwaway engine with its own store. Executing against the test
+    // engine's live state can leak the created coin into the shared object
+    // store and make the wave execution below nondeterministic (observed
+    // only under the full test suite). The created id derives from
+    // tx_hash + per-tx counter, so it is identical on the scratch engine.
     let created_coin_id = {
-        let changeset = engine
+        let scratch = BlockchainEngine::new_in_memory().unwrap();
+        fund_sender_with_coin(&scratch, &sender_e.address, coin_e, 1_000_000);
+        fund_sender_with_coin(&scratch, &sender_e.address, gas_e, 1_000_000);
+        let changeset = scratch
             .execute_transaction_with_runtime_internal(
                 &tx_create.transaction,
                 tx_create.transaction_hash(),
-                &engine.runtime_pool[0],
-                &engine.state,
+                &scratch.runtime_pool[0],
+                &scratch.state,
                 false,
                 Some(999),
                 false,
