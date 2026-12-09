@@ -16,7 +16,12 @@ use kanari_types::transaction::{ObjectOwnerKind, ObjectRef};
 use log::info;
 use std::sync::RwLockReadGuard;
 
-use super::*;
+use super::{
+    AccountAddress, Context, CreatedObject, DEFAULT_DAG_VERTICES_PER_CHECKPOINT_SYNC,
+    DEFAULT_MAX_SNAPSHOT_ENTRIES, GAS_COIN, KanariUnwrapExt, MAX_DAG_VERTICES_PER_CHECKPOINT_SYNC,
+    MAX_REMOTE_SNAPSHOT_ENTRIES, MIN_DAG_VERTICES_PER_CHECKPOINT_SYNC, Result, StateManager,
+    decode_hex_exact,
+};
 use crate::{BlockchainEngine, Checkpoint, CheckpointSyncData};
 
 impl BlockchainEngine {
@@ -176,6 +181,7 @@ impl BlockchainEngine {
     /// # Panics
     /// Panics only when persistent state cannot be read or is malformed. Prefer
     /// `try_canonical_state_snapshot_dump` in fallible paths.
+    #[must_use]
     pub fn canonical_state_snapshot_dump(&self, limit: Option<usize>) -> Vec<(String, String)> {
         self.try_canonical_state_snapshot_dump(limit)
             .expect("canonical snapshot dump requires readable, well-formed persistent state")
@@ -244,6 +250,7 @@ impl BlockchainEngine {
     /// # Panics
     /// Panics only when persistent state cannot be read or is malformed. Prefer
     /// `try_first_canonical_state_divergence` in fallible paths.
+    #[must_use]
     pub fn first_canonical_state_divergence(&self, other: &Self) -> Option<String> {
         self.try_first_canonical_state_divergence(other).expect(
             "canonical state divergence check requires readable, well-formed persistent state",
@@ -253,10 +260,11 @@ impl BlockchainEngine {
     /// Returns the hex-encoded hash of the latest checkpoint.
     pub fn latest_checkpoint_hash_hex(&self) -> String {
         let chain = self.blockchain_read_for_query("latest_checkpoint_hash_hex");
-        chain.latest_checkpoint().hash().map(hex::encode).unwrap_or_default()
+        chain.latest_checkpoint().hash().map_or_default(hex::encode)
     }
 
     /// Returns the hex-encoded state root of the latest checkpoint.
+    #[must_use]
     pub fn latest_checkpoint_state_root_hex(&self) -> String {
         let chain = self.blockchain_read_for_query("latest_checkpoint_state_root_hex");
         hex::encode(&chain.latest_checkpoint().state_root)
@@ -264,6 +272,7 @@ impl BlockchainEngine {
 
     /// Returns canonical blockchain stats. A failure to compute them is
     /// fail-closed: no partial or substituted stats are ever produced.
+    #[must_use]
     pub fn get_stats(&self) -> BlockchainStats {
         self.try_get_stats().invariant("failed to compute blockchain stats")
     }
@@ -314,6 +323,7 @@ impl BlockchainEngine {
     }
 
     /// Returns owner info for an address, logging and returning None on failure.
+    #[must_use]
     pub fn get_owner_info(&self, owner: &str) -> Option<OwnerInfo> {
         match self.try_get_owner_info(owner) {
             Ok(info) => info,
@@ -345,7 +355,7 @@ impl BlockchainEngine {
         self.query_objects(None, None, Some(object_type), None, None)
     }
 
-    /// Converts a CreatedObject into an ObjectInfo for RPC responses.
+    /// Converts a `CreatedObject` into an `ObjectInfo` for RPC responses.
     pub(crate) fn object_info_from_created_object(id: String, obj: CreatedObject) -> ObjectInfo {
         let digest = obj.digest(&id);
         ObjectInfo {
@@ -371,7 +381,7 @@ impl BlockchainEngine {
         let state = self.state_read();
         let owner_addr = owner.map(KanariAddress::parse_to_account_address).transpose()?;
         let owner_kind_filter = owner_kind.as_ref().map(|kind| match kind {
-            RpcObjectOwnerKindFilter::Address => ObjectOwnerKind::AddressOwner("".to_string()),
+            RpcObjectOwnerKindFilter::Address => ObjectOwnerKind::AddressOwner(String::new()),
             RpcObjectOwnerKindFilter::Shared => {
                 ObjectOwnerKind::Shared { initial_shared_version: 1 }
             }
@@ -411,6 +421,7 @@ impl BlockchainEngine {
     }
 
     /// Returns the bytecode of a module at the given address, or None if not found.
+    #[must_use]
     pub fn get_module_bytecode(&self, address: &str, module_name: &str) -> Option<Vec<u8>> {
         use move_core_types::{identifier::Identifier, language_storage::ModuleId};
 
@@ -429,7 +440,8 @@ impl BlockchainEngine {
         runtime.get_module_bytes(&module_id)
     }
 
-    /// Lists all deployed modules as (address, module_name) pairs.
+    /// Lists all deployed modules as (address, `module_name`) pairs.
+    #[must_use]
     pub fn list_all_modules(&self) -> Vec<(String, String)> {
         let runtime = &self.runtime_pool[0];
         runtime
@@ -440,7 +452,7 @@ impl BlockchainEngine {
     }
 
     fn checkpoint_hash_hex(checkpoint: &Checkpoint) -> String {
-        checkpoint.hash().map(hex::encode).unwrap_or_default()
+        checkpoint.hash().map_or_default(hex::encode)
     }
 
     fn blockchain_read_for_query(
@@ -566,14 +578,18 @@ impl BlockchainEngine {
         Ok(decoded)
     }
 
-    /// Attempts to reconstruct a Block from FullBlockData, propagating any errors.
+    /// Attempts to reconstruct a Block from `FullBlockData`, propagating any errors.
     pub fn try_block_from_full_data(
         full_block: &FullBlockData,
     ) -> Result<kanari_types::block::Block> {
         use kanari_types::block::{Block, BlockHeader};
         use smt::compute_merkle_root as compute_transaction_merkle_root;
 
-        let tx_hashes: Vec<Vec<u8>> = full_block.transactions.iter().map(|tx| tx.hash()).collect();
+        let tx_hashes: Vec<Vec<u8>> = full_block
+            .transactions
+            .iter()
+            .map(kanari_types::transaction::SignedTransaction::hash)
+            .collect();
         let merkle_root = compute_transaction_merkle_root(&tx_hashes);
 
         let header = BlockHeader::new(
@@ -592,11 +608,12 @@ impl BlockchainEngine {
         })
     }
 
-    /// Reconstructs a Block from FullBlockData.
+    /// Reconstructs a Block from `FullBlockData`.
     ///
     /// # Panics
     /// Panics only when `FullBlockData` contains invalid hex or malformed roots.
     /// Prefer `try_block_from_full_data` in fallible paths.
+    #[must_use]
     pub fn block_from_full_data(full_block: &FullBlockData) -> kanari_types::block::Block {
         Self::try_block_from_full_data(full_block)
             .expect("FullBlockData must contain valid 32-byte hex prev_hash and state_root")

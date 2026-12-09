@@ -7,7 +7,11 @@
 //! The module also supports executing transactions with an overlay of state changes, allowing for temporary modifications to the blockchain state during execution.
 //!
 //! The execution process ensures that transactions are processed correctly, with proper gas accounting and validation of object access, while maintaining the integrity and consistency of the blockchain state.
-use super::*;
+use super::{
+    Arc, ChangeSet, Context, EntryFunctionObjectContext, GAS_COIN, GasMeter, GasOperation,
+    KanariAddress, KanariUnwrapExt, ModuleId, Result, RwLock, StateManager, Transaction, ensure,
+    parse_type_tag,
+};
 
 impl super::BlockchainEngine {
     pub(super) fn execute_transaction_with_runtime(
@@ -76,7 +80,7 @@ impl super::BlockchainEngine {
         let unit_price = Self::gas_unit_price_for_coin(tx.gas_price(), &gas_coin);
         let mut gas_meter = GasMeter::new(tx.gas_limit(), unit_price);
         let mut changeset = ChangeSet::new();
-        let mut execution_overlay = state_overlay.clone();
+        let mut execution_overlay = state_overlay;
         let mut reserved_gas: Option<(String, u64)> = None;
 
         let native_call = tx.native_call();
@@ -151,8 +155,7 @@ impl super::BlockchainEngine {
             };
             if balance < max_gas_cost {
                 let msg = format!(
-                    "Insufficient balance for maximum gas: need {}, have {}",
-                    max_gas_cost, balance
+                    "Insufficient balance for maximum gas: need {max_gas_cost}, have {balance}"
                 );
                 changeset.mark_failed(msg);
                 Self::apply_gas_and_sequence(
@@ -171,8 +174,7 @@ impl super::BlockchainEngine {
             // fail the whole checkpoint instead of failing just this tx.
             if gas_coin != GAS_COIN && payment_object_balance < max_gas_cost {
                 let msg = format!(
-                    "Insufficient gas object balance for maximum gas: need {}, have {}",
-                    max_gas_cost, payment_object_balance
+                    "Insufficient gas object balance for maximum gas: need {max_gas_cost}, have {payment_object_balance}"
                 );
                 changeset.mark_failed(msg);
                 Self::apply_gas_and_sequence(
@@ -200,7 +202,7 @@ impl super::BlockchainEngine {
                 ) {
                     Ok(move_cs) => changeset.merge(move_cs),
                     Err(e) => {
-                        changeset.mark_failed(format!("Publish failed: {}", e));
+                        changeset.mark_failed(format!("Publish failed: {e}"));
                     }
                 }
             }
@@ -215,7 +217,7 @@ impl super::BlockchainEngine {
                 ) {
                     Ok(move_cs) => changeset.merge(move_cs),
                     Err(e) => {
-                        changeset.mark_failed(format!("Upgrade failed: {}", e));
+                        changeset.mark_failed(format!("Upgrade failed: {e}"));
                     }
                 }
             }
@@ -234,7 +236,7 @@ impl super::BlockchainEngine {
                 ) {
                     Ok(move_cs) => changeset.merge(move_cs),
                     Err(e) => {
-                        changeset.mark_failed(format!("Publish package failed: {}", e));
+                        changeset.mark_failed(format!("Publish package failed: {e}"));
                     }
                 }
             }
@@ -253,7 +255,7 @@ impl super::BlockchainEngine {
                 ) {
                     Ok(move_cs) => changeset.merge(move_cs),
                     Err(e) => {
-                        changeset.mark_failed(format!("Upgrade package failed: {}", e));
+                        changeset.mark_failed(format!("Upgrade package failed: {e}"));
                     }
                 }
             }
@@ -277,7 +279,7 @@ impl super::BlockchainEngine {
                     ) {
                         Ok(()) => {}
                         Err(e) => {
-                            changeset.mark_failed(format!("Execution failed: {}", e));
+                            changeset.mark_failed(format!("Execution failed: {e}"));
                         }
                     }
                     Self::apply_gas_and_sequence(
@@ -292,9 +294,7 @@ impl super::BlockchainEngine {
                     return Ok(changeset);
                 }
 
-                if let Some(kanari_types::transaction::NativeCall::Burn { amount }) =
-                    native_call.clone()
-                {
+                if let Some(kanari_types::transaction::NativeCall::Burn { amount }) = native_call {
                     let burn_succeeded = match Self::execute_backend_native_burn(
                         &state,
                         tx,
@@ -305,7 +305,7 @@ impl super::BlockchainEngine {
                     ) {
                         Ok(object_changes) => Some(object_changes),
                         Err(e) => {
-                            changeset.mark_failed(format!("Execution failed: {}", e));
+                            changeset.mark_failed(format!("Execution failed: {e}"));
                             None
                         }
                     };
@@ -328,9 +328,7 @@ impl super::BlockchainEngine {
                 }
 
                 let parts: Vec<&str> = module.split("::").collect();
-                if parts.len() != 2 {
-                    anyhow::bail!("Invalid module format. Expected: address::module");
-                } else {
+                if parts.len() == 2 {
                     let addr = KanariAddress::parse_to_account_address(parts[0])?;
                     let module_id = ModuleId::new(
                         addr,
@@ -359,15 +357,17 @@ impl super::BlockchainEngine {
                             timestamp,
                             tx_hash: Some(tx_hash.to_vec()),
                             persist_runtime_state,
-                            state_overlay: execution_overlay.clone(),
+                            state_overlay: execution_overlay,
                         },
                     ) {
                         Ok(move_cs) => changeset.merge(move_cs),
                         Err(e) => {
-                            changeset.mark_failed(format!("Execution failed: {}", e));
+                            changeset.mark_failed(format!("Execution failed: {e}"));
                             changeset.set_gas_used(tx.gas_limit());
                         }
                     }
+                } else {
+                    anyhow::bail!("Invalid module format. Expected: address::module");
                 }
             }
         }
@@ -377,8 +377,7 @@ impl super::BlockchainEngine {
         {
             ensure!(
                 Self::refund_reserved_gas(&mut changeset, &gas_coin, canonical_gas_id, *reserve)?,
-                "Reserved gas coin {} was not written back by Move",
-                canonical_gas_id
+                "Reserved gas coin {canonical_gas_id} was not written back by Move"
             );
         }
 

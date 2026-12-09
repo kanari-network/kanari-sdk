@@ -82,6 +82,7 @@ impl MoveRuntime {
     }
 
     /// Get module bytecode if available
+    #[must_use]
     pub fn get_module_bytes(&self, module_id: &ModuleId) -> Option<Vec<u8>> {
         match self.state.try_get_module(module_id) {
             Ok(bytes) => bytes,
@@ -93,11 +94,12 @@ impl MoveRuntime {
     }
 
     /// List all published modules in storage
+    #[must_use]
     pub fn list_modules(&self) -> Vec<ModuleId> {
         // Return modules from our maintained index
         self.published_modules
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .cloned()
             .collect()

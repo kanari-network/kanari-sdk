@@ -6,14 +6,14 @@
 use crate::changeset::ChangeSet;
 
 impl ChangeSet {
-    /// Merge another owned ChangeSet into this one. Later Move writes replace earlier
+    /// Merge another owned `ChangeSet` into this one. Later Move writes replace earlier
     /// writes for the same canonical key, matching serial transaction execution semantics.
     ///
     /// `other` is taken by value so the merge can reuse its vector allocations instead
     /// of copying them; callers that still need `other` should use [`ChangeSet::merge_from`].
     /// The two are semantically identical — a change to one must be mirrored in the other,
     /// which `merge_and_merge_from_produce_identical_changesets` guards.
-    pub fn merge(&mut self, mut other: ChangeSet) {
+    pub fn merge(&mut self, mut other: Self) {
         self.gas_fee_coins.append(&mut other.gas_fee_coins);
         self.native_burn_amount = self.native_burn_amount.saturating_add(other.native_burn_amount);
         self.events.extend(other.events);
@@ -45,13 +45,13 @@ impl ChangeSet {
         }
     }
 
-    /// Merge another ChangeSet by reference.
+    /// Merge another `ChangeSet` by reference.
     ///
     /// This is [`ChangeSet::merge`] with the ownership flipped: high-throughput
     /// checkpoint preparation keeps the source set alive instead of cloning an entire
     /// vector of transaction effects before the merged batch is built.
     /// Later Move writes still replace earlier writes for the same canonical key.
-    pub fn merge_from(&mut self, other: &ChangeSet) {
+    pub fn merge_from(&mut self, other: &Self) {
         self.events.reserve(other.events.len());
         self.input_objects.reserve(other.input_objects.len());
         self.shared_inputs.reserve(other.shared_inputs.len());

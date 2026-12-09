@@ -7,7 +7,7 @@ use move_vm_types::gas::GasMeter;
 
 /// Weighted gas meter used to cap VM execution work.
 /// Coin deduction is handled outside this type; this meter only tracks internal execution cost.
-pub(crate) struct KanariGasMeter {
+pub struct KanariGasMeter {
     /// Internal gas consumed so far.
     gas_used: u64,
     /// Maximum internal gas allowed for one execution.
@@ -15,11 +15,11 @@ pub(crate) struct KanariGasMeter {
 }
 
 impl KanariGasMeter {
-    pub(crate) fn new(gas_limit: u64) -> Self {
+    pub(crate) const fn new(gas_limit: u64) -> Self {
         Self { gas_used: 0, gas_limit }
     }
 
-    pub(crate) fn gas_used(&self) -> u64 {
+    pub(crate) const fn gas_used(&self) -> u64 {
         self.gas_used
     }
 
@@ -47,7 +47,7 @@ impl KanariGasMeter {
     }
 
     #[inline]
-    fn generic_extra(is_generic: bool, extra: u64) -> u64 {
+    const fn generic_extra(is_generic: bool, extra: u64) -> u64 {
         if is_generic { extra } else { 0 }
     }
 

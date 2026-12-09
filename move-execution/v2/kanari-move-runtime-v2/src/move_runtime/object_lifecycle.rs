@@ -1,7 +1,11 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::*;
+use super::{
+    AccountAddress, ChangeSet, Clock, ClockModule, Context, Digest, GenesisModule, KanariUnwrapExt,
+    MoveRuntime, ObjectOwnerKind, Result, Sha3_256, StateManager, StoredObject, UIDRecord, blake3,
+    default_owner_kind_for_type, ensure,
+};
 use kanari_types::layout::{MOVE_U64_BYTES, MOVE_UID_BYTES};
 use kanari_types::object::INITIAL_OBJECT_VERSION;
 
@@ -12,7 +16,7 @@ use kanari_types::object::INITIAL_OBJECT_VERSION;
 /// and must satisfy the invariants. Host-built changesets for a single
 /// well-known object (system clock, deny-list singleton) touch no coin or cap,
 /// so they use the skip path and still land as ordinary objects.
-pub(crate) enum SupplyValidation {
+pub enum SupplyValidation {
     /// `StateManager::apply_changeset`: module publishes and framework
     /// `init` results.
     Enforce,
@@ -277,7 +281,7 @@ impl MoveRuntime {
         }
 
         let stored = StoredObject {
-            id: deny_id_hex.clone(),
+            id: deny_id_hex,
             owner: AccountAddress::ZERO,
             owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
             type_name: deny_type,

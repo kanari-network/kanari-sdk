@@ -2,10 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! State snapshot persistence and import/export helpers for the blockchain engine.
-//! This module provides functionality for exporting the current state of the blockchain engine to a snapshot file and importing a snapshot file into the engine's state.      
+//! This module provides functionality for exporting the current state of the blockchain engine to a snapshot file and importing a snapshot file into the engine's state.\\  
 //! It includes functions for validating the snapshot format, checking the integrity of the snapshot data, and ensuring that the imported state matches the expected checkpoint and state roots.
 //! These helpers are used to facilitate the creation and restoration of state snapshots, allowing for efficient backup and recovery of the blockchain engine's state.
-use super::*;
+use super::{
+    AUTO_NATIVE_TRANSFER_OUTPUT_PARTS, AccountAddress, Arc, CHECKPOINT_METADATA_JSON_KEY_PREFIX,
+    CHECKPOINT_METADATA_KEY_PREFIX, CHECKPOINT_TRANSACTIONS_KEY_PREFIX, ChangeSet, CoinModule,
+    Context, CreatedObject, FromStr, GAS_COIN, GENESIS_MANIFEST_FORMAT_VERSION, GenesisManifest,
+    KanariAddress, MAX_TRANSACTION_OBJECTS, NATIVE_TRANSFER_OUTPUT_ID_DOMAIN, ObjectChange,
+    ObjectChangeKind, ObjectOwnerKind, PersistentStore, Result, STATE_SCHEMA_VERSION,
+    STATE_SNAPSHOT_FORMAT_VERSION, SnapshotEntry, StateManager, StateSnapshot, StoredObject,
+    StructTag, Transaction, compatible_protocol_version, effective_gas_price, ensure, env, error,
+    object_id_for_address, read_json_file, write_json_pretty_atomically,
+};
 
 impl super::BlockchainEngine {
     pub fn export_state_snapshot(
@@ -260,9 +269,7 @@ impl super::BlockchainEngine {
     /// Declared settlement coin for a transaction (native KANARI when the
     /// wallet did not select another whitelisted coin).
     pub(super) fn tx_gas_coin_type(tx: &Transaction) -> String {
-        tx.gas_payment()
-            .map(|payment| payment.gas_coin_type())
-            .unwrap_or_else(|| GAS_COIN.to_string())
+        tx.gas_payment().map_or_else(|| GAS_COIN.to_string(), |payment| payment.gas_coin_type())
     }
 
     /// Whether `object_type` is a `Coin<T>` for the expected settlement coin.
@@ -276,22 +283,20 @@ impl super::BlockchainEngine {
         tx: &Transaction,
         gas_coin: &str,
     ) -> u64 {
-        tx.gas_payment()
-            .map(|payment| {
-                payment
-                    .payment_objects
-                    .iter()
-                    .filter_map(|payment_ref| {
-                        state
-                            .read_stored_object(&payment_ref.object_id)
-                            .ok()
-                            .flatten()
-                            .filter(|object| Self::is_gas_coin_type(&object.type_name, gas_coin))
-                            .and_then(|object| CoinModule::read_balance(&object.data))
-                    })
-                    .fold(0u64, |sum, amount| sum.saturating_add(amount))
-            })
-            .unwrap_or(0)
+        tx.gas_payment().map_or(0, |payment| {
+            payment
+                .payment_objects
+                .iter()
+                .filter_map(|payment_ref| {
+                    state
+                        .read_stored_object(&payment_ref.object_id)
+                        .ok()
+                        .flatten()
+                        .filter(|object| Self::is_gas_coin_type(&object.type_name, gas_coin))
+                        .and_then(|object| CoinModule::read_balance(&object.data))
+                })
+                .fold(0u64, u64::saturating_add)
+        })
     }
 
     /// Per-unit gas cost in settlement-token base units.
@@ -360,7 +365,7 @@ impl super::BlockchainEngine {
         );
 
         let object_balance = CoinModule::read_balance(&gas_object.data).with_context(|| {
-            format!("Native burn gas object {} has invalid coin bytes", object_id)
+            format!("Native burn gas object {object_id} has invalid coin bytes")
         })?;
         // Native KANARI path: one object covers burn amount + gas. Multi-coin
         // path: the burn amount stays KANARI-denominated while gas settles in
@@ -372,11 +377,7 @@ impl super::BlockchainEngine {
         };
         ensure!(
             object_balance >= total_required,
-            "Native burn requires one Coin<{}> object with at least {} base units for burn + gas; selected object {} only has {}",
-            gas_coin,
-            total_required,
-            object_id,
-            object_balance
+            "Native burn requires one Coin<{gas_coin}> object with at least {total_required} base units for burn + gas; selected object {object_id} only has {object_balance}"
         );
 
         // The native burn amount is explicit, protocol-level evidence: it was
@@ -449,12 +450,11 @@ impl super::BlockchainEngine {
         object_type: &str,
     ) -> Result<Vec<u8>> {
         let struct_tag = StructTag::from_str(object_type)
-            .with_context(|| format!("Invalid coin object type for {}", object_id))?;
+            .with_context(|| format!("Invalid coin object type for {object_id}"))?;
         let mut data = existing_data.to_vec();
         ensure!(
             CoinModule::write_balance_to_object(&mut data, &struct_tag, amount),
-            "Failed to write balance to native coin object {}",
-            object_id
+            "Failed to write balance to native coin object {object_id}"
         );
         Ok(data)
     }
@@ -662,7 +662,7 @@ impl super::BlockchainEngine {
             .first()
             .context("Native transfer requires one prepared gas payment object")?;
         let transfer_object = state.get_object(coin_object_id)?.with_context(|| {
-            format!("Native transfer coin object {} was not found", coin_object_id)
+            format!("Native transfer coin object {coin_object_id} was not found")
         })?;
         ensure!(
             Self::is_native_gas_coin_type(&transfer_object.type_),
@@ -697,7 +697,7 @@ impl super::BlockchainEngine {
 
         let transfer_balance =
             CoinModule::read_balance(&transfer_object.data).with_context(|| {
-                format!("Native transfer object {} has invalid coin bytes", coin_object_id)
+                format!("Native transfer object {coin_object_id} has invalid coin bytes")
             })?;
         let gas_balance = CoinModule::read_balance(&gas_object.data).with_context(|| {
             format!(
@@ -707,11 +707,7 @@ impl super::BlockchainEngine {
         })?;
         ensure!(
             transfer_balance >= amount,
-            "Native transfer requires Coin<{}> object {} with at least {} Mist; only has {} Mist",
-            GAS_COIN,
-            coin_object_id,
-            amount,
-            transfer_balance
+            "Native transfer requires Coin<{GAS_COIN}> object {coin_object_id} with at least {amount} Mist; only has {transfer_balance} Mist"
         );
         ensure!(
             gas_balance >= gas_cost,
@@ -731,10 +727,7 @@ impl super::BlockchainEngine {
                 .context("Native transfer amount + gas cost overflowed u64")?;
             ensure!(
                 transfer_balance >= total_cost,
-                "Native transfer coin {} must cover transfer amount {} plus gas {}",
-                coin_object_id,
-                amount,
-                gas_cost
+                "Native transfer coin {coin_object_id} must cover transfer amount {amount} plus gas {gas_cost}"
             );
         }
 

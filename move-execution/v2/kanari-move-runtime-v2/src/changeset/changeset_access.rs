@@ -12,7 +12,8 @@ impl ChangeSet {
     /// Produce a deterministic, conservative access manifest from canonical VM
     /// effects. Resolver read tracing is added separately; this manifest already
     /// covers every object, owner, resource, dynamic field and gas write that
-    /// reaches StateManager.
+    /// reaches `StateManager`.
+    #[must_use]
     pub fn deterministic_access_set(&self) -> StateAccessSet {
         let mut access = StateAccessSet::default();
 
@@ -141,6 +142,7 @@ impl ChangeSet {
 
 /// Coarse read/write fence used only for executions that cannot trace dynamic-field
 /// reads (publish/init sessions, deserialized metadata).
+#[must_use]
 pub fn untraced_dynamic_field_fence() -> Vec<u8> {
     b"dynamic_field:*".to_vec()
 }

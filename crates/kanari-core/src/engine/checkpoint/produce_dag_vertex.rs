@@ -46,7 +46,10 @@ use kanari_types::event::Event;
 use kanari_types::hash::blake3;
 use kanari_types::transaction::SignedTransaction;
 
-use super::*;
+use super::{
+    BlockchainEngine, DAG_CHAIN_ID, DAG_CLEANUP_INTERVAL_SECS, DEFAULT_MAX_SNAPSHOT_ENTRIES,
+    MAX_SYNC_VERTEX_JSON_BYTES, NANOS_PER_MILLISECOND,
+};
 
 // ---------------------------------------------------------------------------
 // Kanari-specific DAG transport type
@@ -162,7 +165,8 @@ pub struct DagProductionPolicy {
 
 impl DagProductionPolicy {
     /// Returns whether the engine should wait for a quorum in the current round.
-    pub fn should_wait_for_current_round_quorum(&self) -> bool {
+    #[must_use]
+    pub const fn should_wait_for_current_round_quorum(&self) -> bool {
         self.current_round > 0
             && self.parent_round == self.current_round
             && self.parent_author_count < self.quorum_size
@@ -268,7 +272,7 @@ impl MysticetiBackend {
         };
         let protocol = protocol_config
             .to_protocol(&committee)
-            .map_err(|e| anyhow::anyhow!("Failed to build Mysticeti protocol: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("Failed to build Mysticeti protocol: {e}"))?;
         let metrics = MysticetiMetrics::new_for_test(committee.len());
         let (storage, recovered) = if let Some(wal_dir) = wal_dir {
             std::fs::create_dir_all(&wal_dir)
@@ -284,7 +288,7 @@ impl MysticetiBackend {
         // Re-derive protocol config for the committer to avoid consuming `protocol`
         // (Protocol does not implement Clone).
         let committer_protocol = protocol_config.to_protocol(&committee).map_err(|e| {
-            anyhow::anyhow!("Failed to build Mysticeti protocol for committer: {}", e)
+            anyhow::anyhow!("Failed to build Mysticeti protocol for committer: {e}")
         })?;
         let committer = MysticetiCommitter::new(
             committee.clone(),
@@ -319,7 +323,9 @@ impl MysticetiBackend {
             // The standard Mysticeti NetworkSyncer runs Core::cleanup every
             // ten seconds. This wrapper drives Core directly, so mirror that
             // maintenance task from the first producer tick.
-            last_cleanup: Instant::now() - Duration::from_secs(DAG_CLEANUP_INTERVAL_SECS),
+            last_cleanup: Instant::now()
+                .checked_sub(Duration::from_secs(DAG_CLEANUP_INTERVAL_SECS))
+                .unwrap(),
         })
     }
 
@@ -447,8 +453,7 @@ impl MysticetiBackend {
                 .blocks
                 .iter()
                 .find(|block| block.reference() == &subdag.anchor)
-                .map(|block| block.timestamp_ns() / NANOS_PER_MILLISECOND)
-                .unwrap_or_default();
+                .map_or_default(|block| block.timestamp_ns() / NANOS_PER_MILLISECOND);
             let mut transactions = Vec::new();
             let mut vertices = Vec::with_capacity(subdag.blocks.len());
             for block in &subdag.blocks {
@@ -564,7 +569,7 @@ impl DagEngine {
         let local_public_key = local_signing_key.verifying_key().to_bytes().to_vec();
         let expected_public_key = authority_public_keys
             .get(&authority_id)
-            .ok_or_else(|| anyhow::anyhow!("Missing consensus public key for {}", authority_id))?;
+            .ok_or_else(|| anyhow::anyhow!("Missing consensus public key for {authority_id}"))?;
         if *expected_public_key != local_public_key {
             anyhow::bail!("Consensus signing key does not match local authority public key");
         }
@@ -606,6 +611,7 @@ impl DagEngine {
     }
 
     /// Query the DAG production policy from mysticeti's authoritative storage.
+    #[must_use]
     pub fn production_policy(&self) -> DagProductionPolicy {
         let state = lock_read(&self.state);
         let block_reader = state.mysticeti.core.block_reader();
@@ -653,6 +659,7 @@ impl DagEngine {
     }
 
     /// Export metrics as a Prometheus string via mysticeti.
+    #[must_use]
     pub fn metrics_prometheus(&self) -> String {
         let state = lock_read(&self.state);
         let block_reader = state.mysticeti.core.block_reader();
@@ -662,11 +669,10 @@ impl DagEngine {
         format!(
             "# HELP dag_vertices_created_total Total DAG vertices created\n\
              # TYPE dag_vertices_created_total counter\n\
-             dag_vertices_created_total {}\n\
+             dag_vertices_created_total {round}\n\
              # HELP dag_checkpoints_created_total Total DAG checkpoints created\n\
              # TYPE dag_checkpoints_created_total counter\n\
-             dag_checkpoints_created_total {}\n",
-            round, checkpoint_count,
+             dag_checkpoints_created_total {checkpoint_count}\n",
         )
     }
 
@@ -756,7 +762,7 @@ impl DagEngine {
 
     fn finalize_ready_commits(&self) -> Result<Option<CheckpointInfo>> {
         let _finalization_guard =
-            self.finalization_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.finalization_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let committed_batches = {
             let mut state = lock_write(&self.state);
             state.mysticeti.try_committed_batches()?
@@ -968,6 +974,7 @@ impl DagEngine {
     /// Return parent rounds that are still absent from Mysticeti's
     /// authoritative block store. This lets checkpoint catch-up request the
     /// next ancestry page instead of repeatedly requesting buffered roots.
+    #[must_use]
     pub fn missing_parent_rounds_for_sync(&self, vertices: &[DagVertex]) -> Vec<u64> {
         let state = lock_read(&self.state);
         let reader = state.mysticeti.core.block_reader();
@@ -1095,8 +1102,7 @@ impl DagEngine {
         }
         if truncated {
             log::warn!(
-                "Checkpoint DAG parent closure exceeded sync limit {}; sending the newest bounded evidence and relying on the receiver's verified Mysticeti parent store",
-                limit
+                "Checkpoint DAG parent closure exceeded sync limit {limit}; sending the newest bounded evidence and relying on the receiver's verified Mysticeti parent store"
             );
         }
 

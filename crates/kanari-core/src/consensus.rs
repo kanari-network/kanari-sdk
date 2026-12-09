@@ -130,10 +130,12 @@ impl Checkpoint {
     /// Checkpoint zero carries the canonical object-derived state root, just
     /// like every later checkpoint. There is no empty-root genesis exception
     /// and no root migration path.
+    #[must_use]
     pub fn genesis() -> Self {
         Self::genesis_with_state_root(canonical_genesis_state_root().to_vec())
     }
 
+    #[must_use]
     pub fn genesis_with_state_root(state_root: Vec<u8>) -> Self {
         Self {
             hash_version: 0,
@@ -162,6 +164,7 @@ fn canonical_genesis_state_root() -> &'static [u8] {
 }
 
 /// Canonical genesis root for validation outside the checkpoint constructor.
+#[must_use]
 pub fn canonical_genesis_root() -> Vec<u8> {
     canonical_genesis_state_root().to_vec()
 }

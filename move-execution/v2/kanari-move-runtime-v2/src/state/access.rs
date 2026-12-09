@@ -3,7 +3,10 @@
 
 //! Overlay key-value access and monotonic access versions.
 
-use super::*;
+use super::{
+    ACCESS_EPOCH_KEY, ACCESS_VERSION_BATCH_PREFIX, BTreeMap, Context, DeserializeOwned, Result,
+    Serialize, StateAccessSet, StateManager,
+};
 
 impl StateManager {
     // Helper to write to overlay (pub for genesis module)
@@ -55,6 +58,7 @@ impl StateManager {
     }
 
     /// Capture the versions observed by a speculative execution.
+    #[must_use]
     pub fn capture_access_versions(&self, access: &StateAccessSet) -> BTreeMap<Vec<u8>, u64> {
         access
             .reads
@@ -65,16 +69,19 @@ impl StateManager {
     }
 
     /// Get a snapshot of the current access versions.
+    #[must_use]
     pub fn access_version_snapshot(&self) -> BTreeMap<Vec<u8>, u64> {
         self.access_versions.iter().map(|(key, value)| (key.clone(), *value)).collect()
     }
 
     /// Get the current access epoch counter.
-    pub fn access_epoch(&self) -> u64 {
+    #[must_use]
+    pub const fn access_epoch(&self) -> u64 {
         self.access_epoch
     }
 
     /// Validate that an access snapshot is still consistent with current versions.
+    #[must_use]
     pub fn validate_access_snapshot(
         &self,
         snapshot: &BTreeMap<Vec<u8>, u64>,

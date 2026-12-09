@@ -8,9 +8,17 @@
 //! The wave-based execution model allows for efficient parallel processing of transactions while maintaining the correctness and integrity
 //! of the blockchain state.
 
-use super::*;
+use super::{
+    AHashMap, AccountAddress, CoinModule, Context, DEFAULT_MAX_DAG_VERTEX_TXS_PER_HOT_OBJECT,
+    DEFAULT_MAX_OWNED_FAST_CHECKPOINT_TRANSACTIONS, DEFAULT_OWNED_FASTPATH_AUDIT_INTERVAL,
+    DEFAULT_SYNC_ADMISSION_LAG, HashSet, IntoParallelRefIterator, MAX_DAG_VERTEX_TRANSACTION_BYTES,
+    MAX_DAG_VERTEX_TRANSACTIONS, MAX_QUERY_RESULTS, ObjectInfo, ObjectOwnerKind, Ordering,
+    ParallelIterator, PendingTransactionRecord, Result, SignedTransaction, StateManager,
+    Transaction, env_flag_default_true, env_u64_interval, env_u64_positive, env_usize_positive,
+};
 
 impl super::BlockchainEngine {
+    #[must_use]
     pub fn find_pending_transaction(
         &self,
         transaction_hash: &[u8],
@@ -62,6 +70,7 @@ impl super::BlockchainEngine {
     }
 
     /// Returns a snapshot of all pending signed transactions in the mempool.
+    #[must_use]
     pub fn pending_transactions_snapshot(&self) -> Vec<SignedTransaction> {
         self.pending_signed_transactions()
     }
@@ -236,6 +245,7 @@ impl super::BlockchainEngine {
     }
 
     /// Returns conflict-free transactions with byte and hot-object caps for DAG production.
+    #[must_use]
     pub fn pending_conflict_free_transactions_snapshot(&self) -> Vec<SignedTransaction> {
         let mut transactions = self.pending_signed_transactions();
         if transactions.is_empty() {
@@ -288,6 +298,7 @@ impl super::BlockchainEngine {
     }
 
     /// Returns the current number of pending transactions in the mempool.
+    #[must_use]
     pub fn pending_transaction_len(&self) -> usize {
         self.mempool_read().pending_txs.len()
     }
@@ -309,6 +320,7 @@ impl super::BlockchainEngine {
     }
 
     /// Highest peer height observed by sync.
+    #[must_use]
     pub fn observed_network_height(&self) -> u64 {
         self.observed_network_height.load(Ordering::Relaxed)
     }
@@ -320,6 +332,7 @@ impl super::BlockchainEngine {
     /// True when this node is far enough behind observed peers that accepting
     /// new local txs would likely stall on missing DAG/quorum evidence.
     /// This is an admission gate only; checkpoint/DAG sync paths are unaffected.
+    #[must_use]
     pub fn is_far_behind_observed_network(&self) -> bool {
         let observed = self.observed_network_height();
         if observed == 0 {
@@ -362,7 +375,7 @@ impl super::BlockchainEngine {
             } else {
                 None
             };
-            let info = Self::object_info_from_created_object(id.clone(), obj);
+            let info = Self::object_info_from_created_object(id, obj);
 
             if let Some(amount) = coin_amount
                 && amount > 0

@@ -13,9 +13,12 @@ use std::path::PathBuf;
 
 use super::DiscoveredModule;
 use super::mv_filename;
-use super::*;
+use super::{
+    discover_embedded_modules, discover_modules_in_dir, ensure_production_build_artifacts,
+    topo_sort_modules,
+};
 
-pub(crate) fn module_bytecode_segments(set: &ModuleSetSpec) -> [&'static str; 7] {
+pub const fn module_bytecode_segments(set: &ModuleSetSpec) -> [&'static str; 7] {
     [
         "crates",
         "kanari-frameworks",
@@ -27,7 +30,7 @@ pub(crate) fn module_bytecode_segments(set: &ModuleSetSpec) -> [&'static str; 7]
     ]
 }
 
-pub(crate) fn compute_framework_manifest_and_hash(
+pub fn compute_framework_manifest_and_hash(
     modules: &[DiscoveredModule],
 ) -> (Vec<(String, String)>, String) {
     let mut manifest: Vec<(String, String)> = modules
@@ -51,7 +54,7 @@ pub(crate) fn compute_framework_manifest_and_hash(
     (manifest, root_hash)
 }
 
-pub(crate) fn verify_framework_hash(
+pub fn verify_framework_hash(
     state: &crate::storage::move_vm_state::MoveVMState,
     framework_id: &str,
     modules: &[DiscoveredModule],
@@ -59,7 +62,7 @@ pub(crate) fn verify_framework_hash(
     changed_warning: &str,
 ) -> Result<()> {
     let (manifest, hash_hex) = compute_framework_manifest_and_hash(modules);
-    log::info!("{} framework hash (disk): {}", framework_id, hash_hex);
+    log::info!("{framework_id} framework hash (disk): {hash_hex}");
     if let Some(prev) = state.try_get_framework_hash(framework_id)?
         && prev != hash_hex
     {
@@ -70,16 +73,13 @@ pub(crate) fn verify_framework_hash(
         && expected != hash_hex
     {
         return Err(anyhow!(
-            "{} framework hash mismatch: expected {}, got {}",
-            framework_id,
-            expected,
-            hash_hex
+            "{framework_id} framework hash mismatch: expected {expected}, got {hash_hex}"
         ));
     }
     Ok(())
 }
 
-pub(crate) fn prune_framework_modules(
+pub fn prune_framework_modules(
     runtime: &super::super::MoveRuntime,
     modules: &[DiscoveredModule],
     framework_addr: AccountAddress,
@@ -107,7 +107,7 @@ pub(crate) fn prune_framework_modules(
     Ok(())
 }
 
-pub(crate) fn save_framework_modules(
+pub fn save_framework_modules(
     runtime: &super::super::MoveRuntime,
     modules: Vec<DiscoveredModule>,
     incompatible_error_prefix: &str,
@@ -148,7 +148,7 @@ pub(crate) fn save_framework_modules(
     Ok(count)
 }
 
-pub(crate) fn find_modules_dir(env_var: &str, segments: &[&str]) -> PathBuf {
+pub fn find_modules_dir(env_var: &str, segments: &[&str]) -> PathBuf {
     if let Ok(path_str) = std::env::var(env_var) {
         return PathBuf::from(path_str);
     }
@@ -156,7 +156,7 @@ pub(crate) fn find_modules_dir(env_var: &str, segments: &[&str]) -> PathBuf {
     let mut dir = Some(cwd.as_path());
     while let Some(d) = dir {
         let mut p = PathBuf::from(d);
-        for seg in segments.iter() {
+        for seg in segments {
             p.push(seg);
         }
         if p.exists() {
@@ -165,7 +165,7 @@ pub(crate) fn find_modules_dir(env_var: &str, segments: &[&str]) -> PathBuf {
         dir = d.parent();
     }
     let mut p = cwd;
-    for seg in segments.iter() {
+    for seg in segments {
         p.push(seg);
     }
     p
@@ -174,7 +174,7 @@ pub(crate) fn find_modules_dir(env_var: &str, segments: &[&str]) -> PathBuf {
 /// Static description of a framework package's module set: where its compiled
 /// bytecode lives on disk and the copy embedded in the binary.
 #[derive(Clone, Copy)]
-pub(crate) struct ModuleSetSpec {
+pub struct ModuleSetSpec {
     /// Framework address (e.g. `0x1`).
     address: &'static str,
     /// Human-readable name used in warnings and the final load log.
@@ -193,7 +193,7 @@ pub(crate) struct ModuleSetSpec {
 
 /// Static description of a loadable framework and the framework module sets it
 /// must be dependency-verified against (in addition to itself).
-pub(crate) struct FrameworkSpec {
+pub struct FrameworkSpec {
     /// Key used for the manifest/hash stored in state (same as the address).
     id: &'static str,
     /// Lowercase label used in log/error text ("stdlib", "system", "governance").
@@ -211,7 +211,7 @@ pub(crate) struct FrameworkSpec {
 ///
 /// Centralising them here removes the per-framework duplication: adding a new
 /// framework (e.g. `0x4`) only requires one more entry in this list.
-pub(crate) fn framework_specs() -> Vec<FrameworkSpec> {
+pub fn framework_specs() -> Vec<FrameworkSpec> {
     let stdlib_set = ModuleSetSpec {
         address: KanariAddress::STD_ADDRESS,
         display_name: "Move stdlib",
@@ -268,11 +268,11 @@ pub(crate) fn framework_specs() -> Vec<FrameworkSpec> {
     ]
 }
 
-pub(crate) fn verbose_startup_enabled() -> bool {
+pub fn verbose_startup_enabled() -> bool {
     env_flag("KANARI_VERBOSE_STARTUP")
 }
 
-pub(crate) fn capitalize_first(s: &str) -> String {
+pub fn capitalize_first(s: &str) -> String {
     let mut chars = s.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
@@ -285,7 +285,7 @@ pub(crate) fn capitalize_first(s: &str) -> String {
 ///
 /// `ensure_production` rebuilds test-mode artifacts; only the framework's own
 /// directory is checked this way, matching the previous per-framework loaders.
-pub(crate) fn discover_module_set(
+pub fn discover_module_set(
     set: &ModuleSetSpec,
     use_embedded: bool,
     ensure_production: bool,
@@ -315,7 +315,7 @@ pub(crate) fn discover_module_set(
 
 /// Load one framework into the runtime state: discover, hash-check,
 /// dependency-verify, prune, and save its modules.
-pub(crate) fn load_framework(
+pub fn load_framework(
     runtime: &super::super::MoveRuntime,
     spec: &FrameworkSpec,
     use_embedded: bool,
@@ -372,7 +372,7 @@ pub(crate) fn load_framework(
 
 /// Load framework modules as methods on `MoveRuntime`
 impl super::super::MoveRuntime {
-    /// Load move-stdlib modules (0x1::*)
+    /// Load move-stdlib modules (`0x1::`*)
     pub(crate) fn load_move_stdlib(&self, use_embedded: bool) -> Result<()> {
         let spec = framework_specs()
             .into_iter()
@@ -381,7 +381,7 @@ impl super::super::MoveRuntime {
         load_framework(self, &spec, use_embedded)
     }
 
-    /// Load Kanari system modules (0x2::*)
+    /// Load Kanari system modules (`0x2::`*)
     pub(crate) fn load_kanari_system(&self, use_embedded: bool) -> Result<()> {
         let spec = framework_specs()
             .into_iter()
@@ -390,7 +390,7 @@ impl super::super::MoveRuntime {
         load_framework(self, &spec, use_embedded)
     }
 
-    /// Load Kanari governance modules (0x3::*)
+    /// Load Kanari governance modules (`0x3::`*)
     pub(crate) fn load_kanari_governance(&self, use_embedded: bool) -> Result<()> {
         let spec = framework_specs()
             .into_iter()
@@ -400,7 +400,7 @@ impl super::super::MoveRuntime {
     }
 }
 
-pub(crate) fn load_embedded_move_stdlib_modules() -> Result<Vec<DiscoveredModule>> {
+pub fn load_embedded_move_stdlib_modules() -> Result<Vec<DiscoveredModule>> {
     let spec = framework_specs()
         .into_iter()
         .find(|s| s.label == "stdlib")
@@ -410,7 +410,7 @@ pub(crate) fn load_embedded_move_stdlib_modules() -> Result<Vec<DiscoveredModule
     topo_sort_modules(discover_embedded_modules(set.embedded, std_addr))
 }
 
-pub(crate) fn load_embedded_kanari_governance_modules() -> Result<Vec<DiscoveredModule>> {
+pub fn load_embedded_kanari_governance_modules() -> Result<Vec<DiscoveredModule>> {
     let spec = framework_specs()
         .into_iter()
         .find(|s| s.label == "governance")
@@ -420,7 +420,7 @@ pub(crate) fn load_embedded_kanari_governance_modules() -> Result<Vec<Discovered
     topo_sort_modules(discover_embedded_modules(set.embedded, governance_addr))
 }
 
-pub(crate) fn load_embedded_kanari_system_modules() -> Result<Vec<DiscoveredModule>> {
+pub fn load_embedded_kanari_system_modules() -> Result<Vec<DiscoveredModule>> {
     let spec = framework_specs()
         .into_iter()
         .find(|s| s.label == "system")

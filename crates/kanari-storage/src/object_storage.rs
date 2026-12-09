@@ -20,7 +20,7 @@ pub enum ObjectStorageError {
 impl std::fmt::Display for ObjectStorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ObjectStorageError::PersistenceError(e) => write!(f, "PersistenceError: {}", e),
+            Self::PersistenceError(e) => write!(f, "PersistenceError: {e}"),
         }
     }
 }
@@ -28,20 +28,20 @@ impl std::fmt::Display for ObjectStorageError {
 impl std::error::Error for ObjectStorageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            ObjectStorageError::PersistenceError(e) => e.source(),
+            Self::PersistenceError(e) => e.source(),
         }
     }
 }
 
 impl From<anyhow::Error> for ObjectStorageError {
     fn from(e: anyhow::Error) -> Self {
-        ObjectStorageError::PersistenceError(e)
+        Self::PersistenceError(e)
     }
 }
 
 impl From<PersistentStoreError> for ObjectStorageError {
     fn from(e: PersistentStoreError) -> Self {
-        ObjectStorageError::PersistenceError(e.into())
+        Self::PersistenceError(e.into())
     }
 }
 
@@ -83,12 +83,14 @@ impl StoredObject {
     /// Object owners are deliberately excluded: only real address accounts may
     /// pass sender/authorization checks. Use [`Self::current_owner_address`]
     /// when maintaining the owner index.
+    #[must_use]
     pub fn current_address_owner(&self) -> Option<AccountAddress> {
         self.owner_kind.address_account_strict()
     }
 
     /// Returns the owning address for address- and object-owned objects. The
     /// `owner` field is the parent object id's address for object owners.
+    #[must_use]
     pub fn current_owner_address(&self) -> Option<AccountAddress> {
         self.owner_kind.owner_address()
     }
@@ -173,6 +175,7 @@ impl ObjectStorage {
     }
 
     /// Returns a boxed in-memory object store with no persistence.
+    #[must_use]
     pub fn boxed_inmemory() -> Box<dyn ObjectStore> {
         Box::new(Self::new())
     }
@@ -185,7 +188,7 @@ impl Default for ObjectStorage {
 }
 
 impl ObjectStorage {
-    /// Creates an ObjectStorage backed by the given persistent store, loading existing objects.
+    /// Creates an `ObjectStorage` backed by the given persistent store, loading existing objects.
     pub fn new_with_store(store: Arc<PersistentStore>) -> Result<Self> {
         let mut objects_map: BTreeMap<String, StoredObject> = BTreeMap::new();
 
@@ -396,27 +399,27 @@ impl ObjectStorage {
 
 impl ObjectStore for ObjectStorage {
     fn store_object(&self, obj: StoredObject) -> Result<(), ObjectStorageError> {
-        ObjectStorage::store_object(self, obj)
+        Self::store_object(self, obj)
     }
 
     fn get_object(&self, id: &str) -> Result<Option<StoredObject>, ObjectStorageError> {
-        ObjectStorage::get_object(self, id)
+        Self::get_object(self, id)
     }
 
     fn delete_object(&self, id: &str) -> Result<(), ObjectStorageError> {
-        ObjectStorage::delete_object(self, id)
+        Self::delete_object(self, id)
     }
 
     fn refresh_cached_object(&self, obj: StoredObject) {
-        ObjectStorage::refresh_cached_object(self, obj);
+        Self::refresh_cached_object(self, obj);
     }
 
     fn count(&self) -> usize {
-        ObjectStorage::count(self)
+        Self::count(self)
     }
 
     fn clear(&self) -> Result<(), ObjectStorageError> {
-        ObjectStorage::clear(self)
+        Self::clear(self)
     }
 }
 

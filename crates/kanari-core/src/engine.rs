@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Blockchain engine core: state orchestration, mempool/DAG integration, and checkpoint flow.
+//!
 //! `kanari-core` provides the central [`BlockchainEngine`] that ties together the Move VM runtime, persistent state management, transaction mempool, parallel execution, and DAG-based consensus. It also exports the [`blockchain::Blockchain`] state machine, [`Checkpoint`] consensus types, and atomic file-I/O utilities.
 use crate::blockchain::Blockchain;
 use crate::consensus::Checkpoint;

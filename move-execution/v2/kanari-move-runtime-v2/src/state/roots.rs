@@ -1,7 +1,10 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::*;
+use super::{
+    Context, KanariUnwrapExt, PACKAGE_INDEX_KEY, PrecomputedSmtChanges, RUNTIME_STATE_SCHEMA_KEY,
+    RUNTIME_STATE_SCHEMA_VERSION, Result, SmtDiagnostics, StateManager, smt,
+};
 use std::collections::BTreeMap;
 
 impl StateManager {
@@ -125,6 +128,7 @@ impl StateManager {
     }
 
     /// Compute SMT state root from the full canonical state view.
+    #[must_use]
     pub fn compute_state_root(&self) -> Vec<u8> {
         self.try_compute_state_root().invariant("state root must be computable")
     }
@@ -152,6 +156,7 @@ impl StateManager {
     }
 
     /// Return a stable snapshot of canonical state-root entries.
+    #[must_use]
     pub fn canonical_state_snapshot(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
         self.try_canonical_state_snapshot().invariant("state snapshot must be readable")
     }
@@ -163,6 +168,7 @@ impl StateManager {
     }
 
     // Return the number of owners in the canonical state.
+    #[must_use]
     pub fn owner_count(&self) -> usize {
         self.try_owner_count().invariant("owner count index must be readable")
     }

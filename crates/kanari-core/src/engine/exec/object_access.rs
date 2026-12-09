@@ -5,10 +5,20 @@
 //! This module provides functionality for validating object access during transaction execution and annotating change-sets with object effects.
 //! It ensures that transactions adhere to the expected ownership and versioning rules for objects in the blockchain state, preventing unauthorized modifications and maintaining consistency.
 //! The module also handles the generation of object change records, which capture the effects of transactions on the state of objects, including creation, mutation, transfer, and deletion events.
-//! All of these features are critical for maintaining the integrity and correctness of the blockchain engine's state during transaction processing.  
+//! All of these features are critical for maintaining the integrity and correctness of the blockchain engine's state during transaction processing.\
 //! Provides helpers for validating object access, annotating change-sets with object effects, and collecting transaction effects for testing purposes.
 //! It also includes functionality for resolving shared inputs at execution time and ensuring that transactions comply with the expected ownership and versioning rules for objects in the blockchain state.
-use super::*;
+use super::{
+    AccountAddress, Arc, ChangeSet, CoinModule, Context, DagEngine, HashSet, KanariAddress,
+    KanariUnwrapExt, ObjectChange, ObjectChangeKind, ObjectInput, ObjectOwnerKind, ObjectRaceError,
+    ObjectRef, Result, StateManager, Transaction, ensure,
+};
+#[cfg(test)]
+use kanari_types::transaction::{SignedTransaction, TransactionEffects};
+#[cfg(test)]
+use log::error;
+#[cfg(test)]
+use std::sync::RwLock;
 
 impl super::BlockchainEngine {
     pub(super) fn annotate_changeset_object_effects(
@@ -306,7 +316,7 @@ impl super::BlockchainEngine {
                 }
                 if stored.digest(&payment.object_id) != payment.digest {
                     return Err(ObjectRaceError {
-                        object_id: payment.object_id.clone(),
+                        object_id: payment.object_id,
                         detail: "gas payment digest mismatch".to_string(),
                     }
                     .into());

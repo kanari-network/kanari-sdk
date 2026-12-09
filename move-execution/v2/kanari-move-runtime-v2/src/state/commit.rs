@@ -1,7 +1,7 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::*;
+use super::{PACKAGE_INDEX_KEY, PrecomputedSmtChanges, Result, StateManager};
 
 impl StateManager {
     /// Raw checkpoint metadata is normally disjoint from canonical objects. If a
@@ -28,7 +28,7 @@ impl StateManager {
     }
 
     /// Commit canonical state together with durable metadata owned by the caller.
-    /// The extra records share the same RocksDB write batch as the state overlay.
+    /// The extra records share the same `RocksDB` write batch as the state overlay.
     pub fn commit_with_raw_update(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
         self.commit_with_raw_updates(vec![(key, value)])
     }

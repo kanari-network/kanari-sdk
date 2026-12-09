@@ -13,5 +13,5 @@ use move_core_types::account_address::AccountAddress;
 
 impl ChangeSet {
     /// Native transfer is an object mutation; no account metadata is recorded.
-    pub fn transfer(&mut self, _from: AccountAddress, _to: AccountAddress, _amount: u64) {}
+    pub const fn transfer(&mut self, _from: AccountAddress, _to: AccountAddress, _amount: u64) {}
 }

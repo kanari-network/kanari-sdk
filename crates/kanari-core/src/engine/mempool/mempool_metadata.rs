@@ -15,7 +15,7 @@ use super::{PendingTransactionMetadata, PendingTransactionRecord, SignedTransact
 /// All conflict/access keys are computed once during signature verification
 /// and reused by later selection and congestion stages.
 #[derive(Debug, Clone)]
-pub(crate) struct VerifiedMempoolTx {
+pub struct VerifiedMempoolTx {
     pub(crate) signed_tx: SignedTransaction,
     pub(crate) tx_hash: Vec<u8>,
     pub(crate) normalized_sender: String,

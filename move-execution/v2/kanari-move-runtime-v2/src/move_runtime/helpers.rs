@@ -72,7 +72,7 @@ impl DynamicFieldResolver for RuntimeDynamicFieldResolver {
         };
         if object.id != field_id
             || object.owner_kind
-                != kanari_types::transaction::ObjectOwnerKind::object_owner(parent_id.clone())
+                != kanari_types::transaction::ObjectOwnerKind::object_owner(parent_id)
         {
             return Err(format!(
                 "dynamic-field object {field_id} has inconsistent identity or owner"
@@ -141,7 +141,7 @@ struct RuntimeWitnessClaimResolver {
 impl WitnessClaimResolver for RuntimeWitnessClaimResolver {
     fn claimed_witnesses(&self) -> Result<Vec<String>, String> {
         load_metadata::<Vec<String>>(&self.store, self.overlay.as_deref(), CLAIMED_WITNESSES_KEY)
-            .map(|claimed| claimed.unwrap_or_default())
+            .map(std::option::Option::unwrap_or_default)
             .map_err(|error| format!("persistent witness-claim read failed: {error}"))
     }
 }
@@ -386,12 +386,12 @@ impl super::MoveRuntime {
             .map(|stored| PolicyObjectSnapshot { type_name: stored.type_name, data: stored.data }))
     }
 
-    /// Check if a struct tag represents a TreasuryCap object.
+    /// Check if a struct tag represents a `TreasuryCap` object.
     pub(crate) fn is_treasury_cap_object(&self, struct_tag: &StructTag) -> bool {
         struct_tag.name.as_str() == CoinModule::TREASURY_CAP_STRUCT
     }
 
-    /// Extract total supply from TreasuryCap bytes
+    /// Extract total supply from `TreasuryCap` bytes
     pub(crate) fn extract_treasury_total_from_bytes(&self, bytes: &[u8]) -> Option<u64> {
         CoinModule::read_treasury_cap_supply(bytes)
     }

@@ -23,7 +23,7 @@ fn committed_hash_key(hash: &[u8], label: &'static str) -> [u8; 32] {
     kanari_types::hash::bytes32_expect(hash, label)
 }
 
-pub(crate) struct PreparedCheckpointState {
+pub struct PreparedCheckpointState {
     pub state_root: Vec<u8>,
     pub smt_changes: Option<PrecomputedSmtChanges>,
     pub state: StateManager,
@@ -59,7 +59,7 @@ impl BlockchainEngine {
         persist_objects: bool,
     ) -> Result<()> {
         let runtime = &self.runtime_pool[0];
-        let mut state_write = state_arc.write().unwrap_or_else(|e| e.into_inner());
+        let mut state_write = state_arc.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         let clock_id = runtime.ensure_system_clock(&mut state_write)?;
         let changeset = runtime.build_native_clock_consensus_commit_prologue(
             &state_write,
@@ -191,7 +191,8 @@ impl BlockchainEngine {
         let executed_at = std::time::Instant::now();
 
         {
-            let mut state_write = state_arc.write().unwrap_or_else(|e| e.into_inner());
+            let mut state_write =
+                state_arc.write().unwrap_or_else(std::sync::PoisonError::into_inner);
             state_write
                 .validate_no_lost_tokens_cached()
                 .context("Supply invariant check failed after checkpoint state execution")?;
@@ -202,8 +203,8 @@ impl BlockchainEngine {
         // instead of cloning the full overlay/access-version maps on the
         // checkpoint hot path.
         let verified_state = match Arc::try_unwrap(state_arc) {
-            Ok(lock) => lock.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()),
-            Err(arc) => arc.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            Ok(lock) => lock.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner),
+            Err(arc) => arc.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
         };
         let (computed_root, smt_changes) =
             verified_state.try_compute_state_root_with_smt_changes()?;
@@ -417,9 +418,7 @@ impl BlockchainEngine {
             if let Err(e) = self.persist_blockchain_snapshot(&chain) {
                 drop(chain);
                 anyhow::bail!(
-                    "Failed to persist blockchain metadata for checkpoint {}: {}. The committed state is protected by a durable recovery marker; restart the node to finish metadata recovery.",
-                    checkpoint_sequence,
-                    e
+                    "Failed to persist blockchain metadata for checkpoint {checkpoint_sequence}: {e}. The committed state is protected by a durable recovery marker; restart the node to finish metadata recovery."
                 );
             }
         }

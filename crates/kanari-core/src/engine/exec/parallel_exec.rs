@@ -6,7 +6,10 @@
 //! It includes functions for scheduling transactions into waves based on their access patterns, executing each wave in parallel, and applying the resulting changesets to the blockchain state.
 //! The module also handles error recovery, including retrying failed transactions serially and ensuring that the final state is consistent and valid.
 //! The wave-based execution model allows for efficient parallel processing of transactions while maintaining the correctness and integrity of the blockchain state.
-use super::*;
+use super::{
+    Arc, Context, IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
+    ParallelIterator, Result, RwLock, SignedTransaction, StateManager, TransactionEffects, error,
+};
 
 impl super::BlockchainEngine {
     /// Executes transactions in deterministic parallel waves and returns their effects.
@@ -164,7 +167,7 @@ impl super::BlockchainEngine {
             )
         };
         let merged_applied_at = std::time::Instant::now();
-        let apply_batches = apply_result.as_ref().map(|(batches, _)| *batches).unwrap_or(0);
+        let apply_batches = apply_result.as_ref().map_or(0, |(batches, _)| *batches);
         // `prepare_checkpoint_state_inner` owns the strict supply boundary: it
         // validates the exact candidate after this executor returns and before
         // the state is committed. Applying the same full object inventory scan
@@ -174,7 +177,7 @@ impl super::BlockchainEngine {
             let validate_owned_fastpath =
                 Self::env_flag_enabled("KANARI_VALIDATE_OWNED_FASTPATH_SUPPLY");
             if validate_owned_fastpath {
-                apply_result.map(|_| ()).and_then(|_| candidate.validate_no_lost_tokens_cached())
+                apply_result.map(|_| ()).and_then(|()| candidate.validate_no_lost_tokens_cached())
             } else {
                 apply_result.map(|_| ())
             }

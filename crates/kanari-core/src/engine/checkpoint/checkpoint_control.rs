@@ -4,7 +4,11 @@
 //! Checkpoint control and DAG consensus logic for the blockchain engine.
 //! This module contains the logic for producing checkpoints, verifying state roots, and managing DAG consensus.
 //! It is used by the blockchain engine to coordinate checkpoint production and validation across authorities in the network.
-use super::*;
+use super::{
+    AccountAddress, Arc, BTreeMap, ChangeSet, Checkpoint, CheckpointInfo, CheckpointProductionInfo,
+    Context, DagProductionPolicy, DagVertex, KanariAddress, Ordering, Result, RwLock,
+    SignedTransaction, ensure, normalize_consensus_authority_id,
+};
 
 impl super::BlockchainEngine {
     /// Verifies whether a computed state root matches the checkpoint's root.
@@ -20,8 +24,7 @@ impl super::BlockchainEngine {
 
         if Self::strict_checkpoint_roots_required() {
             anyhow::bail!(
-                "Checkpoint #{} state root mismatch: strict verification failed",
-                checkpoint_sequence
+                "Checkpoint #{checkpoint_sequence} state root mismatch: strict verification failed"
             );
         }
 
@@ -248,8 +251,8 @@ impl super::BlockchainEngine {
         self.dag_engine_instance()?.add_network_vertex(vertex)
     }
 
-    pub(super) fn clone_for_dag(&self) -> BlockchainEngine {
-        BlockchainEngine {
+    pub(super) fn clone_for_dag(&self) -> Self {
+        Self {
             blockchain: self.blockchain.clone(),
             state: self.state.clone(),
             mempool: self.mempool.clone(),
@@ -282,16 +285,19 @@ impl super::BlockchainEngine {
     }
 
     /// Returns this node's consensus authority ID.
+    #[must_use]
     pub fn authority_id(&self) -> &str {
         &self.authority_id
     }
 
     /// Returns the list of all authority IDs in the network.
+    #[must_use]
     pub fn authorities(&self) -> &[String] {
         &self.authorities
     }
 
     /// Returns true when the given consensus authority ID is part of the known validator set.
+    #[must_use]
     pub fn is_validator_authority(&self, authority_id: &str) -> bool {
         let normalized = normalize_consensus_authority_id(authority_id);
         self.authorities.iter().any(|a| a == &normalized) || self.authority_id == normalized
@@ -320,13 +326,13 @@ impl super::BlockchainEngine {
         }
         for authority in &self.authorities {
             let key = authority_public_keys.get(authority).ok_or_else(|| {
-                anyhow::anyhow!("Missing consensus public key for authority {}", authority)
+                anyhow::anyhow!("Missing consensus public key for authority {authority}")
             })?;
             let key_bytes: [u8; 32] = key.as_slice().try_into().map_err(|_| {
-                anyhow::anyhow!("Invalid consensus public key length for {}", authority)
+                anyhow::anyhow!("Invalid consensus public key length for {authority}")
             })?;
             ed25519_dalek::VerifyingKey::from_bytes(&key_bytes).map_err(|e| {
-                anyhow::anyhow!("Invalid consensus public key for {}: {}", authority, e)
+                anyhow::anyhow!("Invalid consensus public key for {authority}: {e}")
             })?;
         }
 
@@ -367,8 +373,7 @@ impl super::BlockchainEngine {
         Ok(format!(
             "# HELP dropped_invalid_pending_tx_total Total invalid pending transactions dropped after deterministic execution failure\n\
              # TYPE dropped_invalid_pending_tx_total counter\n\
-             dropped_invalid_pending_tx_total {}\n",
-            invalid_pending_drop_count,
+             dropped_invalid_pending_tx_total {invalid_pending_drop_count}\n",
         ))
     }
 

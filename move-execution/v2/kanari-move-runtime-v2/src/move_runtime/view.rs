@@ -1,7 +1,10 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::*;
+use super::{
+    AccountAddress, IdentStr, Identifier, KanariUnwrapExt, ModuleId, MoveRuntime, ObjectInput,
+    ParamProbe, Result, TypeTag,
+};
 
 impl MoveRuntime {
     /// Execute a read-only function without persisting any state changes.
@@ -22,7 +25,7 @@ impl MoveRuntime {
         } else {
             package_addr
         };
-        let addr = AccountAddress::from_hex_literal(&format!("0x{}", addr_hex))
+        let addr = AccountAddress::from_hex_literal(&format!("0x{addr_hex}"))
             .require("Invalid package address")?;
 
         let module_id = ModuleId::new(addr, Identifier::new(module_name)?);
@@ -50,10 +53,8 @@ impl MoveRuntime {
 
             let mut explicit_object_bindings = object_inputs.iter();
             for (i, param_type) in func.parameters.iter().enumerate() {
-                if MoveRuntime::object_param_mutability(param_type, |t| {
-                    probe.is_key_struct_param(t)
-                })
-                .is_some()
+                if Self::object_param_mutability(param_type, |t| probe.is_key_struct_param(t))
+                    .is_some()
                     && !probe.is_tx_context_param(param_type)
                     && let Some(explicit_input) = explicit_object_bindings.next()
                 {

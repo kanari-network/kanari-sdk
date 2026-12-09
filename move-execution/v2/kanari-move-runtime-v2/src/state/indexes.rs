@@ -3,10 +3,14 @@
 
 //! Derived index lists (owners, owned objects, collections).
 
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, Context, OWNER_INDEX_KEY, ObjectOwnerKind, PACKAGE_INDEX_KEY, Result,
+    StateManager, StoredObject, canonical_object_id, collection_members_key, ensure,
+    owned_index_key,
+};
 
 impl StateManager {
-    /// Remove object_index entries that no longer have a backing object record.
+    /// Remove `object_index` entries that no longer have a backing object record.
     /// This keeps index/object invariants consistent when external persistence
     /// paths (runtime object storage) updated objects directly.
     pub(crate) fn prune_stale_object_index(&mut self) -> Result<()> {
@@ -93,7 +97,7 @@ impl StateManager {
     /// Buffer derived-index writes for one batch apply. Every object write still
     /// goes through the overlay immediately; only the derived lists are folded
     /// once per batch instead of once per transaction.
-    pub fn begin_index_batch(&mut self) {
+    pub const fn begin_index_batch(&mut self) {
         self.index_batch_depth = self.index_batch_depth.saturating_add(1);
     }
 
@@ -145,6 +149,7 @@ impl StateManager {
     }
 
     /// Retrieve all collection IDs from the index.
+    #[must_use]
     pub fn get_all_collection_ids(&self) -> Vec<String> {
         self.try_get_all_collection_ids()
             .unwrap_or_else(|error| Self::log_index_read_error("nft_collection_index", error))
@@ -156,6 +161,7 @@ impl StateManager {
     }
 
     /// Retrieve NFT IDs for the specified collection.
+    #[must_use]
     pub fn get_collection_nft_ids(&self, collection_id: &str) -> Vec<String> {
         self.try_get_collection_nft_ids(collection_id).unwrap_or_else(|error| {
             Self::log_index_read_error(&format!("collection_members:{collection_id}"), error)

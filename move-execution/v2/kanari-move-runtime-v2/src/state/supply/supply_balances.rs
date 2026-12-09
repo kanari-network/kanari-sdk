@@ -5,7 +5,11 @@
 //! objects. Both are read from canonical `Coin<T>`/`Balance<T>` bytes; no stored
 //! ledger row or separate supply table is consulted.
 
-use super::*;
+use super::{
+    AccountAddress, BTreeMap, BTreeSet, BalanceModule, CoinModule, Context, FromStr, GAS_COIN,
+    KanariUnwrapExt, OWNER_INDEX_KEY, ObjectOwnerKind, ObjectSupplyInventory, Result, StateManager,
+    StoredObject, StructTag, canonical_object_id, ensure, object_key, owned_objects_key,
+};
 use anyhow::bail;
 use kanari_types::genesis::GenesisModule;
 use kanari_types::layout::{MOVE_U64_BYTES, MOVE_UID_BYTES};
@@ -34,15 +38,15 @@ enum ResolvedType {
     /// layout of its own and is only used to reconstruct `Coin<T>`/`Balance<T>`
     /// tags while decoding fields.
     Opaque(TypeTag),
-    Vector(Box<ResolvedType>),
+    Vector(Box<Self>),
     /// `std::option::Option<T>` has a one-byte vector length (0 or 1) in BCS.
     Option {
         tag: StructTag,
-        inner: Box<ResolvedType>,
+        inner: Box<Self>,
     },
     Struct {
         tag: StructTag,
-        fields: Vec<ResolvedType>,
+        fields: Vec<Self>,
     },
 }
 
@@ -182,8 +186,7 @@ impl StateManager {
             let token_type = CoinModule::normalize_token_type(&cap_token);
             ensure!(
                 issued.insert(token_type.clone(), cap_supply).is_none(),
-                "Duplicate TreasuryCap objects for token {}: {object_id}",
-                token_type
+                "Duplicate TreasuryCap objects for token {token_type}: {object_id}"
             );
         }
 
@@ -815,7 +818,7 @@ fn read_fixed(data: &[u8], offset: usize, size: usize) -> Result<usize> {
     Ok(end)
 }
 
-fn fixed_size(layout: &ResolvedType) -> usize {
+const fn fixed_size(layout: &ResolvedType) -> usize {
     match layout {
         ResolvedType::Bool | ResolvedType::U8 => 1,
         ResolvedType::U16 => 2,

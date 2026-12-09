@@ -27,6 +27,7 @@ impl KanariMoveResolver {
         Self { state, object_storage, read_trace: None }
     }
 
+    #[must_use]
     pub fn tracing_clone_with_overlay(
         &self,
         overlay: Option<crate::StateOverlay>,
@@ -38,7 +39,7 @@ impl KanariMoveResolver {
 
     /// Clone with an externally owned read trace. Entry execution and its
     /// consensus policy gates share one trace so every dynamic-field read made
-    /// on behalf of a transaction lands in the same ChangeSet manifest.
+    /// on behalf of a transaction lands in the same `ChangeSet` manifest.
     pub fn tracing_clone_with_overlay_and_trace(
         &self,
         overlay: Option<crate::StateOverlay>,

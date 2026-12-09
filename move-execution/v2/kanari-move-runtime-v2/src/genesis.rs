@@ -162,8 +162,8 @@ fn publish_framework_bundle(
         ) {
             Ok(changeset) => changeset,
             Err(e) => {
-                log::error!("   ❌ Failed to publish {}: {:?}", module_name, e);
-                return Err(e).context(format!("Failed to publish module: {}", module_name));
+                log::error!("   ❌ Failed to publish {module_name}: {e:?}");
+                return Err(e).context(format!("Failed to publish module: {module_name}"));
             }
         };
 
@@ -281,7 +281,7 @@ fn execute_framework_init(
             Ok(())
         }
         Err(e) => {
-            log::error!("   ❌ Failed to execute {module_name}::init(): {:?}", e);
+            log::error!("   ❌ Failed to execute {module_name}::init(): {e:?}");
             Err(e).context(format!("{module_name}::init() execution failed"))
         }
     }

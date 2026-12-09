@@ -4,7 +4,11 @@
 //! Access-set conflict detection and dependency-aware apply batching.
 //! This module provides functions for detecting conflicts between state access sets and scheduling changeset applications in a dependency-aware manner.
 //! The functions in this module are used by the blockchain engine to ensure that changesets are applied in a way that respects dependencies and avoids conflicts, while also allowing for efficient batching of changeset applications.
-use super::*;
+use super::{
+    ChangeSet, CoinModule, CollectionModule, DEFAULT_DEPENDENCY_APPLY_BATCH_CAP,
+    DEFAULT_MAX_OWNED_FAST_CHECKPOINT_TRANSACTIONS, GAS_COIN, Result, SignedTransaction,
+    StateAccessSet, StateManager, env_flag_default_true, env_usize_positive,
+};
 
 impl super::BlockchainEngine {
     pub(super) fn owned_conflict_keys_are_disjoint(
@@ -140,13 +144,12 @@ impl super::BlockchainEngine {
         // fast path; other callers derive the whole batch once, with the shared
         // dynamic-field fence already propagated.
         let computed_sets;
-        let access_sets = match precomputed_access_sets {
-            Some(sets) => sets,
-            None => {
-                computed_sets =
-                    kanari_move_runtime_v2::changeset::deterministic_access_sets(changesets.iter());
-                &computed_sets
-            }
+        let access_sets = if let Some(sets) = precomputed_access_sets {
+            sets
+        } else {
+            computed_sets =
+                kanari_move_runtime_v2::changeset::deterministic_access_sets(changesets.iter());
+            &computed_sets
         };
 
         for (index, _) in changesets.iter().enumerate() {

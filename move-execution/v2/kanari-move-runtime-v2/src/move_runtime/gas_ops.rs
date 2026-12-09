@@ -16,7 +16,7 @@ use kanari_types::gas::{GasMeter, GasOperation};
 use move_core_types::language_storage::ModuleId;
 
 impl super::MoveRuntime {
-    /// Helper to apply gas accounting to a ChangeSet. Handles sender debit + sequence increment
+    /// Helper to apply gas accounting to a `ChangeSet`. Handles sender debit + sequence increment
     /// metadata only. Monetary gas charging is owned by the engine layer so every
     /// execution path debits exactly once.
     pub(crate) fn apply_gas_info(
@@ -55,7 +55,7 @@ impl super::MoveRuntime {
         Ok(())
     }
 
-    /// Calculate storage bytes written from Move VM changeset and Kanari ChangeSet
+    /// Calculate storage bytes written from Move VM changeset and Kanari `ChangeSet`
     pub(crate) fn calculate_storage_impact(
         &self,
         move_cs: &move_core_types::effects::ChangeSet,

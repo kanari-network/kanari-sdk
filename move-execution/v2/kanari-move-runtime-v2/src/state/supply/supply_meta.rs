@@ -6,7 +6,7 @@
 //! Display readers decode the object bytes directly. Metadata is never copied
 //! into a separate value store.
 
-use super::*;
+use super::{AccountAddress, CoinModule, Deserialize, Result, StateManager};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoinMetadataView {

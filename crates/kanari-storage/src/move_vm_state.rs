@@ -30,19 +30,20 @@ impl MoveVMState {
 
     /// Use an already-open persistent store shared with the chain state.
     pub fn new(store: Arc<PersistentStore>) -> Self {
-        MoveVMState { store, overlay: None, read_cache: Arc::new(Mutex::new(HashMap::new())) }
+        Self { store, overlay: None, read_cache: Arc::new(Mutex::new(HashMap::new())) }
     }
 
     /// Return the shared backing store so callers can create isolated runtime caches
     /// over the same canonical module database.
+    #[must_use]
     pub fn store(&self) -> Arc<PersistentStore> {
         self.store.clone()
     }
 
-    /// Create an in-memory MoveVMState for testing or Miri (no filesystem ops).
+    /// Create an in-memory `MoveVMState` for testing or Miri (no filesystem ops).
     pub fn new_in_memory() -> Result<Self> {
         let store = PersistentStore::open_in_memory()?;
-        Ok(MoveVMState {
+        Ok(Self {
             store: Arc::new(store),
             overlay: None,
             read_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -54,13 +55,14 @@ impl MoveVMState {
         // Allow an explicit Move VM DB path override.
         let db_path = std::env::var("KANARI_MOVE_VM_DB").ok().map(PathBuf::from);
         let store = PersistentStore::open_with_path(db_path)?;
-        Ok(MoveVMState {
+        Ok(Self {
             store: Arc::new(store),
             overlay: None,
             read_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
+    #[must_use]
     pub fn with_overlay(&self, overlay: Option<crate::StateOverlay>) -> Self {
         Self { store: self.store.clone(), overlay, read_cache: self.read_cache.clone() }
     }
@@ -90,7 +92,7 @@ impl MoveVMState {
         if let Some(cached) = self
             .read_cache
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(key)
             .cloned()
         {
@@ -102,7 +104,7 @@ impl MoveVMState {
         let raw = self.store.load_raw(key)?;
         self.read_cache
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key.to_vec(), raw.clone());
         raw.as_ref().map(|bytes| bcs::from_bytes(bytes).map_err(Into::into)).transpose()
     }

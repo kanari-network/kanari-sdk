@@ -122,9 +122,9 @@ pub(crate) struct ObjectSupplyInventory {
 }
 
 /// Global state manager for accounts and balances
-/// This is a pure data layer that applies ChangeSet from Move VM execution
+/// This is a pure data layer that applies `ChangeSet` from Move VM execution
 ///
-/// Refactored to use RocksDB via PersistentStore for unlimited capacity.
+/// Refactored to use `RocksDB` via `PersistentStore` for unlimited capacity.
 #[derive(Debug, Clone)]
 pub struct StateManager {
     pub store: Arc<PersistentStore>,
@@ -140,7 +140,7 @@ pub struct StateManager {
     /// Monotonic versions for deterministic conflict validation. Runtime metadata
     /// is persisted atomically with the overlay but excluded from the state root.
     /// Hash map internally (hot per-key increments); snapshots convert to the
-    /// ordered BTreeMap form at the API boundary. Shared by clone (like the
+    /// ordered `BTreeMap` form at the API boundary. Shared by clone (like the
     /// overlay) and copied on first mutation, so speculative state clones do
     /// not deep-copy tens of thousands of version entries.
     access_versions: Arc<ahash::AHashMap<Vec<u8>, u64>>,
@@ -168,9 +168,7 @@ impl StateManager {
         match stored {
             Some(v) if v == RUNTIME_STATE_SCHEMA_VERSION => Ok(()),
             Some(v) => anyhow::bail!(
-                "Unsupported runtime state schema version: found {}, expected {}",
-                v,
-                RUNTIME_STATE_SCHEMA_VERSION
+                "Unsupported runtime state schema version: found {v}, expected {RUNTIME_STATE_SCHEMA_VERSION}"
             ),
             None => {
                 self.save_internal(RUNTIME_STATE_SCHEMA_KEY, &RUNTIME_STATE_SCHEMA_VERSION)?;
@@ -181,6 +179,7 @@ impl StateManager {
     }
 
     /// Create a new in-memory state manager for testing
+    #[must_use]
     pub fn new_in_memory() -> Self {
         Self::try_new_in_memory().invariant("failed to create in-memory state manager")
     }
@@ -194,6 +193,7 @@ impl StateManager {
     }
 
     /// Get a clone of the underlying persistent store.
+    #[must_use]
     pub fn store(&self) -> Arc<PersistentStore> {
         self.store.clone()
     }

@@ -1,7 +1,12 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::*;
+use super::{
+    AccountAddress, ChangeSet, Context, EntryFunctionObjectContext, ExecutionOptions, GasOperation,
+    HashSet, IdentStr, KanariAddress, KanariMoveResolver, KanariUnwrapExt, LoadedMutableObject,
+    ModuleId, MoveRuntime, MoveVM, ObjectInput, ObjectOwnerKind, ParamProbe, Result, RuntimeType,
+    Session, SessionNativeOutputs, TxContextModule, TypeTag, blake3, ensure,
+};
 use kanari_types::coin::CoinModule;
 use kanari_types::layout::MOVE_UID_BYTES;
 use std::collections::{BTreeMap, BTreeSet};
@@ -192,7 +197,7 @@ impl MoveRuntime {
         let mut used_explicit_object_bindings = HashSet::new();
 
         let mut ty_args_loaded = vec![];
-        for tag in type_args.iter() {
+        for tag in &type_args {
             ty_args_loaded.push(session.load_type(tag).require("Object storage operation failed")?);
         }
 
@@ -282,9 +287,8 @@ impl MoveRuntime {
             }
 
             for (i, param_type) in func.parameters.iter().enumerate() {
-                let object_mutability = MoveRuntime::object_param_mutability(param_type, |t| {
-                    probe.is_key_struct_param(t)
-                });
+                let object_mutability =
+                    Self::object_param_mutability(param_type, |t| probe.is_key_struct_param(t));
 
                 if i >= final_args.len() {
                     let needs_declared_object_input = !bypass_entry_check
@@ -485,8 +489,7 @@ impl MoveRuntime {
                     if move_vm_types::values::Value::simple_deserialize(arg, &layout).is_none() {
                         let expected_type = probe
                             .type_tag_for_param(param_type)
-                            .map(|tag| tag.to_string())
-                            .unwrap_or_else(|| format!("{param_type:?}"));
+                            .map_or_else(|| format!("{param_type:?}"), |tag| tag.to_string());
                         anyhow::bail!(
                             "Failed to deserialize Move entry argument {index} for {module_id}::{function_name}: expected {expected_type}, received {} bytes",
                             arg.len()
@@ -497,7 +500,7 @@ impl MoveRuntime {
         }
 
         // Extensions are already added by create_session_with_storage_ext() - no need to add again
-        let provided_gas_limit = gas_info.map(|(limit, _)| limit).unwrap_or(1_000_000);
+        let provided_gas_limit = gas_info.map_or(1_000_000, |(limit, _)| limit);
         let mut metered_gas = crate::kanari_gas_meter::KanariGasMeter::new(provided_gas_limit);
         let execution_result = if bypass_entry_check {
             session.execute_function_bypass_visibility(
@@ -557,7 +560,7 @@ impl MoveRuntime {
                             owner_kind.clone(),
                             id,
                             type_name,
-                            data.clone(),
+                            data,
                             version + 1,
                             "writeback",
                         );
@@ -645,7 +648,7 @@ impl MoveRuntime {
                         self.persist_created_objects(&cs)?;
                     }
                 }
-                Err(anyhow::anyhow!("exec error: {:?}", e))
+                Err(anyhow::anyhow!("exec error: {e:?}"))
             }
         }
     }

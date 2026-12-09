@@ -6,7 +6,10 @@
 //! It includes checks for transaction size, object references, gas payment validity, and other protocol-specific rules to prevent malformed or invalid transactions from entering the system.
 //! The validation process helps maintain the integrity of the blockchain by rejecting transactions that do not meet the required criteria, ensuring that only well-formed transactions are processed and executed.
 //!
-use super::*;
+use super::{
+    Context, KanariAddress, MAX_TRANSACTION_BYTES, MAX_TRANSACTION_GAS_LIMIT,
+    MAX_TRANSACTION_OBJECTS, Result, Transaction, ensure, gas_price_is_valid, parse_type_tag,
+};
 
 impl super::BlockchainEngine {
     /// Reject malformed payloads at admission so they cannot occupy a mempool
@@ -47,16 +50,13 @@ impl super::BlockchainEngine {
     ) -> Result<()> {
         ensure!(
             serialized_tx_bytes <= MAX_TRANSACTION_BYTES,
-            "Transaction exceeds {} byte admission limit",
-            MAX_TRANSACTION_BYTES
+            "Transaction exceeds {MAX_TRANSACTION_BYTES} byte admission limit"
         );
         let object_count = tx.object_inputs_ref().len()
-            + tx.gas_payment_ref().map(|payment| payment.payment_objects.len()).unwrap_or(0);
+            + tx.gas_payment_ref().map_or(0, |payment| payment.payment_objects.len());
         ensure!(
             object_count <= MAX_TRANSACTION_OBJECTS,
-            "Transaction references {} objects, exceeding maximum {}",
-            object_count,
-            MAX_TRANSACTION_OBJECTS
+            "Transaction references {object_count} objects, exceeding maximum {MAX_TRANSACTION_OBJECTS}"
         );
         // Object ids must canonicalize: storage and access tracking key by
         // the canonical full form, so a non-hex id can never resolve.

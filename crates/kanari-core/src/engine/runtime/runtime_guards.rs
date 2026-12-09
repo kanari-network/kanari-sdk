@@ -5,12 +5,13 @@
 //! This module defines the configuration for runtime guards that enforce safety and consistency in the blockchain engine.
 //! It also provides functionality for generating health reports that include the status of supply invariants and other runtime checks.
 //! The guards ensure that the engine operates correctly under various network conditions and configurations, while the health reports provide visibility into the current state of the runtime and any potential issues that may arise.
-use super::*;
+use super::{BlockchainEngine, DEFAULT_NETWORK, Result, StateManager, env};
 
-pub(crate) fn strict_guard_required(network: &str, override_value: Option<&str>) -> bool {
-    override_value.map(kanari_types::env::flag_enabled_loose).unwrap_or_else(|| {
-        !(network.eq_ignore_ascii_case("local") || network.eq_ignore_ascii_case("test"))
-    })
+pub fn strict_guard_required(network: &str, override_value: Option<&str>) -> bool {
+    override_value.map_or_else(
+        || !(network.eq_ignore_ascii_case("local") || network.eq_ignore_ascii_case("test")),
+        kanari_types::env::flag_enabled_loose,
+    )
 }
 
 /// Configuration flags controlling production runtime safety guards.
@@ -33,18 +34,21 @@ pub struct RuntimeHealthReport {
 
 impl RuntimeHealthReport {
     /// Returns a human-readable status string for the runtime health.
-    pub fn status(&self) -> &'static str {
+    #[must_use]
+    pub const fn status(&self) -> &'static str {
         if self.supply_invariants_ok { "ok" } else { "degraded" }
     }
 }
 
 impl BlockchainEngine {
     /// Returns the name of the current network from the environment.
+    #[must_use]
     pub fn network_name() -> String {
         env::var("KANARI_NETWORK").unwrap_or_else(|_| DEFAULT_NETWORK.to_string())
     }
 
     /// Returns whether strict persistent storage is required for this network.
+    #[must_use]
     pub fn strict_persistence_required() -> bool {
         strict_guard_required(
             &Self::network_name(),
@@ -53,6 +57,7 @@ impl BlockchainEngine {
     }
 
     /// Returns whether strict checkpoint root validation is required for this network.
+    #[must_use]
     pub fn strict_checkpoint_roots_required() -> bool {
         strict_guard_required(
             &Self::network_name(),
@@ -61,11 +66,13 @@ impl BlockchainEngine {
     }
 
     /// Returns whether fail-fast on supply invariant violations is enabled.
-    pub fn fail_fast_supply_enabled() -> bool {
+    #[must_use]
+    pub const fn fail_fast_supply_enabled() -> bool {
         StateManager::supply_invariant_fail_fast_enabled()
     }
 
     /// Returns the current runtime guard configuration.
+    #[must_use]
     pub fn runtime_guard_config(&self) -> RuntimeGuardConfig {
         RuntimeGuardConfig {
             network: Self::network_name(),
@@ -77,11 +84,12 @@ impl BlockchainEngine {
     }
 
     /// Generates a health report including supply invariant validation.
+    #[must_use]
     pub fn runtime_health_report(&self) -> RuntimeHealthReport {
         let supply_invariant_error = self
             .state
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .validate_supply_invariants()
             .err()
             .map(|e| e.to_string());

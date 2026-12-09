@@ -15,10 +15,12 @@ impl TransactionScheduler {
     /// Bounds speculative memory, resolver traces, and retry amplification.
     pub const MAX_SPECULATIVE_WAVE_SIZE: usize = 128;
 
+    #[must_use]
     pub const fn requires_serial_execution() -> bool {
         false
     }
 
+    #[must_use]
     pub fn schedule(transactions: Vec<SignedTransaction>) -> Vec<Vec<SignedTransaction>> {
         // Optimistic scheduling: keep deterministic order, bound speculative wave size,
         // and let execution/commit validation detect real conflicts. This allows disjoint

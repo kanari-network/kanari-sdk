@@ -3,7 +3,7 @@
 
 //! Per-token holder lookup derived directly from canonical coin objects.
 
-use super::*;
+use super::{AccountAddress, BTreeSet, CoinModule, Result, StateManager};
 
 impl StateManager {
     /// Returns every address with a positive balance of `token_type`.

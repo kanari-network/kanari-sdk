@@ -4,12 +4,13 @@
 //! Supply invariant enforcement. Balances and supply are object-derived; no
 //! owner ledger is consulted or updated here.
 
-use super::*;
+use super::{Result, StateManager};
 
 impl StateManager {
     /// Supply invariant checks are always fail-closed. A corrupt supply must
     /// never boot or commit silently on any network.
-    pub fn supply_invariant_fail_fast_enabled() -> bool {
+    #[must_use]
+    pub const fn supply_invariant_fail_fast_enabled() -> bool {
         true
     }
 
@@ -18,7 +19,7 @@ impl StateManager {
         context: &str,
         error: &anyhow::Error,
     ) -> Result<()> {
-        log::error!("[StateManager] Supply invariant check failed {}: {error:#}", context);
-        anyhow::bail!("Supply invariant check failed {}: {error:#}", context)
+        log::error!("[StateManager] Supply invariant check failed {context}: {error:#}");
+        anyhow::bail!("Supply invariant check failed {context}: {error:#}")
     }
 }

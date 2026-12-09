@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 mod serde_vecdeque {
-    use super::*;
+    use super::{Result, Serialize, VecDeque};
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S, T>(data: &VecDeque<T>, serializer: S) -> Result<S::Ok, S::Error>
@@ -73,6 +73,7 @@ fn default_dag_checkpoints() -> VecDeque<Checkpoint> {
 
 impl Blockchain {
     /// Creates a new blockchain pre-loaded with the genesis checkpoint.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             dag_checkpoints: vec![Checkpoint::genesis()].into(),
@@ -85,6 +86,7 @@ impl Blockchain {
     }
 
     /// Returns a reference to the most recently committed checkpoint.
+    #[must_use]
     pub fn latest_checkpoint(&self) -> &Checkpoint {
         self.dag_checkpoints
             .back()
@@ -92,12 +94,14 @@ impl Blockchain {
     }
 
     /// Returns the sequence number of the latest checkpoint (chain height).
+    #[must_use]
     pub fn height(&self) -> u64 {
         self.latest_checkpoint().sequence
     }
 
     /// Returns `true` if the given transaction hash has already been executed
     /// and is present in the replay-protection index.
+    #[must_use]
     pub fn is_transaction_hash_executed(&self, tx_hash: &[u8]) -> bool {
         self.executed_tx_hashes.contains(tx_hash)
     }
@@ -286,11 +290,13 @@ impl Blockchain {
     ///
     /// Returns `None` if the checkpoint has been evicted from the retained
     /// window or does not exist.
+    #[must_use]
     pub fn get_checkpoint(&self, sequence: u64) -> Option<&Checkpoint> {
         self.dag_checkpoints.iter().find(|checkpoint| checkpoint.sequence == sequence)
     }
 
     /// Returns the lifetime transaction count (monotonically increasing).
+    #[must_use]
     pub fn get_transaction_count(&self) -> usize {
         self.total_transaction_count
             .max(self.tx_location_index.len())
@@ -302,6 +308,7 @@ impl Blockchain {
     ///
     /// Only the canonical `tx_location_index` is consulted. An absent index
     /// entry means the transaction is not retained; no alternate scan is used.
+    #[must_use]
     pub fn get_transaction_location_with_effect(
         &self,
         tx_hash: &[u8],

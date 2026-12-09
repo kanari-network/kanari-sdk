@@ -3,7 +3,10 @@
 
 //! Treasury persistence and owned-object index maintenance for apply.
 
-use super::*;
+use super::{
+    AccountAddress, GAS_COIN, OWNER_INDEX_KEY, ObjectOwnerKind, Result, StateManager, ensure,
+    owned_index_key, owned_objects_key,
+};
 
 impl StateManager {
     /// Canonical owned-object id used as the index key.
@@ -32,9 +35,7 @@ impl StateManager {
         let issued = self.issued_supply_for_token(GAS_COIN)?;
         ensure!(
             issued >= burn_amount,
-            "Native TreasuryCap underflow: explicit burn {} exceeds issued {}",
-            burn_amount,
-            issued
+            "Native TreasuryCap underflow: explicit burn {burn_amount} exceeds issued {issued}"
         );
         self.save_native_total_supply(issued - burn_amount)
     }

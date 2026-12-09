@@ -7,12 +7,16 @@
 //! reviewers can audit all deny/pause enforcement in one place. Call sites
 //! remain in entry.rs: before parameter binding and before persistence.
 
-use super::*;
+use super::{
+    AccountAddress, Arc, ChangeSet, DeletedObjectsExt, DynamicFieldsExt, EventsExt, IdentStr,
+    KanariMoveResolver, ModuleId, MoveRuntime, MoveVM, Mutex, NativeContextExtensions,
+    PolicyObjectSnapshot, Result, RuntimeType, Session, TransferredObject, TransferredObjectsExt,
+};
 use kanari_types::{coin::CoinModule, krc_721::Krc721Module};
 use std::collections::BTreeSet;
 
 /// Gas budget for one framework deny-policy read inside a consensus gate.
-pub(crate) const DENY_POLICY_GAS_BUDGET: u64 = 1_000_000;
+pub const DENY_POLICY_GAS_BUDGET: u64 = 1_000_000;
 
 impl MoveRuntime {
     // Create a new Move session with the given resolver and a set of extensions
@@ -80,8 +84,7 @@ impl MoveRuntime {
                 values
                     .return_values
                     .first()
-                    .map(|(bytes, _)| !bytes.is_empty() && bytes[0] != 0)
-                    .unwrap_or(false),
+                    .is_some_and(|(bytes, _)| !bytes.is_empty() && bytes[0] != 0),
             )),
             Err(error) => {
                 log::warn!(
@@ -117,8 +120,7 @@ impl MoveRuntime {
                 values
                     .return_values
                     .first()
-                    .map(|(bytes, _)| !bytes.is_empty() && bytes[0] != 0)
-                    .unwrap_or(false),
+                    .is_some_and(|(bytes, _)| !bytes.is_empty() && bytes[0] != 0),
             )),
             Err(error) => {
                 log::warn!(

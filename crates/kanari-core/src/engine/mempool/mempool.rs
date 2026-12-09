@@ -6,7 +6,13 @@
 //! It includes functions for submitting transactions, verifying their signatures, checking for duplicates, and enforcing limits on the number of pending transactions per sender and per access key.
 //! The module also handles memory accounting for pending transactions and ensures that the mempool does not exceed configured size limits.       
 use super::mempool_metadata::VerifiedMempoolTx;
-use super::*;
+use super::{
+    Arc, BlockchainEngine, ChangeSet, Context, IndexedParallelIterator, IntoParallelIterator,
+    IntoParallelRefIterator, MAX_MEMPOOL_BYTES, MAX_MEMPOOL_SIZE,
+    MAX_PENDING_PER_PRIMARY_ACCESS_LANE, MAX_PENDING_PER_SENDER, ParallelIterator, ParallelSlice,
+    ParallelSliceMut, PendingTransactionMetadata, PendingTransactionRecord, Result, RwLock,
+    SignedTransaction, ensure,
+};
 use ahash::AHashSet;
 use kanari_crypto::keys::{CurveType, KeyPair};
 use kanari_crypto::signatures::zk_authenticator::record_zklogin_admission;
@@ -14,7 +20,7 @@ use kanari_crypto::{BatchVerificationItem, verify_batch_with_curve};
 use kanari_types::env::env_flag;
 
 /// Trait for normalizing address strings used across the engine.
-pub(crate) trait NormalizeAddr {
+pub trait NormalizeAddr {
     fn normalize_addr(addr: &str) -> String;
 }
 
@@ -151,9 +157,7 @@ impl BlockchainEngine {
             let local = self.get_stats().height;
             let observed = self.observed_network_height();
             anyhow::bail!(
-                "Node is catching up with network (local_height={}, observed_height={}); retry after sync",
-                local,
-                observed
+                "Node is catching up with network (local_height={local}, observed_height={observed}); retry after sync"
             );
         }
 
@@ -224,21 +228,18 @@ impl BlockchainEngine {
                 let tx = &signed_tx.transaction;
                 let sender = tx.sender_address();
                 let uncached;
-                let cached = match sender_cache.get(sender) {
-                    Some(cached) => cached,
-                    None => {
-                        log::warn!(
-                            "[MEMPOOL] Sender normalization cache miss for verified transaction; normalizing inline"
-                        );
-                        uncached = CachedSender {
-                            sender_address: sender.to_string(),
-                            normalized_sender: Self::normalize_addr(sender),
-                            sender_address_valid:
-                                kanari_types::address::Address::parse_to_account_address(sender)
-                                    .is_ok(),
-                        };
-                        &uncached
-                    }
+                let cached = if let Some(cached) = sender_cache.get(sender) { cached } else {
+                    log::warn!(
+                        "[MEMPOOL] Sender normalization cache miss for verified transaction; normalizing inline"
+                    );
+                    uncached = CachedSender {
+                        sender_address: sender.to_string(),
+                        normalized_sender: Self::normalize_addr(sender),
+                        sender_address_valid:
+                            kanari_types::address::Address::parse_to_account_address(sender)
+                                .is_ok(),
+                    };
+                    &uncached
                 };
                 // Shape-validate first so an invalid tx never lands in the
                 // zkLogin replay guard. record_zklogin_admission is deferred
@@ -341,11 +342,11 @@ impl BlockchainEngine {
             if mempool.pending_tx_hashes.contains(tx_hash) || !batch_hashes.insert(tx_hash.clone())
             {
                 let tx_hash_hex = hex::encode(tx_hash);
-                anyhow::bail!("Transaction {} already in pending pool", tx_hash_hex);
+                anyhow::bail!("Transaction {tx_hash_hex} already in pending pool");
             }
             if executed_hashes.contains(tx_hash) {
                 let tx_hash_hex = hex::encode(tx_hash);
-                anyhow::bail!("Transaction {} already executed", tx_hash_hex);
+                anyhow::bail!("Transaction {tx_hash_hex} already executed");
             }
             let current_sender_depth = mempool
                 .pending_sender_counts
@@ -355,10 +356,7 @@ impl BlockchainEngine {
                 .saturating_add(accepted_counts_by_sender.get(sender).copied().unwrap_or(0));
             if current_sender_depth >= MAX_PENDING_PER_SENDER {
                 anyhow::bail!(
-                    "Sender {} has too many pending transactions: {} pending, max {} (reputation-adjusted)",
-                    sender,
-                    current_sender_depth,
-                    MAX_PENDING_PER_SENDER
+                    "Sender {sender} has too many pending transactions: {current_sender_depth} pending, max {MAX_PENDING_PER_SENDER} (reputation-adjusted)"
                 );
             }
 
@@ -372,10 +370,7 @@ impl BlockchainEngine {
                 );
             if current_lane_depth >= MAX_PENDING_PER_PRIMARY_ACCESS_LANE {
                 anyhow::bail!(
-                    "Transaction lane {} is saturated: {} pending transaction(s) already target this primary access key, max {}",
-                    primary_access,
-                    current_lane_depth,
-                    MAX_PENDING_PER_PRIMARY_ACCESS_LANE
+                    "Transaction lane {primary_access} is saturated: {current_lane_depth} pending transaction(s) already target this primary access key, max {MAX_PENDING_PER_PRIMARY_ACCESS_LANE}"
                 );
             }
             let current_congestion_depth = mempool
@@ -391,10 +386,7 @@ impl BlockchainEngine {
                 );
             if current_congestion_depth >= MAX_PENDING_PER_PRIMARY_ACCESS_LANE {
                 anyhow::bail!(
-                    "Transaction congestion lane {} is saturated: {} pending transaction(s) already touch this canonical access key, max {}",
-                    congestion_access,
-                    current_congestion_depth,
-                    MAX_PENDING_PER_PRIMARY_ACCESS_LANE
+                    "Transaction congestion lane {congestion_access} is saturated: {current_congestion_depth} pending transaction(s) already touch this canonical access key, max {MAX_PENDING_PER_PRIMARY_ACCESS_LANE}"
                 );
             }
 
@@ -547,6 +539,7 @@ impl BlockchainEngine {
     }
 
     /// Returns a snapshot of all access keys currently referenced by pending transactions.
+    #[must_use]
     pub fn pending_access_keys_snapshot(&self) -> std::collections::HashSet<String> {
         self.mempool_read().pending_access_counts.keys().cloned().collect()
     }
@@ -611,6 +604,7 @@ impl BlockchainEngine {
     }
 
     /// Removes pending transactions matching the given hashes and returns them.
+    #[must_use]
     pub fn remove_pending_transactions_by_hashes(
         &self,
         hashes: &[Vec<u8>],
