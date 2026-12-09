@@ -20,10 +20,10 @@ impl super::BlockchainEngine {
 
         let mut reserved_keys =
             ahash::AHashSet::with_capacity(transactions.len().saturating_mul(4));
+        // `get_conflict_keys` returns sorted, de-duplicated keys, so no
+        // per-transaction sort/dedup (or scratch set) is needed here.
         transactions.iter().all(|signed_tx| {
-            let mut conflict_keys = signed_tx.transaction.get_conflict_keys();
-            conflict_keys.sort();
-            conflict_keys.dedup();
+            let conflict_keys = signed_tx.transaction.get_conflict_keys();
             !conflict_keys.is_empty()
                 && conflict_keys.into_iter().all(|key| reserved_keys.insert(key))
         })
@@ -73,14 +73,17 @@ impl super::BlockchainEngine {
                 && changeset.input_objects.len() == 1
                 && changeset.input_objects[0].mutable
                 && changeset.gas_payment.is_some()
-                && CoinModule::normalize_token_type(changeset.gas_coin_type()) == GAS_COIN
+                && (changeset.gas_coin_type() == GAS_COIN
+                    || CoinModule::normalize_token_type(changeset.gas_coin_type()) == GAS_COIN)
         })
     }
 
     /// Exact conservative conflict check over precomputed change manifests.
     pub(super) fn access_sets_conflict(access_sets: &[StateAccessSet]) -> bool {
-        let mut reserved_reads = BTreeSet::new();
-        let mut reserved_writes = BTreeSet::new();
+        let mut reserved_reads =
+            ahash::AHashSet::with_capacity(access_sets.len().saturating_mul(8));
+        let mut reserved_writes =
+            ahash::AHashSet::with_capacity(access_sets.len().saturating_mul(8));
         for access in access_sets {
             let conflict = access
                 .writes
@@ -246,8 +249,8 @@ impl super::BlockchainEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use kanari_move_runtime_v2::changeset::StateAccessSet;
+    use std::collections::BTreeSet;
 
     #[test]
     fn disjoint_shared_object_access_sets_do_not_conflict() {

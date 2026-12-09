@@ -1696,7 +1696,8 @@ fn restarted_engine_preserves_replay_protection_and_multi_checkpoint_progress() 
     assert_eq!(restarted.get_stats().height, 3);
     assert!(restarted.try_is_transaction_committed(&tx3_hash).unwrap());
     assert_eq!(restarted.pending_transaction_len(), 0);
-    restarted.state_read().validate_smt_consistency().unwrap();
+    let diag = restarted.state_read().smt_diagnostics(false).unwrap();
+    assert!(diag.consistency_error.is_none());
 }
 
 /// zkLogin sender end-to-end through mempool admission (`into_verified`):
@@ -1923,7 +1924,8 @@ fn committed_transaction_hash_replay_is_rejected_across_restart() {
     restarted.submit_transactions_batch(vec![fresh_after_restart]).unwrap();
     drive_consensus_to_height(&restarted, 2);
     assert_eq!(restarted.get_stats().height, 2);
-    restarted.state_read().validate_smt_consistency().unwrap();
+    let diag = restarted.state_read().smt_diagnostics(false).unwrap();
+    assert!(diag.consistency_error.is_none());
 }
 
 #[test]
@@ -2004,7 +2006,8 @@ fn checkpoint_commit_persists_metadata_and_transactions_before_restart() {
     assert!(restarted.try_is_transaction_committed(&tx1_hash).unwrap());
     assert!(restarted.try_is_transaction_committed(&tx2_hash).unwrap());
     assert_eq!(restarted.pending_transaction_len(), 0);
-    restarted.state_read().validate_smt_consistency().unwrap();
+    let diag = restarted.state_read().smt_diagnostics(false).unwrap();
+    assert!(diag.consistency_error.is_none());
 }
 
 #[test]
@@ -2043,17 +2046,20 @@ fn in_memory_and_persistent_engines_materialize_same_objects_across_checkpoints(
     };
 
     let mut persistent = BlockchainEngine::new_dir(data_dir).unwrap();
-    persistent.state_read().validate_smt_consistency().expect("fresh persistent engine SMT");
+    let diag = persistent.state_read().smt_diagnostics(false).unwrap();
+    assert!(diag.consistency_error.is_none(), "fresh persistent engine SMT");
     configure_engine(&mut persistent);
     fund_engine(&persistent);
     // Funding is still speculative until checkpoint production, so audit only
     // after it is committed below.
     persistent.submit_transactions_batch(vec![tx1.clone()]).unwrap();
     drive_consensus_to_height(&persistent, 1);
-    persistent.state_read().validate_smt_consistency().expect("checkpoint 1 persistent SMT");
+    let diag = persistent.state_read().smt_diagnostics(false).unwrap();
+    assert!(diag.consistency_error.is_none(), "checkpoint 1 persistent SMT");
     persistent.submit_transactions_batch(vec![tx2.clone()]).unwrap();
     drive_consensus_to_height(&persistent, 2);
-    persistent.state_read().validate_smt_consistency().expect("checkpoint 2 persistent SMT");
+    let diag = persistent.state_read().smt_diagnostics(false).unwrap();
+    assert!(diag.consistency_error.is_none(), "checkpoint 2 persistent SMT");
 
     let mut in_memory = BlockchainEngine::new_in_memory().unwrap();
     configure_engine(&mut in_memory);
@@ -2063,7 +2069,8 @@ fn in_memory_and_persistent_engines_materialize_same_objects_across_checkpoints(
     in_memory.submit_transactions_batch(vec![tx2]).unwrap();
     drive_consensus_to_height(&in_memory, 2);
 
-    persistent.state_read().validate_smt_consistency().unwrap();
+    let diag = persistent.state_read().smt_diagnostics(false).unwrap();
+    assert!(diag.consistency_error.is_none());
 
     // Separate consensus runs intentionally use different wall-clock commit
     // timestamps. Compare all application materialization while excluding the
@@ -2662,6 +2669,416 @@ fn mixed_success_and_failure_speculative_wave_matches_strict_serial() {
     assert_eq!(
         parallel_state.read().unwrap_or_else(|e| e.into_inner()).compute_state_root(),
         strict_state.read().unwrap_or_else(|e| e.into_inner()).compute_state_root()
+    );
+}
+
+#[test]
+fn mvcc_lite_group_reexec_replays_to_strict_serial_root() {
+    // Force the wave fallback: the first two txs double-spend the same source
+    // coin (both succeed speculatively, then conflict), independent transfers
+    // from other senders follow, and a deterministically failing tx
+    // (missing module) sits in the middle. The fallback's MVCC-lite group
+    // re-execution must salvage the independent transfers in parallel while
+    // preserving exact strict-serial order, counts, effects and root.
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender_a = generate_keypair(CurveType::Ed25519).unwrap();
+    let sender_b = generate_keypair(CurveType::Ed25519).unwrap();
+    let sender_c = generate_keypair(CurveType::Ed25519).unwrap();
+    let sender_d = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_a = "0x000000000000000000000000000000000000000000000000000000000000da01";
+    let gas_a1 = "0x000000000000000000000000000000000000000000000000000000000000da11";
+    let gas_a2 = "0x000000000000000000000000000000000000000000000000000000000000da12";
+    let coin_b1 = "0x000000000000000000000000000000000000000000000000000000000000db01";
+    let gas_b1 = "0x000000000000000000000000000000000000000000000000000000000000db11";
+    let coin_b2 = "0x000000000000000000000000000000000000000000000000000000000000db02";
+    let gas_b2 = "0x000000000000000000000000000000000000000000000000000000000000db12";
+    let coin_c = "0x000000000000000000000000000000000000000000000000000000000000dc01";
+    let gas_c = "0x000000000000000000000000000000000000000000000000000000000000dc11";
+    let gas_d = "0x000000000000000000000000000000000000000000000000000000000000dd11";
+
+    for (owner, id) in [
+        (&sender_a.address, coin_a),
+        (&sender_a.address, gas_a1),
+        (&sender_a.address, gas_a2),
+        (&sender_b.address, coin_b1),
+        (&sender_b.address, gas_b1),
+        (&sender_b.address, coin_b2),
+        (&sender_b.address, gas_b2),
+        (&sender_c.address, coin_c),
+        (&sender_c.address, gas_c),
+        (&sender_d.address, gas_d),
+    ] {
+        fund_sender_with_coin(&engine, owner, id, 1_000_000);
+    }
+
+    let a_first = signed_transfer_with_refs(
+        &sender_a,
+        &recipient.address,
+        coin_a,
+        1_000_000,
+        gas_a1,
+        1_000_000,
+    );
+    let a_double_spend = signed_transfer_with_refs(
+        &sender_a,
+        &recipient.address,
+        coin_a,
+        1_000_000,
+        gas_a2,
+        1_000_000,
+    );
+    let b_first = signed_transfer_with_refs(
+        &sender_b,
+        &recipient.address,
+        coin_b1,
+        1_000_000,
+        gas_b1,
+        1_000_000,
+    );
+    let failing = {
+        let tx = Transaction::ExecuteFunction {
+            sender: sender_d.tagged_address(),
+            module: "0x2::module_that_does_not_exist".to_string(),
+            function: "missing".to_string(),
+            type_args: vec![],
+            args: vec![],
+            object_inputs: vec![],
+            gas_payment: Some(GasPayment {
+                payment_objects: vec![native_coin_object_ref(&sender_d.address, gas_d, 1_000_000)],
+                owner: sender_d.address.clone(),
+                budget: 100_000,
+                price: 1,
+                coin_type: None,
+                price_version: None,
+            }),
+            gas_limit: 100_000,
+            gas_price: 1,
+        };
+        let mut signed = SignedTransaction::new(tx);
+        signed.sign(&sender_d.private_key, sender_d.curve_type).unwrap();
+        signed
+    };
+    let c_only = signed_transfer_with_refs(
+        &sender_c,
+        &recipient.address,
+        coin_c,
+        1_000_000,
+        gas_c,
+        1_000_000,
+    );
+    let b_second = signed_transfer_with_refs(
+        &sender_b,
+        &recipient.address,
+        coin_b2,
+        1_000_000,
+        gas_b2,
+        1_000_000,
+    );
+
+    let txs = vec![a_first, a_double_spend, b_first, failing, c_only, b_second];
+
+    engine.state.write().unwrap_or_else(|e| e.into_inner()).commit().unwrap();
+    let base_state = engine.state_read().clone();
+    let strict_state = Arc::new(RwLock::new(base_state.clone()));
+    let parallel_state = Arc::new(RwLock::new(base_state));
+
+    // Strict-serial reference (fail_hard=false so the double-spend's stale
+    // version becomes a failed effect instead of aborting the whole batch).
+    let (strict_executed, strict_failed, strict_effects) = engine
+        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(999), false, true, false)
+        .unwrap();
+    let strict_counts = (strict_executed, strict_failed);
+    let (executed, failed, actual_effects) = engine
+        .execute_tx_waves_deterministic_parallel_with_effects(
+            txs,
+            &parallel_state,
+            Some(999),
+            false,
+        )
+        .unwrap();
+
+    assert_eq!((executed, failed), strict_counts);
+    assert_eq!(actual_effects, strict_effects);
+    // Only the missing-module tx fails. The double-spend retry re-executes
+    // against post-first-spend state and succeeds (second 1-unit spend), and
+    // every independent transfer succeeds (salvaged or serial).
+    assert_eq!(
+        failed, 1,
+        "only the missing-module tx should fail, got executed={executed} failed={failed}"
+    );
+    assert_eq!(executed, 5, "all transfers including the re-executed double-spend must succeed");
+    assert_eq!(
+        parallel_state.read().unwrap_or_else(|e| e.into_inner()).compute_state_root(),
+        strict_state.read().unwrap_or_else(|e| e.into_inner()).compute_state_root()
+    );
+}
+
+#[test]
+fn mvcc_lite_shared_cap_writers_replay_to_strict_serial_root() {
+    use kanari_types::usd_coin::{USD_COIN, UsdModule};
+
+    // Two mints against the same shared TreasuryCap in one wave: both succeed
+    // speculatively against the snapshot, then conflict on the cap write.
+    // In the fallback the second mint must fail exactly like strict serial
+    // (its cap ref digest is stale after the first mint), while an
+    // independent KANARI transfer in the same wave still succeeds.
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sponsor1 = generate_keypair(CurveType::Ed25519).unwrap();
+    let sponsor2 = generate_keypair(CurveType::Ed25519).unwrap();
+    let sponsor3 = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient_addr = AccountAddress::from_hex_literal(&recipient.address).unwrap();
+
+    let gas1_id = "0x000000000000000000000000000000000000000000000000000000000000e101";
+    let gas2_id = "0x000000000000000000000000000000000000000000000000000000000000e102";
+    let coin3_id = "0x000000000000000000000000000000000000000000000000000000000000e201";
+    let gas3_id = "0x000000000000000000000000000000000000000000000000000000000000e211";
+    fund_sender_with_coin_type(&engine, &sponsor1.address, gas1_id, 1_000_000, USD_COIN);
+    // Sponsor 2 pays gas in native KANARI: funding a second USD gas coin via
+    // the test helper does not advance the persisted USD supply record, which
+    // would trip the supply invariant for reasons unrelated to this test.
+    fund_sender_with_coin(&engine, &sponsor2.address, gas2_id, 1_000_000);
+    fund_sender_with_coin(&engine, &sponsor3.address, coin3_id, 1_000_000);
+    fund_sender_with_coin(&engine, &sponsor3.address, gas3_id, 1_000_000);
+
+    let (cap_id, cap_initial_version, cap_digest) = usd_shared_cap_refs(&engine);
+    let make_mint = |sponsor: &kanari_crypto::keys::KeyPair,
+                     gas_id: &str,
+                     gas_coin_type: Option<String>| {
+        let gas_ref = {
+            let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
+            let gas_stored = state.get_object(gas_id).unwrap().unwrap();
+            ObjectRef::new(gas_id.to_string(), gas_stored.version, gas_stored.digest(gas_id))
+        };
+        let tx = Transaction::ExecuteFunction {
+            sender: sponsor.tagged_address(),
+            module: UsdModule::module_path(),
+            function: "mint".to_string(),
+            type_args: vec![],
+            args: vec![
+                AccountAddress::from_hex_literal(&cap_id).unwrap().to_vec(),
+                bcs::to_bytes(&1_000_000u64).unwrap(),
+                recipient_addr.to_vec(),
+            ],
+            object_inputs: vec![ObjectInput {
+                object_ref: ObjectRef::new(cap_id.clone(), cap_initial_version, cap_digest.clone()),
+                owner: Some(ObjectOwnerKind::Shared {
+                    initial_shared_version: cap_initial_version,
+                }),
+                mutable: true,
+            }],
+            gas_payment: Some(GasPayment {
+                payment_objects: vec![gas_ref],
+                owner: sponsor.address.clone(),
+                budget: 100_000,
+                price: 1,
+                coin_type: gas_coin_type,
+                price_version: None,
+            }),
+            gas_limit: 100_000,
+            gas_price: 1,
+        };
+        let mut signed = SignedTransaction::new(tx);
+        signed.sign(&sponsor.private_key, sponsor.curve_type).unwrap();
+        signed
+    };
+    let mint1 = make_mint(&sponsor1, gas1_id, Some(USD_COIN.to_string()));
+    let mint2 = make_mint(&sponsor2, gas2_id, None);
+    let independent = signed_transfer_with_refs(
+        &sponsor3,
+        &recipient.address,
+        coin3_id,
+        1_000_000,
+        gas3_id,
+        1_000_000,
+    );
+    let txs = vec![mint1, mint2, independent];
+
+    // No commit here (unlike the KANARI-only wave tests): the USD supply
+    // record syncs from the cap object as applied through the overlay, the
+    // same conditions the passing shared-cap leg tests run under.
+    let base_state = engine.state_read().clone();
+    let strict_state = Arc::new(RwLock::new(base_state.clone()));
+    let parallel_state = Arc::new(RwLock::new(base_state));
+
+    let (strict_executed, strict_failed, strict_effects) = engine
+        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(999), false, true, false)
+        .unwrap();
+    let (executed, failed, actual_effects) = engine
+        .execute_tx_waves_deterministic_parallel_with_effects(
+            txs,
+            &parallel_state,
+            Some(999),
+            false,
+        )
+        .unwrap();
+
+    assert_eq!((executed, failed), (strict_executed, strict_failed));
+    assert_eq!(actual_effects, strict_effects);
+    assert_eq!(failed, 1, "second shared-cap mint must fail on stale cap digest");
+    assert_eq!(actual_effects[0].status, "success");
+    assert_eq!(actual_effects[1].status, "failed");
+    assert_eq!(
+        parallel_state.read().unwrap_or_else(|e| e.into_inner()).compute_state_root(),
+        strict_state.read().unwrap_or_else(|e| e.into_inner()).compute_state_root()
+    );
+    // Exactly one mint landed: recipient USD balance equals a single mint amount.
+    let parallel_read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        parallel_read.resolve_owner_token_balance(recipient_addr, USD_COIN).unwrap(),
+        1_000_000
+    );
+}
+
+#[test]
+fn mvcc_lite_intra_group_created_object_dependency_replays_to_strict_serial() {
+    // tx_create pays a fresh coin to `middle`; tx_spend then spends that exact
+    // created coin. Both sit in the same fallback group (declared keys are
+    // disjoint: the created coin id appears only in tx_spend's inputs), so the
+    // group executes tx_spend against a snapshot where the coin does not exist
+    // yet. It must fail there and succeed on serial re-execution after
+    // tx_create commits — never commit a stale-spend changeset.
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender_d1 = generate_keypair(CurveType::Ed25519).unwrap();
+    let sender_d2 = generate_keypair(CurveType::Ed25519).unwrap();
+    let sender_e = generate_keypair(CurveType::Ed25519).unwrap();
+    let middle = generate_keypair(CurveType::Ed25519).unwrap();
+    let final_recipient = generate_keypair(CurveType::Ed25519).unwrap();
+    let sender_g = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_d = "0x000000000000000000000000000000000000000000000000000000000000f101";
+    let gas_d1 = "0x000000000000000000000000000000000000000000000000000000000000f111";
+    let gas_d2 = "0x000000000000000000000000000000000000000000000000000000000000f112";
+    let coin_e = "0x000000000000000000000000000000000000000000000000000000000000f201";
+    let gas_e = "0x000000000000000000000000000000000000000000000000000000000000f211";
+    let gas_middle = "0x000000000000000000000000000000000000000000000000000000000000f301";
+    let coin_g = "0x000000000000000000000000000000000000000000000000000000000000f401";
+    let gas_g = "0x000000000000000000000000000000000000000000000000000000000000f411";
+
+    for (owner, id) in [
+        (&sender_d1.address, coin_d),
+        (&sender_d1.address, gas_d1),
+        (&sender_d1.address, gas_d2),
+        (&sender_e.address, coin_e),
+        (&sender_e.address, gas_e),
+        (&middle.address, gas_middle),
+        (&sender_g.address, coin_g),
+        (&sender_g.address, gas_g),
+    ] {
+        fund_sender_with_coin(&engine, owner, id, 1_000_000);
+    }
+
+    // Force the fallback before the dependency pair: double-spend on coin_d.
+    let d_first = signed_transfer_with_refs(
+        &sender_d1,
+        &final_recipient.address,
+        coin_d,
+        1_000_000,
+        gas_d1,
+        1_000_000,
+    );
+    let d_second = signed_transfer_with_refs(
+        &sender_d1,
+        &final_recipient.address,
+        coin_d,
+        1_000_000,
+        gas_d2,
+        1_000_000,
+    );
+    let _ = &sender_d2;
+    let tx_create =
+        signed_transfer_with_refs(&sender_e, &middle.address, coin_e, 1_000_000, gas_e, 1_000_000);
+
+    // Discover the coin tx_create mints to `middle` by executing it once on
+    // the live engine state (execution only; the changeset is not applied).
+    let created_coin_id = {
+        let changeset = engine
+            .execute_transaction_with_runtime_internal(
+                &tx_create.transaction,
+                tx_create.transaction_hash(),
+                &engine.runtime_pool[0],
+                &engine.state,
+                false,
+                Some(999),
+                false,
+            )
+            .unwrap();
+        let middle_addr = AccountAddress::from_hex_literal(&middle.address).unwrap();
+        let created = changeset
+            .created_objects
+            .iter()
+            .find(|(_, created)| {
+                created.owner == middle_addr
+                    && created.type_ == kanari_types::coin::CoinModule::coin_type(GAS_COIN)
+                    && transaction_coin_balance(&created.data) == 1
+            })
+            .expect("tx_create must mint a 1-unit coin to middle")
+            .0
+            .clone();
+        kanari_types::object::canonical_object_id(&created).unwrap_or_else(|| created.to_string())
+    };
+
+    let tx_spend = signed_transfer_with_refs(
+        &middle,
+        &final_recipient.address,
+        &created_coin_id,
+        1,
+        gas_middle,
+        1_000_000,
+    );
+    let independent = signed_transfer_with_refs(
+        &sender_g,
+        &final_recipient.address,
+        coin_g,
+        1_000_000,
+        gas_g,
+        1_000_000,
+    );
+
+    let txs = vec![d_first, d_second, tx_create, tx_spend, independent];
+
+    engine.state.write().unwrap_or_else(|e| e.into_inner()).commit().unwrap();
+    let base_state = engine.state_read().clone();
+    let strict_state = Arc::new(RwLock::new(base_state.clone()));
+    let parallel_state = Arc::new(RwLock::new(base_state));
+
+    let (strict_executed, strict_failed, strict_effects) = engine
+        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(999), false, true, false)
+        .unwrap();
+    let (executed, failed, actual_effects) = engine
+        .execute_tx_waves_deterministic_parallel_with_effects(
+            txs,
+            &parallel_state,
+            Some(999),
+            false,
+        )
+        .unwrap();
+
+    assert_eq!((executed, failed), (strict_executed, strict_failed));
+    assert_eq!(actual_effects, strict_effects);
+    // The double-spend retry fails the strict version check in both paths;
+    // the dependent spend of the mid-wave created coin succeeds in both.
+    assert_eq!(
+        (executed, failed),
+        (4, 1),
+        "double-spend retry must fail, dependent spend and independents succeed"
+    );
+    assert_eq!(actual_effects[1].status, "failed");
+    assert_eq!(actual_effects[3].status, "success");
+    assert_eq!(
+        parallel_state.read().unwrap_or_else(|e| e.into_inner()).compute_state_root(),
+        strict_state.read().unwrap_or_else(|e| e.into_inner()).compute_state_root()
+    );
+    // The dependent spend landed exactly once: the coin created mid-wave is
+    // no longer owned by `middle` (it was spent to the final recipient).
+    let parallel_read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    let middle_addr = AccountAddress::from_hex_literal(&middle.address).unwrap();
+    let middle_owned = parallel_read.get_owned_objects(&middle_addr).unwrap();
+    assert!(
+        !middle_owned.iter().any(|id| id == &created_coin_id),
+        "middle must have spent the created coin; owned={middle_owned:?}"
     );
 }
 

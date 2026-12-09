@@ -366,7 +366,8 @@ impl PersistentStore {
             );
         }
 
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        // Keys are unique (HashMap / merged BTreeMap), so unstable sort is exact.
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(entries)
     }
 

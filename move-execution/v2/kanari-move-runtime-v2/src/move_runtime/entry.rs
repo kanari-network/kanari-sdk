@@ -680,28 +680,6 @@ impl MoveRuntime {
         }
     }
 
-    /// Decode a BCS vector length (ULEB128) and return the prefix length plus
-    /// the decoded element count. The prefix is preserved verbatim when the
-    /// argument is rewritten.
-    fn decode_bcs_vector_length(raw_arg: &[u8]) -> Result<(usize, usize)> {
-        let mut offset = 0usize;
-        let mut length = 0usize;
-        let mut shift = 0u32;
-        loop {
-            let byte = *raw_arg.get(offset).context("Truncated BCS vector length")?;
-            offset += 1;
-            let shifted = usize::from(byte & 0x7f)
-                .checked_shl(shift)
-                .context("Malformed BCS vector length")?;
-            length = length.checked_add(shifted).context("Malformed BCS vector length")?;
-            if byte & 0x80 == 0 {
-                break;
-            }
-            shift = shift.checked_add(7).context("Malformed BCS vector length")?;
-        }
-        Ok((offset, length))
-    }
-
     /// Bind a BCS `vector<Coin<T>>` argument to declared object inputs.
     ///
     /// Each element is `[32-byte UID][u64 LE balance]`. The UID must resolve to
@@ -722,7 +700,10 @@ impl MoveRuntime {
     ) -> Result<Vec<u8>> {
         const COIN_BCS_LEN: usize = MOVE_UID_BYTES + std::mem::size_of::<u64>();
 
-        let (prefix_len, element_count) = Self::decode_bcs_vector_length(raw_arg)?;
+        // BCS vector length prefix (ULEB128) decoded by the shared codec; the
+        // prefix bytes are preserved verbatim when the argument is rewritten.
+        let (element_count, prefix_len) = kanari_types::bcs_codec::read_uleb128(raw_arg, 0)
+            .context("Malformed BCS vector length")?;
         let body = raw_arg.get(prefix_len..).context("Truncated BCS vector body")?;
         let expected_body_len = element_count
             .checked_mul(COIN_BCS_LEN)

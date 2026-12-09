@@ -33,14 +33,29 @@ impl StateManager {
 
     pub(crate) fn load_index_list(&self, key: &[u8]) -> Result<Vec<String>> {
         if let Some(cached) = self.index_cache.get(key) {
-            return Ok(cached.iter().cloned().collect());
+            // Cache sets are unordered hash sets; preserve the sorted-list
+            // contract at this boundary.
+            let mut ids: Vec<String> = cached.iter().cloned().collect();
+            ids.sort_unstable();
+            return Ok(ids);
         }
         Ok(self.load_internal(key)?.unwrap_or_default())
     }
 
+    /// Serialize a cached index set with deterministic (sorted) BCS bytes,
+    /// identical to the previous BTreeSet-backed encoding.
+    fn serialize_index_set(set: &ahash::AHashSet<String>) -> Result<Vec<u8>> {
+        let mut ids: Vec<&String> = set.iter().collect();
+        ids.sort_unstable();
+        Ok(bcs::to_bytes(&ids)?)
+    }
+
     /// Read an index as a set through the write buffer. Index mutators use this
     /// so repeated additions in one batch do not rebuild the whole list per tx.
-    pub(crate) fn load_index_set_cached(&mut self, key: &[u8]) -> Result<&mut BTreeSet<String>> {
+    pub(crate) fn load_index_set_cached(
+        &mut self,
+        key: &[u8],
+    ) -> Result<&mut ahash::AHashSet<String>> {
         if !self.index_cache.contains_key(key) {
             let ids: Vec<String> = self.load_internal(key)?.unwrap_or_default();
             self.index_cache.insert(key.to_vec(), ids.into_iter().collect());
@@ -53,12 +68,22 @@ impl StateManager {
     pub(crate) fn mark_index_dirty(&mut self, key: &[u8]) -> Result<()> {
         if self.index_batch_depth == 0 {
             self.dirty_indexes.remove(key);
-            let ids = self
-                .index_cache
-                .get(key)
-                .map(|set| set.iter().cloned().collect::<Vec<_>>())
-                .unwrap_or_default();
-            self.save_internal_without_index_invalidation(key, &ids)?;
+            // BCS encodes a set and a vec identically (length + elements in
+            // iteration order), so serialize the cached set in place instead
+            // of cloning every id into a temporary Vec first.
+            match self.index_cache.remove(key) {
+                Some(set) => {
+                    let result = Self::serialize_index_set(&set).map(|bytes| {
+                        std::sync::Arc::make_mut(&mut self.overlay)
+                            .insert(key.to_vec(), Some(bytes));
+                    });
+                    self.index_cache.insert(key.to_vec(), set);
+                    result?;
+                }
+                None => {
+                    self.save_internal_without_index_invalidation(key, &Vec::<String>::new())?;
+                }
+            }
         } else {
             self.dirty_indexes.insert(key.to_vec());
         }
@@ -84,11 +109,16 @@ impl StateManager {
     pub(crate) fn flush_index_updates(&mut self) -> Result<()> {
         let dirty = std::mem::take(&mut self.dirty_indexes);
         for key in dirty {
-            let Some(ids) = self.index_cache.get(&key) else {
+            let Some(set) = self.index_cache.remove(&key) else {
                 continue;
             };
-            let ids = ids.iter().cloned().collect::<Vec<_>>();
-            self.save_internal_without_index_invalidation(&key, &ids)?;
+            // See `mark_index_dirty`: serialize sorted references (identical
+            // BCS bytes to the equivalent sorted Vec) instead of cloning ids.
+            let result = Self::serialize_index_set(&set).map(|bytes| {
+                std::sync::Arc::make_mut(&mut self.overlay).insert(key.clone(), Some(bytes));
+            });
+            self.index_cache.insert(key, set);
+            result?;
         }
         Ok(())
     }

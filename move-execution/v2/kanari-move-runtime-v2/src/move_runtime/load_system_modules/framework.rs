@@ -86,6 +86,9 @@ pub(crate) fn prune_framework_modules(
 ) -> Result<()> {
     #[cfg(feature = "framework-pruning")]
     {
+        use std::collections::BTreeSet;
+
+        use move_core_types::language_storage::ModuleId;
         let keep: BTreeSet<ModuleId> = modules.iter().map(|m| m.module_id.clone()).collect();
         for id in runtime.state.get_all_module_ids()? {
             if *id.address() == framework_addr && !keep.contains(&id) {

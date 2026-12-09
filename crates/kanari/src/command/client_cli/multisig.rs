@@ -30,33 +30,15 @@ fn parse_addr(addr_normalized: &str) -> Result<move_core_types::account_address:
 }
 
 fn bcs_address_vec(addrs: &[String]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    // ULEB128 length prefix, then raw 32-byte addresses. (The RPC layer
-    // BCS-decodes each arg once for Move `vector<address>`; wrapping in an
-    // extra `MoveValue::Vector` layer double-encodes and fails with
+    // BCS `vector<address>` via the bcs crate directly. (The RPC layer
+    // BCS-decodes each arg once for Move; wrapping in an extra
+    // `MoveValue::Vector` layer double-encodes and fails with
     // FAILED_TO_DESERIALIZE_ARGUMENT.)
-    out.extend_from_slice(&encode_uleb128(addrs.len() as u64));
+    let mut parsed = Vec::with_capacity(addrs.len());
     for a in addrs {
-        let addr = parse_addr(a).with_context(|| format!("Invalid owner address {}", a))?;
-        out.extend_from_slice(&addr.to_vec());
+        parsed.push(parse_addr(a).with_context(|| format!("Invalid owner address {}", a))?);
     }
-    Ok(out)
-}
-
-fn encode_uleb128(mut value: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
-    out
+    Ok(bcs::to_bytes(&parsed)?)
 }
 
 #[derive(Subcommand, Debug)]
@@ -207,14 +189,9 @@ struct ListedCoin {
 }
 
 fn coin_balance_from_data(data: &[u8]) -> Option<u64> {
-    // Coin<T> BCS: UID (32 bytes addr) ++ Balance(u64 LE). Balance sits in
-    // the last 8 bytes.
-    if data.len() < 8 {
-        return None;
-    }
-    let mut buf = [0u8; 8];
-    buf.copy_from_slice(&data[data.len() - 8..]);
-    Some(u64::from_le_bytes(buf))
+    // Coin<T> BCS: UID (32 bytes addr) ++ Balance(u64 LE), read through the
+    // shared CoinModule layout helper (single source for the offset).
+    kanari_types::coin::CoinModule::read_balance(data)
 }
 
 /// List owned coin objects of `coin_type` via the API (same source as
@@ -464,7 +441,7 @@ impl Multisig {
                     &client,
                     kanari_types::multisig::MultisigModule::entry_functions().approve_entry,
                     vec![resolved_coin_type],
-                    vec![bcs_addr(&normalize_addr(proposal)?)?],
+                    vec![],
                     // Approve reads the wallet explicitly and updates the
                     // proposal by its declared mutable object input.
                     vec![
@@ -498,7 +475,7 @@ impl Multisig {
                     &client,
                     kanari_types::multisig::MultisigModule::entry_functions().execute_entry,
                     vec![resolved_coin_type],
-                    vec![bcs_addr(&normalize_addr(proposal)?)?],
+                    vec![],
                     // Execute mutates the wallet explicitly and updates the
                     // proposal by its declared mutable object input.
                     vec![
@@ -532,7 +509,7 @@ impl Multisig {
                     &client,
                     kanari_types::multisig::MultisigModule::entry_functions().cancel_entry,
                     vec![resolved_coin_type],
-                    vec![bcs_addr(&normalize_addr(proposal)?)?],
+                    vec![],
                     // Cancel reads the wallet explicitly and updates the
                     // proposal by its declared mutable object input.
                     vec![
@@ -559,8 +536,10 @@ impl Multisig {
                     self.gas_price,
                 )
                 .await?;
+                // The wallet object's own T is authoritative (same detection
+                // as propose/approve/execute/cancel); never assume KANARI.
                 let resolved_coin_type =
-                    coin_type.clone().unwrap_or_else(|| KANARI_COIN_TYPE.to_string());
+                    resolve_wallet_coin_type(&client, wallet, coin_type).await?;
                 let coin_id =
                     resolve_coin_arg(&client, &tx.sender_normalized, coin, &resolved_coin_type)
                         .await?;

@@ -66,7 +66,7 @@ impl StateManager {
 
     /// Get a snapshot of the current access versions.
     pub fn access_version_snapshot(&self) -> BTreeMap<Vec<u8>, u64> {
-        self.access_versions.clone()
+        self.access_versions.iter().map(|(key, value)| (key.clone(), *value)).collect()
     }
 
     /// Get the current access epoch counter.
@@ -96,30 +96,43 @@ impl StateManager {
     /// Equivalent to building a write-only `StateAccessSet`, but batch fast
     /// paths can pass the keys they already collected without cloning each
     /// key into another wrapper set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the access epoch or any per-key version counter
+    /// would overflow, if the version delta cannot be BCS-encoded, or if
+    /// persisting the delta to the overlay fails.
     pub fn advance_access_versions_for_keys<I>(&mut self, keys: I) -> Result<()>
     where
         I: IntoIterator<Item = Vec<u8>>,
     {
-        // The ordered persistence delta is also the deduplication set. Using a
-        // `BTreeSet` first doubled the 40k-key sort/insert work on the owned
-        // batch hot path; collecting directly into the batch keeps one tree.
-        let mut batch: BTreeMap<Vec<u8>, u64> = keys.into_iter().map(|key| (key, 0)).collect();
-        if batch.is_empty() {
+        let mut batch_keys: Vec<Vec<u8>> = keys.into_iter().collect();
+        if batch_keys.is_empty() {
             return Ok(());
         }
+        batch_keys.sort_unstable();
+        batch_keys.dedup();
+
         let epoch = self.access_epoch.checked_add(1).context("State access epoch overflow")?;
         self.access_epoch = epoch;
 
-        for (key, next) in batch.iter_mut() {
-            let current = self.access_versions.get(key.as_slice()).copied().unwrap_or(0);
-            let v = current.checked_add(1).context("State access version overflow")?;
-            *next = v;
-            if let Some(slot) = self.access_versions.get_mut(key.as_slice()) {
-                *slot = v;
-            } else {
-                self.access_versions.insert(key.clone(), v);
+        let mut entries: Vec<(Vec<u8>, u64)> = Vec::with_capacity(batch_keys.len());
+        {
+            let versions = std::sync::Arc::make_mut(&mut self.access_versions);
+            for key in batch_keys {
+                let value = if let Some(slot) = versions.get_mut(key.as_slice()) {
+                    *slot = slot.checked_add(1).context("State access version overflow")?;
+                    *slot
+                } else {
+                    versions.insert(key.clone(), 1);
+                    1
+                };
+                entries.push((key, value));
             }
         }
+        // Canonical BCS map ordering + encoding live in kanari-types so core
+        // and runtime share one implementation.
+        let blob = kanari_types::bcs_codec::encode_u64_map_entries(&mut entries)?;
 
         // Persist one ordered delta blob per batch instead of one overlay
         // entry per state key. Restart recovery replays batches in epoch order,
@@ -130,7 +143,7 @@ impl StateManager {
         // These are derived `runtime:` bookkeeping keys. Writing them must not
         // invalidate the object-derived supply inventory: conservation-proof
         // batches rely on carrying that inventory across this version bump.
-        self.save_internal_without_index_invalidation(&batch_key, &batch)?;
+        std::sync::Arc::make_mut(&mut self.overlay).insert(batch_key, Some(blob));
         self.save_internal_without_index_invalidation(ACCESS_EPOCH_KEY, &epoch)?;
         Ok(())
     }

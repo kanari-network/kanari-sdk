@@ -33,7 +33,7 @@ use move_core_types::language_storage::StructTag;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use smt;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -139,14 +139,18 @@ pub struct StateManager {
 
     /// Monotonic versions for deterministic conflict validation. Runtime metadata
     /// is persisted atomically with the overlay but excluded from the state root.
-    access_versions: BTreeMap<Vec<u8>, u64>,
+    /// Hash map internally (hot per-key increments); snapshots convert to the
+    /// ordered BTreeMap form at the API boundary. Shared by clone (like the
+    /// overlay) and copied on first mutation, so speculative state clones do
+    /// not deep-copy tens of thousands of version entries.
+    access_versions: Arc<ahash::AHashMap<Vec<u8>, u64>>,
     access_epoch: u64,
 
     /// Derived index lists are buffered during a batch apply: rewriting the
     /// whole `object_index`/`owner_index` per transaction is quadratic. Objects
     /// remain the only source of truth; these are write-through caches flushed
     /// once before strict validation and commit.
-    index_cache: HashMap<Vec<u8>, BTreeSet<String>>,
+    index_cache: ahash::AHashMap<Vec<u8>, ahash::AHashSet<String>>,
     dirty_indexes: BTreeSet<Vec<u8>>,
     index_batch_depth: usize,
 
@@ -211,7 +215,7 @@ impl StateManager {
             .context("Failed to load genesis initialization marker")?
             .unwrap_or(false);
 
-        let mut access_versions = BTreeMap::new();
+        let mut access_versions: ahash::AHashMap<Vec<u8>, u64> = ahash::AHashMap::new();
         let mut highest_access_epoch = store
             .load::<u64>(ACCESS_EPOCH_KEY)
             .context("Failed to load state access epoch")?
@@ -252,9 +256,9 @@ impl StateManager {
             store,
             overlay: Arc::new(BTreeMap::new()),
             events: Vec::new(),
-            access_versions,
+            access_versions: Arc::new(access_versions),
             access_epoch: highest_access_epoch,
-            index_cache: HashMap::new(),
+            index_cache: ahash::AHashMap::new(),
             dirty_indexes: BTreeSet::new(),
             index_batch_depth: 0,
             supply_inventory_cache: Arc::new(None),

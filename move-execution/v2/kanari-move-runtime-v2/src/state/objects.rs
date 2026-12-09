@@ -5,7 +5,7 @@
 
 use super::*;
 
-type CanonicalEntryKeepSets = (ahash::AHashSet<Vec<u8>>, ahash::AHashSet<Vec<u8>>);
+type CanonicalModuleKeys = ahash::AHashSet<Vec<u8>>;
 
 impl StateManager {
     pub(crate) fn write_balance_to_object_bytes(
@@ -71,7 +71,12 @@ impl StateManager {
             && (key.starts_with(b"object:") || key.starts_with(b"system:"))
     }
 
-    fn canonical_entry_keep_sets(items: &[(&Vec<u8>, &Vec<u8>)]) -> Result<CanonicalEntryKeepSets> {
+    /// Validates canonical object entries and returns the module keys that
+    /// must be retained alongside `object:`/`system:` keys. Object keys need
+    /// no keep-set: `is_canonical_state_root_key` already retains every
+    /// `object:` key, and this validation rejects malformed/non-canonical
+    /// object records before any root is computed (unchanged semantics).
+    fn canonical_module_keep_keys(items: &[(&Vec<u8>, &Vec<u8>)]) -> Result<CanonicalModuleKeys> {
         use rayon::prelude::*;
         let mut canonical_module_keys = ahash::AHashSet::new();
         let mut module_index: Option<Result<ahash::AHashSet<Vec<u8>>>> = None;
@@ -94,7 +99,7 @@ impl StateManager {
         if let Some(result) = module_index {
             canonical_module_keys = result?;
         }
-        let object_results: Vec<Result<Option<Vec<u8>>>> = object_items
+        let object_results: Vec<Result<()>> = object_items
             .par_iter()
             .map(|(key, value)| {
                 let raw_id = key
@@ -107,33 +112,30 @@ impl StateManager {
                 ensure!(canonical_id == id, "Non-canonical object key {id}");
                 let object = bcs::from_bytes::<StoredObject>(value)
                     .with_context(|| format!("Malformed object record {id}"))?;
+                // Exact spelling match is sufficient (the key id is already
+                // proven canonical above); only non-identical spellings need
+                // the canonicalization comparison.
                 ensure!(
-                    canonical_object_id(&object.id).as_deref() == Some(id),
+                    object.id == id || canonical_object_id(&object.id).as_deref() == Some(id),
                     "Object key {id} does not match stored object id {}",
                     object.id
                 );
-                Ok(Some((*key).clone()))
+                Ok(())
             })
             .collect();
-        let mut canonical_object_keys = ahash::AHashSet::with_capacity(object_results.len());
         for result in object_results {
-            if let Some(key) = result? {
-                canonical_object_keys.insert(key);
-            }
+            result?;
         }
-        Ok((canonical_module_keys, canonical_object_keys))
+        Ok(canonical_module_keys)
     }
 
     pub(crate) fn retain_canonical_state_root_entries(
         entries: &mut BTreeMap<Vec<u8>, Vec<u8>>,
     ) -> Result<()> {
         let items: Vec<(&Vec<u8>, &Vec<u8>)> = entries.iter().collect();
-        let (canonical_module_keys, canonical_object_keys) =
-            Self::canonical_entry_keep_sets(&items)?;
+        let canonical_module_keys = Self::canonical_module_keep_keys(&items)?;
         entries.retain(|key, _| {
-            Self::is_canonical_state_root_key(key)
-                || canonical_module_keys.contains(key)
-                || canonical_object_keys.contains(key)
+            Self::is_canonical_state_root_key(key) || canonical_module_keys.contains(key.as_slice())
         });
         Ok(())
     }
@@ -142,12 +144,9 @@ impl StateManager {
         entries: &mut Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<()> {
         let items: Vec<(&Vec<u8>, &Vec<u8>)> = entries.iter().map(|(k, v)| (k, v)).collect();
-        let (canonical_module_keys, canonical_object_keys) =
-            Self::canonical_entry_keep_sets(&items)?;
+        let canonical_module_keys = Self::canonical_module_keep_keys(&items)?;
         entries.retain(|(key, _)| {
-            Self::is_canonical_state_root_key(key)
-                || canonical_module_keys.contains(key)
-                || canonical_object_keys.contains(key)
+            Self::is_canonical_state_root_key(key) || canonical_module_keys.contains(key.as_slice())
         });
         Ok(())
     }

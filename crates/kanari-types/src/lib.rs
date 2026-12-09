@@ -3,6 +3,7 @@
 
 pub mod address;
 pub mod balance;
+pub mod bcs_codec;
 pub mod block;
 pub mod clock;
 pub mod coin;

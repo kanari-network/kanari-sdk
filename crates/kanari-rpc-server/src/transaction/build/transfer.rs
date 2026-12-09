@@ -73,19 +73,6 @@ pub(crate) const MAX_JOIN_VECTOR_COINS: usize = 256;
 
 const COIN_BLOB_BYTES: usize = kanari_types::layout::MOVE_UID_BYTES + 8;
 
-fn push_uleb128(value: usize, out: &mut Vec<u8>) {
-    let mut value = value;
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            return;
-        }
-        out.push(byte | 0x80);
-    }
-}
-
 /// Select the smallest set of fungible coins that covers `required_amount`.
 /// The smallest adequate coin is reserved for gas first and is never joined.
 /// All coins not selected stay as separate objects for DeFi callers.
@@ -218,8 +205,13 @@ fn serialize_join_coin_vector_arg(
     id: u64,
     objects: &[kanari_rpc_api::ObjectInfo],
 ) -> Result<Vec<u8>, Box<RpcResponse>> {
+    // BCS `vector<Coin<T>>` framing: shared ULEB128 count prefix (via
+    // bcs_codec) + fixed-size coin blobs (UID + balance re-encoded from the
+    // stored object bytes). serde has no Serialize impl for [u8; 40], so the
+    // fixed-size blob append stays local while the BCS length primitive is
+    // the shared one.
     let mut bytes = Vec::with_capacity(1 + objects.len() * COIN_BLOB_BYTES);
-    push_uleb128(objects.len(), &mut bytes);
+    kanari_types::bcs_codec::write_uleb128(&mut bytes, objects.len() as u64);
     for object in objects {
         if object.data.len() < COIN_BLOB_BYTES {
             return Err(Box::new(internal_error_response(
@@ -1068,7 +1060,7 @@ mod tests {
         assert_eq!(&bytes[73..81], &7u64.to_le_bytes());
 
         let mut uleb = Vec::new();
-        push_uleb128(300, &mut uleb);
+        kanari_types::bcs_codec::write_uleb128(&mut uleb, 300);
         assert_eq!(uleb, vec![0xac, 0x02]);
     }
 }

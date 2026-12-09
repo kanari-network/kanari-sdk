@@ -4,7 +4,6 @@
 //! Parallel transaction scheduler with conflict detection.
 
 use kanari_types::transaction::SignedTransaction;
-use std::collections::BTreeSet;
 
 /// Transaction scheduler used by deterministic checkpoint execution.
 ///
@@ -14,32 +13,25 @@ pub struct TransactionScheduler;
 
 impl TransactionScheduler {
     /// Bounds speculative memory, resolver traces, and retry amplification.
-    pub const MAX_SPECULATIVE_WAVE_SIZE: usize = 64;
+    pub const MAX_SPECULATIVE_WAVE_SIZE: usize = 128;
 
     pub const fn requires_serial_execution() -> bool {
         false
     }
 
     pub fn schedule(transactions: Vec<SignedTransaction>) -> Vec<Vec<SignedTransaction>> {
-        let mut scheduled: Vec<Vec<SignedTransaction>> = Vec::new();
+        // Optimistic scheduling: keep deterministic order, bound speculative wave size,
+        // and let execution/commit validation detect real conflicts. This allows disjoint
+        // shared-object transactions (including false-positive key conflicts) to execute in
+        // parallel; true conflicts are retried serially by the executor in order.
+        let mut scheduled: Vec<Vec<SignedTransaction>> =
+            Vec::with_capacity(transactions.len().div_ceil(Self::MAX_SPECULATIVE_WAVE_SIZE));
         let mut current_wave = Vec::new();
-        let mut current_reserved_keys = BTreeSet::new();
 
         for signed_tx in transactions {
-            let conflict_keys =
-                signed_tx.transaction.get_conflict_keys().into_iter().collect::<BTreeSet<_>>();
-
-            let wave_full = current_wave.len() >= Self::MAX_SPECULATIVE_WAVE_SIZE;
-            let conflicts_with_current = conflict_keys
-                .iter()
-                .any(|conflict_key| current_reserved_keys.contains(conflict_key));
-
-            if !current_wave.is_empty() && (wave_full || conflicts_with_current) {
+            if !current_wave.is_empty() && current_wave.len() >= Self::MAX_SPECULATIVE_WAVE_SIZE {
                 scheduled.push(std::mem::take(&mut current_wave));
-                current_reserved_keys.clear();
             }
-
-            current_reserved_keys.extend(conflict_keys);
             current_wave.push(signed_tx);
         }
 

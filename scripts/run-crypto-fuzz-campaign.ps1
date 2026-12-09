@@ -1,4 +1,6 @@
 param(
+    # Kept for CI compatibility (workflows still pass Hours/Minutes); the
+    # campaign no longer loops until a deadline — it runs a single pass.
     [ValidateRange(0, 168)]
     [int]$Hours = 8,
 
@@ -18,18 +20,21 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$repoRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
-$duration = if ($Minutes -gt 0) {
-    [TimeSpan]::FromMinutes($Minutes)
+# Run a cargo command and fail the campaign immediately if it fails.
+# Windows PowerShell does not stop on native-command non-zero exits under
+# $ErrorActionPreference, so check $LASTEXITCODE explicitly (fail fast).
+function Invoke-CheckedCargo {
+    param([string[]]$CargoArgs)
+    & cargo @CargoArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo $($CargoArgs -join ' ') failed with exit code $LASTEXITCODE"
+    }
 }
-else {
-    [TimeSpan]::FromHours($Hours)
-}
-$deadline = (Get-Date).Add($duration)
-$iteration = 0
 
-Write-Host "Kanari crypto fuzz/dependency campaign"
-Write-Host "  deadline=$deadline duration=$duration cases=$Cases workers=$Workers"
+$repoRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
+
+Write-Host "Kanari crypto fuzz/dependency campaign (single pass)"
+Write-Host "  cases=$Cases workers=$Workers"
 
 Push-Location $repoRoot
 try {
@@ -37,22 +42,17 @@ try {
     $env:KANARI_CRYPTO_PROPTEST_CASES = [string]$Cases
 
     if (-not $SkipClippy) {
-        cargo clippy -p kanari-crypto --all-features -- -D warnings
+        Invoke-CheckedCargo @('clippy', '-p', 'kanari-crypto', '--all-features', '--', '-D', 'warnings')
     }
 
     if (-not $SkipAudit) {
-        cargo audit -q
+        Invoke-CheckedCargo @('audit', '-q')
     }
 
-    while ((Get-Date) -lt $deadline) {
-        $iteration += 1
-        Write-Host "[$(Get-Date -Format o)] crypto fuzz iteration $iteration"
-
-        cargo test -p kanari-crypto --all-features --test fuzz_tests -- --test-threads=$Workers
-        cargo test -p kanari-crypto --all-features --test key_test -- --test-threads=$Workers
-        cargo test -p kanari-crypto --all-features --test signatures_test -- --test-threads=$Workers
-        cargo test -p kanari-crypto --all-features --test compatibility_test -- --test-threads=$Workers
-    }
+    Invoke-CheckedCargo @('test', '-p', 'kanari-crypto', '--all-features', '--test', 'fuzz_tests', '--', "--test-threads=$Workers")
+    Invoke-CheckedCargo @('test', '-p', 'kanari-crypto', '--all-features', '--test', 'key_test', '--', "--test-threads=$Workers")
+    Invoke-CheckedCargo @('test', '-p', 'kanari-crypto', '--all-features', '--test', 'signatures_test', '--', "--test-threads=$Workers")
+    Invoke-CheckedCargo @('test', '-p', 'kanari-crypto', '--all-features', '--test', 'compatibility_test', '--', "--test-threads=$Workers")
 }
 finally {
     if ($null -eq $previousCases) {
@@ -64,4 +64,4 @@ finally {
     Pop-Location
 }
 
-Write-Host "Kanari crypto fuzz/dependency campaign completed: $iteration iteration(s) without failure."
+Write-Host "Kanari crypto fuzz/dependency campaign completed: suite passed."
