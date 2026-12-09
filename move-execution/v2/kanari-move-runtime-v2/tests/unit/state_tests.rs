@@ -312,7 +312,7 @@ fn speculative_state_clone_shares_overlay_until_first_write() -> Result<()> {
 fn access_version_overflow_rejects_changeset_without_partial_state() -> Result<()> {
     let mut state = StateManager::new_in_memory();
     let key = b"system:overflow".to_vec();
-    state.access_versions.insert(key.clone(), u64::MAX);
+    Arc::make_mut(&mut state.access_versions).insert(key.clone(), u64::MAX);
     let root_before = state.try_compute_state_root()?;
     let overlay_before = state.overlay.clone();
     let mut changeset = ChangeSet::new();

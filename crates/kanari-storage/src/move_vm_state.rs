@@ -159,6 +159,20 @@ impl MoveVMState {
         Ok(())
     }
 
+    /// Delete a module blob and its index entry (mirror of `save_module`).
+    pub fn delete_module(&self, module_id: &ModuleId) -> Result<()> {
+        let key = Self::module_key(module_id);
+        self.store.delete(key.as_bytes())?;
+        if let Ok(mut cache) = self.read_cache.lock() {
+            cache.remove(key.as_bytes());
+            cache.remove(Self::MODULE_INDEX_KEY);
+        }
+        let mut index = self.load_string_index(Self::MODULE_INDEX_KEY)?;
+        index.retain(|entry| entry != &key);
+        self.store.save(Self::MODULE_INDEX_KEY, &index)?;
+        Ok(())
+    }
+
     /// Persist framework manifest + hash for operational safety / debugging.
     pub fn save_framework_manifest(
         &self,

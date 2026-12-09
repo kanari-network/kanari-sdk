@@ -40,7 +40,7 @@ use move_core_types::{
 };
 use num_cpus;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};

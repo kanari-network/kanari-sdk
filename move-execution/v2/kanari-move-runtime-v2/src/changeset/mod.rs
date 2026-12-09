@@ -7,6 +7,7 @@
 //! fields and access keys. Supply, metadata and caps are
 //! represented only as objects; no parallel value store is produced.
 
+use crate::storage::object_storage::StoredObject;
 use kanari_types::event::Event;
 use kanari_types::object::IDRecord;
 use kanari_types::object::UIDRecord;
@@ -61,6 +62,20 @@ impl CreatedObject {
     /// Constructs an ObjectRef for this object with the given id, version, and digest.
     pub fn object_ref(&self, object_id: &str) -> ObjectRef {
         ObjectRef::new(object_id.to_string(), self.version, self.digest(object_id))
+    }
+
+    /// The canonical stored-object form of this created object. This is the
+    /// single conversion point from VM write-set objects to stored objects;
+    /// callers that need a different version pass it explicitly.
+    pub fn to_stored_object(&self, object_id: &str, version: u64) -> StoredObject {
+        StoredObject {
+            id: object_id.to_string(),
+            owner: self.owner,
+            owner_kind: self.owner_kind.clone(),
+            type_name: self.type_.clone(),
+            data: self.data.clone(),
+            version,
+        }
     }
 }
 

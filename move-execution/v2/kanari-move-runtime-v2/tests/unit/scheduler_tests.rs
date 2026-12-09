@@ -1,7 +1,6 @@
 use super::*;
 use kanari_types::transaction::{ObjectInput, ObjectOwnerKind, ObjectRef, Transaction};
 use proptest::prelude::*;
-use std::collections::BTreeSet;
 
 fn create_dummy_tx(sender: &str, module: &str, object: Option<&str>) -> SignedTransaction {
     let mut args = Vec::new();
@@ -56,7 +55,7 @@ fn create_dummy_shared_tx(sender: &str, module: &str, object: &str) -> SignedTra
 }
 
 #[test]
-fn test_schedule_preserves_global_order_across_conflict_aware_waves() {
+fn test_schedule_preserves_global_order_across_optimistic_waves() {
     let txs = vec![
         create_dummy_tx("A", "M1", Some("Obj1")),
         create_dummy_tx("B", "M2", Some("Obj2")),
@@ -67,9 +66,9 @@ fn test_schedule_preserves_global_order_across_conflict_aware_waves() {
     let expected_hashes = txs.iter().map(|tx| tx.transaction_hash().to_vec()).collect::<Vec<_>>();
     let waves = TransactionScheduler::schedule(txs);
 
-    assert_eq!(waves.len(), 2);
-    assert_eq!(waves[0].len(), 2);
-    assert_eq!(waves[1].len(), 2);
+    // Optimistic scheduling keeps them in one bounded wave; executor validates conflicts.
+    assert_eq!(waves.len(), 1);
+    assert_eq!(waves[0].len(), 4);
 
     let actual_hashes = waves
         .iter()
@@ -95,17 +94,22 @@ fn test_apparently_independent_transactions_are_speculated_together() {
 }
 
 #[test]
-fn test_conflicting_transactions_are_split_across_waves() {
+fn test_conflicting_transactions_are_grouped_optimistically_and_keep_order() {
     let txs = vec![
         create_dummy_tx("A", "M1", Some("Obj1")),
         create_dummy_tx("B", "M2", Some("Obj1")),
         create_dummy_tx("C", "M3", Some("Obj2")),
     ];
+    let expected_hashes = txs.iter().map(|tx| tx.transaction_hash().to_vec()).collect::<Vec<_>>();
 
     let waves = TransactionScheduler::schedule(txs);
-    assert_eq!(waves.len(), 2);
-    assert_eq!(waves[0].len(), 1);
-    assert_eq!(waves[1].len(), 2);
+    assert_eq!(waves.len(), 1);
+    assert_eq!(waves[0].len(), 3);
+    let actual_hashes = waves
+        .iter()
+        .flat_map(|wave| wave.iter().map(|tx| tx.transaction_hash().to_vec()))
+        .collect::<Vec<_>>();
+    assert_eq!(actual_hashes, expected_hashes);
 }
 
 #[test]
@@ -120,9 +124,9 @@ fn test_later_independent_transaction_is_not_moved_before_earlier_conflict() {
     let expected_hashes = txs.iter().map(|tx| tx.transaction_hash().to_vec()).collect::<Vec<_>>();
     let waves = TransactionScheduler::schedule(txs);
 
-    assert_eq!(waves.len(), 2);
-    assert_eq!(waves[0].len(), 2);
-    assert_eq!(waves[1].len(), 2);
+    // Optimistic scheduling keeps order and bounds by size; conflict validation is executor-side.
+    assert_eq!(waves.len(), 1);
+    assert_eq!(waves[0].len(), 4);
 
     let actual_hashes = waves
         .iter()
@@ -142,9 +146,45 @@ fn shared_object_transactions_keep_consensus_order_across_waves() {
 
     let waves = TransactionScheduler::schedule(txs);
 
-    assert_eq!(waves.len(), 2);
-    assert_eq!(waves[0].len(), 2);
-    assert_eq!(waves[1].len(), 1);
+    // Optimistic: same bounded wave, order preserved. True shared-object conflict is handled
+    // by executor conflict detection + serial retry.
+    assert_eq!(waves.len(), 1);
+    assert_eq!(waves[0].len(), 3);
+    let actual_hashes = waves
+        .iter()
+        .flat_map(|wave| wave.iter().map(|tx| tx.transaction_hash().to_vec()))
+        .collect::<Vec<_>>();
+    assert_eq!(actual_hashes, expected_hashes);
+}
+
+#[test]
+fn disjoint_shared_object_transactions_can_run_in_same_wave() {
+    let txs = vec![
+        create_dummy_shared_tx("A", "M1", "SharedA"),
+        create_dummy_shared_tx("B", "M2", "SharedB"),
+        create_dummy_shared_tx("C", "M3", "SharedC"),
+    ];
+
+    let waves = TransactionScheduler::schedule(txs);
+    assert_eq!(waves.len(), 1);
+    assert_eq!(waves[0].len(), 3);
+}
+
+#[test]
+fn conflicting_shared_object_transactions_are_scheduled_optimistically() {
+    let txs = vec![
+        create_dummy_shared_tx("A", "M1", "SharedA"),
+        create_dummy_shared_tx("B", "M2", "SharedA"),
+        create_dummy_shared_tx("C", "M3", "SharedB"),
+    ];
+    let expected_hashes = txs.iter().map(|tx| tx.transaction_hash().to_vec()).collect::<Vec<_>>();
+
+    let waves = TransactionScheduler::schedule(txs);
+
+    // Optimistic scheduling: all three enter the same bounded wave to attempt parallel execution.
+    // Executor conflict detection + serial retry preserves correctness when SharedA truly conflicts.
+    assert_eq!(waves.len(), 1);
+    assert_eq!(waves[0].len(), 3);
     let actual_hashes = waves
         .iter()
         .flat_map(|wave| wave.iter().map(|tx| tx.transaction_hash().to_vec()))
@@ -156,7 +196,7 @@ fn shared_object_transactions_keep_consensus_order_across_waves() {
 fn test_schedule_bounds_large_speculative_batches() {
     let txs = (0..130).map(|i| create_dummy_tx(&format!("sender-{i}"), "M", None)).collect();
     let waves = TransactionScheduler::schedule(txs);
-    assert_eq!(waves.iter().map(Vec::len).collect::<Vec<_>>(), vec![64, 64, 2]);
+    assert_eq!(waves.iter().map(Vec::len).collect::<Vec<_>>(), vec![128, 2]);
 }
 
 proptest! {
@@ -192,16 +232,9 @@ proptest! {
         prop_assert_eq!(actual_order, expected_order);
         for wave in waves {
             prop_assert!(wave.len() <= TransactionScheduler::MAX_SPECULATIVE_WAVE_SIZE);
-
-            let mut reserved = BTreeSet::new();
-            for tx in wave {
-                for key in tx.transaction.get_conflict_keys() {
-                    prop_assert!(
-                        reserved.insert(key.clone()),
-                        "same speculative wave contains duplicate conflict key {key:?}"
-                    );
-                }
-            }
+            prop_assert!(!wave.is_empty());
         }
+        // Safety note: waves may contain conflicting keys now (optimistic scheduling).
+        // Correctness is enforced by executor conflict detection + ordered serial retry.
     }
 }

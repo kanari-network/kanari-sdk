@@ -86,6 +86,16 @@ pub fn object_id_for_address(address: &AccountAddress) -> String {
 /// such a value never names an object. Read paths treat it as not-found;
 /// write paths must never receive it (validated at the RPC boundary).
 pub fn canonical_object_id(id: &str) -> Option<String> {
+    // Fast path: already in canonical spelling (`0x` + 64 lowercase hex).
+    // Parsing and re-encoding such ids is the hottest id operation on the
+    // execution/apply/root paths; the result is byte-identical by construction.
+    let bytes = id.as_bytes();
+    if bytes.len() == 66
+        && bytes.starts_with(b"0x")
+        && bytes[2..].iter().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+    {
+        return Some(id.to_owned());
+    }
     let trimmed = id.trim();
     // Reject non-hex characters early so the error is caught here instead of
     // producing a misleading canonical form.

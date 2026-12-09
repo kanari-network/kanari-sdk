@@ -63,7 +63,7 @@ fuzz_target!(|data: &[u8]| {
         let object_ref = created.object_ref(OBJECT_ID);
         assert_eq!(object_ref.object_id, OBJECT_ID);
         assert_eq!(object_ref.version, created.version);
-        assert_eq!(object_ref.digest.as_ref(), Some(&digest));
+        assert_eq!(object_ref.digest, digest);
 
         // The same object state without UID/ID must produce the same digest.
         let created_no_uid = CreatedObject {

@@ -5,12 +5,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 impl StateManager {
-    /// SMT persistence removed from runtime-v2; keep API as no-op.
-    pub fn validate_smt_consistency(&self) -> Result<()> {
-        Ok(())
-    }
-
-    /// SMT persistence removed from runtime-v2; keep API as no-op.
+    /// Runtime state diagnostics (SMT DB is owned by `crates/smt`, not runtime-v2).
     pub fn smt_diagnostics(&self, audit: bool) -> Result<SmtDiagnostics> {
         let root = self.try_compute_state_root()?;
         let effective_root = hex::encode(&root);
@@ -52,30 +47,74 @@ impl StateManager {
 
     /// Compute SMT state root from the full canonical state view.
     pub fn try_compute_state_root(&self) -> Result<Vec<u8>> {
+        let profile = kanari_types::env::env_flag("KANARI_STATE_ROOT_PROFILE");
+        let profile_started_at = std::time::Instant::now();
         if self.overlay.is_empty() {
             let mut entries =
                 self.store.logical_entries().context("Failed to read canonical state entries")?;
+            let collected_at = std::time::Instant::now();
             Self::retain_canonical_state_root_entries_vec(&mut entries)?;
-            return Ok(smt::compute_sparse_root(&entries).to_vec());
+            let retained_at = std::time::Instant::now();
+            let root = smt::compute_sparse_root(&entries).to_vec();
+            if profile {
+                eprintln!(
+                    "state root profile: entries={} collect={:.6}s retain={:.6}s sparse={:.6}s total={:.6}s",
+                    entries.len(),
+                    collected_at.duration_since(profile_started_at).as_secs_f64(),
+                    retained_at.duration_since(collected_at).as_secs_f64(),
+                    std::time::Instant::now().duration_since(retained_at).as_secs_f64(),
+                    profile_started_at.elapsed().as_secs_f64(),
+                );
+            }
+            return Ok(root);
         }
 
-        let mut entries: BTreeMap<Vec<u8>, Vec<u8>> = self
-            .store
-            .logical_entries()
-            .context("Failed to read canonical state entries")?
-            .into_iter()
-            .collect();
-
+        // `logical_entries` is key-sorted and `overlay` is a BTreeMap, so merge
+        // the two sorted streams directly instead of rebuilding a BTreeMap
+        // (and re-cloning every overlay value through map insertion).
+        let base_entries =
+            self.store.logical_entries().context("Failed to read canonical state entries")?;
+        let mut entries: Vec<(Vec<u8>, Vec<u8>)> =
+            Vec::with_capacity(base_entries.len() + self.overlay.len());
+        let mut base_iter = base_entries.into_iter().peekable();
         for (key, val_opt) in self.overlay.iter() {
-            if let Some(val) = val_opt {
-                entries.insert(key.clone(), val.clone());
-            } else {
-                entries.remove(key.as_slice());
+            while let Some((base_key, _)) = base_iter.peek() {
+                if base_key.as_slice() < key.as_slice() {
+                    entries.push(base_iter.next().expect("peeked entry"));
+                } else {
+                    break;
+                }
+            }
+            match base_iter.peek() {
+                Some((base_key, _)) if base_key.as_slice() == key.as_slice() => {
+                    base_iter.next();
+                    if let Some(val) = val_opt {
+                        entries.push((key.clone(), val.clone()));
+                    }
+                }
+                _ => {
+                    if let Some(val) = val_opt {
+                        entries.push((key.clone(), val.clone()));
+                    }
+                }
             }
         }
-        Self::retain_canonical_state_root_entries(&mut entries)?;
-
-        Ok(smt::compute_sparse_root(&entries.into_iter().collect::<Vec<_>>()).to_vec())
+        entries.extend(base_iter);
+        let merged_at = std::time::Instant::now();
+        Self::retain_canonical_state_root_entries_vec(&mut entries)?;
+        let retained_at = std::time::Instant::now();
+        let root = smt::compute_sparse_root(&entries).to_vec();
+        if profile {
+            eprintln!(
+                "state root profile: entries={} collect_merge={:.6}s retain={:.6}s sparse={:.6}s total={:.6}s",
+                entries.len(),
+                merged_at.duration_since(profile_started_at).as_secs_f64(),
+                retained_at.duration_since(merged_at).as_secs_f64(),
+                std::time::Instant::now().duration_since(retained_at).as_secs_f64(),
+                profile_started_at.elapsed().as_secs_f64(),
+            );
+        }
+        Ok(root)
     }
 
     /// Compute SMT state root from the full canonical state view, and return any precomputed SMT changes.

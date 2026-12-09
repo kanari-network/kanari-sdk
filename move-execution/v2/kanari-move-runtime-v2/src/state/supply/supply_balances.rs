@@ -671,7 +671,8 @@ impl StateManager {
             // carry the token tag used to recognize `Coin<T>`/`Balance<T>`.
             ResolvedType::Opaque(_) => Ok(offset),
             ResolvedType::Option { inner, .. } => {
-                let (length, mut cursor) = read_uleb128(data, offset)?;
+                let (length, mut cursor) = kanari_types::bcs_codec::read_uleb128(data, offset)
+                    .context("Malformed ULEB128 length")?;
                 ensure!(length <= 1, "Move Option vector length must be 0 or 1");
                 if length == 1 {
                     cursor = self.read_layout(inner, data, cursor, values)?;
@@ -679,7 +680,8 @@ impl StateManager {
                 Ok(cursor)
             }
             ResolvedType::Vector(inner) => {
-                let (length, mut cursor) = read_uleb128(data, offset)?;
+                let (length, mut cursor) = kanari_types::bcs_codec::read_uleb128(data, offset)
+                    .context("Malformed ULEB128 length")?;
                 ensure!(length <= MAX_VECTOR_ELEMENTS, "Move vector too large: {length}");
                 for _ in 0..length {
                     cursor = self.read_layout(inner, data, cursor, values)?;
@@ -831,20 +833,4 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         return false;
     }
     haystack.windows(needle.len()).any(|window| window == needle)
-}
-
-fn read_uleb128(data: &[u8], offset: usize) -> Result<(usize, usize)> {
-    let mut cursor = offset;
-    let mut value = 0usize;
-    let mut shift = 0u32;
-    loop {
-        let byte = *data.get(cursor).context("Truncated ULEB128 length")?;
-        cursor += 1;
-        value |= usize::from(byte & 0x7f).checked_shl(shift).context("ULEB128 length overflow")?;
-        if byte & 0x80 == 0 {
-            return Ok((value, cursor));
-        }
-        shift = shift.checked_add(7).context("ULEB128 length overflow")?;
-        ensure!(shift < usize::BITS, "ULEB128 length overflow");
-    }
 }

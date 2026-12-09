@@ -214,19 +214,25 @@ impl super::BlockchainEngine {
         });
 
         let cap = Self::owned_fast_checkpoint_tx_cap();
-        let mut reserved_keys: HashSet<&str> = HashSet::new();
-        let mut selected = Vec::with_capacity(decorated.len().min(cap));
+        let mut reserved_keys: ahash::AHashSet<&str> =
+            ahash::AHashSet::with_capacity(decorated.len().saturating_mul(2));
+        let mut selected_indices = Vec::with_capacity(decorated.len().min(cap));
         for candidate in decorated {
             if candidate.conflict_keys.iter().any(|key| reserved_keys.contains(key.as_str())) {
                 continue;
             }
             reserved_keys.extend(candidate.conflict_keys.iter().map(String::as_str));
-            selected.push(mempool.pending_txs[candidate.record_index].signed_tx.clone());
-            if selected.len() >= cap {
+            selected_indices.push(candidate.record_index);
+            if selected_indices.len() >= cap {
                 break;
             }
         }
-        selected
+        // Cloning the selected transactions is independent per record; do it
+        // in parallel instead of serially on the checkpoint critical path.
+        selected_indices
+            .par_iter()
+            .map(|index| mempool.pending_txs[*index].signed_tx.clone())
+            .collect()
     }
 
     /// Returns conflict-free transactions with byte and hot-object caps for DAG production.

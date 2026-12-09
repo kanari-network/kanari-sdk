@@ -166,25 +166,37 @@ impl BlockchainEngine {
             anyhow::bail!("Mempool is currently full. Please try again later.");
         }
 
-        let mut sender_cache = ahash::AHashMap::with_capacity(batch_size);
-        for signed_tx in &signed_txs {
-            let sender = signed_tx.transaction.sender_address();
-            if sender_cache.contains_key(sender) {
-                continue;
+        // Dedupe senders by borrowed string first (cheap), then parse/normalize
+        // each unique sender in parallel. Keep the exact failure path: an
+        // invalid sender is still rejected by shape validation below, not by
+        // cache construction.
+        let mut unique_senders: Vec<&str> = Vec::new();
+        {
+            let mut seen = AHashSet::with_capacity(batch_size);
+            for signed_tx in &signed_txs {
+                let sender = signed_tx.transaction.sender_address();
+                if seen.insert(sender) {
+                    unique_senders.push(sender);
+                }
             }
-            // Keep the exact failure path: an invalid sender is still rejected
-            // by shape validation below, not by cache construction.
-            sender_cache.insert(
-                sender.to_string(),
-                CachedSender {
-                    sender_address: sender.to_string(),
+        }
+        let parsed_senders: Vec<(String, CachedSender)> = unique_senders
+            .par_iter()
+            .map(|sender| {
+                let cached = CachedSender {
+                    sender_address: (*sender).to_string(),
                     normalized_sender: Self::normalize_addr(sender),
                     sender_address_valid: kanari_types::address::Address::parse_to_account_address(
                         sender,
                     )
                     .is_ok(),
-                },
-            );
+                };
+                (cached.sender_address.clone(), cached)
+            })
+            .collect();
+        let mut sender_cache = ahash::AHashMap::with_capacity(parsed_senders.len());
+        for (sender, cached) in parsed_senders {
+            sender_cache.insert(sender, cached);
         }
 
         // Serialize once per transaction and reuse the bytes for signature
@@ -397,13 +409,38 @@ impl BlockchainEngine {
                 );
             }
             accepted_hashes.push(tx_hash.clone());
-            *accepted_counts_by_sender.entry(sender.clone()).or_insert(0) += 1;
-            *accepted_counts_by_primary_access.entry(primary_access.clone()).or_insert(0) += 1;
-            *accepted_counts_by_congestion_access.entry(congestion_access.clone()).or_insert(0) +=
-                1;
-            *accepted_counts_by_access.entry(primary_access.clone()).or_insert(0) += 1;
+            // get_mut-or-insert avoids cloning the key on the (common) hit path.
+            match accepted_counts_by_sender.get_mut(sender) {
+                Some(count) => *count += 1,
+                None => {
+                    accepted_counts_by_sender.insert(sender.clone(), 1);
+                }
+            }
+            match accepted_counts_by_primary_access.get_mut(primary_access) {
+                Some(count) => *count += 1,
+                None => {
+                    accepted_counts_by_primary_access.insert(primary_access.clone(), 1);
+                }
+            }
+            match accepted_counts_by_congestion_access.get_mut(congestion_access) {
+                Some(count) => *count += 1,
+                None => {
+                    accepted_counts_by_congestion_access.insert(congestion_access.clone(), 1);
+                }
+            }
+            match accepted_counts_by_access.get_mut(primary_access) {
+                Some(count) => *count += 1,
+                None => {
+                    accepted_counts_by_access.insert(primary_access.clone(), 1);
+                }
+            }
             for access_key in &item.access_keys {
-                *accepted_counts_by_access.entry(access_key.clone()).or_insert(0) += 1;
+                match accepted_counts_by_access.get_mut(access_key) {
+                    Some(count) => *count += 1,
+                    None => {
+                        accepted_counts_by_access.insert(access_key.clone(), 1);
+                    }
+                }
             }
         }
 
@@ -415,21 +452,39 @@ impl BlockchainEngine {
         );
         mempool.pending_tx_hashes.extend(accepted_hashes.iter().cloned());
         mempool.pending_bytes = mempool.pending_bytes.saturating_add(batch_bytes);
-        for (sender, count) in &accepted_counts_by_sender {
-            *mempool.pending_sender_counts.entry(sender.clone()).or_insert(0) += *count;
+        // Consume the accepted-count maps: move each key into the mempool map
+        // on a miss instead of cloning it, increment in place on a hit.
+        for (sender, count) in accepted_counts_by_sender {
+            match mempool.pending_sender_counts.get_mut(&sender) {
+                Some(existing) => *existing += count,
+                None => {
+                    mempool.pending_sender_counts.insert(sender, count);
+                }
+            }
         }
-        for (primary_access, count) in &accepted_counts_by_primary_access {
-            *mempool.pending_primary_access_counts.entry(primary_access.clone()).or_insert(0) +=
-                *count;
+        for (primary_access, count) in accepted_counts_by_primary_access {
+            match mempool.pending_primary_access_counts.get_mut(&primary_access) {
+                Some(existing) => *existing += count,
+                None => {
+                    mempool.pending_primary_access_counts.insert(primary_access, count);
+                }
+            }
         }
-        for (congestion_access, count) in &accepted_counts_by_congestion_access {
-            *mempool
-                .pending_congestion_access_counts
-                .entry(congestion_access.clone())
-                .or_insert(0) += *count;
+        for (congestion_access, count) in accepted_counts_by_congestion_access {
+            match mempool.pending_congestion_access_counts.get_mut(&congestion_access) {
+                Some(existing) => *existing += count,
+                None => {
+                    mempool.pending_congestion_access_counts.insert(congestion_access, count);
+                }
+            }
         }
-        for (access_key, count) in &accepted_counts_by_access {
-            *mempool.pending_access_counts.entry(access_key.clone()).or_insert(0) += *count;
+        for (access_key, count) in accepted_counts_by_access {
+            match mempool.pending_access_counts.get_mut(&access_key) {
+                Some(existing) => *existing += count,
+                None => {
+                    mempool.pending_access_counts.insert(access_key, count);
+                }
+            }
         }
         if profile {
             let committed_at = std::time::Instant::now();

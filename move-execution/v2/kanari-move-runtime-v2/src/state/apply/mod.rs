@@ -529,14 +529,7 @@ impl StateManager {
                     new_obj.version = INITIAL_OBJECT_VERSION;
                 }
             }
-            let stored_obj = StoredObject {
-                id: canonical_obj_id.clone(),
-                owner: new_obj.owner,
-                owner_kind: new_obj.owner_kind.clone(),
-                type_name: new_obj.type_.clone(),
-                data: new_obj.data.clone(),
-                version: new_obj.version,
-            };
+            let stored_obj = new_obj.to_stored_object(&canonical_obj_id, new_obj.version);
             self.save_internal(&obj_key, &stored_obj)?;
             object_index_additions.push(canonical_obj_id.clone());
             if kanari_types::package::PackageModule::is_package_type(&new_obj.type_) {
@@ -643,14 +636,10 @@ impl StateManager {
                 ),
                 "Failed to write adjusted gas coin balance"
             );
-            let next_object = StoredObject {
-                id: canonical_gas_id.clone(),
-                owner: existing.owner,
-                owner_kind: existing.owner_kind.clone(),
-                type_name: existing.type_name.clone(),
-                data: next_data,
-                version: existing.version.saturating_add(1),
-            };
+            let mut next_object = existing.clone();
+            next_object.id = canonical_gas_id.clone();
+            next_object.data = next_data;
+            next_object.version = existing.version.saturating_add(1);
             self.save_internal(&object_key(&canonical_gas_id), &next_object)?;
             if stored_id != canonical_gas_id {
                 std::sync::Arc::make_mut(&mut self.overlay).insert(object_key(&stored_id), None);
@@ -792,14 +781,9 @@ impl StateManager {
                 }
 
                 let object_key = crate::common::keys::object_key(&canonical_object_id);
-                let object = StoredObject {
-                    id: canonical_object_id,
-                    owner: created.owner,
-                    owner_kind: created.owner_kind.clone(),
-                    type_name: created.type_.clone(),
-                    data: next_data,
-                    version: created.version.saturating_add(1),
-                };
+                let mut object = created
+                    .to_stored_object(&canonical_object_id, created.version.saturating_add(1));
+                object.data = next_data;
                 let object_bytes = bcs::to_bytes(&object)
                     .context("Native owned batch object serialization failed")?;
                 Ok(Some(OwnedBurnUpdate { burn_amount, object_key, object_bytes }))
@@ -877,8 +861,7 @@ impl StateManager {
         {
             return None;
         }
-        let balance: [u8; MOVE_U64_BYTES] = data[MOVE_UID_BYTES..].try_into().ok()?;
-        Some(u64::from_le_bytes(balance))
+        CoinModule::read_balance(data)
     }
 
     /// Fast-path apply for the canonical object-centric `0x2::pay::split_and_transfer`
@@ -906,6 +889,9 @@ impl StateManager {
             owner_hexes: [String; 4],
             new_owned: [(AccountAddress, String); 2],
         }
+
+        let profile = env_flag("KANARI_PAY_SPLIT_APPLY_PROFILE");
+        let profile_started_at = std::time::Instant::now();
 
         // Read the pre-state once, before any overlay write. Applying happens
         // only after every changeset has been validated, so all transactions in
@@ -956,6 +942,7 @@ impl StateManager {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        let existing_read_at = std::time::Instant::now();
 
         let dao_owner = AccountAddress::from_hex_literal(KanariAddress::DAO_ADDRESS)?;
         let dao_hex = dao_owner.to_hex_literal();
@@ -984,14 +971,16 @@ impl StateManager {
                     || changeset.gas_object_refs.len() != 1
                     || changeset.input_objects.len() != 1
                     || !changeset.input_objects[0].mutable
-                    || CoinModule::normalize_token_type(changeset.gas_coin_type()) != GAS_COIN
+                    || !(changeset.gas_coin_type() == GAS_COIN
+                        || CoinModule::normalize_token_type(changeset.gas_coin_type()) == GAS_COIN)
                 {
                     return Ok(None);
                 }
                 let Some(payment) = &changeset.gas_payment else {
                     return Ok(None);
                 };
-                if payment.payment_objects.len() != 1 || changeset.gas_fee_total() == 0 {
+                let fee_total = changeset.gas_fee_total();
+                if payment.payment_objects.len() != 1 || fee_total == 0 {
                     return Ok(None);
                 }
                 let Some(payment_owner) = payment.owner_account_strict() else {
@@ -1106,7 +1095,7 @@ impl StateManager {
                     || fee_created.owner != dao_owner
                     || !matches!(fee_created.owner_kind, ObjectOwnerKind::AddressOwner(_))
                     || !matches!(recipient_created.owner_kind, ObjectOwnerKind::AddressOwner(_))
-                    || fee_balance != changeset.gas_fee_total()
+                    || fee_balance != fee_total
                     || source_balance > source_existing_balance
                     || source_existing_balance - source_balance != recipient_balance
                     || gas_existing_balance < fee_balance
@@ -1118,47 +1107,31 @@ impl StateManager {
                 gas_data[MOVE_UID_BYTES..]
                     .copy_from_slice(&(gas_existing_balance - fee_balance).to_le_bytes());
 
+                let initial_version = |version: u64| {
+                    if version == NEW_OBJECT_VERSION_PLACEHOLDER {
+                        INITIAL_OBJECT_VERSION
+                    } else {
+                        version
+                    }
+                };
+                let mut gas_object = gas_existing.clone();
+                gas_object.id = gas_id.clone();
+                gas_object.data = gas_data;
+                gas_object.version = gas_existing.version.saturating_add(1);
                 let object_bytes = [
-                    bcs::to_bytes(&StoredObject {
-                        id: source_id.clone(),
-                        owner: source_created.owner,
-                        owner_kind: source_created.owner_kind.clone(),
-                        type_name: source_created.type_.clone(),
-                        data: source_created.data.clone(),
-                        version: source_created.version,
-                    })?,
-                    bcs::to_bytes(&StoredObject {
-                        id: recipient_id.clone(),
-                        owner: recipient_created.owner,
-                        owner_kind: recipient_created.owner_kind.clone(),
-                        type_name: recipient_created.type_.clone(),
-                        data: recipient_created.data.clone(),
-                        version: if recipient_created.version == NEW_OBJECT_VERSION_PLACEHOLDER {
-                            INITIAL_OBJECT_VERSION
-                        } else {
-                            recipient_created.version
-                        },
-                    })?,
-                    bcs::to_bytes(&StoredObject {
-                        id: fee_id.clone(),
-                        owner: fee_created.owner,
-                        owner_kind: fee_created.owner_kind.clone(),
-                        type_name: fee_created.type_.clone(),
-                        data: fee_created.data.clone(),
-                        version: if fee_created.version == NEW_OBJECT_VERSION_PLACEHOLDER {
-                            INITIAL_OBJECT_VERSION
-                        } else {
-                            fee_created.version
-                        },
-                    })?,
-                    bcs::to_bytes(&StoredObject {
-                        id: gas_id.clone(),
-                        owner: gas_existing.owner,
-                        owner_kind: gas_existing.owner_kind.clone(),
-                        type_name: gas_existing.type_name.clone(),
-                        data: gas_data,
-                        version: gas_existing.version.saturating_add(1),
-                    })?,
+                    bcs::to_bytes(&source_created.to_stored_object(
+                        &source_id,
+                        source_created.version,
+                    ))?,
+                    bcs::to_bytes(&recipient_created.to_stored_object(
+                        &recipient_id,
+                        initial_version(recipient_created.version),
+                    ))?,
+                    bcs::to_bytes(&fee_created.to_stored_object(
+                        &fee_id,
+                        initial_version(fee_created.version),
+                    ))?,
+                    bcs::to_bytes(&gas_object)?,
                 ];
                 let object_keys = [
                     object_key(&source_id),
@@ -1188,11 +1161,17 @@ impl StateManager {
                 }))
             })
             .collect::<Vec<_>>();
+        let prepared_at = std::time::Instant::now();
 
         let mut object_index_additions = Vec::with_capacity(prepared.len() * 4);
         let mut owner_index_additions = Vec::with_capacity(prepared.len() * 4);
-        let mut owned_by_owner: BTreeMap<AccountAddress, Vec<String>> = BTreeMap::new();
-        let mut written_ids = ahash::AHashSet::with_capacity(prepared.len() * 4);
+        let mut owned_by_owner: ahash::AHashMap<AccountAddress, Vec<String>> =
+            ahash::AHashMap::new();
+        // Duplicate detection over canonical object keys: `object_key` is
+        // injective in the canonical id, so the key set detects exactly the
+        // same repeats as an id set while feeding the access-version bump
+        // below without re-formatting every key.
+        let mut written_keys = ahash::AHashSet::with_capacity(prepared.len() * 4);
 
         for entry in prepared {
             let Some(update) = entry? else {
@@ -1201,7 +1180,7 @@ impl StateManager {
             // The parallel preparation reads the pre-state snapshot. A repeated
             // object id would make those reads stale for later writes, so such
             // a batch must fall back to the ordered generic apply.
-            if !update.object_ids.iter().all(|id| written_ids.insert(id.clone())) {
+            if !update.object_keys.iter().all(|key| written_keys.insert(key.clone())) {
                 return Ok(false);
             }
             for (key, bytes) in update.object_keys.into_iter().zip(update.object_bytes) {
@@ -1211,6 +1190,29 @@ impl StateManager {
             owner_index_additions.extend(update.owner_hexes);
             for (owner, id) in update.new_owned {
                 owned_by_owner.entry(owner).or_default().push(id);
+            }
+        }
+
+        // Preload the index sets this batch will touch (per-owner lists plus
+        // the two global indexes) in parallel. Reads go through
+        // `load_internal`, so overlay-first semantics match the lazy cache
+        // fill in `load_index_set_cached`; keys already cached are skipped.
+        {
+            let mut index_keys: Vec<Vec<u8>> = Vec::with_capacity(owned_by_owner.len() + 2);
+            index_keys.extend(owned_by_owner.keys().map(crate::common::keys::owned_objects_key));
+            index_keys.push(b"object_index".to_vec());
+            index_keys.push(OWNER_INDEX_KEY.to_vec());
+            let to_load: Vec<Vec<u8>> =
+                index_keys.into_iter().filter(|key| !self.index_cache.contains_key(key)).collect();
+            let loaded: Vec<(Vec<u8>, ahash::AHashSet<String>)> = to_load
+                .par_iter()
+                .map(|key| -> Result<(Vec<u8>, ahash::AHashSet<String>)> {
+                    let ids: Vec<String> = self.load_internal(key)?.unwrap_or_default();
+                    Ok((key.clone(), ids.into_iter().collect()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for (key, set) in loaded {
+                self.index_cache.entry(key).or_insert(set);
             }
         }
 
@@ -1228,10 +1230,270 @@ impl StateManager {
 
         // Every canonical object write bumps access versions. One ordered delta
         // covers the whole owned batch instead of one blob per transaction.
-        // The duplicate-check set already holds every canonical object id in
-        // this batch. Derive the access-version keys from it instead of cloning
-        // each 34-byte object key into a second vector during the aggregate loop.
-        self.advance_access_versions_for_keys(written_ids.into_iter().map(|id| object_key(&id)))?;
+        // The duplicate-check set already holds every canonical object key in
+        // this batch, so it feeds the version bump directly.
+        let indexed_at = std::time::Instant::now();
+        self.advance_access_versions_for_keys(written_keys)?;
+        if profile {
+            eprintln!(
+                "pay-split apply profile: txs={} read_existing={:.6}s prepare={:.6}s overlay_index={:.6}s access_versions={:.6}s total={:.6}s",
+                changesets.len(),
+                existing_read_at.duration_since(profile_started_at).as_secs_f64(),
+                prepared_at.duration_since(existing_read_at).as_secs_f64(),
+                indexed_at.duration_since(prepared_at).as_secs_f64(),
+                profile_started_at.elapsed().as_secs_f64()
+                    - indexed_at.duration_since(profile_started_at).as_secs_f64(),
+                profile_started_at.elapsed().as_secs_f64(),
+            );
+        }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::StateManager;
+    use crate::storage::object_storage::StoredObject;
+    use kanari_types::coin::CoinModule;
+    use kanari_types::gas_coin::GAS_COIN;
+    use kanari_types::transaction::{
+        GasPayment, ObjectChange, ObjectChangeKind, ObjectInput, ObjectOwnerKind, ObjectRef,
+    };
+    use move_core_types::account_address::AccountAddress;
+    use std::collections::BTreeSet;
+
+    fn test_addr(byte: u8) -> AccountAddress {
+        AccountAddress::from_hex_literal(&format!("0x{:0>64x}", byte)).unwrap()
+    }
+
+    fn test_object_id(byte: u8) -> String {
+        format!("0x{:0>64x}", byte)
+    }
+
+    fn coin_bytes(object_id: &str, balance: u64) -> Vec<u8> {
+        let addr = AccountAddress::from_hex_literal(object_id).unwrap();
+        let mut out = Vec::with_capacity(MOVE_UID_BYTES + 8);
+        out.extend_from_slice(addr.as_ref());
+        out.extend_from_slice(&balance.to_le_bytes());
+        out
+    }
+
+    fn stored_coin(
+        object_id: &str,
+        owner: AccountAddress,
+        balance: u64,
+        version: u64,
+    ) -> StoredObject {
+        StoredObject {
+            id: object_id.to_string(),
+            owner,
+            owner_kind: ObjectOwnerKind::AddressOwner(owner.to_hex_literal()),
+            type_name: CoinModule::coin_type(GAS_COIN),
+            data: coin_bytes(object_id, balance),
+            version,
+        }
+    }
+
+    fn created_coin(
+        object_id: &str,
+        owner: AccountAddress,
+        balance: u64,
+        version: u64,
+    ) -> CreatedObject {
+        CreatedObject {
+            owner,
+            owner_kind: ObjectOwnerKind::AddressOwner(owner.to_hex_literal()),
+            uid: None,
+            id: None,
+            type_: CoinModule::coin_type(GAS_COIN),
+            data: coin_bytes(object_id, balance),
+            version,
+        }
+    }
+
+    fn make_changeset(
+        sender: AccountAddress,
+        source_id: &str,
+        gas_id: &str,
+        recipient_id: &str,
+        fee_id: &str,
+        _source_before: u64,
+        source_after: u64,
+        recipient_amount: u64,
+        _gas_before: u64,
+        fee_amount: u64,
+        source_version: u64,
+        gas_version: u64,
+    ) -> ChangeSet {
+        let dao = AccountAddress::from_hex_literal(KanariAddress::DAO_ADDRESS).unwrap();
+        let mut cs = ChangeSet::default();
+        cs.success = true;
+        cs.gas_fee_coins = vec![fee_id.to_string()];
+        cs.input_objects = vec![ObjectInput {
+            object_ref: ObjectRef::new(
+                source_id.to_string(),
+                source_version,
+                "digest-source".to_string(),
+            ),
+            owner: Some(ObjectOwnerKind::address_owner(&sender)),
+            mutable: true,
+        }];
+        cs.gas_payment = Some(GasPayment {
+            payment_objects: vec![ObjectRef::new(
+                gas_id.to_string(),
+                gas_version,
+                "digest-gas".to_string(),
+            )],
+            owner: sender.to_hex_literal(),
+            budget: fee_amount,
+            price: 1,
+            coin_type: Some(GAS_COIN.to_string()),
+            price_version: None,
+        });
+        cs.gas_object_refs =
+            vec![ObjectRef::new(gas_id.to_string(), gas_version, "digest-gas".to_string())];
+
+        let source_created = created_coin(source_id, sender, source_after, source_version + 1);
+        let recipient_created =
+            created_coin(recipient_id, sender, recipient_amount, NEW_OBJECT_VERSION_PLACEHOLDER);
+        let fee_created = created_coin(fee_id, dao, fee_amount, NEW_OBJECT_VERSION_PLACEHOLDER);
+
+        let recipient_ref = ObjectRef::new(
+            recipient_id.to_string(),
+            INITIAL_OBJECT_VERSION,
+            recipient_created.digest(recipient_id),
+        );
+        let fee_ref =
+            ObjectRef::new(fee_id.to_string(), INITIAL_OBJECT_VERSION, fee_created.digest(fee_id));
+
+        cs.created_objects = vec![
+            (source_id.to_string(), source_created.clone()),
+            (recipient_id.to_string(), recipient_created.clone()),
+            (fee_id.to_string(), fee_created.clone()),
+        ];
+        let mk_change = |object_ref: ObjectRef, owner: AccountAddress| ObjectChange {
+            change_type: ObjectChangeKind::Created,
+            object_ref,
+            previous_object_ref: None,
+            type_: Some(CoinModule::coin_type(GAS_COIN)),
+            owner: Some(ObjectOwnerKind::address_owner(&owner)),
+            previous_owner: None,
+            previous_version: None,
+            amount: None,
+        };
+        cs.explicit_object_changes = vec![
+            mk_change(source_created.object_ref(source_id), sender),
+            mk_change(recipient_ref, sender),
+            mk_change(fee_ref, dao),
+        ];
+        cs
+    }
+
+    fn decode_index_list(bytes: &[u8]) -> Vec<String> {
+        bcs::from_bytes(bytes).unwrap()
+    }
+
+    fn read_index_list(sm: &StateManager, key: &[u8]) -> Vec<String> {
+        if let Some(v) = sm.overlay.get(key) {
+            return v.as_ref().map(|b| decode_index_list(b)).unwrap_or_default();
+        }
+        sm.store.load_raw(key).unwrap().map(|b| decode_index_list(&b)).unwrap_or_default()
+    }
+
+    #[test]
+    fn pay_split_batch_fast_path_dedupes_many_duplicate_owners() {
+        let mut sm = StateManager::new_in_memory();
+        let sender = test_addr(0xAA);
+        let dao = AccountAddress::from_hex_literal(KanariAddress::DAO_ADDRESS).unwrap();
+
+        let mut changesets = Vec::new();
+        let mut expected_fee_ids = Vec::new();
+        for i in 0..40u8 {
+            let source_id = test_object_id(0x10 + i);
+            let gas_id = test_object_id(0x50 + i);
+            let recipient_id = test_object_id(0x90 + i);
+            let fee_id = test_object_id(0xD0 + i);
+            let source = stored_coin(&source_id, sender, 1_000, 1);
+            let gas = stored_coin(&gas_id, sender, 500, 1);
+            sm.store.save(&object_key(&source_id), &source).unwrap();
+            sm.store.save(&object_key(&gas_id), &gas).unwrap();
+            let owner_kind = ObjectOwnerKind::address_owner(&sender);
+            sm.add_owned_object_index(sender, &owner_kind, &source_id).unwrap();
+            sm.add_owned_object_index(sender, &owner_kind, &gas_id).unwrap();
+
+            changesets.push(make_changeset(
+                sender,
+                &source_id,
+                &gas_id,
+                &recipient_id,
+                &fee_id,
+                1_000,
+                900,
+                100,
+                500,
+                10,
+                1,
+                1,
+            ));
+            expected_fee_ids.push(fee_id);
+        }
+
+        let applied = sm
+            .try_apply_owned_pay_split_batch_without_supply_validation(&changesets)
+            .expect("batch apply should not error");
+        assert!(applied, "synthetic pay-split batch should take fast path");
+
+        let sender_key = owned_objects_key(&sender);
+        let sender_owned = read_index_list(&sm, &sender_key);
+        let sender_set: BTreeSet<_> = sender_owned.iter().cloned().collect();
+        assert_eq!(
+            sender_set.len(),
+            sender_owned.len(),
+            "sender owner index must not contain duplicates"
+        );
+        for i in 0..40u8 {
+            assert!(sender_set.contains(&test_object_id(0x10 + i)), "source id missing");
+            assert!(sender_set.contains(&test_object_id(0x50 + i)), "gas id missing");
+            assert!(sender_set.contains(&test_object_id(0x90 + i)), "recipient id missing");
+        }
+
+        let dao_key = owned_objects_key(&dao);
+        let dao_owned = read_index_list(&sm, &dao_key);
+        let dao_set: BTreeSet<_> = dao_owned.iter().cloned().collect();
+        assert_eq!(dao_set.len(), dao_owned.len(), "DAO owner index must not contain duplicates");
+        for id in &expected_fee_ids {
+            assert!(dao_set.contains(id), "fee object missing from DAO owner index: {id}");
+        }
+
+        let object_index = read_index_list(&sm, b"object_index");
+        let object_set: BTreeSet<_> = object_index.iter().cloned().collect();
+        assert_eq!(
+            object_set.len(),
+            object_index.len(),
+            "object index must not contain duplicates"
+        );
+
+        let read_obj = |sm: &StateManager, id: &str| -> StoredObject {
+            let key = object_key(id);
+            if let Some(v) = sm.overlay.get(&key) {
+                return bcs::from_bytes(v.as_ref().unwrap()).unwrap();
+            }
+            bcs::from_bytes(&sm.store.load_raw(&key).unwrap().unwrap()).unwrap()
+        };
+        let sample_source = read_obj(&sm, &test_object_id(0x10));
+        let sample_gas = read_obj(&sm, &test_object_id(0x50));
+        let sample_recipient = read_obj(&sm, &test_object_id(0x90));
+        let sample_fee = read_obj(&sm, &test_object_id(0xD0));
+        assert_eq!(
+            u64::from_le_bytes(sample_source.data[MOVE_UID_BYTES..].try_into().unwrap()),
+            900
+        );
+        assert_eq!(u64::from_le_bytes(sample_gas.data[MOVE_UID_BYTES..].try_into().unwrap()), 490);
+        assert_eq!(
+            u64::from_le_bytes(sample_recipient.data[MOVE_UID_BYTES..].try_into().unwrap()),
+            100
+        );
+        assert_eq!(u64::from_le_bytes(sample_fee.data[MOVE_UID_BYTES..].try_into().unwrap()), 10);
     }
 }

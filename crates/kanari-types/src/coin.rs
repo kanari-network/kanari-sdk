@@ -256,16 +256,9 @@ impl CoinModule {
         type_name.contains(&format!("::{}::{}<", Self::COIN_MODULE, Self::COIN_METADATA_STRUCT))
     }
 
-    /// Whether an object type is a `Coin<T>` object type. Also matches the
-    /// legacy doubly-qualified `coin::coin::Coin<T>` spelling.
+    /// Whether an object type is a `Coin<T>` object type.
     pub fn is_coin_object_type(object_type: &str) -> bool {
         object_type.contains(&format!("::{}::{}<", Self::COIN_MODULE, Self::COIN_STRUCT))
-            || object_type.contains(&format!(
-                "::{}::{}::{}<",
-                Self::COIN_MODULE,
-                Self::COIN_MODULE,
-                Self::COIN_STRUCT
-            ))
     }
 
     /// Extract the inner type `T` of a `Coin<T>` object type string
@@ -283,6 +276,11 @@ impl CoinModule {
 
     /// Canonicalize a Move token type while preserving unknown legacy spellings.
     pub fn normalize_token_type(token_type: &str) -> String {
+        // `TypeTag::from_str(GAS_COIN).to_string()` is `GAS_COIN` verbatim;
+        // skip the parse for the exact canonical spelling (hot path).
+        if token_type == crate::gas_coin::GAS_COIN {
+            return token_type.to_owned();
+        }
         TypeTag::from_str(token_type)
             .map(|tag| tag.to_string())
             .unwrap_or_else(|_| token_type.to_string())
@@ -375,35 +373,41 @@ impl CoinModule {
         Self::read_balance(data)
     }
 
-    /// Legacy nested coin path accepted for older indexed objects.
-    pub fn legacy_nested_coin_type(token_type: &str) -> String {
-        format!(
-            "{}::{}::{}::{}<{}>",
-            Address::KANARI_SYSTEM_ADDRESS,
-            Self::COIN_MODULE,
-            Self::COIN_MODULE,
-            Self::COIN_STRUCT,
-            token_type
-        )
-    }
-
-    /// Match canonical and legacy object type spellings for `Coin<T>`.
+    /// Match the canonical `Coin<T>` object type spelling for `token_type`.
     pub fn is_coin_type_for(object_type: &str, token_type: &str) -> bool {
-        object_type == Self::coin_type(token_type)
-            || object_type == Self::legacy_nested_coin_type(token_type)
+        // Allocation-free segment compare built from the same constants as
+        // `coin_type` (no duplicated literals, no formatting allocation).
+        let mut prefix = [0u8; 128];
+        let mut len = 0usize;
+        let mut push = |part: &str| -> bool {
+            if len + part.len() > prefix.len() {
+                return false;
+            }
+            prefix[len..len + part.len()].copy_from_slice(part.as_bytes());
+            len += part.len();
+            true
+        };
+        if !push(Address::KANARI_SYSTEM_ADDRESS)
+            || !push("::")
+            || !push(CoinModule::COIN_MODULE)
+            || !push("::")
+            || !push(CoinModule::COIN_STRUCT)
+            || !push("<")
+        {
+            return false;
+        }
+        let prefix = std::str::from_utf8(&prefix[..len]).unwrap_or_default();
+        object_type.len() == prefix.len() + token_type.len() + 1
+            && object_type.starts_with(prefix)
+            && object_type.ends_with('>')
+            && &object_type[prefix.len()..object_type.len() - 1] == token_type
     }
 
     /// Whether a type path without generic arguments is a `Coin` outer type,
-    /// i.e. `0x2::coin::Coin` or the legacy `0x2::coin::coin::Coin`.
+    /// i.e. `0x2::coin::Coin`.
     pub fn is_coin_outer(type_path: &str) -> bool {
         let type_path = type_path.trim();
         type_path.ends_with(&format!("::{}::{}", Self::COIN_MODULE, Self::COIN_STRUCT))
-            || type_path.ends_with(&format!(
-                "::{}::{}::{}",
-                Self::COIN_MODULE,
-                Self::COIN_MODULE,
-                Self::COIN_STRUCT
-            ))
     }
 
     /// Get function names used in coin module
