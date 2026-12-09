@@ -5,9 +5,13 @@
 //! This module provides helper functions for accessing and querying the history of committed transactions in the blockchain engine.
 //! It includes functions for retrieving committed transactions, their effects, and for listing transactions with filtering and pagination.
 //! These helpers are used to facilitate efficient access to historical transaction data while ensuring consistency and correctness in the presence of committed transactions across the blockchain and persistent storage.        
-use super::*;
+use super::{
+    Context, DEFAULT_MAX_SNAPSHOT_ENTRIES, HashSet, IntoParallelRefIterator, ParallelIterator,
+    PersistedTransactionLocation, Result, SignedTransaction, Transaction, ensure,
+};
 
 impl super::BlockchainEngine {
+    #[must_use]
     pub fn get_committed_transaction_from_history(
         &self,
         tx_hash: &[u8],
@@ -26,8 +30,7 @@ impl super::BlockchainEngine {
             for tx in transactions.iter().rev() {
                 if tx.transaction_hash() == tx_hash {
                     let state_root = Self::load_checkpoint_metadata(store, sequence)
-                        .map(|checkpoint| checkpoint.state_root)
-                        .unwrap_or_default();
+                        .map_or_default(|checkpoint| checkpoint.state_root);
                     return Some((tx.clone(), sequence, state_root));
                 }
             }
@@ -49,6 +52,7 @@ impl super::BlockchainEngine {
     }
 
     /// Returns the transaction effects for a committed transaction by hash.
+    #[must_use]
     pub fn get_committed_transaction_effect_from_history(
         &self,
         tx_hash: &[u8],
@@ -203,8 +207,7 @@ impl super::BlockchainEngine {
                 continue;
             };
             let state_root = Self::load_checkpoint_metadata(store, sequence)
-                .map(|checkpoint| checkpoint.state_root)
-                .unwrap_or_default();
+                .map_or_default(|checkpoint| checkpoint.state_root);
 
             for tx in transactions.iter().rev() {
                 if results.len() >= limit {

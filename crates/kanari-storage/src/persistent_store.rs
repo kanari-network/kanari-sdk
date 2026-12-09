@@ -11,7 +11,7 @@ use std::sync::{
 
 use rocksdb::{DB, IteratorMode, WriteBatch};
 
-/// Custom error type for PersistentStore operations
+/// Custom error type for `PersistentStore` operations
 #[derive(Debug)]
 pub enum PersistentStoreError {
     RocksDB(rocksdb::Error),
@@ -23,10 +23,10 @@ pub enum PersistentStoreError {
 impl std::fmt::Display for PersistentStoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PersistentStoreError::RocksDB(e) => write!(f, "RocksDB error: {}", e),
-            PersistentStoreError::Serialization(e) => write!(f, "Serialization error: {}", e),
-            PersistentStoreError::Internal(e) => write!(f, "Internal error: {}", e),
-            PersistentStoreError::Io(e) => write!(f, "IO error: {}", e),
+            Self::RocksDB(e) => write!(f, "RocksDB error: {e}"),
+            Self::Serialization(e) => write!(f, "Serialization error: {e}"),
+            Self::Internal(e) => write!(f, "Internal error: {e}"),
+            Self::Io(e) => write!(f, "IO error: {e}"),
         }
     }
 }
@@ -34,9 +34,9 @@ impl std::fmt::Display for PersistentStoreError {
 impl std::error::Error for PersistentStoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            PersistentStoreError::RocksDB(e) => Some(e),
-            PersistentStoreError::Serialization(e) => Some(e),
-            PersistentStoreError::Io(e) => Some(e),
+            Self::RocksDB(e) => Some(e),
+            Self::Serialization(e) => Some(e),
+            Self::Io(e) => Some(e),
             _ => None,
         }
     }
@@ -44,19 +44,19 @@ impl std::error::Error for PersistentStoreError {
 
 impl From<rocksdb::Error> for PersistentStoreError {
     fn from(e: rocksdb::Error) -> Self {
-        PersistentStoreError::RocksDB(e)
+        Self::RocksDB(e)
     }
 }
 
 impl From<bcs::Error> for PersistentStoreError {
     fn from(e: bcs::Error) -> Self {
-        PersistentStoreError::Serialization(e)
+        Self::Serialization(e)
     }
 }
 
 impl From<std::io::Error> for PersistentStoreError {
     fn from(e: std::io::Error) -> Self {
-        PersistentStoreError::Io(e)
+        Self::Io(e)
     }
 }
 
@@ -64,7 +64,7 @@ impl From<std::io::Error> for PersistentStoreError {
 type MemoryStore = Arc<RwLock<HashMap<Vec<u8>, Vec<u8>>>>;
 type RawKeyValue = (Vec<u8>, Vec<u8>);
 
-/// One genesis lock per shared RocksDB handle. `open_or_get_db` returns one
+/// One genesis lock per shared `RocksDB` handle. `open_or_get_db` returns one
 /// `Arc<DB>` for repeated opens of a path, so all wrappers around that DB share
 /// this lock without serializing unrelated databases.
 static DB_GENESIS_LOCKS: OnceLock<Mutex<HashMap<usize, Weak<Mutex<()>>>>> = OnceLock::new();
@@ -83,7 +83,7 @@ fn genesis_lock_for_db(db: &Arc<DB>) -> Arc<Mutex<()>> {
     lock
 }
 
-/// Lightweight persistent BCS-backed store for runtime state using RocksDB.
+/// Lightweight persistent BCS-backed store for runtime state using `RocksDB`.
 #[derive(Debug)]
 #[must_use]
 pub struct PersistentStore {
@@ -121,7 +121,7 @@ impl PersistentStore {
         let (db, shard_count) = crate::movedb::open_or_get_db_with_layout(path_opt)?;
         let state_cf_names = (0..shard_count).map(crate::movedb::state_cf_name).collect();
         let genesis_init_lock = genesis_lock_for_db(&db);
-        Ok(PersistentStore {
+        Ok(Self {
             db: Some(db),
             state_cf_names,
             memory_store: None,
@@ -133,7 +133,7 @@ impl PersistentStore {
     /// Open an in-memory-only store that performs no filesystem operations.
     /// Useful for tests and Miri where disk APIs may be unavailable.
     pub fn open_in_memory() -> Result<Self> {
-        Ok(PersistentStore {
+        Ok(Self {
             db: None,
             state_cf_names: Vec::new(),
             memory_store: Some(Arc::new(RwLock::new(HashMap::new()))),
@@ -163,7 +163,7 @@ impl PersistentStore {
         let name = if index == self.state_cf_names.len().max(1) {
             "default"
         } else {
-            self.state_cf_names.get(index).map(String::as_str).unwrap_or("state_0")
+            self.state_cf_names.get(index).map_or("state_0", String::as_str)
         };
         db.cf_handle(name).ok_or_else(|| {
             PersistentStoreError::Internal(format!("Missing RocksDB column family {name}"))
@@ -257,7 +257,7 @@ impl PersistentStore {
 
     /// Batch form of [`Self::load`]. Results keep the exact input order, and
     /// each slot carries its own backend/deserialization error so callers can
-    /// attribute a failure to the same key they passed in. The RocksDB backend
+    /// attribute a failure to the same key they passed in. The `RocksDB` backend
     /// uses one `multi_get` for the whole batch instead of one `get` per key;
     /// the single-key behavior (including fail-closed errors) is unchanged.
     pub fn load_many<T: DeserializeOwned>(
@@ -466,7 +466,7 @@ impl PersistentStore {
     }
 
     /// Stage routed key updates/deletes into a caller-owned batch. This lets
-    /// `commit.rs` keep state keys and SMT nodes in the same atomic RocksDB
+    /// `commit.rs` keep state keys and SMT nodes in the same atomic `RocksDB`
     /// write while each state key goes to its own column family.
     pub fn stage_raw_changes_in_batch(
         &self,
@@ -484,37 +484,35 @@ impl PersistentStore {
             vec![None; self.state_cf_names.len().max(1) + 1];
         for (key, value) in updates {
             let index = self.cf_index_for_key(key);
-            let cf = match &handles[index] {
-                Some(cf) => cf.clone(),
-                None => {
-                    let cf = self.cf_handle_for_index(db.as_ref(), index)?;
-                    handles[index] = Some(cf.clone());
-                    cf
-                }
+            let cf = if let Some(cf) = &handles[index] {
+                cf.clone()
+            } else {
+                let cf = self.cf_handle_for_index(db.as_ref(), index)?;
+                handles[index] = Some(cf.clone());
+                cf
             };
             batch.put_cf(&cf, key, value);
         }
         for key in deletes {
             let index = self.cf_index_for_key(key);
-            let cf = match &handles[index] {
-                Some(cf) => cf.clone(),
-                None => {
-                    let cf = self.cf_handle_for_index(db.as_ref(), index)?;
-                    handles[index] = Some(cf.clone());
-                    cf
-                }
+            let cf = if let Some(cf) = &handles[index] {
+                cf.clone()
+            } else {
+                let cf = self.cf_handle_for_index(db.as_ref(), index)?;
+                handles[index] = Some(cf.clone());
+                cf
             };
             batch.delete_cf(&cf, key);
         }
         Ok(())
     }
 
-    /// Expose underlying RocksDB instance for other components (e.g. SMT)
+    /// Expose underlying `RocksDB` instance for other components (e.g. SMT)
     pub fn get_db(&self) -> Option<Arc<DB>> {
         self.db.clone()
     }
 
-    /// Flush pending RocksDB writes before a node snapshot or clean shutdown.
+    /// Flush pending `RocksDB` writes before a node snapshot or clean shutdown.
     pub fn flush(&self) -> std::result::Result<(), PersistentStoreError> {
         if let Some(db) = &self.db {
             for cf_name in self.scan_cf_names() {
@@ -526,7 +524,7 @@ impl PersistentStore {
         Ok(())
     }
 
-    /// Request a full-range compaction. This only reclaims obsolete RocksDB
+    /// Request a full-range compaction. This only reclaims obsolete `RocksDB`
     /// versions; it never prunes canonical blockchain keys.
     pub fn compact(&self) {
         if let Some(db) = &self.db {
@@ -538,7 +536,7 @@ impl PersistentStore {
         }
     }
 
-    /// Read a RocksDB string property for benchmark/operational diagnostics.
+    /// Read a `RocksDB` string property for benchmark/operational diagnostics.
     /// The default CF report is kept as the representative string snapshot;
     /// per-CF counters are exposed through `rocksdb_int_property`.
     pub fn rocksdb_property(
@@ -551,7 +549,7 @@ impl PersistentStore {
         Ok(db.property_value(name)?)
     }
 
-    /// Read a RocksDB integer property for benchmark/operational diagnostics.
+    /// Read a `RocksDB` integer property for benchmark/operational diagnostics.
     /// Counters are summed across the active CFs so sharding does not hide
     /// memtable/compaction pressure in non-default column families.
     pub fn rocksdb_int_property(

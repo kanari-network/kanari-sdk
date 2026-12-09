@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! File I/O utilities for Kanari.
+//!
 //! This module provides functions for reading and writing files atomically, ensuring that file operations are safe and consistent across processes. It includes functionality for locking files, creating temporary files, and replacing files in a way that avoids exposing partially written data. Additionally, it provides utilities for serializing and deserializing JSON data to and from files.
 //!  
 //! The main functions provided in this module are:
@@ -87,7 +88,7 @@ fn sync_parent_directory(parent: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn sync_parent_directory(_: &Path) -> std::io::Result<()> {
+const fn sync_parent_directory(_: &Path) -> std::io::Result<()> {
     Ok(())
 }
 

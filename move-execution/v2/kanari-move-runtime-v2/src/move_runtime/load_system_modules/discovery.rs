@@ -10,11 +10,11 @@ use move_package::BuildConfig;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-pub(crate) fn mv_filename(name: &str) -> String {
+pub fn mv_filename(name: &str) -> String {
     GenesisModule::module_file_name(name)
 }
 
-pub(crate) fn is_test_module_artifact(file_name: &str, module_name: &str) -> bool {
+pub fn is_test_module_artifact(file_name: &str, module_name: &str) -> bool {
     let lower_file = file_name.to_ascii_lowercase();
     let lower_module = module_name.to_ascii_lowercase();
     lower_file.ends_with("_tests.mv")
@@ -23,15 +23,15 @@ pub(crate) fn is_test_module_artifact(file_name: &str, module_name: &str) -> boo
         || lower_module.ends_with("_test")
 }
 
-pub(crate) fn build_info_path(modules_dir: &Path) -> Option<PathBuf> {
+pub fn build_info_path(modules_dir: &Path) -> Option<PathBuf> {
     Some(modules_dir.parent()?.join("BuildInfo.yaml"))
 }
 
-pub(crate) fn package_root_from_modules_dir(modules_dir: &Path) -> Option<PathBuf> {
+pub fn package_root_from_modules_dir(modules_dir: &Path) -> Option<PathBuf> {
     Some(modules_dir.parent()?.parent()?.parent()?.to_path_buf())
 }
 
-pub(crate) fn ensure_production_build_artifacts(modules_dir: &Path) -> Result<()> {
+pub fn ensure_production_build_artifacts(modules_dir: &Path) -> Result<()> {
     let Some(build_info) = build_info_path(modules_dir) else {
         return Ok(());
     };
@@ -74,7 +74,7 @@ pub(crate) fn ensure_production_build_artifacts(modules_dir: &Path) -> Result<()
 }
 
 #[derive(Clone)]
-pub(crate) struct DiscoveredModule {
+pub struct DiscoveredModule {
     pub module_id: ModuleId,
     pub module_name: String,
     pub file_name: String,
@@ -83,7 +83,7 @@ pub(crate) struct DiscoveredModule {
     pub deps: Vec<ModuleId>,
 }
 
-pub(crate) fn discover_modules_in_dir(
+pub fn discover_modules_in_dir(
     modules_dir: &Path,
     expected_addr: AccountAddress,
 ) -> Vec<DiscoveredModule> {
@@ -107,14 +107,14 @@ pub(crate) fn discover_modules_in_dir(
 
         let file_name = entry.file_name().to_string_lossy().to_string();
         let Ok(bytes) = std::fs::read(&path) else {
-            warn!("Warning: Failed to read module file: {:?}", path);
+            warn!("Warning: Failed to read module file: {path:?}");
             continue;
         };
 
         let compiled = match CompiledModule::deserialize_with_defaults(&bytes) {
             Ok(m) => m,
             Err(e) => {
-                warn!("Warning: Failed to decode {}: {}", file_name, e);
+                warn!("Warning: Failed to decode {file_name}: {e}");
                 continue;
             }
         };
@@ -131,7 +131,7 @@ pub(crate) fn discover_modules_in_dir(
         }
 
         if let Err(e) = verify_module_unmetered(&compiled) {
-            warn!("Warning: Bytecode verify failed for {}: {:?}", file_name, e);
+            warn!("Warning: Bytecode verify failed for {file_name}: {e:?}");
             continue;
         }
 
@@ -143,7 +143,7 @@ pub(crate) fn discover_modules_in_dir(
     modules
 }
 
-pub(crate) fn discover_embedded_modules(
+pub fn discover_embedded_modules(
     entries: &[(&str, &[u8])],
     expected_addr: AccountAddress,
 ) -> Vec<DiscoveredModule> {
@@ -171,7 +171,7 @@ pub(crate) fn discover_embedded_modules(
         .collect()
 }
 
-pub(crate) fn topo_sort_modules(
+pub fn topo_sort_modules(
     modules: Vec<DiscoveredModule>,
 ) -> Result<Vec<DiscoveredModule>, anyhow::Error> {
     if modules.len() <= 1 {
@@ -240,7 +240,7 @@ pub(crate) fn topo_sort_modules(
     let mut slots: Vec<Option<DiscoveredModule>> = modules.into_iter().map(Some).collect();
     let mut out = Vec::with_capacity(slots.len());
     for idx in ordered_idxs {
-        if let Some(m) = slots.get_mut(idx).and_then(|s| s.take()) {
+        if let Some(m) = slots.get_mut(idx).and_then(std::option::Option::take) {
             out.push(m);
         }
     }

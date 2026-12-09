@@ -6,18 +6,21 @@
 use kanari_types::transaction::ObjectOwnerKind;
 use move_core_types::account_address::AccountAddress;
 
+#[must_use]
 pub fn collection_members_key(collection_id: &str) -> Vec<u8> {
     let mut key = b"collection_members:".to_vec();
     key.extend_from_slice(collection_id.as_bytes());
     key
 }
 
+#[must_use]
 pub fn object_key(id: &str) -> Vec<u8> {
     let mut key = b"object:".to_vec();
     key.extend_from_slice(id.as_bytes());
     key
 }
 
+#[must_use]
 pub fn module_key(address: &AccountAddress, module_name: &str) -> String {
     format!("module:{}:{}", address.to_hex_literal(), module_name)
 }
@@ -27,6 +30,7 @@ pub fn module_key(address: &AccountAddress, module_name: &str) -> String {
 /// Object-owned children deliberately use a different key space so an address
 /// query can never observe a child object that merely happens to have the same
 /// 32-byte parent id.
+#[must_use]
 pub fn owned_objects_key(owner: &AccountAddress) -> Vec<u8> {
     let mut key = b"owned_objects:".to_vec();
     key.extend_from_slice(owner.as_ref());
@@ -34,6 +38,7 @@ pub fn owned_objects_key(owner: &AccountAddress) -> Vec<u8> {
 }
 
 /// Index of objects owned by another object (`Owner::Object`).
+#[must_use]
 pub fn object_owned_objects_key(parent: &AccountAddress) -> Vec<u8> {
     let mut key = b"owned_by_object:".to_vec();
     key.extend_from_slice(parent.as_ref());
@@ -42,6 +47,7 @@ pub fn object_owned_objects_key(parent: &AccountAddress) -> Vec<u8> {
 
 /// The derived index key for an owned object, or `None` for shared/immutable
 /// objects which are not owned by anyone.
+#[must_use]
 pub fn owned_index_key(owner: &AccountAddress, owner_kind: &ObjectOwnerKind) -> Option<Vec<u8>> {
     match owner_kind {
         ObjectOwnerKind::AddressOwner(_) => Some(owned_objects_key(owner)),

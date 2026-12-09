@@ -3,7 +3,10 @@
 
 //! Clock and locked-coin type predicates for changeset application.
 
-use super::*;
+use super::{
+    AccountAddress, ClockModule, CoinModule, FromStr, Result, StateManager, StructTag,
+    is_balance_struct,
+};
 
 impl StateManager {
     pub(crate) fn is_system_clock_object(&self, object_id: &str, type_name: &str) -> Result<bool> {

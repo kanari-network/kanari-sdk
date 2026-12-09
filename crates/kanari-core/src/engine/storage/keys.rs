@@ -6,15 +6,19 @@
 //! It also provides helper functions for constructing and manipulating these keys, ensuring consistency and correctness in key usage across the engine.
 //! The keys defined in this module are used for various purposes, including storing blockchain metadata, transaction payloads, and other critical data structures.
 //! The helper functions facilitate the creation of prefixed keys for transactions and other entities, allowing for efficient storage and retrieval operations.
-use super::*;
+use super::{
+    BLOCKCHAIN_JSON_KEY, HISTORY_PERSISTED_THROUGH_KEY, HISTORY_PRUNED_THROUGH_KEY,
+    PENDING_CHECKPOINT_COMMIT_KEY, PersistentStore, RECENT_TRANSACTION_HASHES_KEY,
+    TX_INDEX_KEY_PREFIX, TX_PAYLOAD_KEY_PREFIX, env_flag, env_u64_positive_opt,
+};
 
 impl super::BlockchainEngine {
-    pub(crate) fn blockchain_json_key() -> &'static [u8] {
+    pub(crate) const fn blockchain_json_key() -> &'static [u8] {
         BLOCKCHAIN_JSON_KEY
     }
 
     /// Storage key for the pending checkpoint commit marker.
-    pub(crate) fn pending_checkpoint_commit_key() -> &'static [u8] {
+    pub(crate) const fn pending_checkpoint_commit_key() -> &'static [u8] {
         PENDING_CHECKPOINT_COMMIT_KEY
     }
 
@@ -32,15 +36,15 @@ impl super::BlockchainEngine {
         Self::prefixed_tx_key(TX_INDEX_KEY_PREFIX, tx_hash)
     }
 
-    pub(super) fn recent_transaction_hashes_key() -> &'static [u8] {
+    pub(super) const fn recent_transaction_hashes_key() -> &'static [u8] {
         RECENT_TRANSACTION_HASHES_KEY
     }
 
-    pub(super) fn history_pruned_through_key() -> &'static [u8] {
+    pub(super) const fn history_pruned_through_key() -> &'static [u8] {
         HISTORY_PRUNED_THROUGH_KEY
     }
 
-    pub(super) fn history_persisted_through_key() -> &'static [u8] {
+    pub(super) const fn history_persisted_through_key() -> &'static [u8] {
         HISTORY_PERSISTED_THROUGH_KEY
     }
 

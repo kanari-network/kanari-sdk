@@ -33,9 +33,9 @@ mod changeset_transfers;
 pub struct CreatedObject {
     pub owner: AccountAddress,
     pub owner_kind: ObjectOwnerKind,
-    /// Optional UIDRecord when object follows UID pattern (for ownership tracking)
+    /// Optional `UIDRecord` when object follows UID pattern (for ownership tracking)
     pub uid: Option<UIDRecord>,
-    /// Optional IDRecord for DEX/DeFi objects that need copyable IDs
+    /// Optional `IDRecord` for DEX/DeFi objects that need copyable IDs
     pub id: Option<IDRecord>,
     #[serde(rename = "type")]
     pub type_: String,
@@ -45,6 +45,7 @@ pub struct CreatedObject {
 
 impl CreatedObject {
     /// Returns the owner kind of this object.
+    #[must_use]
     pub fn owner_kind(&self) -> ObjectOwnerKind {
         self.owner_kind.clone()
     }
@@ -55,11 +56,13 @@ impl CreatedObject {
     /// [`kanari_types::transaction::object_digest_v1`]). This intentionally
     /// differs from a payload-only hash: a transfer changes the digest even
     /// when the payload bytes are unchanged.
+    #[must_use]
     pub fn digest(&self, object_id: &str) -> String {
         object_digest_v1(object_id, self.version, &self.owner_kind, &self.type_, &self.data)
     }
 
-    /// Constructs an ObjectRef for this object with the given id, version, and digest.
+    /// Constructs an `ObjectRef` for this object with the given id, version, and digest.
+    #[must_use]
     pub fn object_ref(&self, object_id: &str) -> ObjectRef {
         ObjectRef::new(object_id.to_string(), self.version, self.digest(object_id))
     }
@@ -67,6 +70,7 @@ impl CreatedObject {
     /// The canonical stored-object form of this created object. This is the
     /// single conversion point from VM write-set objects to stored objects;
     /// callers that need a different version pass it explicitly.
+    #[must_use]
     pub fn to_stored_object(&self, object_id: &str, version: u64) -> StoredObject {
         StoredObject {
             id: object_id.to_string(),
@@ -91,11 +95,13 @@ pub struct DynamicFieldWrite {
 impl DynamicFieldWrite {
     /// True for dynamic-object-field entries (`Wrapper<Name>` key), where the
     /// stored value is itself a first-class object that must be materialized.
+    #[must_use]
     pub fn is_dynamic_object_field(&self) -> bool {
         crate::dynamic_object::is_dynamic_object_field_name_type(&self.name_type)
     }
 
     /// Child object address embedded in a DOF value (the value's UID).
+    #[must_use]
     pub fn child_object_id(&self) -> Option<String> {
         if !self.is_dynamic_object_field() {
             return None;
@@ -104,6 +110,7 @@ impl DynamicFieldWrite {
     }
 
     /// Canonical id of the `Field<Name, Value>` object that backs this write.
+    #[must_use]
     pub fn field_object_id(&self) -> Option<String> {
         let parent_id = crate::common::ids::canonical_object_id(&self.parent_id)?;
         Some(kanari_system_natives::dynamic_field::dynamic_field_object_id(
@@ -118,6 +125,7 @@ impl DynamicFieldWrite {
     /// The payload mirrors `StateManager::apply_dynamic_fields`: the field's own
     /// 32-byte UID, the serialized name, then the serialized value. Keeping the
     /// construction here means effects and state apply cannot drift.
+    #[must_use]
     pub fn field_object(&self, version: u64) -> Option<(String, CreatedObject)> {
         let parent_id = crate::common::ids::canonical_object_id(&self.parent_id)?;
         let parent = AccountAddress::from_hex_literal(&parent_id).ok()?;
@@ -154,6 +162,7 @@ pub struct DynamicFieldRemoval {
 
 impl DynamicFieldRemoval {
     /// Canonical id of the `Field<Name, Value>` object removed by this write.
+    #[must_use]
     pub fn field_object_id(&self) -> Option<String> {
         let parent_id = crate::common::ids::canonical_object_id(&self.parent_id)?;
         Some(kanari_system_natives::dynamic_field::dynamic_field_object_id(
@@ -184,6 +193,7 @@ impl StateAccessSet {
     /// every time is quadratic, so both overlap checks iterate the smaller side
     /// and probe the other set. The predicate is unchanged; only the traversal
     /// order differs.
+    #[must_use]
     pub fn conflicts_with(&self, other: &Self) -> bool {
         let other_reads_and_writes = other.reads.len().saturating_add(other.writes.len());
         let writes_conflict = if self.writes.len() <= other_reads_and_writes {
@@ -212,8 +222,8 @@ impl StateAccessSet {
     }
 }
 
-/// ChangeSet represents all state changes from Move VM execution.
-/// This is the canonical output from Move VM that StateManager will apply.
+/// `ChangeSet` represents all state changes from Move VM execution.
+/// This is the canonical output from Move VM that `StateManager` will apply.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[must_use]
 pub struct ChangeSet {
@@ -228,9 +238,9 @@ pub struct ChangeSet {
     pub immutable_inputs: Vec<ObjectRef>,
     pub gas_payment: Option<GasPayment>,
     pub gas_object_refs: Vec<ObjectRef>,
-    /// Objects created during execution. Each entry is (object_id, CreatedObject)
+    /// Objects created during execution. Each entry is (`object_id`, `CreatedObject`)
     pub created_objects: Vec<(String, CreatedObject)>,
-    /// Objects deleted during execution. Each entry is object_id
+    /// Objects deleted during execution. Each entry is `object_id`
     pub deleted_objects: Vec<String>,
     /// Full refs observed before these objects were mutated or deleted.
     /// Execution-only metadata; it is not part of the serialized changeset.
@@ -265,7 +275,7 @@ pub struct ChangeSet {
 }
 
 impl ChangeSet {
-    fn with_status(gas_used: u64, success: bool, error_message: Option<String>) -> Self {
+    const fn with_status(gas_used: u64, success: bool, error_message: Option<String>) -> Self {
         Self {
             gas_fee_coins: Vec::new(),
             native_burn_amount: 0,
@@ -290,19 +300,20 @@ impl ChangeSet {
         }
     }
 
-    /// Creates a new empty ChangeSet with default success status.
-    pub fn new() -> Self {
+    /// Creates a new empty `ChangeSet` with default success status.
+    pub const fn new() -> Self {
         Self::with_status(0, true, None)
     }
 
     /// Record an explicit native burn after the engine has proved the amount
     /// against a canonical `Coin<KANARI>` object. Only the native burn path may
     /// call this; Move burns lower the `TreasuryCap` through object writes.
-    pub fn record_native_burn(&mut self, amount: u64) {
+    pub const fn record_native_burn(&mut self, amount: u64) {
         self.native_burn_amount = self.native_burn_amount.saturating_add(amount);
     }
 
-    /// Returns true if this ChangeSet contains no side effects.
+    /// Returns true if this `ChangeSet` contains no side effects.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.gas_fee_coins.is_empty()
             && self.native_burn_amount == 0

@@ -5,7 +5,7 @@
 //! owner because it owns objects, and `owner_index` is only a derived cache of
 //! those object owners.
 
-use super::*;
+use super::{AccountAddress, Context, OWNER_INDEX_KEY, Result, StateManager};
 
 impl StateManager {
     pub(crate) fn add_many_to_index_list<I>(&mut self, key: &[u8], values: I) -> Result<()>

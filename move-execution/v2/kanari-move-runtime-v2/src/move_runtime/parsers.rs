@@ -35,7 +35,7 @@ impl super::MoveRuntime {
                 let key = crate::common::keys::module_key(addr, module_name.as_str()).into_bytes();
                 match op {
                     MoveOp::New(bytes) | MoveOp::Modify(bytes) => {
-                        kanari_cs.record_move_write(key, Some(bytes.to_vec()));
+                        kanari_cs.record_move_write(key, Some(bytes.clone()));
                     }
                     MoveOp::Delete => kanari_cs.record_move_write(key, None),
                 }

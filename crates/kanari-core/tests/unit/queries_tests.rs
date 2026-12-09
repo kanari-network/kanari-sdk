@@ -8,6 +8,7 @@ use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::GAS_COIN;
+use kanari_types::protocol::STATE_SCHEMA_VERSION;
 use kanari_types::transaction::{
     ObjectChange, ObjectChangeKind, ObjectGraphEdge, ObjectGraphEdgeKind, ObjectOwnerKind,
     ObjectRef, SignedTransaction, Transaction, object_digest_v1,

@@ -2,19 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Move VM state adapter bridging the VM resolver to Kanari storage.
+//!
 //! This module is a temporary bridge to the new RocksDB-based Move VM state. It will be removed once the Move VM is fully integrated with Kanari storage.
-//! Move VM state is stored in a RocksDB database, with a sharded layout for performance.
+//! Move VM state is stored in a `RocksDB` database, with a sharded layout for performance.
 //! The number of shards can be configured via the `KANARI_STATE_CF_SHARDS` environment variable, with a default of 8 and a maximum of 64.
 //! The database path can be overridden with the `KANARI_MOVE_VM_DB` environment variable.
 use anyhow::{Context, Result};
-use once_cell::sync::Lazy;
 use rocksdb::{DB, IteratorMode, Options, WriteBatch};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
-static OPEN_DATABASES: Lazy<Mutex<HashMap<PathBuf, Weak<DB>>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static OPEN_DATABASES: std::sync::LazyLock<Mutex<HashMap<PathBuf, Weak<DB>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Upper bound for state column families. All of them are created up front so
 /// changing the configured count on a later start cannot hide existing data.
@@ -25,6 +25,7 @@ pub const DEFAULT_STATE_CF_SHARDS: usize = 8;
 /// any state CF routing is chosen, and is excluded from logical-state scans.
 pub const STATE_CF_SHARD_COUNT_KEY: &[u8] = b"runtime:state_cf_shard_count_v1";
 
+#[must_use]
 pub fn state_cf_name(index: usize) -> String {
     format!("state_{index}")
 }
@@ -40,6 +41,7 @@ fn is_store_internal_key(key: &[u8]) -> bool {
 
 /// Deterministic FNV-1a routing. Unlike a randomly seeded hasher this keeps the
 /// same key in the same column family across process restarts.
+#[must_use]
 pub fn shard_index_for_key(key: &[u8], shard_count: usize) -> usize {
     let count = shard_count.max(1);
     let mut hash = 0xcbf29ce484222325u64;
@@ -63,15 +65,14 @@ fn env_i32_clamped(name: &str, default: i32, min: i32, max: i32) -> i32 {
     std::env::var(name)
         .ok()
         .and_then(|value| value.parse().ok())
-        .map(|value| clamp_i32(value, min, max))
-        .unwrap_or_else(|| clamp_i32(default, min, max))
+        .map_or_else(|| clamp_i32(default, min, max), |value| clamp_i32(value, min, max))
 }
 
 fn bytes_from_mb(value: u64) -> usize {
     usize::try_from(bytes_from_mb_u64(value)).unwrap_or(usize::MAX)
 }
 
-fn bytes_from_mb_u64(value: u64) -> u64 {
+const fn bytes_from_mb_u64(value: u64) -> u64 {
     value.saturating_mul(1024 * 1024)
 }
 
@@ -156,7 +157,7 @@ fn initialize_sharded_layout(db: &DB, requested: usize) -> Result<usize> {
     Ok(requested)
 }
 
-/// Open one shared RocksDB instance per normalized path. Different paths may be
+/// Open one shared `RocksDB` instance per normalized path. Different paths may be
 /// open in the same process (needed by snapshot import/verification), while
 /// repeated opens of one path reuse the existing `Arc<DB>`.
 pub fn open_or_get_db(path_opt: Option<PathBuf>) -> Result<Arc<DB>> {
@@ -170,7 +171,7 @@ pub fn open_or_get_db_with_layout(path_opt: Option<PathBuf>) -> Result<(Arc<DB>,
     let path = resolve_db_path(path_opt)?;
     let requested = requested_shard_count();
 
-    let mut registry = OPEN_DATABASES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut registry = OPEN_DATABASES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     registry.retain(|_, db| db.strong_count() > 0);
     if let Some(db) = registry.get(&path).and_then(Weak::upgrade) {
         // A cached handle may be observed while the first opener is still
@@ -190,7 +191,7 @@ pub fn open_or_get_db_with_layout(path_opt: Option<PathBuf>) -> Result<(Arc<DB>,
 
     // Optimize for high throughput (100k+ TPS target)
     // 1. Increase parallelism for background flushes/compactions
-    let parallelism = std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(4);
+    let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get() as i32);
     opts.increase_parallelism(parallelism);
     opts.set_max_background_jobs(std::cmp::max(4, parallelism));
 

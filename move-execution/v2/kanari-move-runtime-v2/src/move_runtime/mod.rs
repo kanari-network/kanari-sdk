@@ -210,7 +210,10 @@ struct ParamProbe<'s, 'r, 'l> {
 }
 
 impl<'s, 'r, 'l> ParamProbe<'s, 'r, 'l> {
-    fn new(session: &'s Session<'r, 'l, KanariMoveResolver>, type_args: &'s [RuntimeType]) -> Self {
+    const fn new(
+        session: &'s Session<'r, 'l, KanariMoveResolver>,
+        type_args: &'s [RuntimeType],
+    ) -> Self {
         Self { session, type_args }
     }
 
@@ -239,8 +242,7 @@ impl<'s, 'r, 'l> ParamProbe<'s, 'r, 'l> {
         };
         self.session
             .get_type_abilities(&concrete_type)
-            .map(|abilities| abilities.has_key())
-            .unwrap_or(false)
+            .is_ok_and(move_binary_format::file_format::AbilitySet::has_key)
     }
 
     /// Declared-object binding requirements for a function signature, in
@@ -296,7 +298,7 @@ struct ExecutionOptions {
 }
 
 impl ExecutionOptions {
-    fn new(
+    const fn new(
         sender: Option<AccountAddress>,
         gas_info: Option<(u64, u64)>,
         timestamp: Option<u64>,
@@ -319,7 +321,7 @@ impl ExecutionOptions {
         self
     }
 
-    fn with_persistence(mut self, persist_runtime_state: bool) -> Self {
+    const fn with_persistence(mut self, persist_runtime_state: bool) -> Self {
         self.persist_runtime_state = persist_runtime_state;
         self
     }
@@ -329,7 +331,7 @@ impl ExecutionOptions {
         self
     }
 
-    fn bypass_entry_check(mut self) -> Self {
+    const fn bypass_entry_check(mut self) -> Self {
         self.bypass_entry_check = true;
         self
     }

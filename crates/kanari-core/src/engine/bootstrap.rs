@@ -6,7 +6,14 @@
 //!
 //! The bootstrap process is designed to be robust and fail-safe, ensuring that the engine can recover from crashes or restarts without losing consistency. It verifies the integrity of the state and blockchain metadata, and it can create a fresh genesis state if necessary, while respecting the requirements for recoverable metadata.
 //!
-use super::*;
+use super::{
+    Arc, BLOCKCHAIN_KEY, BTreeMap, Blockchain, BlockchainEngine,
+    CHECKPOINT_METADATA_JSON_KEY_PREFIX, CHECKPOINT_METADATA_KEY_PREFIX,
+    CHECKPOINT_TRANSACTIONS_KEY_PREFIX, Checkpoint, Context, DEFAULT_AUTHORITY_ID,
+    DEFAULT_MAX_RUNTIME_WORKERS, DEFAULT_PROOF_CACHE_CAPACITY, LruCache, MAX_RUNTIME_WORKERS,
+    MempoolState, MoveRuntime, NonZeroUsize, PersistentStore, Result, RwLock, StateManager, ensure,
+    error, info, num_cpus,
+};
 
 impl BlockchainEngine {
     fn recover_checkpoint_sequences_from_store(store: &PersistentStore) -> Result<Vec<u64>> {
@@ -43,30 +50,30 @@ impl BlockchainEngine {
             if sequence == 0 {
                 continue;
             }
-            let mut checkpoint = match Self::load_checkpoint_metadata(store, sequence) {
-                Some(checkpoint) => checkpoint,
-                None => {
-                    let Some(transactions) = Self::load_checkpoint_transactions(store, sequence)
-                    else {
-                        tracing::error!(
-                            checkpoint = sequence,
-                            "Checkpoint recovery entry had neither metadata nor transactions"
-                        );
-                        return Ok(None);
-                    };
-                    let prev_hash = blockchain
-                        .latest_checkpoint()
-                        .hash()
-                        .context("Failed to hash previous checkpoint during recovery")?;
-                    Checkpoint::new(
-                        sequence,
-                        Vec::new(),
-                        transactions,
-                        Vec::new(),
-                        blockchain.latest_checkpoint().timestamp.saturating_add(1),
-                        prev_hash,
-                    )
-                }
+            let mut checkpoint = if let Some(checkpoint) =
+                Self::load_checkpoint_metadata(store, sequence)
+            {
+                checkpoint
+            } else {
+                let Some(transactions) = Self::load_checkpoint_transactions(store, sequence) else {
+                    tracing::error!(
+                        checkpoint = sequence,
+                        "Checkpoint recovery entry had neither metadata nor transactions"
+                    );
+                    return Ok(None);
+                };
+                let prev_hash = blockchain
+                    .latest_checkpoint()
+                    .hash()
+                    .context("Failed to hash previous checkpoint during recovery")?;
+                Checkpoint::new(
+                    sequence,
+                    Vec::new(),
+                    transactions,
+                    Vec::new(),
+                    blockchain.latest_checkpoint().timestamp.saturating_add(1),
+                    prev_hash,
+                )
             };
             if checkpoint.transactions.is_empty()
                 && let Some(transactions) = Self::load_checkpoint_transactions(store, sequence)
@@ -150,7 +157,7 @@ impl BlockchainEngine {
     pub fn new_dir(dir: &str) -> Result<Self> {
         let persistent_store = Self::try_open_store(
             || PersistentStore::open_with_path(Some(std::path::PathBuf::from(dir))),
-            &format!("at '{}'", dir),
+            &format!("at '{dir}'"),
         )?;
         Self::init(persistent_store, false)
     }
@@ -166,9 +173,7 @@ impl BlockchainEngine {
         }
 
         let store = PersistentStore::open_with_path(Some(std::path::PathBuf::from(dir))).map_err(
-            |error| {
-                anyhow::anyhow!("Failed to open required persistent store at '{}': {}", dir, error)
-            },
+            |error| anyhow::anyhow!("Failed to open required persistent store at '{dir}': {error}"),
         )?;
         Self::init(Some(Arc::new(store)), true)
     }
@@ -262,7 +267,7 @@ impl BlockchainEngine {
             // Startup is the canonical fail-closed boundary for inherited state.
             // Checkpoint execution re-checks after apply; repeating the same
             // full inventory scan before every checkpoint only adds latency.
-            let mut state_guard = state.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state_guard = state.write().unwrap_or_else(std::sync::PoisonError::into_inner);
             state_guard
                 .validate_no_lost_tokens_and_cache()
                 .context("Startup state violates the no-lost-token invariant")?;
@@ -290,15 +295,12 @@ impl BlockchainEngine {
         } {
             Ok(rt) => rt,
             Err(e) => {
-                log::error!("FATAL: Failed to initialize base MoveRuntime: {}", e);
-                anyhow::bail!("Failed to initialize runtime pool: {}", e);
+                log::error!("FATAL: Failed to initialize base MoveRuntime: {e}");
+                anyhow::bail!("Failed to initialize runtime pool: {e}");
             }
         };
 
-        log::info!(
-            "Initializing runtime pool with {} workers (independent VMs sharing DB)",
-            workers
-        );
+        log::info!("Initializing runtime pool with {workers} workers (independent VMs sharing DB)");
         let verbose_startup = Self::env_flag_enabled("KANARI_VERBOSE_STARTUP");
         tracing::info!(workers, "Move runtime pool initializing");
         runtime_pool.push(base_runtime.clone());
@@ -315,8 +317,8 @@ impl BlockchainEngine {
                     }
                 }
                 Err(e) => {
-                    log::error!("Failed to spawn worker runtime #{}: {}", i, e);
-                    anyhow::bail!("Failed to initialize runtime pool: {}", e);
+                    log::error!("Failed to spawn worker runtime #{i}: {e}");
+                    anyhow::bail!("Failed to initialize runtime pool: {e}");
                 }
             }
         }
@@ -327,13 +329,13 @@ impl BlockchainEngine {
         // Genesis is no exception: it pins the same canonical object root.
         {
             let (sequence, expected_root) = {
-                let chain = blockchain.read().unwrap_or_else(|e| e.into_inner());
+                let chain = blockchain.read().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let latest = chain.latest_checkpoint();
                 (latest.sequence, latest.state_root.clone())
             };
             let computed_root = state
                 .read()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .try_compute_state_root()
                 .context("Failed to compute canonical state root at startup")?;
             ensure!(
@@ -345,7 +347,7 @@ impl BlockchainEngine {
             );
 
             let canonical_root = crate::canonical_genesis_root();
-            let chain = blockchain.read().unwrap_or_else(|e| e.into_inner());
+            let chain = blockchain.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             let genesis = chain.get_checkpoint(0).context("Genesis checkpoint is missing")?;
             ensure!(
                 genesis.state_root == canonical_root,
@@ -452,12 +454,12 @@ impl BlockchainEngine {
                         return Ok(Arc::new(RwLock::new(blockchain)));
                     }
                     Err(error) => {
-                        error!("Failed to decode JSON blockchain metadata: {}", error);
+                        error!("Failed to decode JSON blockchain metadata: {error}");
                     }
                 },
                 Ok(None) => {}
                 Err(error) => {
-                    error!("Failed to load JSON blockchain metadata: {}", error);
+                    error!("Failed to load JSON blockchain metadata: {error}");
                 }
             }
 
@@ -512,7 +514,7 @@ impl BlockchainEngine {
                     }
                 }
                 Err(e) => {
-                    error!("FATAL ERROR loading blockchain: {}", e);
+                    error!("FATAL ERROR loading blockchain: {e}");
                     if let Some(blockchain) = Self::recover_blockchain_from_checkpoint_store(store)?
                     {
                         if let Err(error) =

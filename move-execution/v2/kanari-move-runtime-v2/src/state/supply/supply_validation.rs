@@ -3,7 +3,10 @@
 
 //! Supply invariant validation derived from canonical objects.
 
-use super::*;
+use super::{
+    Arc, BTreeMap, BTreeSet, CoinModule, GAS_COIN, KanariUnwrapExt, ObjectSupplyInventory, Result,
+    StateManager, ensure,
+};
 
 impl StateManager {
     fn tracked_fungible_token_types_from_inventory(
@@ -36,18 +39,12 @@ impl StateManager {
         let label = if token_type == GAS_COIN { "native" } else { "fungible token" };
         ensure!(
             wallet_visible_supply <= total_supply && accounted_supply <= total_supply,
-            "{} supply overcount: token_type={} total_supply={} accounted_supply={} wallet_visible_supply={} object_locked_supply={}",
-            label,
-            token_type,
-            total_supply,
-            accounted_supply,
-            wallet_visible_supply,
-            object_locked_supply
+            "{label} supply overcount: token_type={token_type} total_supply={total_supply} accounted_supply={accounted_supply} wallet_visible_supply={wallet_visible_supply} object_locked_supply={object_locked_supply}"
         );
         Ok(())
     }
 
-    /// Validate that no tokens are lost: total_supply == wallet_visible + object_locked
+    /// Validate that no tokens are lost: `total_supply` == `wallet_visible` + `object_locked`
     /// for every known fungible token. Stricter than bounds-only validation and
     /// intended for checkpoint boundaries.
     ///

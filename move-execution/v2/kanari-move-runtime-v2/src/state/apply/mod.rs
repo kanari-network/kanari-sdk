@@ -9,7 +9,12 @@
 //! `validate_no_lost_tokens()` before committing it, so an unbacked mint cannot
 //! enter committed state.
 
-use super::*;
+use super::{
+    AccountAddress, BTreeMap, BTreeSet, ChangeSet, Context, FromStr, GAS_COIN, MOVE_U64_BYTES,
+    OWNER_INDEX_KEY, PACKAGE_INDEX_KEY, Result, StateManager, StoredObject, StructTag,
+    collection_members_key, ensure, extract_balance_from_object_bytes, is_balance_struct,
+    object_key, object_owned_objects_key, owned_index_key, owned_objects_key,
+};
 use kanari_system_natives::types::CLAIMED_WITNESSES_KEY;
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::clock::ClockModule;
@@ -341,7 +346,7 @@ impl StateManager {
         // hot-path overhead.
         let post_apply_audit = env_flag("KANARI_POST_APPLY_SUPPLY_AUDIT");
         if post_apply_audit && let Err(error) = self.validate_no_lost_tokens() {
-            log::warn!("Post-apply supply audit: {}", error);
+            log::warn!("Post-apply supply audit: {error}");
         }
 
         // Apply Move writes, dynamic fields and access versions.
@@ -484,9 +489,7 @@ impl StateManager {
                                 .context("Invalid transferred native coin object data")?;
                         ensure!(
                             object_amount >= remaining_debit,
-                            "Insufficient native coin object balance for gas: balance={}, debit={}",
-                            object_amount,
-                            remaining_debit
+                            "Insufficient native coin object balance for gas: balance={object_amount}, debit={remaining_debit}"
                         );
                         let next_amount = object_amount - remaining_debit;
                         ensure!(
@@ -546,7 +549,7 @@ impl StateManager {
                     owned_object_index_additions
                         .entry(index_key)
                         .or_default()
-                        .push(canonical_obj_id.clone());
+                        .push(canonical_obj_id);
                 } else if existing_stored_id.as_deref() != Some(canonical_obj_id.as_str())
                     || existing_owner.is_some_and(|owner| owner != new_obj.owner)
                     || existing_owner_kind.as_ref() != Some(&new_obj.owner_kind)
@@ -620,10 +623,7 @@ impl StateManager {
             }
             ensure!(
                 object_amount >= remaining_debit,
-                "Insufficient gas coin balance for {}: balance={}, debit={}",
-                gas_coin_normalized,
-                object_amount,
-                remaining_debit
+                "Insufficient gas coin balance for {gas_coin_normalized}: balance={object_amount}, debit={remaining_debit}"
             );
             let struct_tag =
                 StructTag::from_str(&existing.type_name).context("Invalid gas coin object type")?;
@@ -644,7 +644,7 @@ impl StateManager {
             if stored_id != canonical_gas_id {
                 std::sync::Arc::make_mut(&mut self.overlay).insert(object_key(&stored_id), None);
             }
-            object_index_additions.push(canonical_gas_id.clone());
+            object_index_additions.push(canonical_gas_id);
             if matches!(next_object.owner_kind, ObjectOwnerKind::AddressOwner(_)) {
                 object_owner_index_additions.push(next_object.owner.to_hex_literal());
                 self.refresh_owned_object_index(
@@ -812,9 +812,7 @@ impl StateManager {
             let current = self.issued_supply_for_token(GAS_COIN)?;
             ensure!(
                 current >= burn_total,
-                "Native TreasuryCap underflow: tried to burn {} from {}",
-                burn_total,
-                current
+                "Native TreasuryCap underflow: tried to burn {burn_total} from {current}"
             );
             let next_total_supply = current
                 .checked_sub(burn_total)
@@ -1300,8 +1298,8 @@ mod tests {
         owner: AccountAddress,
         balance: u64,
         version: u64,
-    ) -> CreatedObject {
-        CreatedObject {
+    ) -> crate::state::CreatedObject {
+        crate::state::CreatedObject {
             owner,
             owner_kind: ObjectOwnerKind::AddressOwner(owner.to_hex_literal()),
             uid: None,
@@ -1312,6 +1310,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_changeset(
         sender: AccountAddress,
         source_id: &str,
@@ -1327,33 +1326,6 @@ mod tests {
         gas_version: u64,
     ) -> ChangeSet {
         let dao = AccountAddress::from_hex_literal(KanariAddress::DAO_ADDRESS).unwrap();
-        let mut cs = ChangeSet::default();
-        cs.success = true;
-        cs.gas_fee_coins = vec![fee_id.to_string()];
-        cs.input_objects = vec![ObjectInput {
-            object_ref: ObjectRef::new(
-                source_id.to_string(),
-                source_version,
-                "digest-source".to_string(),
-            ),
-            owner: Some(ObjectOwnerKind::address_owner(&sender)),
-            mutable: true,
-        }];
-        cs.gas_payment = Some(GasPayment {
-            payment_objects: vec![ObjectRef::new(
-                gas_id.to_string(),
-                gas_version,
-                "digest-gas".to_string(),
-            )],
-            owner: sender.to_hex_literal(),
-            budget: fee_amount,
-            price: 1,
-            coin_type: Some(GAS_COIN.to_string()),
-            price_version: None,
-        });
-        cs.gas_object_refs =
-            vec![ObjectRef::new(gas_id.to_string(), gas_version, "digest-gas".to_string())];
-
         let source_created = created_coin(source_id, sender, source_after, source_version + 1);
         let recipient_created =
             created_coin(recipient_id, sender, recipient_amount, NEW_OBJECT_VERSION_PLACEHOLDER);
@@ -1367,11 +1339,6 @@ mod tests {
         let fee_ref =
             ObjectRef::new(fee_id.to_string(), INITIAL_OBJECT_VERSION, fee_created.digest(fee_id));
 
-        cs.created_objects = vec![
-            (source_id.to_string(), source_created.clone()),
-            (recipient_id.to_string(), recipient_created.clone()),
-            (fee_id.to_string(), fee_created.clone()),
-        ];
         let mk_change = |object_ref: ObjectRef, owner: AccountAddress| ObjectChange {
             change_type: ObjectChangeKind::Created,
             object_ref,
@@ -1382,12 +1349,47 @@ mod tests {
             previous_version: None,
             amount: None,
         };
-        cs.explicit_object_changes = vec![
-            mk_change(source_created.object_ref(source_id), sender),
-            mk_change(recipient_ref, sender),
-            mk_change(fee_ref, dao),
-        ];
-        cs
+        ChangeSet {
+            success: true,
+            gas_fee_coins: vec![fee_id.to_string()],
+            input_objects: vec![ObjectInput {
+                object_ref: ObjectRef::new(
+                    source_id.to_string(),
+                    source_version,
+                    "digest-source".to_string(),
+                ),
+                owner: Some(ObjectOwnerKind::address_owner(&sender)),
+                mutable: true,
+            }],
+            gas_payment: Some(GasPayment {
+                payment_objects: vec![ObjectRef::new(
+                    gas_id.to_string(),
+                    gas_version,
+                    "digest-gas".to_string(),
+                )],
+                owner: sender.to_hex_literal(),
+                budget: fee_amount,
+                price: 1,
+                coin_type: Some(GAS_COIN.to_string()),
+                price_version: None,
+            }),
+            gas_object_refs: vec![ObjectRef::new(
+                gas_id.to_string(),
+                gas_version,
+                "digest-gas".to_string(),
+            )],
+            created_objects: vec![
+                (source_id.to_string(), source_created.clone()),
+                (recipient_id.to_string(), recipient_created.clone()),
+                (fee_id.to_string(), fee_created.clone()),
+            ],
+            explicit_object_changes: vec![
+                mk_change(source_created.object_ref(source_id), sender),
+                mk_change(recipient_ref, sender),
+                mk_change(fee_ref, dao),
+            ],
+            ..Default::default()
+        }
     }
 
     fn decode_index_list(bytes: &[u8]) -> Vec<String> {

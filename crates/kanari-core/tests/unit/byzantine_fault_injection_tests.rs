@@ -12,6 +12,7 @@
 // fail-closed: invalid input is rejected, or consensus/state is left unchanged.
 
 use super::*;
+use crate::CheckpointSyncData;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use std::collections::BTreeMap;
 

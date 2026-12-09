@@ -15,6 +15,7 @@ pub use kanari_types::object::object_id_for_address;
 
 /// Canonicalize an object ID to the full 64-hex form.
 /// Returns `None` if the ID is not a valid hex-encoded Move address.
+#[must_use]
 pub fn canonical_object_id(id: &str) -> Option<String> {
     object_ids::canonical_object_id(id)
 }
@@ -23,6 +24,7 @@ pub fn canonical_object_id(id: &str) -> Option<String> {
 ///
 /// Only for call sites where the id is valid by construction (storage keys,
 /// derived ids, RPC-validated payloads). Invalid input is a programmer error.
+#[must_use]
 pub fn canonical_object_id_invariant(id: &str) -> String {
     kanari_types::error::KanariUnwrapExt::invariant(
         object_ids::canonical_object_id(id),

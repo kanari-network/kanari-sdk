@@ -5,7 +5,11 @@
 //! This module provides helper functions for persisting and retrieving checkpoint data from the underlying storage.
 //! It includes functions for saving checkpoint metadata, transaction payloads, and managing recent transaction hashes.
 //! These helpers are used to ensure that checkpoints are stored and accessed consistently and efficiently across the blockchain engine.
-use super::*;
+use super::{
+    Arc, Blockchain, Checkpoint, Context, HashSet, MAX_PERSISTED_RECENT_TX_HASHES,
+    PersistedTransactionLocation, PersistentStore, RawCheckpointDeletes, RawCheckpointUpdates,
+    Result, SignedTransaction,
+};
 
 impl super::BlockchainEngine {
     pub(super) fn checkpoint_without_transactions(checkpoint: &Checkpoint) -> Checkpoint {
@@ -128,7 +132,7 @@ impl super::BlockchainEngine {
                     .collect::<Result<Vec<_>>>()
             })
             .transpose()
-            .map(|hashes| hashes.unwrap_or_default())
+            .map(std::option::Option::unwrap_or_default)
     }
 
     pub(super) fn load_checkpoint_metadata(

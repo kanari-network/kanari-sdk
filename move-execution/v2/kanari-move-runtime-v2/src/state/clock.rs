@@ -3,7 +3,7 @@
 
 //! System clock object id pointer.
 
-use super::*;
+use super::{AccountAddress, Result, SYSTEM_CLOCK_OBJECT_ID_KEY, StateManager};
 
 impl StateManager {
     /// Load the configured system clock object ID.

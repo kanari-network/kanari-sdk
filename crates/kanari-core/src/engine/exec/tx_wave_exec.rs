@@ -6,7 +6,10 @@
 //! It includes functions for scheduling transactions into waves based on their access patterns, executing each wave in parallel, and applying the resulting changesets to the blockchain state.
 //! The module also handles error recovery, including retrying failed transactions serially and ensuring that the final state is consistent and valid.
 //! The wave-based execution model allows for efficient parallel processing of transactions while maintaining the correctness and integrity of the blockchain state.  
-use super::*;
+use super::{
+    Arc, ChangeSet, Context, IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator,
+    Result, RwLock, SignedTransaction, StateManager, Transaction, TransactionEffects, error,
+};
 
 impl super::BlockchainEngine {
     pub(super) fn execute_tx_waves_parallel_inner(
@@ -79,10 +82,9 @@ impl super::BlockchainEngine {
                         if let Err(apply_error) = state_write.apply_changeset(&failed) {
                             return Err(apply_error)
                                 .context("Failed to apply deterministic failure gas changeset");
-                        } else {
-                            transaction_effects
-                                .push(failed.effects(signed_tx.transaction.gas_payment()));
                         }
+                        transaction_effects
+                            .push(failed.effects(signed_tx.transaction.gas_payment()));
                         failed_count += 1;
                         continue;
                     }
@@ -230,7 +232,7 @@ impl super::BlockchainEngine {
                     // avoid constructing one giant ChangeSet clone.
                     let mut candidate = state_write.clone();
                     let mut wave_changesets = Vec::with_capacity(results.len());
-                    for result in results.iter() {
+                    for result in &results {
                         let Ok(cs) = result else {
                             log::warn!(
                                 "Speculative wave had an unexpected failed result; retrying serially"
@@ -463,10 +465,9 @@ impl super::BlockchainEngine {
                         if let Err(apply_error) = state_write.apply_changeset(&failed) {
                             return Err(apply_error)
                                 .context("Failed to apply deterministic failure gas changeset");
-                        } else {
-                            transaction_effects
-                                .push(failed.effects(signed_tx.transaction.gas_payment()));
                         }
+                        transaction_effects
+                            .push(failed.effects(signed_tx.transaction.gas_payment()));
                         failed_count += 1;
                         // failed changeset affects state; conservatively clear committed access tracking
                         committed_accesses.clear();
@@ -509,18 +510,7 @@ impl super::BlockchainEngine {
 
         if wave_count > 0 {
             log::info!(
-                "[parallel execution] waves={} speculative_committed_waves={} speculative_txs={} serial_retry_txs={} retry_execution_error_txs={} retry_conflict_txs={} retry_epoch_txs={} retry_apply_txs={} retry_supply_txs={} executed={} failed={}",
-                wave_count,
-                speculative_committed_waves,
-                speculative_committed_txs,
-                serial_retry_txs,
-                retry_execution_error_txs,
-                retry_conflict_txs,
-                retry_epoch_txs,
-                retry_apply_txs,
-                retry_supply_txs,
-                executed_count,
-                failed_count
+                "[parallel execution] waves={wave_count} speculative_committed_waves={speculative_committed_waves} speculative_txs={speculative_committed_txs} serial_retry_txs={serial_retry_txs} retry_execution_error_txs={retry_execution_error_txs} retry_conflict_txs={retry_conflict_txs} retry_epoch_txs={retry_epoch_txs} retry_apply_txs={retry_apply_txs} retry_supply_txs={retry_supply_txs} executed={executed_count} failed={failed_count}"
             );
         }
         if profile {

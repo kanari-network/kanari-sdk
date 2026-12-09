@@ -17,7 +17,7 @@ use kanari_types::transaction::{
 use move_core_types::account_address::AccountAddress;
 
 impl ChangeSet {
-    fn input_edge_relation(change_type: &ObjectChangeKind) -> ObjectGraphEdgeKind {
+    const fn input_edge_relation(change_type: &ObjectChangeKind) -> ObjectGraphEdgeKind {
         match change_type {
             ObjectChangeKind::Created => ObjectGraphEdgeKind::InputCreate,
             ObjectChangeKind::Mutated => ObjectGraphEdgeKind::InputMutate,
@@ -26,7 +26,7 @@ impl ChangeSet {
         }
     }
 
-    fn shared_input_edge_relation(change_type: &ObjectChangeKind) -> ObjectGraphEdgeKind {
+    const fn shared_input_edge_relation(change_type: &ObjectChangeKind) -> ObjectGraphEdgeKind {
         match change_type {
             ObjectChangeKind::Created => ObjectGraphEdgeKind::SharedInputCreate,
             ObjectChangeKind::Mutated => ObjectGraphEdgeKind::SharedInputMutate,
@@ -35,7 +35,7 @@ impl ChangeSet {
         }
     }
 
-    fn immutable_input_edge_relation(change_type: &ObjectChangeKind) -> ObjectGraphEdgeKind {
+    const fn immutable_input_edge_relation(change_type: &ObjectChangeKind) -> ObjectGraphEdgeKind {
         match change_type {
             ObjectChangeKind::Created => ObjectGraphEdgeKind::ImmutableInputCreate,
             ObjectChangeKind::Mutated => ObjectGraphEdgeKind::ImmutableInputMutate,
@@ -44,7 +44,7 @@ impl ChangeSet {
         }
     }
 
-    fn gas_edge_relation(change_type: &ObjectChangeKind) -> ObjectGraphEdgeKind {
+    const fn gas_edge_relation(change_type: &ObjectChangeKind) -> ObjectGraphEdgeKind {
         match change_type {
             ObjectChangeKind::Created => ObjectGraphEdgeKind::GasCreate,
             ObjectChangeKind::Mutated => ObjectGraphEdgeKind::GasMutate,
@@ -53,7 +53,7 @@ impl ChangeSet {
         }
     }
 
-    /// Appends an event to this ChangeSet.
+    /// Appends an event to this `ChangeSet`.
     pub fn add_event(&mut self, event: Event) {
         self.events.push(event);
     }
@@ -179,6 +179,7 @@ impl ChangeSet {
     }
 
     /// Computes the list of object changes from created and deleted objects.
+    #[must_use]
     pub fn object_changes(&self) -> Vec<ObjectChange> {
         if !self.explicit_object_changes.is_empty() {
             return self.explicit_object_changes.clone();
@@ -267,7 +268,7 @@ impl ChangeSet {
                 object_ref: object.object_ref(&field_id),
                 previous_object_ref: previous.clone(),
                 type_: Some(object.type_.clone()),
-                owner: Some(object.owner_kind.clone()),
+                owner: Some(object.owner_kind),
                 previous_owner: None,
                 previous_version: previous.as_ref().map(|reference| reference.version),
                 amount: None,
@@ -295,7 +296,8 @@ impl ChangeSet {
         changes
     }
 
-    /// Builds the full TransactionEffects from this ChangeSet.
+    /// Builds the full `TransactionEffects` from this `ChangeSet`.
+    #[must_use]
     pub fn effects(&self, gas_payment: Option<GasPayment>) -> TransactionEffects {
         let object_changes = self.object_changes();
         let mut created = Vec::new();
@@ -440,7 +442,7 @@ impl ChangeSet {
             .map(|input| input.object_ref.clone())
             .collect();
         self.gas_object_refs =
-            gas_payment.as_ref().map(|payment| payment.payment_objects.clone()).unwrap_or_default();
+            gas_payment.as_ref().map_or_default(|payment| payment.payment_objects.clone());
         self.gas_payment = gas_payment;
     }
 

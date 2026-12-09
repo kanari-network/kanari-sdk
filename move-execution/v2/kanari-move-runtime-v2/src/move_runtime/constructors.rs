@@ -1,7 +1,11 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::*;
+use super::{
+    Arc, CompiledModule, Context, HashMap, HashSet, Identifier, KanariAddress, KanariMoveResolver,
+    KanariUnwrapExt, ModuleId, MoveRuntime, MoveVM, MoveVMState, Mutex, NativeFunctionTable,
+    ObjectStorage, ObjectStore, PersistentStore, Result, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 
 impl MoveRuntime {
     pub(super) fn read_vm(&self) -> RwLockReadGuard<'_, MoveVM> {
@@ -48,7 +52,7 @@ impl MoveRuntime {
             Some(store) if !cfg!(miri) => match ObjectStorage::boxed_with_store(store) {
                 Ok(store) => Arc::from(store),
                 Err(e) => {
-                    log::warn!("[RUNTIME] shared object store load failed: {}", e);
+                    log::warn!("[RUNTIME] shared object store load failed: {e}");
                     Arc::from(ObjectStorage::boxed_inmemory())
                 }
             },
@@ -56,7 +60,7 @@ impl MoveRuntime {
             _ => match ObjectStorage::boxed_with_store(state.store()) {
                 Ok(store) => Arc::from(store),
                 Err(e) => {
-                    log::warn!("[RUNTIME] shared object store load failed: {}", e);
+                    log::warn!("[RUNTIME] shared object store load failed: {e}");
                     Arc::from(ObjectStorage::boxed_inmemory())
                 }
             },
@@ -69,7 +73,7 @@ impl MoveRuntime {
             .into_iter()
             .collect();
 
-        Ok(MoveRuntime {
+        Ok(Self {
             vm: Arc::new(RwLock::new(vm)),
             all_natives: Arc::new(all_natives),
             resolver,
@@ -150,7 +154,7 @@ impl MoveRuntime {
     pub fn spawn_worker(&self) -> Result<Self> {
         let vm = MoveVM::new(self.all_natives.as_ref().clone()).require("Worker VM init error")?;
 
-        Ok(MoveRuntime {
+        Ok(Self {
             vm: Arc::new(RwLock::new(vm)),
             all_natives: self.all_natives.clone(),
             resolver: self.resolver.clone(),
@@ -171,7 +175,7 @@ impl MoveRuntime {
             match ObjectStorage::boxed_with_store(self.state.store()) {
                 Ok(store) => Arc::from(store),
                 Err(e) => {
-                    log::warn!("[RUNTIME] isolated object store load failed: {}", e);
+                    log::warn!("[RUNTIME] isolated object store load failed: {e}");
                     Arc::from(ObjectStorage::boxed_inmemory())
                 }
             };
@@ -182,7 +186,7 @@ impl MoveRuntime {
         let published_modules =
             kanari_types::sync::rw_read_or_recover(&self.published_modules).clone();
 
-        let runtime = MoveRuntime {
+        let runtime = Self {
             vm: Arc::new(RwLock::new(vm)),
             all_natives: self.all_natives.clone(),
             resolver,
@@ -242,7 +246,7 @@ impl MoveRuntime {
             if let Some(module_bytes) = self.state.try_get_module(&module_id)?
                 && CompiledModule::deserialize_with_defaults(&module_bytes).is_ok()
             {
-                log::debug!("[RUNTIME] Preloaded module into cache: {}", module_id);
+                log::debug!("[RUNTIME] Preloaded module into cache: {module_id}");
             }
         }
 

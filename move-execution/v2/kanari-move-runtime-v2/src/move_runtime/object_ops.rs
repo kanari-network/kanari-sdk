@@ -20,7 +20,7 @@ impl super::MoveRuntime {
         state_overlay: crate::StateOverlayView<'_>,
     ) -> anyhow::Result<()> {
         let count = transferred.len();
-        debug!("Processing {} transferred objects", count);
+        debug!("Processing {count} transferred objects");
 
         for obj in transferred {
             let id = obj.object_id;
@@ -38,18 +38,17 @@ impl super::MoveRuntime {
             );
 
             if !should_persist {
-                debug!("Skipping non-persistable transferred object {}", id);
+                debug!("Skipping non-persistable transferred object {id}");
                 continue;
             }
 
             let normalized_id =
                 if id.trim().starts_with("0x") { id.clone() } else { format!("0x{}", id.trim()) };
-            let canonical_id = match canonical_object_id(&normalized_id) {
-                Some(id) => id,
-                None => {
-                    debug!("Skipping transferred object with invalid object id: {}", id);
-                    continue;
-                }
+            let canonical_id = if let Some(id) = canonical_object_id(&normalized_id) {
+                id
+            } else {
+                debug!("Skipping transferred object with invalid object id: {id}");
+                continue;
             };
 
             let existing = self.get_object_for_execution(
@@ -58,8 +57,7 @@ impl super::MoveRuntime {
             )?;
             let next_version = existing
                 .as_ref()
-                .map(|existing| existing.version.saturating_add(1))
-                .unwrap_or(INITIAL_OBJECT_VERSION);
+                .map_or(INITIAL_OBJECT_VERSION, |existing| existing.version.saturating_add(1));
             // The native transfer event carries the new ownership mode. Keep
             // the current mode only for reads/updates that do not transfer an
             // existing object; retaining it on a transfer makes the Move call
@@ -88,12 +86,10 @@ impl super::MoveRuntime {
 
                 self.object_storage.store_object(stored_obj).map_err(|error| {
                     anyhow::anyhow!(
-                        "Failed to persist transferred object {} to storage: {}",
-                        canonical_id,
-                        error
+                        "Failed to persist transferred object {canonical_id} to storage: {error}"
                     )
                 })?;
-                debug!("Object {} persisted to ObjectStorage", canonical_id);
+                debug!("Object {canonical_id} persisted to ObjectStorage");
             }
 
             cs.created_objects.retain(|(existing_id, _)| existing_id != &canonical_id);
@@ -102,7 +98,7 @@ impl super::MoveRuntime {
                 && self.is_treasury_cap_object(&struct_tag)
                 && let Some(total) = self.extract_treasury_total_from_bytes(&data)
             {
-                debug!("Detected canonical TreasuryCap object: supply={}", total);
+                debug!("Detected canonical TreasuryCap object: supply={total}");
             }
 
             let created = Self::build_created_object(
@@ -117,15 +113,15 @@ impl super::MoveRuntime {
             debug!(
                 "Object {} - UID: {:?}, ID: {:?}",
                 canonical_id,
-                created.uid.as_ref().map(|u| u.address()),
-                created.id.as_ref().map(|i| i.address())
+                created.uid.as_ref().map(kanari_types::object::UIDRecord::address),
+                created.id.as_ref().map(kanari_types::object::IDRecord::address)
             );
 
             cs.created_objects.push((canonical_id, created));
         }
 
         if count > 0 {
-            debug!("Total {} objects added to changeset", count);
+            debug!("Total {count} objects added to changeset");
         }
         Ok(())
     }

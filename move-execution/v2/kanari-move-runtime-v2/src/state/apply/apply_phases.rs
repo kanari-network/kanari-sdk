@@ -5,7 +5,11 @@
 //! owns one contiguous block with explicit inputs and outputs; the main flow
 //! keeps orchestration, timing markers, and shared state.
 
-use super::*;
+use super::{
+    AccountAddress, BTreeSet, ChangeSet, CollectionModule, Context, FromStr, ObjectOwnerKind,
+    ObjectRef, Result, StateManager, StoredObject, StructTag, collection_members_key, ensure,
+    object_key, object_owned_objects_key,
+};
 
 impl StateManager {
     /// Process deleted objects: drop index entries and tombstone overlay keys.
@@ -97,7 +101,7 @@ impl StateManager {
     }
 
     /// Index collections and NFT collection memberships from created objects
-    /// and MintLog events.
+    /// and `MintLog` events.
     pub(crate) fn index_collections(&mut self, changeset: &ChangeSet) -> Result<()> {
         // 1. Check for newly created Objects to index Collections
         for (obj_id, created) in &changeset.created_objects {
@@ -135,12 +139,11 @@ impl StateManager {
         // Keeping them here prevents speculative VM execution from mutating the
         // shared database before the checkpoint is validated and committed.
         for (key, value) in &changeset.move_writes {
-            match value {
-                Some(bytes) => self.save_internal(key, bytes)?,
-                None => {
-                    std::sync::Arc::make_mut(&mut self.overlay).insert(key.clone(), None);
-                    self.invalidate_supply_inventory_cache();
-                }
+            if let Some(bytes) = value {
+                self.save_internal(key, bytes)?
+            } else {
+                std::sync::Arc::make_mut(&mut self.overlay).insert(key.clone(), None);
+                self.invalidate_supply_inventory_cache();
             }
 
             if key.starts_with(b"module:") {
@@ -214,7 +217,7 @@ impl StateManager {
             let object = StoredObject {
                 id: field_id.clone(),
                 owner: parent,
-                owner_kind: ObjectOwnerKind::object_owner(parent_id.clone()),
+                owner_kind: ObjectOwnerKind::object_owner(parent_id),
                 type_name,
                 data,
                 version,

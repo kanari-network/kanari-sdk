@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Input validation module for kanari-move-runtime-v2
-//! This module provides safety checks for all external inputs to prevent DoS and exploits.
+//! This module provides safety checks for all external inputs to prevent `DoS` and exploits.
 
 use anyhow::Result;
 use move_core_types::account_address::AccountAddress;
@@ -107,7 +107,7 @@ pub fn validate_gas_info(gas_limit: u64, gas_price: u64) -> Result<()> {
     // Check for overflow in total cost calculation
     // gas_limit * gas_price should not overflow u64
     if gas_limit > 0 && gas_price > u64::MAX / gas_limit {
-        anyhow::bail!("Gas calculation would overflow: limit={}, price={}", gas_limit, gas_price);
+        anyhow::bail!("Gas calculation would overflow: limit={gas_limit}, price={gas_price}");
     }
 
     // Reasonable limits
@@ -115,11 +115,11 @@ pub fn validate_gas_info(gas_limit: u64, gas_price: u64) -> Result<()> {
     const MAX_GAS_PRICE: u64 = 10_000_000_000; // 10B price
 
     if gas_limit > MAX_GAS_LIMIT {
-        anyhow::bail!("Gas limit too high: {} > {}", gas_limit, MAX_GAS_LIMIT);
+        anyhow::bail!("Gas limit too high: {gas_limit} > {MAX_GAS_LIMIT}");
     }
 
     if gas_price > MAX_GAS_PRICE {
-        anyhow::bail!("Gas price too high: {} > {}", gas_price, MAX_GAS_PRICE);
+        anyhow::bail!("Gas price too high: {gas_price} > {MAX_GAS_PRICE}");
     }
 
     Ok(())
@@ -180,17 +180,20 @@ impl ValidatedGasInfo {
     }
 
     /// Consumes the wrapper and returns the (limit, price) tuple.
-    pub fn into_tuple(self) -> (u64, u64) {
+    #[must_use]
+    pub const fn into_tuple(self) -> (u64, u64) {
         (self.limit, self.price)
     }
 
     /// Returns the gas limit.
-    pub fn limit(&self) -> u64 {
+    #[must_use]
+    pub const fn limit(&self) -> u64 {
         self.limit
     }
 
     /// Returns the gas price.
-    pub fn price(&self) -> u64 {
+    #[must_use]
+    pub const fn price(&self) -> u64 {
         self.price
     }
 }

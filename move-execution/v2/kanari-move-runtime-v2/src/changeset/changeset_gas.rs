@@ -104,18 +104,21 @@ impl ChangeSet {
     }
 
     /// Total fee, summed from the referenced `Coin<T>` objects.
+    #[must_use]
     pub fn gas_fee_total(&self) -> u64 {
         self.gas_fee_coin_objects()
             .filter_map(|object| CoinModule::read_balance(&object.data))
-            .fold(0u64, |total, amount| total.saturating_add(amount))
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Fee recipient, read from the first referenced object's owner.
+    #[must_use]
     pub fn gas_fee_collector(&self) -> Option<AccountAddress> {
         self.gas_fee_coin_objects().next().map(|object| object.owner)
     }
 
     /// Settlement coin, read from the first referenced object's `Coin<T>` type.
+    #[must_use]
     pub fn gas_coin_type(&self) -> &str {
         let Some(object) = self.gas_fee_coin_objects().next() else {
             return GAS_COIN;
@@ -133,12 +136,13 @@ impl ChangeSet {
     }
 
     /// Whether gas settles in native KANARI.
+    #[must_use]
     pub fn is_native_gas(&self) -> bool {
         CoinModule::normalize_token_type(self.gas_coin_type()) == GAS_COIN
     }
 
     /// Sets the total gas consumed by this execution.
-    pub fn set_gas_used(&mut self, gas: u64) {
+    pub const fn set_gas_used(&mut self, gas: u64) {
         self.gas_used = gas;
     }
 

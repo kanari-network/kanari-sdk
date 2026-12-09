@@ -1,7 +1,12 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::*;
+use super::{
+    AccountAddress, ChangeSet, Compatibility, CompiledModule, Context, GasOperation, GenesisModule,
+    HashMap, HashSet, IdentStr, KanariMoveResolver, KanariUnwrapExt, ModuleId, ModulePublishIntent,
+    MoveRuntime, ObjectOwnerKind, Result, RuntimeType, Session, SessionNativeOutputs, blake3,
+    normalized, verify_module_unmetered,
+};
 use crate::changeset::CreatedObject;
 use kanari_types::object::{IDRecord, NEW_OBJECT_VERSION_PLACEHOLDER};
 use kanari_types::package::{Package, PackageModule};
@@ -138,7 +143,7 @@ impl MoveRuntime {
             let vm_guard = self.read_vm();
             let mut session = self.create_session_with_storage_ext(&vm_guard);
 
-            let provided_gas_limit = gas_info.map(|(limit, _)| limit).unwrap_or(1_000_000);
+            let provided_gas_limit = gas_info.map_or(1_000_000, |(limit, _)| limit);
             let mut metered_gas = crate::kanari_gas_meter::KanariGasMeter::new(provided_gas_limit);
 
             session
@@ -154,7 +159,7 @@ impl MoveRuntime {
                     &module_id,
                     sender,
                     timestamp,
-                    tx_hash.clone(),
+                    tx_hash,
                     &mut metered_gas,
                     &mut cs,
                 )?;
@@ -253,8 +258,7 @@ impl MoveRuntime {
             }
             if !package_module_ids.insert(module_id.clone()) {
                 anyhow::bail!(
-                    "Module publish rejected: package contains module {} more than once",
-                    module_id
+                    "Module publish rejected: package contains module {module_id} more than once"
                 );
             }
             total_module_size = total_module_size.saturating_add(module_bytes.len());
@@ -282,7 +286,7 @@ impl MoveRuntime {
         let (move_changeset, events, vm_gas_used) = {
             let vm_guard = self.read_vm();
             let mut session = self.create_session_with_storage_ext(&vm_guard);
-            let provided_gas_limit = gas_info.map(|(limit, _)| limit).unwrap_or(1_000_000);
+            let provided_gas_limit = gas_info.map_or(1_000_000, |(limit, _)| limit);
             let mut metered_gas = crate::kanari_gas_meter::KanariGasMeter::new(provided_gas_limit);
 
             // One bundle publish: the package is all-or-nothing, and the VM
@@ -475,7 +479,7 @@ impl MoveRuntime {
         // mis-executed. References are unwrapped first: `TxContext` always
         // arrives as `&mut`, mirroring the entry-function binding rules.
         let mut final_args = Vec::new();
-        for param_type in func.parameters.iter() {
+        for param_type in &func.parameters {
             let base_type = match param_type {
                 RuntimeType::Reference(inner) | RuntimeType::MutableReference(inner) => {
                     inner.as_ref()
@@ -540,10 +544,8 @@ impl MoveRuntime {
     ) -> Result<()> {
         if module_id.address() != &sender {
             anyhow::bail!(
-                "Module publish rejected: sender {} cannot publish module {}. \
-                 Module address must match the transaction sender.",
-                sender,
-                module_id
+                "Module publish rejected: sender {sender} cannot publish module {module_id}. \
+                 Module address must match the transaction sender."
             );
         }
 
@@ -634,15 +636,13 @@ impl MoveRuntime {
             (ModulePublishIntent::Bootstrap, old_bytes) => Ok(old_bytes),
             (ModulePublishIntent::Publish, Some(_)) => {
                 anyhow::bail!(
-                    "Module publish rejected: module {} already exists. Use upgrade for compatibility-checked replacement.",
-                    module_id
+                    "Module publish rejected: module {module_id} already exists. Use upgrade for compatibility-checked replacement."
                 );
             }
             (ModulePublishIntent::Publish, None) => Ok(None),
             (ModulePublishIntent::Upgrade, None) => {
                 anyhow::bail!(
-                    "Module upgrade rejected: module {} does not exist. Publish the package before upgrading it.",
-                    module_id
+                    "Module upgrade rejected: module {module_id} does not exist. Publish the package before upgrading it."
                 );
             }
             (ModulePublishIntent::Upgrade, Some(old_bytes)) => Ok(Some(old_bytes)),
@@ -668,10 +668,8 @@ impl MoveRuntime {
             .check(&old_norm, &new_norm)
             .map_err(|e| {
                 anyhow::anyhow!(
-                    "Incompatible module upgrade for {} rejected: {:?}. \
-                     Existing resources/objects must remain layout-compatible; publish a compatible module or run an explicit migration path first.",
-                    module_id,
-                    e
+                    "Incompatible module upgrade for {module_id} rejected: {e:?}. \
+                     Existing resources/objects must remain layout-compatible; publish a compatible module or run an explicit migration path first."
                 )
             })
     }
