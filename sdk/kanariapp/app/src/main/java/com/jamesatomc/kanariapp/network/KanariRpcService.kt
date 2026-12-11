@@ -61,4 +61,19 @@ interface KanariRpcService {
     // Generic call function builder for modules like DeepBook
     @POST("rpc")
     suspend fun buildCallFunction(@Body request: RpcRequest): RpcResponse<CallFunctionData>
+
+    @POST("rpc")
+    suspend fun buildProgrammableTransaction(
+        @Body request: RpcRequest,
+    ): RpcResponse<ProgrammableTransactionData>
+
+    @POST("rpc")
+    suspend fun submitProgrammableTransaction(
+        @Body request: RpcRequest,
+    ): RpcResponse<TransactionResult>
+
+    @POST("rpc")
+    suspend fun dryRunProgrammableTransaction(
+        @Body request: RpcRequest,
+    ): RpcResponse<TransactionResult>
 }

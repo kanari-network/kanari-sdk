@@ -41,6 +41,33 @@ internal suspend fun KanariClient.signAndSubmitCallFunctionZkLogin(
     )
 }
 
+internal suspend fun KanariClient.signAndSubmitProgrammable(
+    wallet: KanariWallet,
+    prepared: ProgrammableTransactionData
+): TransactionResult? {
+    val transaction = prepareProgrammable(prepared)
+    val signature = wallet.sign(transaction.hash)
+    try {
+        KanariCrypto.verifySignature(wallet.taggedAddress, transaction.hash, signature, wallet.curveType)
+    } catch (e: Exception) {
+        Log.w("KanariClient", "Programmable local verify ignored: ${e.message}")
+    }
+    return submitProgrammableTransaction(
+        assembleSignedProgrammableBcsHex(transaction.txBcs, signature)
+    )
+}
+
+internal suspend fun KanariClient.signAndSubmitProgrammableZkLogin(
+    session: ZkLoginAuth.Session,
+    prepared: ProgrammableTransactionData
+): TransactionResult? {
+    val transaction = prepareProgrammable(prepared)
+    val signature = ZkLoginTxSigner.sign(session, transaction.hash, System.currentTimeMillis() / 1000)
+    return submitProgrammableTransaction(
+        assembleSignedProgrammableBcsHex(transaction.txBcs, signature)
+    )
+}
+
 internal suspend fun WalletViewModel.submitWalletTransaction(
     record: WalletRecord,
     operation: String,
@@ -75,6 +102,64 @@ internal suspend fun WalletViewModel.submitWalletTransaction(
                 return null
             }
             client.signAndSubmitCallFunction(wallet, build(wallet.taggedAddress))
+        }
+        if (result == null) {
+            errorState.value = "$operation failed: RPC returned no transaction result."
+        }
+        result
+    } catch (_: ZkLoginTxSigner.SessionExpiredException) {
+        errorState.value = "Google session expired — open Login and sign in with Google again, then retry."
+        null
+    } catch (_: ZkLoginTxSigner.SessionIncompleteException) {
+        errorState.value = "Google session file is from an old app version — sign in with Google again."
+        null
+    } catch (e: Exception) {
+        errorState.value = formatFailure("$operation failed: ${e.message ?: "Unknown error"}")
+        null
+    }
+}
+
+/**
+ * PTB counterpart of [submitWalletTransaction]: the build lambda
+ * returns a server-prepared programmable transaction; signing and
+ * submission go through the signed-BCS endpoint. For zkLogin wallets
+ * the build sender is the `ZkLogin:<address>` spelling so the BCS the
+ * server signs over carries the zkLogin sender the verifier expects.
+ */
+internal suspend fun WalletViewModel.submitWalletProgrammableTransaction(
+    record: WalletRecord,
+    operation: String,
+    build: suspend (sender: String) -> ProgrammableTransactionData,
+    formatFailure: (String) -> String
+): TransactionResult? {
+    return try {
+        val result = if (record.curveType == "ZkLogin") {
+            val session = try {
+                ZkLoginAuth.loadSession(getApplication(), record.address)
+            } catch (_: Exception) {
+                errorState.value = "No Google session for this wallet — sign in with Google from the Login screen first."
+                return null
+            }
+            client.signAndSubmitProgrammableZkLogin(
+                session,
+                build("ZkLogin:${session.address}")
+            )
+        } else {
+            val pin = unlockedPin ?: run {
+                errorState.value = "Wallet is locked. Please unlock again."
+                return null
+            }
+            val encryptedKey = record.privateKeyEncrypted ?: run {
+                errorState.value = "Wallet missing private key"
+                return null
+            }
+            val wallet = try {
+                KanariWallet.fromPrivateKey(walletStorage.decrypt(encryptedKey, pin), record.curveType)
+            } catch (e: Exception) {
+                errorState.value = "Failed to unlock wallet: ${e.message}"
+                return null
+            }
+            client.signAndSubmitProgrammable(wallet, build(wallet.taggedAddress))
         }
         if (result == null) {
             errorState.value = "$operation failed: RPC returned no transaction result."

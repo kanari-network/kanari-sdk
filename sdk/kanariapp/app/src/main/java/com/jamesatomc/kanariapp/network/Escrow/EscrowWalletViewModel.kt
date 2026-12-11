@@ -6,7 +6,7 @@ package com.jamesatomc.kanariapp.network.escrow
 import com.jamesatomc.kanariapp.network.callViewFunction
 import com.jamesatomc.kanariapp.network.activeWalletOrError
 import com.jamesatomc.kanariapp.network.settleWalletTransaction
-import com.jamesatomc.kanariapp.network.submitWalletTransaction
+import com.jamesatomc.kanariapp.network.submitWalletProgrammableTransaction
 import com.jamesatomc.kanariapp.network.toViewAddress
 import com.jamesatomc.kanariapp.network.toViewULong
 import com.jamesatomc.kanariapp.network.models.ObjectInfo
@@ -23,7 +23,7 @@ suspend fun WalletViewModel.confirmEscrowDelivery(
     coinType: String
 ): Boolean {
     val record = activeWalletOrError() ?: return false
-    val result = submitWalletTransaction(
+    val result = submitWalletProgrammableTransaction(
         record,
         "Escrow confirm",
         build = { sender ->
@@ -42,7 +42,7 @@ suspend fun WalletViewModel.releaseEscrowFunds(
     coinType: String
 ): Boolean {
     val record = activeWalletOrError() ?: return false
-    val result = submitWalletTransaction(
+    val result = submitWalletProgrammableTransaction(
         record,
         "Escrow release",
         build = { sender ->
@@ -62,7 +62,7 @@ suspend fun WalletViewModel.raiseEscrowDispute(
     coinType: String
 ): Boolean {
     val record = activeWalletOrError() ?: return false
-    val result = submitWalletTransaction(
+    val result = submitWalletProgrammableTransaction(
         record,
         "Escrow dispute",
         build = { sender ->
@@ -106,17 +106,17 @@ suspend fun WalletViewModel.createEscrowDealAndGetId(
     coinObjectId: String = ""
 ): String? {
     val record = activeWalletOrError() ?: return null
-    val effectiveCoin = coinObjectId.ifBlank {
-        accountInfo.value?.ownedObjects.orEmpty()
-            .firstOrNull { it.getEffectiveType().contains(tokenType) }?.id ?: run {
-            errorState.value = "No coin found for $tokenType"
-            return null
-        }
-    }
-    val result = submitWalletTransaction(
+    val result = submitWalletProgrammableTransaction(
         record,
         "Escrow create",
         build = { sender ->
+            val coin = if (coinObjectId.isNotBlank()) {
+                client.getObject(coinObjectId)
+            } else {
+                accountInfo.value?.ownedObjects.orEmpty()
+                    .firstOrNull { it.getEffectiveType().contains(tokenType) }
+                    ?: throw Exception("No coin found for $tokenType")
+            }
             client.buildEscrowCreateDeal(
                 sender,
                 environment.value.escrow,
@@ -124,7 +124,7 @@ suspend fun WalletViewModel.createEscrowDealAndGetId(
                 sellerAddress,
                 amount,
                 description,
-                effectiveCoin,
+                coin,
                 tokenType
             )
         },
@@ -237,13 +237,21 @@ suspend fun WalletViewModel.getAllEscrowDeals(): List<Map<String, Any>> {
     val result = mutableListOf<Map<String, Any>>()
     for (obj in dealObjects) {
         val coinType = extractCoinType(obj.getEffectiveType()).orEmpty().ifBlank {
-            try { extractCoinType(client.getObject(obj.id).getEffectiveType()).orEmpty() } catch (_: Exception) { "" }
+            try {
+                extractCoinType(client.getObject(obj.id).getEffectiveType()).orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
         }
         // Fetch current on-chain details through the reference-based getter.
         // EscrowDeal is shared, so the global index can contain other wallets'
         // objects; only display records where this wallet is a participant.
         val details = if (coinType.isNotBlank()) {
-            try { getEscrowDealDetails(obj.id, coinType) } catch (_: Exception) { null }
+            try {
+                getEscrowDealDetails(obj.id, coinType)
+            } catch (_: Exception) {
+                null
+            }
         } else null
         val (buyer, seller, amount) = details ?: Triple("", "", 0UL)
         if (details != null &&
@@ -251,7 +259,11 @@ suspend fun WalletViewModel.getAllEscrowDeals(): List<Map<String, Any>> {
             normalizedWallet != canonicalEscrowAddress(seller)
         ) continue
         val state = if (coinType.isNotBlank()) {
-            try { getEscrowDealState(obj.id, coinType) } catch (_: Exception) { -1 }
+            try {
+                getEscrowDealState(obj.id, coinType)
+            } catch (_: Exception) {
+                -1
+            }
         } else -1
         // Match the proof by the deal label stored inside the object data (kanari_pay parity).
         val dealLabel = decodeObjectDealLabel(obj)

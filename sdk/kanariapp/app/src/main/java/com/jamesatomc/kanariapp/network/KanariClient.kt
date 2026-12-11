@@ -358,6 +358,123 @@ class KanariClient(private val environment: KanariEnvironment) {
         return response.result
     }
 
+    /**
+     * Build a programmable transaction on the server: validates the
+     * commands, selects gas payment, and returns the canonical unsigned
+     * PTB BCS hex with the server-computed hash for signing.
+     */
+    suspend fun buildProgrammableTransaction(
+        sender: String,
+        commands: List<PtbCommand>,
+        gas: GasSettings = DEFAULT_GAS_SETTINGS,
+    ): ProgrammableTransactionData? {
+        val request = RpcRequest(
+            method = "kanari_buildProgrammableTransaction",
+            params = buildJsonObject {
+                put("sender", normalizeAddress(sender))
+                put("commands", JsonArray(commands.map { it.toJson() }))
+                putGasSettings(gas)
+                put("execute_immediate", true)
+            },
+        )
+        val response = rpcService.buildProgrammableTransaction(request)
+        if (response.error != null) throw Exception(response.error.message)
+        return response.result
+    }
+
+    suspend fun submitProgrammableTransaction(
+        signedBcsHex: String,
+        executeImmediate: Boolean? = null,
+    ): TransactionResult? {
+        val request = RpcRequest(
+            method = "kanari_submitProgrammableTransaction",
+            params = buildJsonObject {
+                put("signed_transaction_bcs_hex", signedBcsHex)
+                executeImmediate?.let { put("execute_immediate", it) }
+            },
+        )
+        val response = rpcService.submitProgrammableTransaction(request)
+        if (response.error != null) throw Exception(response.error.message)
+        return response.result
+    }
+
+    suspend fun dryRunProgrammableTransaction(signedBcsHex: String): TransactionResult? {
+        val request = RpcRequest(
+            method = "kanari_dryRunProgrammableTransaction",
+            params = buildJsonObject {
+                put("signed_transaction_bcs_hex", signedBcsHex)
+            },
+        )
+        val response = rpcService.dryRunProgrammableTransaction(request)
+        if (response.error != null) throw Exception(response.error.message)
+        return response.result
+    }
+
+    internal class ProgrammablePrepared(
+        val data: ProgrammableTransactionData,
+        val hash: ByteArray,
+        val txBcs: ByteArray,
+    )
+
+    /**
+     * Resolve the hash to sign for a server-prepared PTB: prefer the
+     * server's canonical hash; fall back to BLAKE3 of the exact unsigned
+     * BCS bytes the server returned in `transaction_bcs_hex`.
+     */
+    internal fun prepareProgrammable(prepared: ProgrammableTransactionData): ProgrammablePrepared {
+        val txBcs = hexToBytes(prepared.transactionBcsHex)
+        val hash = prepared.transactionHash?.let { hexToBytes(it) }?.takeIf { it.size == 32 }
+            ?: KanariCrypto.blake3Hash(txBcs)
+        return ProgrammablePrepared(prepared, hash, txBcs)
+    }
+
+    internal suspend fun submitProgrammableWithWallet(
+        wallet: KanariWallet,
+        prepared: ProgrammableTransactionData,
+    ): TransactionResult? {
+        val p = prepareProgrammable(prepared)
+        return signAndSubmitWithWallet(wallet, p.hash, "Programmable") { signature ->
+            submitProgrammableTransaction(
+                assembleSignedProgrammableBcsHex(
+                    p.txBcs,
+                    signature.map { it.toByte() }.toByteArray(),
+                ),
+            )
+        }
+    }
+
+    internal suspend fun submitProgrammableWithZkLogin(
+        session: ZkLoginAuth.Session,
+        prepared: ProgrammableTransactionData,
+    ): TransactionResult? {
+        val p = prepareProgrammable(prepared)
+        return signAndSubmitWithZkLogin(session, p.hash) { signature ->
+            submitProgrammableTransaction(
+                assembleSignedProgrammableBcsHex(
+                    p.txBcs,
+                    signature.map { it.toByte() }.toByteArray(),
+                ),
+            )
+        }
+    }
+
+    /**
+     * Build an `ObjectInput` model for PTB commands from a resolved
+     * object, pinning shared objects to their initial shared version
+     * (matching [buildObjectInput] semantics for call inputs).
+     */
+    internal fun ptbObjectInput(obj: ObjectInfo, mutable: Boolean): ObjectInput {
+        val version = when (val owner = obj.ownerKind) {
+            is ObjectOwnerKind.Shared -> owner.initialSharedVersion
+            else -> obj.version.toULong()
+        }
+        return ObjectInput(
+            objectRef = ObjectRef(normalizeAddress(obj.id), version, obj.digest),
+            owner = obj.ownerKind ?: ObjectOwnerKind.AddressOwner(normalizeAddress(obj.owner)),
+            mutable = mutable,
+        )
+    }
+
     private class NativePrepared(
         val normalized: ObjectTransferData,
         val hash: ByteArray,
@@ -573,7 +690,7 @@ class KanariClient(private val environment: KanariEnvironment) {
     ): TransactionResult? =
         signAndSubmitWithZkLogin(session, prepared.hash, logSignatureBytes = true) { signature ->
             submitObjectTransfer(prepared.normalized.copy(signature = signature))
-    }
+        }
 
     /**
      * Build + normalize + BCS-encode + hash a token transfer (no signing).
@@ -942,12 +1059,19 @@ class KanariClient(private val environment: KanariEnvironment) {
         return "0x${u64ToLittleEndianBytes(value).joinToString("") { "%02x".format(it) }}"
     }
 
-    internal fun normalizeAddress(address: String): String {
-        // Do not normalize tagged addresses (contain ':') - they are Curve:hex strings.
-        if (address.contains(":")) return address
-        val clean = address.removePrefix("0x").lowercase()
-        // If already hex with odd length, pad; then pad to 64 chars (32 bytes) for canonical addresses.
-        // Short addresses like 0x2 stay short in some contexts but for transaction args we need 32-byte form.
-        return "0x${clean.padStart(64, '0')}"
-    }
+    internal fun normalizeAddress(address: String): String =
+        com.jamesatomc.kanariapp.network.normalizeAddress(address)
+
+}
+
+/**
+ * Canonical 32-byte address spelling shared by the builders in this
+ * package. Tagged addresses (containing ':') are Curve:hex strings and
+ * are returned untouched; short forms like `0x2` are zero-padded to the
+ * full 64-hex-digit address the transaction BCS encoding requires.
+ */
+internal fun normalizeAddress(address: String): String {
+    if (address.contains(":")) return address
+    val clean = address.removePrefix("0x").lowercase()
+    return "0x${clean.padStart(64, '0')}"
 }
