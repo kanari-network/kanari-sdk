@@ -115,13 +115,15 @@ impl GenesisAddresses {
     pub fn from_env() -> anyhow::Result<Self> {
         let mut addresses = Self::canonical();
         if let Ok(raw) = std::env::var(GENESIS_DEV_ADDRESS_ENV)
-            && !raw.trim().is_empty() {
-                addresses.dev = Self::parse(&raw, GENESIS_DEV_ADDRESS_ENV)?;
-            }
+            && !raw.trim().is_empty()
+        {
+            addresses.dev = Self::parse(&raw, GENESIS_DEV_ADDRESS_ENV)?;
+        }
         if let Ok(raw) = std::env::var(GENESIS_DAO_ADDRESS_ENV)
-            && !raw.trim().is_empty() {
-                addresses.dao = Self::parse(&raw, GENESIS_DAO_ADDRESS_ENV)?;
-            }
+            && !raw.trim().is_empty()
+        {
+            addresses.dao = Self::parse(&raw, GENESIS_DAO_ADDRESS_ENV)?;
+        }
         addresses.validate()?;
         Ok(addresses)
     }

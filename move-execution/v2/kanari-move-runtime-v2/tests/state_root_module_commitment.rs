@@ -2,16 +2,34 @@ use anyhow::Result;
 use kanari_move_runtime_v2::state::StateManager;
 use kanari_move_runtime_v2::storage::object_storage::StoredObject;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
+use kanari_types::package::{Package, PackageModule};
 use kanari_types::transaction::ObjectOwnerKind;
 use move_core_types::account_address::AccountAddress;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 #[test]
-fn indexed_module_bytecode_changes_canonical_state_root() -> Result<()> {
+fn package_covered_module_bytecode_changes_canonical_state_root() -> Result<()> {
+    // Commitment is driven by Package-object coverage (publisher + module
+    // names), not by the legacy `module_index` list: a module blob whose
+    // publisher has a Package object naming it enters the canonical root.
     let state = StateManager::new_in_memory();
-    let module_key = b"module:0x1:AuditModule";
+    let publisher = AccountAddress::from_hex_literal("0x1")?;
+    let package_addr = AccountAddress::from_hex_literal("0x99")?;
+    let package_id = kanari_types::object::object_id_for_address(&package_addr);
+    let package =
+        Package::new(package_addr, publisher, BTreeSet::from(["AuditModule".to_string()]));
+    let stored = StoredObject {
+        id: package_id.clone(),
+        owner: publisher,
+        owner_kind: ObjectOwnerKind::Immutable,
+        type_name: PackageModule::type_tag(),
+        data: bcs::to_bytes(&package)?,
+        version: 1,
+    };
+    state.store.save(format!("object:{package_id}").as_bytes(), &stored)?;
 
-    state.store.save(b"module_index", &vec!["module:0x1:AuditModule".to_string()])?;
+    let module_key = b"module:0x1:AuditModule";
     state.store.save(module_key, &vec![1u8, 2, 3])?;
     let first_root = state.compute_state_root();
 
@@ -20,7 +38,7 @@ fn indexed_module_bytecode_changes_canonical_state_root() -> Result<()> {
 
     assert_ne!(
         first_root, second_root,
-        "indexed Move module bytecode must be committed by the canonical state root"
+        "Package-covered Move module bytecode must be committed by the canonical state root"
     );
     Ok(())
 }
