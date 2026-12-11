@@ -44,6 +44,8 @@ enum Commands {
         #[command(subcommand)]
         command: zklogin_cli::ZkLoginCommand,
     },
+    /// Generate a PTB Publish deploy JSON for a Move package (optionally submit it on chain)
+    Gen(command::gen_deploy::GenDeploy),
 }
 
 fn main() -> Result<()> {
@@ -72,6 +74,10 @@ fn main() -> Result<()> {
             // Dispatch into the move CLI helper
             command.execute().context("Failed to execute move subcommand")?;
 
+            Ok(())
+        }
+        Commands::Gen(command) => {
+            runtime.block_on(async { command.execute().await })?;
             Ok(())
         }
     }

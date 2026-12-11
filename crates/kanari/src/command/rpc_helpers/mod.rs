@@ -5,8 +5,9 @@ use anyhow::{Context, Result, bail, ensure};
 use kanari_crypto::wallet::Wallet;
 use kanari_rpc_api::{
     CallFunctionRequest, GetObjectRequest, ObjectInfo, ObjectTransferData, OwnerInfo,
-    PublishModuleRequest, PublishPackageRequest, RpcRequest, RpcResponse, TransactionDetails,
-    TransactionResult, TransactionStatus, methods,
+    ProgrammableTransactionData, PublishModuleRequest, PublishPackageRequest, RpcRequest,
+    RpcResponse, SubmitProgrammableTransactionRequest, TransactionDetails, TransactionResult,
+    TransactionStatus, methods,
 };
 use kanari_rpc_client::{RpcClient, as_rpc_client_error};
 use kanari_types::transaction::{
@@ -268,6 +269,67 @@ pub fn render_transaction_submission(
 
     print_json_value(prefix, "RPC result", &result);
     Ok(true)
+}
+
+pub fn sign_programmable_transaction_data(
+    request: ProgrammableTransactionData,
+    wallet: &Wallet,
+) -> Result<SubmitProgrammableTransactionRequest> {
+    let transaction = Transaction::Programmable {
+        sender: request.sender.clone(),
+        commands: request.commands.clone(),
+        gas_payment: request.gas_payment.clone(),
+        gas_limit: request.gas_limit,
+        gas_price: request.gas_price,
+    };
+    if let Some(expected_hash) = &request.transaction_hash {
+        let expected = expected_hash.trim().trim_start_matches("0x").to_lowercase();
+        let actual = hex::encode(transaction.hash());
+        ensure!(
+            actual == expected,
+            "Prepared programmable transaction hash mismatch (expected {expected}, reconstructed {actual})"
+        );
+    }
+
+    let mut signed_tx = SignedTransaction::new(transaction);
+    let signing_curve = wallet
+        .validated_signing_curve()
+        .context("Wallet private key does not match its stored curve/address")?;
+    signed_tx
+        .sign(&wallet.private_key, signing_curve)
+        .context("Failed to sign programmable transaction")?;
+    let signed_bytes =
+        bcs::to_bytes(&signed_tx).context("Failed to serialize signed programmable transaction")?;
+
+    Ok(SubmitProgrammableTransactionRequest {
+        signed_transaction_bcs_hex: format!("0x{}", hex::encode(signed_bytes)),
+        execute_immediate: request.execute_immediate,
+    })
+}
+
+pub async fn sign_and_submit_programmable(
+    client: &RpcClient,
+    wallet: &Wallet,
+    request: ProgrammableTransactionData,
+) -> Result<TransactionStatus> {
+    let signed_request = sign_programmable_transaction_data(request, wallet)?;
+    let status = client
+        .submit_programmable_transaction(signed_request)
+        .await
+        .context("Failed to submit programmable transaction")?;
+
+    if !status.success || (!status.submitted && !status.committed) {
+        bail!(
+            "Programmable transaction was not successful (status: {}, submitted: {}, committed: {}, previewed: {}). Tx hash: {}",
+            status.status,
+            status.submitted,
+            status.committed,
+            status.previewed,
+            status.hash
+        );
+    }
+
+    Ok(status)
 }
 
 pub async fn sign_and_call_function(

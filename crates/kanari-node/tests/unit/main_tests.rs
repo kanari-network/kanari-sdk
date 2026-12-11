@@ -33,6 +33,28 @@ fn start_accepts_complete_authority_config() {
 }
 
 #[test]
+fn start_single_authority_requires_explicit_opt_in() {
+    let _guard = crate::app::TEST_ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    unsafe {
+        std::env::remove_var("KANARI_ALLOW_SINGLE_AUTHORITY");
+    }
+    assert!(
+        validate_start_authority_config(&Some("0x1".to_string()), &Some(vec!["0x1".to_string()]),)
+            .is_err()
+    );
+
+    unsafe {
+        std::env::set_var("KANARI_ALLOW_SINGLE_AUTHORITY", "1");
+    }
+    let accepted =
+        validate_start_authority_config(&Some("0x1".to_string()), &Some(vec!["0x1".to_string()]));
+    unsafe {
+        std::env::remove_var("KANARI_ALLOW_SINGLE_AUTHORITY");
+    }
+    assert!(accepted.is_ok());
+}
+
+#[test]
 fn peer_authority_entries_are_canonicalized_and_validated() {
     let peer = test_peer_id();
     let authorities = vec!["0x1".to_string(), "0x2".to_string()];

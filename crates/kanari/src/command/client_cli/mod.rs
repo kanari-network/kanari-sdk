@@ -7,6 +7,7 @@ use clap::Subcommand;
 mod amount;
 pub mod balance;
 pub mod burn;
+pub mod consolidate;
 pub mod envs;
 pub mod fanout;
 pub mod faucet;
@@ -14,6 +15,7 @@ pub mod governance;
 pub mod multisig;
 pub mod objects;
 pub mod owner;
+pub mod ptb;
 pub mod stats;
 pub mod stress_test;
 pub mod token_transfer;
@@ -34,6 +36,10 @@ pub enum ClientCommand {
     Fanout(fanout::Fanout),
     /// Burn Kanari tokens from a wallet (remove from total supply)
     Burn(burn::Burn),
+    /// Consolidate fragmented coin objects into fewer objects
+    Consolidate(consolidate::Consolidate),
+    /// Execute a programmable transaction block (atomic multi-call) from a JSON commands file
+    Ptb(ptb::Ptb),
     /// Show blockchain statistics
     Stats(stats::Stats),
     /// Show token balances for an owner address
@@ -67,6 +73,8 @@ impl ClientCommand {
             ClientCommand::Faucet(cmd) => cmd.execute().await,
             ClientCommand::Fanout(cmd) => cmd.execute().await,
             ClientCommand::Burn(cmd) => cmd.execute().await,
+            ClientCommand::Consolidate(cmd) => cmd.execute().await,
+            ClientCommand::Ptb(cmd) => cmd.execute().await,
             ClientCommand::Stats(cmd) => cmd.execute().await,
             ClientCommand::Balance(cmd) => cmd.execute().await,
             ClientCommand::Tx(cmd) => cmd.execute().await,
