@@ -68,7 +68,7 @@ impl FaucetConfig {
         let cooldown_secs: u64 = std::env::var("FAUCET_COOLDOWN_SECS")
             .ok()
             .and_then(|value| value.parse().ok())
-            .unwrap_or(5);
+            .unwrap_or(86_400);
         // Per-IP cooldown defaults to the per-address cooldown. A farmer with
         // many addresses still hits this wall from a single network address.
         let ip_cooldown_secs: u64 = std::env::var("FAUCET_IP_COOLDOWN_SECS")
@@ -98,6 +98,15 @@ struct FaucetService {
 /// Hard bound on the per-IP claim log so rotating source addresses cannot
 /// grow node memory without limit.
 const MAX_IP_LOG_ENTRIES: usize = 100_000;
+
+/// Lock a claim log, recovering the inner map if a previous holder panicked
+/// (consistent with lock handling elsewhere in the server): a poisoned
+/// faucet log must not panic every subsequent faucet request.
+fn lock_claim_log(
+    mutex: &Mutex<HashMap<String, Instant>>,
+) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Remaining wait before `key` may claim again, if still cooling down.
 fn cooldown_remaining(
@@ -347,7 +356,7 @@ pub async fn handle_request_usd_faucet(
     };
 
     {
-        let log = service.last_claim.lock().expect("faucet log poisoned");
+        let log = lock_claim_log(&service.last_claim);
         if let Some(wait) = cooldown_remaining(&log, &recipient, service.config.cooldown) {
             return invalid_params_response(
                 request.id,
@@ -356,7 +365,7 @@ pub async fn handle_request_usd_faucet(
         }
     }
     if let Some(ip) = client_ip {
-        let log = service.last_claim_ip.lock().expect("faucet log poisoned");
+        let log = lock_claim_log(&service.last_claim_ip);
         if let Some(wait) = cooldown_remaining(&log, ip, service.config.ip_cooldown) {
             return invalid_params_response(
                 request.id,
@@ -379,9 +388,14 @@ pub async fn handle_request_usd_faucet(
     match execute_claim(state, &service, request.id, &recipient).await {
         Ok(hashes) => {
             let now = Instant::now();
-            service.last_claim.lock().expect("faucet log poisoned").insert(recipient.clone(), now);
+            record_claim(
+                &mut lock_claim_log(&service.last_claim),
+                recipient.clone(),
+                now,
+                service.config.cooldown,
+            );
             if let Some(ip) = client_ip {
-                let mut log = service.last_claim_ip.lock().expect("faucet log poisoned");
+                let mut log = lock_claim_log(&service.last_claim_ip);
                 record_claim(&mut log, ip.to_string(), now, service.config.ip_cooldown);
             }
             let leg_hashes: Vec<String> = hashes.iter().map(hex::encode).collect();

@@ -56,6 +56,37 @@ pub(crate) fn pending_status(record: &PendingTransactionRecord) -> &'static str 
     if record.metadata.previewed { "simulated_pending" } else { "pending" }
 }
 
+/// Reconcile declared top-level `object_inputs` with the refs resolved at
+/// execution time. Declared shared refs intentionally pin
+/// `initial_shared_version` (the signing contract), so without this the
+/// descriptor's top level disagrees with `effects.input_objects` on the
+/// same transaction (declared shows the pinned version, effects show the
+/// version actually read). Owner and mutability stay as declared.
+fn resolve_declared_inputs_from_effects(
+    details: &mut TransactionDetails,
+    effect: &kanari_types::transaction::TransactionEffects,
+) {
+    let Some(declared) = details.object_inputs.as_mut() else {
+        return;
+    };
+    let mut resolved: std::collections::HashMap<&str, &ObjectRef> =
+        std::collections::HashMap::new();
+    for reference in effect
+        .input_objects
+        .iter()
+        .chain(&effect.shared_inputs)
+        .chain(&effect.immutable_inputs)
+        .chain(&effect.gas_object_refs)
+    {
+        resolved.entry(reference.object_id.as_str()).or_insert(reference);
+    }
+    for input in declared.iter_mut() {
+        if let Some(reference) = resolved.get(input.object_ref.object_id.as_str()) {
+            input.object_ref = (*reference).clone();
+        }
+    }
+}
+
 pub(crate) fn apply_pending_preview_metadata(
     state: Option<&RpcServerState>,
     record: &PendingTransactionRecord,
@@ -67,6 +98,7 @@ pub(crate) fn apply_pending_preview_metadata(
     }
     if let Some(effects) = &record.metadata.preview_effects {
         details.effects = Some(effects.clone());
+        resolve_declared_inputs_from_effects(details, effects);
         enrich_transfer_from_effect(state, details, effects);
     }
 }
@@ -90,6 +122,7 @@ pub(crate) fn apply_committed_effect(
     details.gas_used = Some(effect.gas_used);
     details.gas_fee = Some(effect.gas_used.saturating_mul(effective_gas_price(details.gas_price)));
     details.effects = Some(effect.clone());
+    resolve_declared_inputs_from_effects(details, effect);
     enrich_transfer_from_effect(state, details, effect);
 }
 
@@ -244,6 +277,48 @@ pub(crate) fn map_transaction_to_details(
                     NativeCall::Burn { .. } => {}
                 }
             }
+            details
+        }
+        Transaction::Programmable { sender, commands, gas_payment, gas_limit, gas_price } => {
+            let mut details = base_transaction_details(
+                hash,
+                status_str,
+                block_height,
+                tx.tx_type_label(),
+                sender.clone(),
+                sender_address.clone(),
+                *gas_limit,
+                *gas_price,
+            );
+            // Describe the block by the Move calls it actually makes:
+            // `module` lists the distinct real modules touched, and
+            // `module_functions` lists the called functions (not every
+            // function those modules happen to define). Native PTB
+            // commands (transfer/split/merge/...) have no module and
+            // contribute neither field.
+            let mut modules: Vec<String> = Vec::new();
+            let mut module_functions: Vec<String> = Vec::new();
+            for command in commands.iter() {
+                if let kanari_types::transaction::PtbCommand::MoveCall(call) = command {
+                    let module = format!("{}::{}", call.package, call.module);
+                    if !modules.contains(&module) {
+                        modules.push(module);
+                    }
+                    let called = format!("{}::{}::{}", call.package, call.module, call.function);
+                    if !module_functions.contains(&called) {
+                        module_functions.push(called);
+                    }
+                }
+            }
+            if !modules.is_empty() {
+                details.module = Some(modules.join(", "));
+                details.module_functions = Some(module_functions);
+            }
+            let object_inputs = tx.object_inputs();
+            if !object_inputs.is_empty() {
+                details.object_inputs = Some(object_inputs);
+            }
+            details.gas_payment = gas_payment.clone();
             details
         }
     }

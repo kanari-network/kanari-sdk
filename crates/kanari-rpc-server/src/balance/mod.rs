@@ -85,15 +85,24 @@ fn collect_fungible_asset_holders(
     let candidates: Vec<AccountAddress> =
         state_guard.token_holder_set(&token_type)?.into_iter().collect();
 
-    for owner in candidates {
-        if !is_public_asset_holder(&owner) {
-            continue;
-        }
-
-        let balance = state_guard.resolve_owner_token_balance(owner, &token_type)?;
-        if balance == 0 {
-            continue;
-        }
+    // Resolve balances in parallel: per-owner resolution walks each
+    // owner's coin objects, and a popular token can have many holders.
+    // Indexed collect preserves candidate order; the sort below makes the
+    // final order canonical regardless.
+    let resolved: Vec<Option<(AccountAddress, u64)>> = {
+        use rayon::prelude::*;
+        candidates
+            .par_iter()
+            .map(|owner| -> anyhow::Result<Option<(AccountAddress, u64)>> {
+                if !is_public_asset_holder(owner) {
+                    return Ok(None);
+                }
+                let balance = state_guard.resolve_owner_token_balance(*owner, &token_type)?;
+                Ok((balance > 0).then_some((*owner, balance)))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?
+    };
+    for (owner, balance) in resolved.into_iter().flatten() {
         if let Some(cursor) = cursor
             && !holder_after_cursor(balance, &owner.to_hex_literal(), cursor)
         {
@@ -282,7 +291,13 @@ pub async fn handle_get_fungible_asset(
         Err(response) => return *response,
     };
 
-    let state_guard = state.engine.state_read();
+    // Snapshot-clone the state (cheap: Arc-shared overlay/caches) so a
+    // full holder scan never holds the live state read lock against
+    // writers/executors. The response is a point-in-time view.
+    let state_guard = {
+        let guard = state.engine.state_read();
+        (*guard).clone()
+    };
     let token_type = CoinModule::normalize_token_type(&req_data.token_type);
     let summary = match state_guard.token_supply_summary(&token_type) {
         Ok(summary) => summary,
@@ -332,7 +347,13 @@ pub async fn handle_get_fungible_asset_holders(
         Err(response) => return *response,
     };
 
-    let state_guard = state.engine.state_read();
+    // Snapshot-clone (see handle_get_fungible_asset): the holder scan can
+    // walk every owner's coins and must not stall writers behind the
+    // live state read lock.
+    let state_guard = {
+        let guard = state.engine.state_read();
+        (*guard).clone()
+    };
     let token_type = CoinModule::normalize_token_type(&req_data.token_type);
     let holder_limit = req_data.limit.unwrap_or(100).min(500);
     let (holders, next_cursor) = match collect_fungible_asset_holders(

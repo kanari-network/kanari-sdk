@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    RpcServerState, invalid_params_response, parse_labeled_params, respond_with_serialize,
+    RpcServerState, internal_error_response, invalid_params_response, parse_labeled_params,
+    respond_with_serialize,
 };
 use kanari_rpc_api::{RpcRequest, RpcResponse};
 use kanari_types::address::Address;
@@ -180,14 +181,20 @@ pub async fn handle_get_owned_nfts(state: &RpcServerState, request: &RpcRequest)
     let state_guard = state.engine.state_read();
     let owned_ids = match state_guard.get_owned_objects(&addr) {
         Ok(ids) => ids,
-        Err(_) => return respond_with_serialize(request.id, Vec::<serde_json::Value>::new()),
+        Err(error) => return internal_error_response(request.id, format!("{error:#}")),
     };
 
     let mut nfts = Vec::new();
-    let collection_ids = state_guard.get_all_collection_ids();
+    let collection_ids = match state_guard.try_get_all_collection_ids() {
+        Ok(ids) => ids,
+        Err(error) => return internal_error_response(request.id, format!("{error:#}")),
+    };
     let mut collection_nft_ids = HashSet::new();
     for collection_id in collection_ids {
-        collection_nft_ids.extend(state_guard.get_collection_nft_ids(&collection_id));
+        match state_guard.try_get_collection_nft_ids(&collection_id) {
+            Ok(ids) => collection_nft_ids.extend(ids),
+            Err(error) => return internal_error_response(request.id, format!("{error:#}")),
+        }
     }
 
     for id in owned_ids {
@@ -222,7 +229,10 @@ pub async fn handle_get_owned_nfts(state: &RpcServerState, request: &RpcRequest)
 
 pub async fn handle_list_collections(state: &RpcServerState, request: &RpcRequest) -> RpcResponse {
     let state_guard = state.engine.state_read();
-    let ids = state_guard.get_all_collection_ids();
+    let ids = match state_guard.try_get_all_collection_ids() {
+        Ok(ids) => ids,
+        Err(error) => return internal_error_response(request.id, format!("{error:#}")),
+    };
     let mut collections = Vec::new();
 
     for id in ids {
@@ -256,7 +266,10 @@ pub async fn handle_get_nfts_by_collection(
     };
 
     let state_guard = state.engine.state_read();
-    let nft_ids = state_guard.get_collection_nft_ids(&coll_id);
+    let nft_ids = match state_guard.try_get_collection_nft_ids(&coll_id) {
+        Ok(ids) => ids,
+        Err(error) => return internal_error_response(request.id, format!("{error:#}")),
+    };
     let mut nfts = Vec::new();
 
     for id in nft_ids {

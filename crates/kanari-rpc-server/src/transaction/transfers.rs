@@ -289,6 +289,30 @@ pub(crate) fn tx_mentions_token_type(tx: &Transaction, token_type: &str) -> bool
             let _ = object_inputs;
             false
         }
+        Transaction::Programmable { commands, .. } => {
+            commands.iter().any(|command| match command {
+                kanari_types::transaction::PtbCommand::MoveCall(call) => {
+                    let module = format!("{}::{}", call.package, call.module);
+                    (CoinModule::is_native_token_type(&token_type)
+                        && module == GasModule::module_path())
+                        || target_module.as_deref() == Some(module.as_str())
+                        || call
+                            .type_args
+                            .iter()
+                            .any(|arg| CoinModule::normalize_token_type(arg) == token_type)
+                }
+                // Native coin commands move the native/token coin directly.
+                kanari_types::transaction::PtbCommand::SplitCoins { .. }
+                | kanari_types::transaction::PtbCommand::MergeCoins { .. } => {
+                    CoinModule::is_native_token_type(&token_type)
+                        || target_module.as_deref() == Some(GasModule::module_path().as_str())
+                }
+                kanari_types::transaction::PtbCommand::TransferObjects { .. }
+                | kanari_types::transaction::PtbCommand::MakeMoveVec { .. }
+                | kanari_types::transaction::PtbCommand::Publish { .. }
+                | kanari_types::transaction::PtbCommand::Upgrade { .. } => false,
+            })
+        }
         Transaction::PublishModule { .. }
         | Transaction::PublishPackage { .. }
         | Transaction::UpgradeModule { .. }

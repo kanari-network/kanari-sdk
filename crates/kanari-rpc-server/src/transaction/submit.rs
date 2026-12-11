@@ -117,6 +117,124 @@ pub async fn handle_call_function(state: &RpcServerState, request: &RpcRequest) 
     .await
 }
 
+/// Decode a signed programmable transaction from BCS hex, rejecting
+/// malformed payloads and non-PTB transactions as invalid params.
+/// Shared by the submit and dry-run endpoints.
+fn decode_signed_programmable(
+    request_id: u64,
+    signed_bcs_hex: &str,
+) -> Result<SignedTransaction, Box<RpcResponse>> {
+    let raw_hex = signed_bcs_hex.trim();
+    let hex_str =
+        raw_hex.strip_prefix("0x").or_else(|| raw_hex.strip_prefix("0X")).unwrap_or(raw_hex);
+    let bytes = hex::decode(hex_str).map_err(|e| {
+        Box::new(invalid_params_response(
+            request_id,
+            format!("Invalid signed programmable transaction hex: {e}"),
+        ))
+    })?;
+    let signed_tx: SignedTransaction = bcs::from_bytes(&bytes).map_err(|e| {
+        Box::new(invalid_params_response(
+            request_id,
+            format!("Invalid signed programmable transaction BCS: {e}"),
+        ))
+    })?;
+    if !matches!(signed_tx.transaction, Transaction::Programmable { .. }) {
+        return Err(Box::new(invalid_params_response(
+            request_id,
+            "Transaction is not a programmable transaction",
+        )));
+    }
+    Ok(signed_tx)
+}
+
+pub async fn handle_submit_programmable_transaction(
+    state: &RpcServerState,
+    request: &RpcRequest,
+) -> RpcResponse {
+    let submit_data: SubmitProgrammableTransactionRequest = match parse_labeled_params(
+        request.id,
+        &request.params,
+        "submit programmable transaction data",
+    ) {
+        Ok(data) => data,
+        Err(response) => return *response,
+    };
+    let signed_tx =
+        match decode_signed_programmable(request.id, &submit_data.signed_transaction_bcs_hex) {
+            Ok(signed) => signed,
+            Err(response) => return *response,
+        };
+    let immediate = submit_data.execute_immediate.unwrap_or(false);
+    execute_or_submit_response(
+        state,
+        request.id,
+        signed_tx,
+        immediate,
+        "programmable",
+        "Programmable submission failed",
+    )
+    .await
+}
+
+/// Execute a signed programmable transaction against a state snapshot
+/// and report the outcome without submitting or committing anything.
+/// Signature verification and admission shaping run inside
+/// `execute_transaction_immediate`, exactly as for a real submission.
+pub async fn handle_dry_run_programmable_transaction(
+    state: &RpcServerState,
+    request: &RpcRequest,
+) -> RpcResponse {
+    let dry_data: DryRunProgrammableTransactionRequest = match parse_labeled_params(
+        request.id,
+        &request.params,
+        "dry run programmable transaction data",
+    ) {
+        Ok(data) => data,
+        Err(response) => return *response,
+    };
+    let signed_tx =
+        match decode_signed_programmable(request.id, &dry_data.signed_transaction_bcs_hex) {
+            Ok(signed) => signed,
+            Err(response) => return *response,
+        };
+    let tx_hash_hex = hex::encode(signed_tx.transaction.hash());
+    match state.engine.execute_transaction_immediate(signed_tx) {
+        Ok((hash, changeset)) => respond_with_serialize(
+            request.id,
+            kanari_rpc_api::TransactionResult {
+                hash: hex::encode(&hash),
+                status: if changeset.success {
+                    "dry_run_success".to_string()
+                } else {
+                    "dry_run_failed".to_string()
+                },
+                gas_used: Some(changeset.gas_used),
+                success: changeset.success,
+                previewed: true,
+                submitted: false,
+                committed: false,
+                effects: Some(changeset.effects(None)),
+                error_message: changeset.error_message.clone(),
+            },
+        ),
+        Err(error) => respond_with_serialize(
+            request.id,
+            kanari_rpc_api::TransactionResult {
+                hash: tx_hash_hex,
+                status: "dry_run_failed".to_string(),
+                gas_used: None,
+                success: false,
+                previewed: true,
+                submitted: false,
+                committed: false,
+                effects: None,
+                error_message: Some(format!("{error:#}")),
+            },
+        ),
+    }
+}
+
 fn build_publish_signed_tx(module_data: PublishModuleRequest, upgrade: bool) -> SignedTransaction {
     let transaction = if upgrade {
         Transaction::UpgradeModule {

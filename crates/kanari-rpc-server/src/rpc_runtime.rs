@@ -80,7 +80,12 @@ pub(super) fn is_vm_heavy_rpc(method: &str) -> bool {
             | methods::UPGRADE_PACKAGE
             | methods::BUILD_CALL_FUNCTION
             | methods::BUILD_TOKEN_TRANSFER
+            | methods::BUILD_NFT_TRANSFER
+            | methods::BUILD_KRC1155_TRANSFER
             | methods::CALL_FUNCTION
             | methods::VIEW_FUNCTION
+            | methods::BUILD_PROGRAMMABLE_TRANSACTION
+            | methods::SUBMIT_PROGRAMMABLE_TRANSACTION
+            | methods::DRY_RUN_PROGRAMMABLE_TRANSACTION
     )
 }

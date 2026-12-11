@@ -304,7 +304,6 @@ pub mod methods {
         tags = ["system", "debug"]
     )]
     pub const COMPARE_CANONICAL_STATE_SNAPSHOT: &str = "kanari_compareCanonicalStateSnapshot";
-    pub const ESTIMATE_GAS: &str = "kanari_estimateGas";
     #[open_rpc_method(
         summary = "Health check",
         description = "Returns runtime health and guard configuration.",
@@ -504,6 +503,33 @@ pub mod methods {
         tags = ["krc1155"]
     )]
     pub const BUILD_KRC1155_TRANSFER: &str = "kanari_buildKrc1155Transfer";
+    #[open_rpc_method(
+        summary = "Build programmable transaction",
+        description = "Validates a multi-call programmable transaction, selects gas payment, and returns the canonical unsigned transaction (BCS hex) for signing.",
+        params = [("request", "Programmable transaction build payload.", true, schema_object())],
+        result = ("transaction", "Prepared programmable transaction data.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
+        tags = ["function"]
+    )]
+    pub const BUILD_PROGRAMMABLE_TRANSACTION: &str = "kanari_buildProgrammableTransaction";
+    #[open_rpc_method(
+        summary = "Submit programmable transaction",
+        description = "Submits a signed programmable transaction (BCS hex of the signed transaction) to the mempool or executes it immediately.",
+        params = [("request", "Signed programmable transaction payload.", true, schema_object())],
+        result = ("submission", "Submission status payload.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
+        tags = ["function"]
+    )]
+    pub const SUBMIT_PROGRAMMABLE_TRANSACTION: &str = "kanari_submitProgrammableTransaction";
+    #[open_rpc_method(
+        summary = "Dry run programmable transaction",
+        description = "Executes a signed programmable transaction against a state snapshot and reports success, gas used, effects, or the execution error — without submitting or committing anything.",
+        params = [("request", "Signed programmable transaction payload.", true, schema_object())],
+        result = ("dry_run", "Dry-run execution result.", schema_object()),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
+        tags = ["function"]
+    )]
+    pub const DRY_RUN_PROGRAMMABLE_TRANSACTION: &str = "kanari_dryRunProgrammableTransaction";
     #[open_rpc_method(
         summary = "Claim 100 USD from the web faucet",
         description = "Mints exactly 100 USD as two 50 USD coin objects to an address, with per-address cooldown. The node sponsor pays gas.",

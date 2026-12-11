@@ -49,10 +49,12 @@ use crate::{
         faucet::{handle_faucet_usd_status, handle_request_usd_faucet},
         handle_build_call_function, handle_build_krc1155_transfer,
         handle_build_native_coin_consolidation, handle_build_native_transfer,
-        handle_build_nft_transfer, handle_build_publish_module, handle_build_publish_package,
-        handle_build_token_transfer, handle_call_function, handle_get_fungible_asset_transactions,
-        handle_get_transaction, handle_publish_module, handle_publish_package,
-        handle_submit_object_transfer, handle_view_function,
+        handle_build_nft_transfer, handle_build_programmable_transaction,
+        handle_build_publish_module, handle_build_publish_package, handle_build_token_transfer,
+        handle_call_function, handle_dry_run_programmable_transaction,
+        handle_get_fungible_asset_transactions, handle_get_transaction, handle_publish_module,
+        handle_publish_package, handle_submit_object_transfer,
+        handle_submit_programmable_transaction, handle_view_function,
     },
 };
 
@@ -319,6 +321,15 @@ async fn handle_rpc(State(state): State<RpcServerState>, req: Request) -> impl I
                 handle_build_krc1155_transfer(&state, &request).await
             }
             methods::CALL_FUNCTION => handle_call_function(&state, &request).await,
+            methods::BUILD_PROGRAMMABLE_TRANSACTION => {
+                handle_build_programmable_transaction(&state, &request).await
+            }
+            methods::SUBMIT_PROGRAMMABLE_TRANSACTION => {
+                handle_submit_programmable_transaction(&state, &request).await
+            }
+            methods::DRY_RUN_PROGRAMMABLE_TRANSACTION => {
+                handle_dry_run_programmable_transaction(&state, &request).await
+            }
             methods::VIEW_FUNCTION => handle_view_function(&state, &request).await,
 
             // Web USD faucet: fixed 100 USD claim as one coin object.

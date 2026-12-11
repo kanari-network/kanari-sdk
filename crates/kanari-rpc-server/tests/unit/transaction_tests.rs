@@ -17,7 +17,9 @@ use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
 use kanari_rpc_api::TransactionErrorReason;
 use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::GAS_COIN;
-use kanari_types::transaction::Transaction;
+use kanari_types::transaction::{
+    ObjectInput, ObjectOwnerKind, ObjectRef, Transaction, TransactionEffects,
+};
 use kanari_types::usd_coin::USD_COIN;
 use proptest::prelude::*;
 use std::collections::HashSet;
@@ -107,6 +109,55 @@ fn committed_failed_effect_is_not_reported_as_success() {
     assert!(details.committed);
     assert_eq!(details.gas_used, Some(210));
     assert_eq!(details.effects.unwrap().error_message.as_deref(), Some("Move execution failed"));
+}
+
+#[test]
+fn committed_effect_resolves_declared_shared_input_refs() {
+    // Declared shared refs pin initial_shared_version (1) by contract,
+    // while effects carry the version actually read at execution (2).
+    // The descriptor's top-level object_inputs must show the resolved
+    // ref so it agrees with effects.input_objects on the same tx.
+    let mut details = base_transaction_details(
+        "hash".to_string(),
+        "committed".to_string(),
+        Some(252),
+        "programmable",
+        "sender".to_string(),
+        "0x1".to_string(),
+        1_000_000,
+        1,
+    );
+    details.object_inputs = Some(vec![ObjectInput {
+        object_ref: ObjectRef::new("0xabc", 1, "0xdeclared".to_string()),
+        owner: Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }),
+        mutable: true,
+    }]);
+    let resolved = ObjectRef::new("0xabc", 2, "0xresolved".to_string());
+    let effect = TransactionEffects {
+        status: "success".to_string(),
+        gas_used: 33_887,
+        gas_payment: None,
+        input_objects: vec![resolved.clone()],
+        shared_inputs: vec![resolved],
+        immutable_inputs: Vec::new(),
+        gas_object_refs: Vec::new(),
+        object_changes: Vec::new(),
+        created: Vec::new(),
+        mutated: Vec::new(),
+        deleted: Vec::new(),
+        transferred: Vec::new(),
+        causal_edges: Vec::new(),
+        error_message: None,
+        events: Vec::new(),
+    };
+
+    apply_committed_effect(None, &mut details, Some(&effect));
+
+    let inputs = details.object_inputs.expect("declared inputs retained");
+    assert_eq!(inputs[0].object_ref.version, 2);
+    assert_eq!(inputs[0].object_ref.digest, "0xresolved");
+    assert_eq!(inputs[0].owner, Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }));
+    assert!(inputs[0].mutable);
 }
 
 #[test]
@@ -1817,4 +1868,638 @@ proptest! {
             prop_assert!(res.is_ok());
         }
     }
+}
+
+fn ptb_rpc_request(method: &str, params: serde_json::Value) -> kanari_rpc_api::RpcRequest {
+    kanari_rpc_api::RpcRequest {
+        jsonrpc: "2.0".to_string(),
+        method: method.to_string(),
+        params,
+        id: 44,
+    }
+}
+
+fn ptb_fund_coin(
+    engine: &kanari_core::BlockchainEngine,
+    owner_address: &str,
+    coin_id: &str,
+    balance: u64,
+) -> kanari_types::transaction::ObjectRef {
+    ptb_fund_coin_inner(engine, owner_address, coin_id, balance, false)
+}
+
+/// Like `ptb_fund_coin`, but the stored coin data carries a zeroed UID
+/// prefix (the shape host-created coins land in storage with).
+fn ptb_fund_coin_zero_uid(
+    engine: &kanari_core::BlockchainEngine,
+    owner_address: &str,
+    coin_id: &str,
+    balance: u64,
+) -> kanari_types::transaction::ObjectRef {
+    ptb_fund_coin_inner(engine, owner_address, coin_id, balance, true)
+}
+
+fn ptb_fund_coin_inner(
+    engine: &kanari_core::BlockchainEngine,
+    owner_address: &str,
+    coin_id: &str,
+    balance: u64,
+    zero_uid: bool,
+) -> kanari_types::transaction::ObjectRef {
+    use kanari_types::transaction::{ObjectOwnerKind, ObjectRef, object_digest_v1};
+    use move_core_types::account_address::AccountAddress;
+
+    let owner = AccountAddress::from_hex_literal(owner_address).unwrap();
+    let owner_kind = ObjectOwnerKind::AddressOwner(owner.to_hex_literal());
+    let mut coin_data = vec![0u8; 40];
+    if !zero_uid {
+        coin_data[..32]
+            .copy_from_slice(AccountAddress::from_hex_literal(coin_id).unwrap().as_ref());
+    }
+    coin_data[32..40].copy_from_slice(&balance.to_le_bytes());
+    let digest =
+        object_digest_v1(coin_id, 1, &owner_kind, &CoinModule::coin_type(GAS_COIN), &coin_data);
+
+    let mut cs = ChangeSet::new();
+    cs.created_objects.push((
+        coin_id.to_string(),
+        CreatedObject {
+            owner,
+            owner_kind: owner_kind.clone(),
+            uid: None,
+            id: None,
+            type_: CoinModule::coin_type(GAS_COIN),
+            data: coin_data,
+            version: 1,
+        },
+    ));
+    // Keep the TreasuryCap total supply in step with the funded balance, or
+    // the supply invariant rejects the funded coins during execution.
+    {
+        let state = engine.state.write().unwrap_or_else(|e| e.into_inner());
+        let cap_type =
+            format!("0x2::coin::TreasuryCap<{}>", CoinModule::normalize_token_type(GAS_COIN));
+        if let Ok(caps) = state.query_objects(None, None, Some(&cap_type), None, None)
+            && let Some((cap_id, _)) = caps.into_iter().next()
+            && let Ok(Some(stored)) = state.get_object(&cap_id)
+            && stored.data.len() >= 40
+        {
+            let current = u64::from_le_bytes(stored.data[32..40].try_into().unwrap());
+            let mut updated = stored;
+            updated.data[32..40].copy_from_slice(&current.saturating_add(balance).to_le_bytes());
+            updated.version = updated.version.saturating_add(1);
+            cs.created_objects.push((
+                cap_id,
+                CreatedObject {
+                    owner: updated.owner,
+                    owner_kind: updated.owner_kind,
+                    uid: updated.uid,
+                    id: updated.id,
+                    type_: updated.type_,
+                    data: updated.data,
+                    version: updated.version,
+                },
+            ));
+        }
+    }
+    engine
+        .state
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .apply_changeset_without_supply_validation(&cs)
+        .unwrap();
+    ObjectRef::new(coin_id.to_string(), 1, digest)
+}
+
+#[tokio::test]
+async fn build_and_submit_programmable_transaction_round_trip() {
+    use kanari_crypto::keys::{CurveType, generate_keypair};
+    use kanari_types::transaction::{
+        ObjectInput, ObjectOwnerKind, PtbArg, PtbMoveCall, SignedTransaction,
+    };
+    use move_core_types::account_address::AccountAddress;
+
+    let engine = kanari_core::BlockchainEngine::new_in_memory().expect("in-memory engine");
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let source_coin = "0x0000000000000000000000000000000000000000000000000000000000000c01";
+    let gas_coin = "0x0000000000000000000000000000000000000000000000000000000000000c11";
+    let source_ref = ptb_fund_coin(&engine, &sender.address, source_coin, 1_000_000);
+    ptb_fund_coin(&engine, &sender.address, gas_coin, 1_000_000);
+
+    let rpc_state = RpcServerState::new(std::sync::Arc::new(engine));
+
+    let command = PtbMoveCall {
+        package: "0x2".to_string(),
+        module: "pay".to_string(),
+        function: "split_and_transfer".to_string(),
+        type_args: vec![GAS_COIN.to_string()],
+        args: vec![
+            PtbArg::Pure(AccountAddress::from_hex_literal(source_coin).unwrap().to_vec()),
+            PtbArg::Pure(bcs::to_bytes(&100_000u64).unwrap()),
+            PtbArg::Pure(AccountAddress::from_hex_literal(&recipient.address).unwrap().to_vec()),
+        ],
+        object_inputs: vec![ObjectInput {
+            object_ref: source_ref,
+            owner: Some(ObjectOwnerKind::AddressOwner(
+                AccountAddress::from_hex_literal(&sender.address).unwrap().to_hex_literal(),
+            )),
+            mutable: true,
+        }],
+    };
+    let build_request = kanari_rpc_api::BuildProgrammableTransactionRequest {
+        sender: sender.tagged_address(),
+        commands: vec![kanari_types::transaction::PtbCommand::MoveCall(command)],
+        gas_limit: 100_000,
+        gas_price: 1,
+        execute_immediate: Some(true),
+    };
+    let request = ptb_rpc_request(
+        kanari_rpc_api::methods::BUILD_PROGRAMMABLE_TRANSACTION,
+        serde_json::to_value(build_request).unwrap(),
+    );
+    let response = super::handle_build_programmable_transaction(&rpc_state, &request).await;
+    assert!(response.error.is_none(), "build failed: {:?}", response.error);
+    let prepared: kanari_rpc_api::ProgrammableTransactionData =
+        serde_json::from_value(response.result.expect("build result")).unwrap();
+    assert!(prepared.gas_payment.is_some(), "builder must select a gas payment");
+    assert_eq!(prepared.commands.len(), 1);
+
+    // The BCS payload must decode to the canonical PTB with the selected gas.
+    let bcs_hex = prepared.transaction_bcs_hex.trim_start_matches("0x");
+    let tx_bytes = hex::decode(bcs_hex).unwrap();
+    let decoded: Transaction = bcs::from_bytes(&tx_bytes).unwrap();
+    match &decoded {
+        Transaction::Programmable { sender, commands, gas_payment, .. } => {
+            assert_eq!(sender, &prepared.sender);
+            assert_eq!(commands.len(), 1);
+            assert_eq!(gas_payment, &prepared.gas_payment);
+        }
+        other => panic!("expected Programmable tx, got {other:?}"),
+    }
+    let expected_hash = format!("0x{}", hex::encode(decoded.hash()));
+    assert_eq!(prepared.transaction_hash.as_deref(), Some(expected_hash.as_str()));
+
+    // Sign exactly what the builder produced and submit for immediate execution.
+    let mut signed_tx = SignedTransaction::new(decoded);
+    signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
+    let submit_request = kanari_rpc_api::SubmitProgrammableTransactionRequest {
+        signed_transaction_bcs_hex: format!(
+            "0x{}",
+            hex::encode(bcs::to_bytes(&signed_tx).unwrap())
+        ),
+        execute_immediate: Some(true),
+    };
+    let submit_rpc = ptb_rpc_request(
+        kanari_rpc_api::methods::SUBMIT_PROGRAMMABLE_TRANSACTION,
+        serde_json::to_value(submit_request).unwrap(),
+    );
+    let submit_response =
+        super::handle_submit_programmable_transaction(&rpc_state, &submit_rpc).await;
+    assert!(submit_response.error.is_none(), "submit failed: {:?}", submit_response.error);
+    let result = submit_response.result.expect("submit result");
+    assert_eq!(result["success"].as_bool(), Some(true), "result: {result}");
+    assert_eq!(result["submitted"].as_bool(), Some(true), "result: {result}");
+}
+
+#[tokio::test]
+async fn build_programmable_transaction_rejects_empty_and_self_ref() {
+    use kanari_types::transaction::{PtbArg, PtbMoveCall};
+
+    let engine = kanari_core::BlockchainEngine::new_in_memory().expect("in-memory engine");
+    let rpc_state = RpcServerState::new(std::sync::Arc::new(engine));
+    let sender = "0x0000000000000000000000000000000000000000000000000000000000000a01".to_string();
+
+    let empty = kanari_rpc_api::BuildProgrammableTransactionRequest {
+        sender: sender.clone(),
+        commands: vec![],
+        gas_limit: 100_000,
+        gas_price: 1,
+        execute_immediate: None,
+    };
+    let request = ptb_rpc_request(
+        kanari_rpc_api::methods::BUILD_PROGRAMMABLE_TRANSACTION,
+        serde_json::to_value(empty).unwrap(),
+    );
+    let response = super::handle_build_programmable_transaction(&rpc_state, &request).await;
+    let error = response.error.expect("empty PTB must be rejected");
+    assert_eq!(error.code, -32602);
+    assert!(error.message.contains("between 1 and"), "message: {}", error.message);
+
+    let self_ref = kanari_rpc_api::BuildProgrammableTransactionRequest {
+        sender,
+        commands: vec![kanari_types::transaction::PtbCommand::MoveCall(PtbMoveCall {
+            package: "0x2".to_string(),
+            module: "pay".to_string(),
+            function: "split_and_transfer".to_string(),
+            type_args: vec![],
+            args: vec![PtbArg::CreatedObject { command: 0, index: 0 }],
+            object_inputs: vec![],
+        })],
+        gas_limit: 100_000,
+        gas_price: 1,
+        execute_immediate: None,
+    };
+    let request = ptb_rpc_request(
+        kanari_rpc_api::methods::BUILD_PROGRAMMABLE_TRANSACTION,
+        serde_json::to_value(self_ref).unwrap(),
+    );
+    let response = super::handle_build_programmable_transaction(&rpc_state, &request).await;
+    let error = response.error.expect("self CreatedObject ref must be rejected");
+    assert_eq!(error.code, -32602);
+    assert!(error.message.contains("earlier command"), "message: {}", error.message);
+}
+
+#[tokio::test]
+async fn submit_programmable_transaction_rejects_non_ptb_bcs() {
+    use kanari_types::transaction::SignedTransaction;
+
+    let engine = kanari_core::BlockchainEngine::new_in_memory().expect("in-memory engine");
+    let rpc_state = RpcServerState::new(std::sync::Arc::new(engine));
+
+    let non_ptb = Transaction::ExecuteFunction {
+        sender: "0x1".to_string(),
+        module: "0x2::pay".to_string(),
+        function: "split_and_transfer".to_string(),
+        type_args: vec![GAS_COIN.to_string()],
+        args: vec![],
+        object_inputs: vec![],
+        gas_payment: None,
+        gas_limit: 1,
+        gas_price: 1,
+    };
+    let signed = SignedTransaction::new(non_ptb);
+    let request = ptb_rpc_request(
+        kanari_rpc_api::methods::SUBMIT_PROGRAMMABLE_TRANSACTION,
+        serde_json::to_value(kanari_rpc_api::SubmitProgrammableTransactionRequest {
+            signed_transaction_bcs_hex: format!(
+                "0x{}",
+                hex::encode(bcs::to_bytes(&signed).unwrap())
+            ),
+            execute_immediate: Some(true),
+        })
+        .unwrap(),
+    );
+    let response = super::handle_submit_programmable_transaction(&rpc_state, &request).await;
+    let error = response.error.expect("non-PTB BCS must be rejected");
+    assert_eq!(error.code, -32602);
+    assert!(error.message.contains("not a programmable transaction"), "message: {}", error.message);
+}
+
+#[tokio::test]
+async fn build_programmable_transaction_rejects_empty_native_commands() {
+    use kanari_types::transaction::{PtbArg, PtbCommand};
+
+    let engine = kanari_core::BlockchainEngine::new_in_memory().expect("in-memory engine");
+    let rpc_state = RpcServerState::new(std::sync::Arc::new(engine));
+    let sender = "0x0000000000000000000000000000000000000000000000000000000000000a01".to_string();
+
+    let empty_split = kanari_rpc_api::BuildProgrammableTransactionRequest {
+        sender: sender.clone(),
+        commands: vec![PtbCommand::SplitCoins {
+            coin: PtbArg::Pure(vec![1u8; 32]),
+            amounts: vec![],
+            object_inputs: vec![],
+        }],
+        gas_limit: 100_000,
+        gas_price: 1,
+        execute_immediate: None,
+    };
+    let request = ptb_rpc_request(
+        kanari_rpc_api::methods::BUILD_PROGRAMMABLE_TRANSACTION,
+        serde_json::to_value(empty_split).unwrap(),
+    );
+    let response = super::handle_build_programmable_transaction(&rpc_state, &request).await;
+    let error = response.error.expect("empty SplitCoins amounts must be rejected");
+    assert_eq!(error.code, -32602);
+    assert!(error.message.contains("at least one amount"), "message: {}", error.message);
+
+    let empty_merge = kanari_rpc_api::BuildProgrammableTransactionRequest {
+        sender: sender.clone(),
+        commands: vec![PtbCommand::MergeCoins {
+            destination: PtbArg::Pure(vec![1u8; 32]),
+            sources: vec![],
+            object_inputs: vec![],
+        }],
+        gas_limit: 100_000,
+        gas_price: 1,
+        execute_immediate: None,
+    };
+    let request = ptb_rpc_request(
+        kanari_rpc_api::methods::BUILD_PROGRAMMABLE_TRANSACTION,
+        serde_json::to_value(empty_merge).unwrap(),
+    );
+    let response = super::handle_build_programmable_transaction(&rpc_state, &request).await;
+    let error = response.error.expect("empty MergeCoins sources must be rejected");
+    assert_eq!(error.code, -32602);
+    assert!(error.message.contains("at least one source"), "message: {}", error.message);
+
+    let empty_transfer = kanari_rpc_api::BuildProgrammableTransactionRequest {
+        sender,
+        commands: vec![PtbCommand::TransferObjects {
+            objects: vec![],
+            address: PtbArg::Pure(vec![2u8; 32]),
+            object_inputs: vec![],
+        }],
+        gas_limit: 100_000,
+        gas_price: 1,
+        execute_immediate: None,
+    };
+    let request = ptb_rpc_request(
+        kanari_rpc_api::methods::BUILD_PROGRAMMABLE_TRANSACTION,
+        serde_json::to_value(empty_transfer).unwrap(),
+    );
+    let response = super::handle_build_programmable_transaction(&rpc_state, &request).await;
+    let error = response.error.expect("empty TransferObjects must be rejected");
+    assert_eq!(error.code, -32602);
+    assert!(error.message.contains("at least one object"), "message: {}", error.message);
+}
+
+#[tokio::test]
+async fn build_programmable_transaction_rejects_self_result_ref() {
+    use kanari_types::transaction::{PtbArg, PtbCommand};
+
+    let engine = kanari_core::BlockchainEngine::new_in_memory().expect("in-memory engine");
+    let rpc_state = RpcServerState::new(std::sync::Arc::new(engine));
+
+    let self_result = kanari_rpc_api::BuildProgrammableTransactionRequest {
+        sender: "0x0000000000000000000000000000000000000000000000000000000000000a01".to_string(),
+        commands: vec![PtbCommand::MoveCall(kanari_types::transaction::PtbMoveCall {
+            package: "0x2".to_string(),
+            module: "pay".to_string(),
+            function: "split_and_transfer".to_string(),
+            type_args: vec![],
+            args: vec![PtbArg::Result { command: 0, index: 0 }],
+            object_inputs: vec![],
+        })],
+        gas_limit: 100_000,
+        gas_price: 1,
+        execute_immediate: None,
+    };
+    let request = ptb_rpc_request(
+        kanari_rpc_api::methods::BUILD_PROGRAMMABLE_TRANSACTION,
+        serde_json::to_value(self_result).unwrap(),
+    );
+    let response = super::handle_build_programmable_transaction(&rpc_state, &request).await;
+    let error = response.error.expect("self Result ref must be rejected");
+    assert_eq!(error.code, -32602);
+    assert!(error.message.contains("Result ref"), "message: {}", error.message);
+}
+
+#[tokio::test]
+async fn build_and_submit_native_programmable_round_trip() {
+    use kanari_crypto::keys::{CurveType, generate_keypair};
+    use kanari_types::transaction::{
+        ObjectInput, ObjectOwnerKind, PtbArg, PtbCommand, SignedTransaction,
+    };
+    use move_core_types::account_address::AccountAddress;
+
+    let engine = kanari_core::BlockchainEngine::new_in_memory().expect("in-memory engine");
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let source_coin = "0x0000000000000000000000000000000000000000000000000000000000000d01";
+    let gas_coin = "0x0000000000000000000000000000000000000000000000000000000000000d11";
+    let source_ref = ptb_fund_coin(&engine, &sender.address, source_coin, 1_000_000);
+    ptb_fund_coin(&engine, &sender.address, gas_coin, 1_000_000);
+    let rpc_state = RpcServerState::new(std::sync::Arc::new(engine));
+
+    let commands = vec![
+        PtbCommand::SplitCoins {
+            coin: PtbArg::Pure(AccountAddress::from_hex_literal(source_coin).unwrap().to_vec()),
+            amounts: vec![PtbArg::Pure(bcs::to_bytes(&100_000u64).unwrap())],
+            object_inputs: vec![ObjectInput {
+                object_ref: source_ref,
+                owner: Some(ObjectOwnerKind::AddressOwner(
+                    AccountAddress::from_hex_literal(&sender.address).unwrap().to_hex_literal(),
+                )),
+                mutable: true,
+            }],
+        },
+        PtbCommand::TransferObjects {
+            objects: vec![PtbArg::CreatedObject { command: 0, index: 0 }],
+            address: PtbArg::Pure(
+                AccountAddress::from_hex_literal(&recipient.address).unwrap().to_vec(),
+            ),
+            object_inputs: vec![],
+        },
+    ];
+    let build_request = kanari_rpc_api::BuildProgrammableTransactionRequest {
+        sender: sender.tagged_address(),
+        commands,
+        gas_limit: 100_000,
+        gas_price: 1,
+        execute_immediate: Some(true),
+    };
+    let request = ptb_rpc_request(
+        kanari_rpc_api::methods::BUILD_PROGRAMMABLE_TRANSACTION,
+        serde_json::to_value(build_request).unwrap(),
+    );
+    let response = super::handle_build_programmable_transaction(&rpc_state, &request).await;
+    assert!(response.error.is_none(), "build failed: {:?}", response.error);
+    let prepared: kanari_rpc_api::ProgrammableTransactionData =
+        serde_json::from_value(response.result.expect("build result")).unwrap();
+    assert_eq!(prepared.commands.len(), 2);
+    assert!(matches!(prepared.commands[0], PtbCommand::SplitCoins { .. }));
+
+    let tx_bytes = hex::decode(prepared.transaction_bcs_hex.trim_start_matches("0x")).unwrap();
+    let decoded: Transaction = bcs::from_bytes(&tx_bytes).unwrap();
+    let mut signed_tx = SignedTransaction::new(decoded);
+    signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
+    let submit_request = kanari_rpc_api::SubmitProgrammableTransactionRequest {
+        signed_transaction_bcs_hex: format!(
+            "0x{}",
+            hex::encode(bcs::to_bytes(&signed_tx).unwrap())
+        ),
+        execute_immediate: Some(true),
+    };
+    let submit_rpc = ptb_rpc_request(
+        kanari_rpc_api::methods::SUBMIT_PROGRAMMABLE_TRANSACTION,
+        serde_json::to_value(submit_request).unwrap(),
+    );
+    let submit_response =
+        super::handle_submit_programmable_transaction(&rpc_state, &submit_rpc).await;
+    assert!(submit_response.error.is_none(), "submit failed: {:?}", submit_response.error);
+    let result = submit_response.result.expect("submit result");
+    assert_eq!(result["success"].as_bool(), Some(true), "result: {result}");
+    assert_eq!(result["submitted"].as_bool(), Some(true), "result: {result}");
+}
+
+#[tokio::test]
+async fn submit_programmable_transaction_rejects_garbage_hex() {
+    let engine = kanari_core::BlockchainEngine::new_in_memory().expect("in-memory engine");
+    let rpc_state = RpcServerState::new(std::sync::Arc::new(engine));
+
+    for bad_hex in ["0xnot-hex", "0x123", ""] {
+        let request = ptb_rpc_request(
+            kanari_rpc_api::methods::SUBMIT_PROGRAMMABLE_TRANSACTION,
+            serde_json::to_value(kanari_rpc_api::SubmitProgrammableTransactionRequest {
+                signed_transaction_bcs_hex: bad_hex.to_string(),
+                execute_immediate: Some(true),
+            })
+            .unwrap(),
+        );
+        let response = super::handle_submit_programmable_transaction(&rpc_state, &request).await;
+        let error = response.error.expect("garbage hex must be rejected");
+        assert_eq!(error.code, -32602, "hex {bad_hex:?} must be invalid params");
+    }
+}
+
+#[tokio::test]
+async fn dry_run_programmable_transaction_previews_without_committing() {
+    use kanari_crypto::keys::{CurveType, generate_keypair};
+    use kanari_types::transaction::{
+        GasPayment, ObjectInput, ObjectOwnerKind, PtbArg, PtbCommand, PtbMoveCall,
+        SignedTransaction,
+    };
+    use move_core_types::account_address::AccountAddress;
+
+    let engine = kanari_core::BlockchainEngine::new_in_memory().expect("in-memory engine");
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let source_coin = "0x0000000000000000000000000000000000000000000000000000000000000f01";
+    let gas_coin = "0x0000000000000000000000000000000000000000000000000000000000000f11";
+    let source_ref = ptb_fund_coin(&engine, &sender.address, source_coin, 1_000_000);
+    let gas_ref = ptb_fund_coin(&engine, &sender.address, gas_coin, 1_000_000);
+    let engine = std::sync::Arc::new(engine);
+    let rpc_state = RpcServerState::new(engine.clone());
+
+    let make_signed = |module: &str| {
+        let tx = Transaction::Programmable {
+            sender: sender.tagged_address(),
+            commands: vec![PtbCommand::MoveCall(PtbMoveCall {
+                package: "0x2".to_string(),
+                module: module.to_string(),
+                function: "split_and_transfer".to_string(),
+                type_args: vec![GAS_COIN.to_string()],
+                args: vec![
+                    PtbArg::Pure(AccountAddress::from_hex_literal(source_coin).unwrap().to_vec()),
+                    PtbArg::Pure(bcs::to_bytes(&100_000u64).unwrap()),
+                    PtbArg::Pure(
+                        AccountAddress::from_hex_literal(&recipient.address).unwrap().to_vec(),
+                    ),
+                ],
+                object_inputs: vec![ObjectInput {
+                    object_ref: source_ref.clone(),
+                    owner: Some(ObjectOwnerKind::AddressOwner(
+                        AccountAddress::from_hex_literal(&sender.address).unwrap().to_hex_literal(),
+                    )),
+                    mutable: true,
+                }],
+            })],
+            gas_payment: Some(GasPayment {
+                payment_objects: vec![gas_ref.clone()],
+                owner: sender.address.clone(),
+                budget: 1_000_000,
+                price: 1,
+                coin_type: None,
+                price_version: None,
+            }),
+            gas_limit: 1_000_000,
+            gas_price: 1,
+        };
+        let mut signed = SignedTransaction::new(tx);
+        signed.sign(&sender.private_key, sender.curve_type).unwrap();
+        format!("0x{}", hex::encode(bcs::to_bytes(&signed).unwrap()))
+    };
+
+    let dry_run = |rpc_state: &RpcServerState, hex: String| {
+        let request = ptb_rpc_request(
+            kanari_rpc_api::methods::DRY_RUN_PROGRAMMABLE_TRANSACTION,
+            serde_json::to_value(kanari_rpc_api::DryRunProgrammableTransactionRequest {
+                signed_transaction_bcs_hex: hex,
+            })
+            .unwrap(),
+        );
+        let rpc_state = rpc_state.clone();
+        async move { super::handle_dry_run_programmable_transaction(&rpc_state, &request).await }
+    };
+
+    // Successful preview: success reported, nothing submitted or committed.
+    let response = dry_run(&rpc_state, make_signed("pay")).await;
+    assert!(response.error.is_none(), "dry run failed: {:?}", response.error);
+    let result = response.result.expect("dry run result");
+    assert_eq!(result["success"].as_bool(), Some(true), "result: {result}");
+    assert_eq!(result["previewed"].as_bool(), Some(true));
+    assert_eq!(result["submitted"].as_bool(), Some(false));
+    assert_eq!(result["committed"].as_bool(), Some(false));
+    assert!(result["gas_used"].as_u64().is_some_and(|used| used > 0));
+
+    let recipient_balance = {
+        let state = engine.state_read();
+        state
+            .resolve_owner_token_balance(
+                AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+                GAS_COIN,
+            )
+            .unwrap()
+    };
+    assert_eq!(recipient_balance, 0, "dry run must not commit any balance change");
+
+    // Execution failure surfaces as success=false in-band, not an RPC error.
+    let response = dry_run(&rpc_state, make_signed("module_that_does_not_exist")).await;
+    assert!(response.error.is_none(), "dry run must not RPC-error: {:?}", response.error);
+    let result = response.result.expect("dry run result");
+    assert_eq!(result["success"].as_bool(), Some(false), "result: {result}");
+    assert!(
+        result["error_message"].as_str().is_some_and(|msg| !msg.is_empty()),
+        "failed dry run must carry the execution error: {result}"
+    );
+}
+
+#[tokio::test]
+async fn build_consolidation_encodes_uid_from_object_id_for_zero_prefix_coins() {
+    use kanari_crypto::keys::{CurveType, generate_keypair};
+    use move_core_types::account_address::AccountAddress;
+
+    let engine = kanari_core::BlockchainEngine::new_in_memory().expect("in-memory engine");
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+
+    // A is the join primary (largest), B is stored with a zeroed UID
+    // prefix and lands in the vector argument, G is the smallest coin
+    // covering the gas budget so the selector reserves it for gas.
+    let coin_a = "0x0000000000000000000000000000000000000000000000000000000000000e01";
+    let coin_b = "0x0000000000000000000000000000000000000000000000000000000000000e02";
+    let gas_g = "0x0000000000000000000000000000000000000000000000000000000000000e11";
+    ptb_fund_coin(&engine, &sender.address, coin_a, 2_000_000);
+    ptb_fund_coin_zero_uid(&engine, &sender.address, coin_b, 500_000);
+    ptb_fund_coin(&engine, &sender.address, gas_g, 200_000);
+    let rpc_state = RpcServerState::new(std::sync::Arc::new(engine));
+
+    let request = ptb_rpc_request(
+        kanari_rpc_api::methods::BUILD_NATIVE_COIN_CONSOLIDATION,
+        serde_json::to_value(kanari_rpc_api::BuildNativeCoinConsolidationRequest {
+            sender: sender.tagged_address(),
+            required_amount: 2_500_000,
+            token_type: Some(GAS_COIN.to_string()),
+            recipient: None,
+            amount: None,
+            excluded_object_ids: Vec::new(),
+            gas_limit: 100_000,
+            gas_price: 1,
+            execute_immediate: None,
+        })
+        .unwrap(),
+    );
+    let response = super::handle_build_native_coin_consolidation(&rpc_state, &request).await;
+    assert!(response.error.is_none(), "build failed: {:?}", response.error);
+    let prepared: kanari_rpc_api::CallFunctionRequest =
+        serde_json::from_value(response.result.expect("build result")).unwrap();
+    assert_eq!(prepared.function, "join_vec");
+
+    // args[1] is the BCS vector<Coin> of remaining coins: ULEB count (1)
+    // followed by B's blob — UID must be B's real id (not the zero prefix
+    // stored in its data) and balance must be B's stored balance.
+    let vector_arg = &prepared.args[1];
+    assert_eq!(vector_arg[0], 1, "exactly one remaining coin in the vector");
+    let blob = &vector_arg[1..];
+    assert_eq!(blob.len(), 40);
+    assert_eq!(
+        &blob[..32],
+        AccountAddress::from_hex_literal(coin_b).unwrap().as_ref(),
+        "builder must encode the UID from the object id"
+    );
+    assert_eq!(u64::from_le_bytes(blob[32..40].try_into().unwrap()), 500_000);
 }

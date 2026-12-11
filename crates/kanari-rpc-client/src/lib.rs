@@ -58,6 +58,36 @@ pub fn transaction_error_reason(error: &anyhow::Error) -> Option<TransactionErro
     as_rpc_client_error(error).and_then(|error| error.transaction_error_reason())
 }
 
+/// Preview failures carry the VM abort in `error_message`/`effects`;
+/// surface it so callers don't get a bare "failed" status.
+fn bail_on_preview_failure(result: &serde_json::Value) -> Result<()> {
+    if result["success"].as_bool() == Some(false)
+        && let Some(msg) =
+            result.get("error_message").and_then(|m| m.as_str()).filter(|m| !m.is_empty())
+    {
+        anyhow::bail!("Preview failed: {}", msg);
+    }
+    Ok(())
+}
+
+/// Parse the shared submission-status payload returned by the submit/call
+/// endpoints into a [`TransactionStatus`].
+fn transaction_status_from_result(result: &serde_json::Value) -> Result<TransactionStatus> {
+    Ok(TransactionStatus {
+        hash: result["hash"].as_str().require("missing transaction hash")?.to_string(),
+        status: result["status"].as_str().require("missing transaction status")?.to_string(),
+        block_height: None,
+        gas_used: result["gas_used"].as_u64(),
+        success: result["success"].as_bool().unwrap_or(matches!(
+            result["status"].as_str().unwrap_or_default(),
+            "pending" | "executed" | "committed" | "simulated_pending"
+        )),
+        previewed: result["previewed"].as_bool().unwrap_or(false),
+        submitted: result["submitted"].as_bool().unwrap_or(false),
+        committed: result["committed"].as_bool().unwrap_or(false),
+    })
+}
+
 /// RPC client
 pub struct RpcClient {
     client: Client,
@@ -205,19 +235,7 @@ impl RpcClient {
 
         let result = response.result.context("No result in response")?;
 
-        let status = TransactionStatus {
-            hash: result["hash"].as_str().require("missing transaction hash")?.to_string(),
-            status: result["status"].as_str().require("missing transaction status")?.to_string(),
-            block_height: None,
-            gas_used: result["gas_used"].as_u64(),
-            success: result["success"].as_bool().unwrap_or(matches!(
-                result["status"].as_str().unwrap_or_default(),
-                "pending" | "executed" | "committed" | "simulated_pending"
-            )),
-            previewed: result["previewed"].as_bool().unwrap_or(false),
-            submitted: result["submitted"].as_bool().unwrap_or(false),
-            committed: result["committed"].as_bool().unwrap_or(false),
-        };
+        let status = transaction_status_from_result(&result)?;
 
         Ok(status)
     }
@@ -253,19 +271,7 @@ impl RpcClient {
 
         let result = response.result.context("No result in response")?;
 
-        let status = TransactionStatus {
-            hash: result["hash"].as_str().require("missing transaction hash")?.to_string(),
-            status: result["status"].as_str().require("missing transaction status")?.to_string(),
-            block_height: None,
-            gas_used: result["gas_used"].as_u64(),
-            success: result["success"].as_bool().unwrap_or(matches!(
-                result["status"].as_str().unwrap_or_default(),
-                "pending" | "executed" | "committed" | "simulated_pending"
-            )),
-            previewed: result["previewed"].as_bool().unwrap_or(false),
-            submitted: result["submitted"].as_bool().unwrap_or(false),
-            committed: result["committed"].as_bool().unwrap_or(false),
-        };
+        let status = transaction_status_from_result(&result)?;
 
         Ok(status)
     }
@@ -286,28 +292,9 @@ impl RpcClient {
         let response = self.request(methods::CALL_FUNCTION, serde_json::to_value(request)?).await?;
 
         let result = response.result.context("No result in response")?;
-        // Preview failures carry the VM abort in `error_message`/`effects`;
-        // surface it so callers don't get a bare "failed" status.
-        if result["success"].as_bool() == Some(false)
-            && let Some(msg) =
-                result.get("error_message").and_then(|m| m.as_str()).filter(|m| !m.is_empty())
-        {
-            anyhow::bail!("Preview failed: {}", msg);
-        }
+        bail_on_preview_failure(&result)?;
 
-        let status = TransactionStatus {
-            hash: result["hash"].as_str().require("missing transaction hash")?.to_string(),
-            status: result["status"].as_str().require("missing transaction status")?.to_string(),
-            block_height: None,
-            gas_used: result["gas_used"].as_u64(),
-            success: result["success"].as_bool().unwrap_or(matches!(
-                result["status"].as_str().unwrap_or_default(),
-                "pending" | "executed" | "committed" | "simulated_pending"
-            )),
-            previewed: result["previewed"].as_bool().unwrap_or(false),
-            submitted: result["submitted"].as_bool().unwrap_or(false),
-            committed: result["committed"].as_bool().unwrap_or(false),
-        };
+        let status = transaction_status_from_result(&result)?;
 
         Ok(status)
     }
@@ -321,6 +308,48 @@ impl RpcClient {
 
         let result = response.result.context("No result in response")?;
         serde_json::from_value(result).context("Failed to parse prepared call request")
+    }
+
+    pub async fn build_programmable_transaction(
+        &self,
+        request: BuildProgrammableTransactionRequest,
+    ) -> Result<ProgrammableTransactionData> {
+        let response = self
+            .request(methods::BUILD_PROGRAMMABLE_TRANSACTION, serde_json::to_value(request)?)
+            .await?;
+
+        let result = response.result.context("No result in response")?;
+        serde_json::from_value(result).context("Failed to parse prepared programmable transaction")
+    }
+
+    /// Submit a signed programmable transaction (BCS hex of the
+    /// `SignedTransaction`).
+    pub async fn submit_programmable_transaction(
+        &self,
+        request: SubmitProgrammableTransactionRequest,
+    ) -> Result<TransactionStatus> {
+        let response = self
+            .request(methods::SUBMIT_PROGRAMMABLE_TRANSACTION, serde_json::to_value(request)?)
+            .await?;
+
+        let result = response.result.context("No result in response")?;
+        bail_on_preview_failure(&result)?;
+
+        transaction_status_from_result(&result)
+    }
+
+    /// Dry-run a signed programmable transaction against a snapshot:
+    /// executes it and reports the outcome without submitting.
+    pub async fn dry_run_programmable_transaction(
+        &self,
+        request: DryRunProgrammableTransactionRequest,
+    ) -> Result<TransactionResult> {
+        let response = self
+            .request(methods::DRY_RUN_PROGRAMMABLE_TRANSACTION, serde_json::to_value(request)?)
+            .await?;
+
+        let result = response.result.context("No result in response")?;
+        serde_json::from_value(result).context("Failed to parse dry-run result")
     }
 
     pub async fn build_token_transfer(

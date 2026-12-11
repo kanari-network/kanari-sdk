@@ -206,10 +206,11 @@ fn serialize_join_coin_vector_arg(
     objects: &[kanari_rpc_api::ObjectInfo],
 ) -> Result<Vec<u8>, Box<RpcResponse>> {
     // BCS `vector<Coin<T>>` framing: shared ULEB128 count prefix (via
-    // bcs_codec) + fixed-size coin blobs (UID + balance re-encoded from the
-    // stored object bytes). serde has no Serialize impl for [u8; 40], so the
-    // fixed-size blob append stays local while the BCS length primitive is
-    // the shared one.
+    // bcs_codec) + fixed-size coin blobs (UID from the object id + balance
+    // re-encoded from the stored object bytes; the stored prefix may be
+    // zeroed for host-created coins and must not be trusted).
+    // serde has no Serialize impl for [u8; 40], so the fixed-size blob
+    // append stays local while the BCS length primitive is the shared one.
     let mut bytes = Vec::with_capacity(1 + objects.len() * COIN_BLOB_BYTES);
     kanari_types::bcs_codec::write_uleb128(&mut bytes, objects.len() as u64);
     for object in objects {
@@ -225,7 +226,19 @@ fn serialize_join_coin_vector_arg(
                 format!("Coin object {} has invalid coin bytes", object.id),
             )));
         };
-        bytes.extend_from_slice(&object.data[..kanari_types::layout::MOVE_UID_BYTES]);
+        // Encode the UID from the object id, not from the stored data
+        // prefix: host-created coins may carry a zeroed prefix in storage,
+        // and the runtime binds elements by their embedded UID.
+        let uid = match AccountAddress::from_hex_literal(&object.id) {
+            Ok(address) => address,
+            Err(_) => {
+                return Err(Box::new(internal_error_response(
+                    id,
+                    format!("Coin object {} has invalid object id", object.id),
+                )));
+            }
+        };
+        bytes.extend_from_slice(uid.as_ref());
         bytes.extend_from_slice(&balance.to_le_bytes());
     }
     Ok(bytes)
@@ -284,14 +297,27 @@ pub async fn handle_build_native_transfer(
     };
     // Normalize id spellings so the hash the client signs is computed from
     // the same strings the client submits back (see `canonical_object_id`).
-    // Owned-object ids are valid hex by construction (storage index).
+    // Owned-object ids come from the storage index and are valid hex by
+    // construction; a corrupt index entry surfaces as an error response
+    // instead of panicking the handler.
     let mut coin_object_ref = coin_object_ref;
-    coin_object_ref.object_id = canonical_object_id(&coin_object_ref.object_id)
-        .expect("owned object ids are valid hex object addresses");
+    coin_object_ref.object_id = match canonical_object_id(&coin_object_ref.object_id) {
+        Some(id) => id,
+        None => {
+            return internal_error_response(request.id, "Owned coin object has invalid object id");
+        }
+    };
     let mut gas_payment = gas_payment;
     for payment in &mut gas_payment.payment_objects {
-        payment.object_id =
-            canonical_object_id(&payment.object_id).expect("owned object ids are valid hex");
+        payment.object_id = match canonical_object_id(&payment.object_id) {
+            Some(id) => id,
+            None => {
+                return internal_error_response(
+                    request.id,
+                    "Gas payment object has invalid object id",
+                );
+            }
+        };
     }
     let mut canonical_tx = Transaction::new_transfer_with_object_ref_and_gas(
         build_data.sender.clone(),
@@ -442,8 +468,12 @@ pub async fn handle_build_native_coin_consolidation(
             )
         }
         None => {
-            let (primary, remaining) =
-                selected_coins.split_first().expect("selector always returns at least one coin");
+            let Some((primary, remaining)) = selected_coins.split_first() else {
+                return transaction_error_response(
+                    request.id,
+                    "No coins selected: the sender has no spendable Coin<KANARI> balance",
+                );
+            };
             let primary_id = match parse_hex_address(request.id, &primary.id, "primary object id") {
                 Ok(address) => address.to_vec(),
                 Err(response) => return *response,
@@ -1054,9 +1084,13 @@ mod tests {
 
         assert_eq!(bytes.len(), 1 + 2 * COIN_BLOB_BYTES);
         assert_eq!(bytes[0], 2);
-        assert_eq!(&bytes[1..33], &coins[0].data[..32]);
+        // Blob UIDs are rebuilt from the object ids (stored prefixes may
+        // be zeroed for host-created coins and must not be trusted).
+        let uid0 = AccountAddress::from_hex_literal(&coins[0].id).unwrap().to_vec();
+        let uid1 = AccountAddress::from_hex_literal(&coins[1].id).unwrap().to_vec();
+        assert_eq!(&bytes[1..33], &uid0[..]);
         assert_eq!(&bytes[33..41], &42u64.to_le_bytes());
-        assert_eq!(&bytes[41..73], &coins[1].data[..32]);
+        assert_eq!(&bytes[41..73], &uid1[..]);
         assert_eq!(&bytes[73..81], &7u64.to_le_bytes());
 
         let mut uleb = Vec::new();
