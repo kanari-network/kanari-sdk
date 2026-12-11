@@ -8,7 +8,7 @@ use crate::{
         DagVertexRequestMsg, DagVertexResponseMsg, P2PMessage, PeerInfoMsg, QueuedP2PMessage,
     },
 };
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use kanari_core::{BlockchainEngine, CheckpointSyncData, DagVertex};
 use kanari_types::transaction::SignedTransaction;
 use serde::de::DeserializeOwned;
@@ -1543,7 +1543,9 @@ impl SyncManager {
         indexer: &Arc<Mutex<kanari_indexer::Indexer>>,
         materialized_block_view: &kanari_core::FullBlockData,
     ) -> anyhow::Result<()> {
-        let materialized_block = BlockchainEngine::block_from_full_data(materialized_block_view);
+        let materialized_block =
+            BlockchainEngine::try_block_from_full_data(materialized_block_view)
+                .context("Failed to materialize block view for indexer")?;
         let idx =
             indexer.lock().map_err(|e| anyhow::anyhow!("Failed to acquire indexer lock: {}", e))?;
         idx.index_block(&materialized_block)?;

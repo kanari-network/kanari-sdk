@@ -66,7 +66,7 @@ function Get-GenesisManifestPath {
     }
 
     $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
-    return Join-Path $repoRoot (Join-Path "genesis" "$Network-genesis.json")
+    return Join-Path $repoRoot (Join-Path "crates/genesis" "$Network-genesis.json")
 }
 
 function Get-NodeRpcUrl {
