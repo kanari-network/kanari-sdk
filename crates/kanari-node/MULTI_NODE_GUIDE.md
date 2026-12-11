@@ -156,13 +156,13 @@ it to every new node before startup:
 cargo run --bin kanari-node -- genesis-export `
   --network devnet `
   --data-dir .\data\node1 `
-  --output .\genesis\devnet-genesis.json
+  --output .\crates\genesis\devnet-genesis.json
 ```
 
 Start every node with the same manifest:
 
 ```powershell
---genesis .\genesis\devnet-genesis.json
+--genesis .\crates\genesis\devnet-genesis.json
 ```
 
 The node validates the network, protocol version, state schema version,

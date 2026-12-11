@@ -18,7 +18,7 @@ use kanari_rpc_client::{
     transaction_error_reason as rpc_transaction_error_reason,
 };
 use kanari_types::{
-    address::Address,
+    address::GenesisAddresses,
     transaction::{SignedTransaction, Transaction},
 };
 use std::env;
@@ -159,7 +159,8 @@ fn native_transfer_policy_summary(error: &anyhow::Error) -> Option<String> {
 /// Request KANARI tokens from the Dev wallet.
 ///
 /// Parameters:
-/// - `dev_address`: optional dev address hex string (if None, uses `Address::DEV_ADDRESS`).
+/// - `dev_address`: optional dev address hex string (if None, uses the
+///   genesis dev wallet from `KANARI_GENESIS_DEV_ADDRESS`, else canonical).
 /// - `dev_password`: optional password string; if None this function will try `KANARI_PASSWORD` env var.
 /// - `to`: optional recipient address; if None this function will use `active_address` from kanari config.
 /// - `amount`: decimal KANARI amount (e.g. `"12.5"`). Parsed with exact
@@ -189,8 +190,10 @@ pub async fn request_from_dev_mist(
     amount_mist: u64,
     rpc_url: &str,
 ) -> anyhow::Result<TransactionStatus> {
-    let dev_address =
-        dev_address.map(|s| s.to_string()).unwrap_or_else(|| Address::DEV_ADDRESS.to_string());
+    let dev_address = match dev_address {
+        Some(s) => s.to_string(),
+        None => GenesisAddresses::from_env()?.dev().to_hex_literal(),
+    };
 
     if std::path::Path::new("crates/kanari-faucet/.env").exists() {
         let _ = dotenvy::from_filename("crates/kanari-faucet/.env");

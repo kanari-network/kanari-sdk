@@ -8,7 +8,6 @@ use kanari_core::{
 };
 use kanari_rpc_api::{CanonicalStateSnapshotResponse, CompareCanonicalStateSnapshotRequest};
 use kanari_rpc_server::start_server_with_transaction_broadcaster;
-use kanari_types::address::Address as KanariAddress;
 use kanari_types::gas_coin::GasModule;
 use libp2p_core::Multiaddr;
 use libp2p_identity::Keypair;
@@ -457,8 +456,9 @@ pub async fn run_node(
     let total_supply_str = GasModule::format_gas(stats.total_supply);
 
     let (genesis_root, size_bytes) = genesis_root_info(&engine);
-    let dao_addr = KanariAddress::DAO_ADDRESS;
-    let dev_addr = KanariAddress::DEV_ADDRESS;
+    let genesis_addresses = engine.genesis_addresses();
+    let dao_addr = genesis_addresses.dao().to_hex_literal();
+    let dev_addr = genesis_addresses.dev().to_hex_literal();
     tracing::info!(
         network = %network,
         checkpoint = stats.height,
@@ -476,8 +476,8 @@ pub async fn run_node(
     tracing::info!(
         root = %format!("0x{}", short_value(&genesis_root)),
         size_bytes,
-        dao = %short_value(dao_addr),
-        sequencer = %short_value(dev_addr),
+        dao = %short_value(&dao_addr),
+        sequencer = %short_value(&dev_addr),
         "System addresses"
     );
 
@@ -751,20 +751,27 @@ pub async fn run_node(
                     if let Some(ref node_idx) = node_indexer {
                         let current_height = current_chain_height(&engine);
                         if let Some(full_block_data) = engine.get_full_block(current_height) {
-                            let block = BlockchainEngine::block_from_full_data(&full_block_data);
-
-                            match node_idx.index_block(&block) {
-                                Ok(_) => {
-                                    if current_height.is_multiple_of(100) {
-                                        tracing::info!(
-                                            "[INDEXER] Indexed locally produced block #{}",
-                                            current_height
+                            match BlockchainEngine::try_block_from_full_data(&full_block_data) {
+                                Ok(block) => match node_idx.index_block(&block) {
+                                    Ok(_) => {
+                                        if current_height.is_multiple_of(100) {
+                                            tracing::info!(
+                                                "[INDEXER] Indexed locally produced block #{}",
+                                                current_height
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "[INDEXER] Failed to index locally produced block #{}: {}",
+                                            current_height,
+                                            e
                                         );
                                     }
-                                }
+                                },
                                 Err(e) => {
                                     tracing::error!(
-                                        "[INDEXER] Failed to index locally produced block #{}: {}",
+                                        "[INDEXER] Failed to materialize locally produced block #{}: {}",
                                         current_height,
                                         e
                                     );
