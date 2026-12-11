@@ -174,6 +174,17 @@ fn native_claim_witness(
     crate::native_ext::with_ext_mut_or_default::<ClaimedWitnessesExt, _>(context, |ext| {
         outcome = Some(ext.claim(&type_str));
     });
+    if outcome.is_none() {
+        // No host registry was injected (bare runner sessions). Install a
+        // session-local default registry and retry once so repeat claims
+        // within the same transaction still abort; cross-transaction
+        // persistence remains the host's job in real runtime sessions,
+        // which always inject the durable resolver.
+        context.extensions_mut().add(ClaimedWitnessesExt::default());
+        crate::native_ext::with_ext_mut_or_default::<ClaimedWitnessesExt, _>(context, |ext| {
+            outcome = Some(ext.claim(&type_str));
+        });
+    }
 
     match outcome {
         Some(Ok(())) => Ok(NR::ok(context.gas_used(), smallvec![])),
@@ -181,9 +192,10 @@ fn native_claim_witness(
         Some(Err(error)) => Err(PartialVMError::new(StatusCode::ABORTED)
             .with_sub_status(E_WITNESS_ALREADY_CLAIMED)
             .with_message(error)),
-        // No host registry (e.g. pure Move unit runner): allow. Runtime
-        // executions always inject the extension, so this path never
-        // weakens consensus enforcement.
-        None => Ok(NR::ok(context.gas_used(), smallvec![])),
+        // Extension still unavailable after installing a default: fail
+        // closed rather than allowing an unverifiable claim.
+        None => Err(PartialVMError::new(StatusCode::ABORTED)
+            .with_sub_status(E_WITNESS_ALREADY_CLAIMED)
+            .with_message("witness claim registry unavailable".to_string())),
     }
 }

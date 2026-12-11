@@ -124,7 +124,8 @@ pub fn dynamic_field_object_id(parent_id: &str, name_type: &str, name_bytes: &[u
         &name_len,
         name_bytes,
     ]);
-    format!("0x{}", hex::encode(digest))
+    kanari_types::object::object_id_from_address_bytes(&digest)
+        .expect("blake3 digest is exactly 32 bytes")
 }
 
 pub fn dynamic_field_type_name(name_type: &str, value_type: &str) -> String {
@@ -426,6 +427,7 @@ fn ensure_field_loaded(
     context: &mut NativeContext,
     location: &FieldLocation,
     value_spec: &ValueSpec,
+    gas_per_byte: InternalGasPerByte,
 ) -> PartialVMResult<bool> {
     let mut cached = None;
     crate::native_ext::with_ext_mut_or_default::<DynamicFieldsExt, _>(context, |ext| {
@@ -440,6 +442,15 @@ fn ensure_field_loaded(
     };
     if field.value_type != value_spec.type_name {
         return Ok(false);
+    }
+    // Charge for the value bytes before deserializing them: borrow-like
+    // natives previously charged only for the (small) name, so repeatedly
+    // loading large stored values was nearly free beyond the base fee.
+    // (Manual charge_gas here: the early-exit macro returns NativeResult,
+    // which does not match this helper's bool result.)
+    if !context.charge_gas(gas_per_byte * NumBytes::new(field.value_bytes.len() as u64)) {
+        return Err(PartialVMError::new(StatusCode::ABORTED)
+            .with_sub_status(move_core_types::vm_status::sub_status::NFE_OUT_OF_GAS));
     }
     let Some(value) = Value::simple_deserialize(&field.value_bytes, &value_spec.layout) else {
         return Ok(false);
@@ -462,9 +473,10 @@ fn with_live_field<R>(
     context: &mut NativeContext,
     location: &FieldLocation,
     value_spec: &ValueSpec,
+    gas_per_byte: InternalGasPerByte,
     on_hit: impl FnOnce(&mut CachedDynamicField) -> PartialVMResult<R>,
 ) -> PartialVMResult<Option<R>> {
-    if !ensure_field_loaded(context, location, value_spec)? {
+    if !ensure_field_loaded(context, location, value_spec, gas_per_byte)? {
         return Ok(None);
     }
 
@@ -574,7 +586,17 @@ fn native_add(
     Ok(NR::ok(context.gas_used(), smallvec![]))
 }
 
-fn native_borrow_mut(
+#[derive(Clone, Copy)]
+enum BorrowOp {
+    Borrow,
+    BorrowMut,
+    Remove,
+}
+
+/// Shared implementation for borrow / borrow_mut / remove: identical
+/// parse + charge prologue, differing only in the live-field closure.
+fn native_borrow_impl(
+    op: BorrowOp,
     gas_params: (InternalGas, InternalGasPerByte),
     context: &mut NativeContext,
     ty_args: Vec<Type>,
@@ -591,71 +613,53 @@ fn native_borrow_mut(
         context,
         gas_per_byte * NumBytes::new(request.location.name_bytes.len() as u64)
     );
-    let borrowed = with_live_field(context, &request.location, &request.value_spec, |entry| {
-        entry.state = DynamicFieldState::Dirty;
-        entry.borrow_ref()
-    })?;
+    let result =
+        with_live_field(context, &request.location, &request.value_spec, gas_per_byte, |entry| {
+            match op {
+                BorrowOp::Borrow => entry.borrow_ref(),
+                BorrowOp::BorrowMut => {
+                    entry.state = DynamicFieldState::Dirty;
+                    entry.borrow_ref()
+                }
+                BorrowOp::Remove => {
+                    let value = entry.read_value()?;
+                    entry.state = DynamicFieldState::Deleted;
+                    Ok(value)
+                }
+            }
+        })?;
 
-    match borrowed {
+    match result {
         Some(value) => Ok(NR::ok(context.gas_used(), smallvec![value])),
         None => Ok(NR::err(context.gas_used(), E_FIELD_DOES_NOT_EXIST)),
     }
+}
+
+fn native_borrow_mut(
+    gas_params: (InternalGas, InternalGasPerByte),
+    context: &mut NativeContext,
+    ty_args: Vec<Type>,
+    arguments: VecDeque<Value>,
+) -> PartialVMResult<NativeResult> {
+    native_borrow_impl(BorrowOp::BorrowMut, gas_params, context, ty_args, arguments)
 }
 
 fn native_borrow(
     gas_params: (InternalGas, InternalGasPerByte),
     context: &mut NativeContext,
     ty_args: Vec<Type>,
-    mut arguments: VecDeque<Value>,
+    arguments: VecDeque<Value>,
 ) -> PartialVMResult<NativeResult> {
-    use move_vm_types::natives::function::NativeResult as NR;
-
-    let (gas_base, gas_per_byte) = gas_params;
-    native_charge_gas_early_exit!(context, gas_base);
-    expect_native_signature(arguments.len(), 2, ty_args.len(), 2)?;
-
-    let request = parse_borrow_request(context, &ty_args, &mut arguments)?;
-    native_charge_gas_early_exit!(
-        context,
-        gas_per_byte * NumBytes::new(request.location.name_bytes.len() as u64)
-    );
-    let borrowed = with_live_field(context, &request.location, &request.value_spec, |entry| {
-        entry.borrow_ref()
-    })?;
-
-    match borrowed {
-        Some(value) => Ok(NR::ok(context.gas_used(), smallvec![value])),
-        None => Ok(NR::err(context.gas_used(), E_FIELD_DOES_NOT_EXIST)),
-    }
+    native_borrow_impl(BorrowOp::Borrow, gas_params, context, ty_args, arguments)
 }
 
 fn native_remove(
     gas_params: (InternalGas, InternalGasPerByte),
     context: &mut NativeContext,
     ty_args: Vec<Type>,
-    mut arguments: VecDeque<Value>,
+    arguments: VecDeque<Value>,
 ) -> PartialVMResult<NativeResult> {
-    use move_vm_types::natives::function::NativeResult as NR;
-
-    let (gas_base, gas_per_byte) = gas_params;
-    native_charge_gas_early_exit!(context, gas_base);
-    expect_native_signature(arguments.len(), 2, ty_args.len(), 2)?;
-
-    let request = parse_borrow_request(context, &ty_args, &mut arguments)?;
-    native_charge_gas_early_exit!(
-        context,
-        gas_per_byte * NumBytes::new(request.location.name_bytes.len() as u64)
-    );
-    let removed = with_live_field(context, &request.location, &request.value_spec, |entry| {
-        let value = entry.read_value()?;
-        entry.state = DynamicFieldState::Deleted;
-        Ok(value)
-    })?;
-
-    match removed {
-        Some(value) => Ok(NR::ok(context.gas_used(), smallvec![value])),
-        None => Ok(NR::err(context.gas_used(), E_FIELD_DOES_NOT_EXIST)),
-    }
+    native_borrow_impl(BorrowOp::Remove, gas_params, context, ty_args, arguments)
 }
 
 fn native_exists_(
