@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 use serde::{Serialize, de::DeserializeOwned};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
@@ -336,6 +336,19 @@ impl PersistentStore {
     /// internals and the persisted CF-layout marker. Merging through a
     /// `BTreeMap` keeps the byte-sorted order used by canonical root recompute.
     pub fn logical_entries(&self) -> std::result::Result<Vec<RawKeyValue>, PersistentStoreError> {
+        self.logical_entries_filtered(|_| true)
+    }
+
+    /// Like [`Self::logical_entries`], but only keys accepted by `keep` are
+    /// materialized: dropped keys are skipped before their values are cloned
+    /// out of the backend. The output remains byte-sorted with the same
+    /// routed-copy-wins merge semantics; callers that retain/filter further
+    /// (canonical state-root collection) use this to avoid cloning index and
+    /// bookkeeping values that will be discarded anyway.
+    pub fn logical_entries_filtered(
+        &self,
+        keep: impl Fn(&[u8]) -> bool,
+    ) -> std::result::Result<Vec<RawKeyValue>, PersistentStoreError> {
         let mut entries = Vec::new();
 
         if let Some(db) = &self.db {
@@ -348,7 +361,7 @@ impl PersistentStore {
                 };
                 for item in db.iterator_cf(&cf, IteratorMode::Start) {
                     let (key, value) = item?;
-                    if Self::is_internal_key(&key) {
+                    if Self::is_internal_key(&key) || !keep(&key) {
                         continue;
                     }
                     merged.insert(key.to_vec(), value.to_vec());
@@ -361,7 +374,7 @@ impl PersistentStore {
             entries.extend(
                 guard
                     .iter()
-                    .filter(|(key, _)| !Self::is_internal_key(key))
+                    .filter(|(key, _)| !Self::is_internal_key(key) && keep(key))
                     .map(|(key, value)| (key.clone(), value.clone())),
             );
         }
@@ -369,6 +382,45 @@ impl PersistentStore {
         // Keys are unique (HashMap / merged BTreeMap), so unstable sort is exact.
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(entries)
+    }
+
+    /// List sorted, deduplicated logical keys with `prefix` without cloning
+    /// their values. Keys are routed across column families by hash, so
+    /// every CF is probed with a forward iterator starting at `prefix` and
+    /// stopped at the first non-matching key. Used to enumerate canonical
+    /// objects independently of the derived `object_index`.
+    pub fn list_keys_with_prefix(
+        &self,
+        prefix: &[u8],
+    ) -> std::result::Result<Vec<Vec<u8>>, PersistentStoreError> {
+        let mut keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+        if let Some(db) = &self.db {
+            for cf_name in self.scan_cf_names() {
+                let Some(cf) = db.cf_handle(cf_name) else {
+                    continue;
+                };
+                let iter =
+                    db.iterator_cf(&cf, IteratorMode::From(prefix, rocksdb::Direction::Forward));
+                for item in iter {
+                    let (key, _) = item?;
+                    if !key.starts_with(prefix) {
+                        break;
+                    }
+                    if !Self::is_internal_key(&key) {
+                        keys.insert(key.to_vec());
+                    }
+                }
+            }
+        } else if let Some(store) = &self.memory_store {
+            let guard = Self::read_memory_store(store);
+            keys.extend(
+                guard
+                    .keys()
+                    .filter(|key| key.starts_with(prefix) && !Self::is_internal_key(key))
+                    .cloned(),
+            );
+        }
+        Ok(keys.into_iter().collect())
     }
 
     /// Check whether any key exists with the given byte prefix, without

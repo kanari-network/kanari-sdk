@@ -328,7 +328,7 @@ impl SparseMerkleTree {
             );
         }
         self.apply_node_overlay_to_cache(&mut cache, overlay);
-        *self.node_cache.lock().expect("SMT node cache mutex poisoned") = cache;
+        *self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = cache;
         self.node_cache_ready.store(true, Ordering::Release);
         self.purge_legacy_persisted_node_index()?;
         Ok(())
@@ -360,7 +360,7 @@ impl SparseMerkleTree {
 
     pub fn root_hash(&self) -> Result<[u8; 32]> {
         if self.node_cache_ready.load(Ordering::Acquire) {
-            let cache = self.node_cache.lock().expect("SMT node cache mutex poisoned");
+            let cache = self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             return Ok(self.node_hash_from_cache(&cache, &[0u8; 32], 0));
         }
         // root is stored at depth 0 with empty prefix
@@ -401,7 +401,7 @@ impl SparseMerkleTree {
         }
         batch.delete(NODE_INDEX_VERSION_KEY);
         self.db.write(batch)?;
-        self.node_cache.lock().expect("SMT node cache mutex poisoned").clear();
+        self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
         self.node_cache_ready.store(false, Ordering::Release);
         if !entries.is_empty() {
             self.insert(entries)?;
@@ -432,7 +432,7 @@ impl SparseMerkleTree {
         }
 
         self.ensure_node_index()?;
-        let cache = self.node_cache.lock().expect("SMT node cache mutex poisoned");
+        let cache = self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut changes = BTreeMap::new();
         for key in deletes {
             changes.insert(digest(key), None);
@@ -520,7 +520,7 @@ impl SparseMerkleTree {
             if let Some(val) = value { hash_leaf(&kh, &val) } else { self.default_hashes[256] };
 
         self.ensure_node_index()?;
-        let cache = self.node_cache.lock().expect("SMT node cache mutex poisoned");
+        let cache = self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut siblings: Vec<[u8; 32]> = Vec::with_capacity(256);
 
         // traverse from leaf depth down to 1 and collect sibling at each level
@@ -543,7 +543,7 @@ impl SparseMerkleTree {
         }
         self.ensure_node_index()?;
         let mut batch = WriteBatch::default();
-        let mut cache = self.node_cache.lock().expect("SMT node cache mutex poisoned");
+        let mut cache = self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut keyed = kvs
             .iter()
             .map(|(key, value)| (digest(key), key.as_slice(), value.as_slice()))
@@ -579,7 +579,7 @@ impl SparseMerkleTree {
     ) -> Result<()> {
         self.ensure_node_index()?;
         let mut batch = WriteBatch::default();
-        let mut cache = self.node_cache.lock().expect("SMT node cache mutex poisoned");
+        let mut cache = self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut changes = BTreeMap::new();
         for key in deletes {
             batch.delete(data_key(&digest(key)));
@@ -669,7 +669,7 @@ impl SparseMerkleTree {
     }
 
     pub fn apply_precomputed_node_overlay(&self, node_overlay: SmtNodeOverlay) {
-        let mut cache = self.node_cache.lock().expect("SMT node cache mutex poisoned");
+        let mut cache = self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         Self::apply_node_overlay_entries_to_cache(&mut cache, node_overlay);
     }
 
@@ -685,7 +685,7 @@ impl SparseMerkleTree {
             return Ok(());
         }
         self.ensure_node_index()?;
-        let mut cache = self.node_cache.lock().expect("SMT node cache mutex poisoned");
+        let mut cache = self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
         // prepare key hashes
         let mut keyed: Vec<[u8; 32]> = Vec::with_capacity(keys.len());
@@ -1167,7 +1167,7 @@ mod tests {
         smt.db.put(b"n:legacy-node", [7u8; 32])?;
         smt.db.put(NODE_INDEX_VERSION_KEY, b"1")?;
         smt.node_cache_ready.store(false, Ordering::Release);
-        smt.node_cache.lock().expect("SMT node cache mutex poisoned").clear();
+        smt.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
 
         assert!(smt.proof(b"keep")?.0);
         assert_eq!(smt.db.get(ROOT_NODE_KEY)?.as_deref(), Some(root.as_slice()));

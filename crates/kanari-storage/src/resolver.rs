@@ -5,6 +5,7 @@
 
 use crate::move_vm_state::MoveVMState;
 use crate::object_storage::ObjectStore;
+use crate::state_view::StateViewRef;
 use anyhow::Result;
 use move_core_types::account_address::AccountAddress;
 use move_core_types::language_storage::{ModuleId, StructTag};
@@ -30,7 +31,7 @@ impl KanariMoveResolver {
     #[must_use]
     pub fn tracing_clone_with_overlay(
         &self,
-        overlay: Option<crate::StateOverlay>,
+        overlay: Option<StateViewRef>,
     ) -> (Self, Arc<Mutex<BTreeSet<Vec<u8>>>>) {
         let trace = Arc::new(Mutex::new(BTreeSet::new()));
         let resolver = self.tracing_clone_with_overlay_and_trace(overlay, trace.clone());
@@ -42,7 +43,7 @@ impl KanariMoveResolver {
     /// on behalf of a transaction lands in the same `ChangeSet` manifest.
     pub fn tracing_clone_with_overlay_and_trace(
         &self,
-        overlay: Option<crate::StateOverlay>,
+        overlay: Option<StateViewRef>,
         trace: Arc<Mutex<BTreeSet<Vec<u8>>>>,
     ) -> Self {
         Self {
