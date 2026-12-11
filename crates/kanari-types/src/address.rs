@@ -49,6 +49,111 @@ lazy_static! {
             .expect("DEV_ADDRESS constant is invalid");
 }
 
+/// Deployment genesis addresses: the dev wallet that receives the initial
+/// KANARI supply (and the `TreasuryCap<KANARI>` minted at genesis) and the
+/// DAO collector that receives every gas fee.
+///
+/// These are genesis parameters, not runtime configuration: they are chosen
+/// once when a chain's genesis is created, persisted by the engine at that
+/// moment, and immutable for the life of that database. Every node executing
+/// the same chain must use the same pair, because fee credits and genesis
+/// ownership are part of the consensus state. `canonical()` returns the
+/// addresses baked into the canonical genesis; a fresh deployment may
+/// override them at genesis creation time only (see `from_env`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenesisAddresses {
+    dev: [u8; Address::LENGTH],
+    dao: [u8; Address::LENGTH],
+}
+
+/// Environment variable read once at fresh-genesis creation to override the
+/// dev wallet in [`GenesisAddresses::from_env`].
+pub const GENESIS_DEV_ADDRESS_ENV: &str = "KANARI_GENESIS_DEV_ADDRESS";
+/// Environment variable read once at fresh-genesis creation to override the
+/// DAO fee collector in [`GenesisAddresses::from_env`].
+pub const GENESIS_DAO_ADDRESS_ENV: &str = "KANARI_GENESIS_DAO_ADDRESS";
+
+impl GenesisAddresses {
+    /// The canonical genesis pair (the `DEV_ADDRESS` / `DAO_ADDRESS`
+    /// constants). The canonical genesis root is computed for this pair.
+    #[must_use]
+    pub fn canonical() -> Self {
+        Self {
+            dev: Address::dev_account_address()
+                .to_vec()
+                .try_into()
+                .expect("dev address must be 32 bytes"),
+            dao: Address::dao_account_address()
+                .to_vec()
+                .try_into()
+                .expect("dao address must be 32 bytes"),
+        }
+    }
+
+    /// Build a pair from raw 32-byte addresses, rejecting zero addresses and
+    /// a dev/DAO pair that collapses mint and fee custody into one wallet.
+    pub fn new(dev: [u8; Address::LENGTH], dao: [u8; Address::LENGTH]) -> anyhow::Result<Self> {
+        let addresses = Self { dev, dao };
+        addresses.validate()?;
+        Ok(addresses)
+    }
+
+    /// Validate the pair: neither side may be the zero address, and dev and
+    /// DAO must differ so mint authority and fee custody stay separable.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.dev.iter().any(|b| *b != 0), "genesis dev address must not be zero");
+        anyhow::ensure!(self.dao.iter().any(|b| *b != 0), "genesis DAO address must not be zero");
+        anyhow::ensure!(self.dev != self.dao, "genesis dev and DAO addresses must differ");
+        Ok(())
+    }
+
+    /// Genesis addresses for a fresh deployment: canonical pair with either
+    /// side overridden from `KANARI_GENESIS_DEV_ADDRESS` /
+    /// `KANARI_GENESIS_DAO_ADDRESS` when set. Intended to be read exactly
+    /// once, at genesis creation; existing databases keep the pair persisted
+    /// at their genesis and ignore later values.
+    pub fn from_env() -> anyhow::Result<Self> {
+        let mut addresses = Self::canonical();
+        if let Ok(raw) = std::env::var(GENESIS_DEV_ADDRESS_ENV)
+            && !raw.trim().is_empty() {
+                addresses.dev = Self::parse(&raw, GENESIS_DEV_ADDRESS_ENV)?;
+            }
+        if let Ok(raw) = std::env::var(GENESIS_DAO_ADDRESS_ENV)
+            && !raw.trim().is_empty() {
+                addresses.dao = Self::parse(&raw, GENESIS_DAO_ADDRESS_ENV)?;
+            }
+        addresses.validate()?;
+        Ok(addresses)
+    }
+
+    fn parse(raw: &str, env_name: &str) -> anyhow::Result<[u8; Address::LENGTH]> {
+        let account = AccountAddress::from_hex_literal(raw.trim())
+            .with_context(|| format!("{env_name} is not a valid address: {raw:?}"))?;
+        account
+            .to_vec()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("{env_name} must resolve to a 32-byte address"))
+    }
+
+    /// Dev wallet (genesis supply + `TreasuryCap<KANARI>` recipient).
+    #[must_use]
+    pub fn dev(&self) -> AccountAddress {
+        AccountAddress::new(self.dev)
+    }
+
+    /// DAO collector (every gas fee).
+    #[must_use]
+    pub fn dao(&self) -> AccountAddress {
+        AccountAddress::new(self.dao)
+    }
+
+    /// Whether this pair is the canonical genesis pair.
+    #[must_use]
+    pub fn is_canonical(&self) -> bool {
+        *self == Self::canonical()
+    }
+}
+
 // Add this implementation at the end of the file, right before or after the std::error::Error impl
 impl From<AccountAddress> for Address {
     fn from(addr: AccountAddress) -> Self {
@@ -89,12 +194,14 @@ impl Address {
     /// Genesis/System address (0x0)
     pub const GENESIS_ADDRESS: &'static str = "0x0";
 
-    /// Dev wallet address that receives initial token supply
-    /// This matches the address in kanari.move genesis allocation
+    /// Canonical dev wallet address that receives initial token supply.
+    /// This is the canonical-genesis default only; deployments select their
+    /// pair via [`GenesisAddresses`] at genesis creation.
     pub const DEV_ADDRESS: &'static str =
         "0x3ba63b92aac5f2bff87e580e820b61faf1c5fe9ae12f0bc8addd931a340b3146";
 
-    /// DAO address that receives all gas fees
+    /// Canonical DAO address that receives all gas fees. Canonical-genesis
+    /// default only; see [`GenesisAddresses`].
     pub const DAO_ADDRESS: &'static str =
         "0x7e669cf309e9761beb2083d12564895ccea1389f2851a479edcc0d1ad19e4350";
 
@@ -465,6 +572,20 @@ mod tests {
             addr.to_hex_literal(),
             "0xd897adffc6bd9c4334506147d8ff3c29cbf986599876ecfd930889f856c0d9c5"
         );
+    }
+
+    #[test]
+    fn genesis_addresses_canonical_matches_constants_and_validates() {
+        let canonical = GenesisAddresses::canonical();
+        assert!(canonical.is_canonical());
+        assert_eq!(canonical.dev().to_hex_literal(), Address::DEV_ADDRESS);
+        assert_eq!(canonical.dao().to_hex_literal(), Address::DAO_ADDRESS);
+        assert!(canonical.validate().is_ok());
+
+        let dao_bytes: [u8; Address::LENGTH] =
+            canonical.dao().to_vec().try_into().expect("32-byte dao");
+        assert!(GenesisAddresses::new([0; Address::LENGTH], dao_bytes).is_err());
+        assert!(GenesisAddresses::new(dao_bytes, dao_bytes).is_err());
     }
 
     #[test]

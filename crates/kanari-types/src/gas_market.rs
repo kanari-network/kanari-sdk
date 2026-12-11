@@ -142,6 +142,9 @@ pub struct GasMarketModule;
 
 impl GasMarketModule {
     pub const GAS_MARKET_MODULE: &'static str = "gas_market";
+    pub const ADMIN_CAP_STRUCT: &'static str = "AdminCap";
+    pub const FEEDER_CAP_STRUCT: &'static str = "FeederCap";
+    pub const PRICE_TABLE_STRUCT: &'static str = "PriceTable";
 
     /// Micro-USD scale (6 decimals, USDC-style).
     pub const USD_SCALE: u64 = 1_000_000;
@@ -179,6 +182,21 @@ impl GasMarketModule {
     /// Fully qualified Move module path for `0x2::gas_market`.
     pub fn module_path() -> String {
         format!("{}::{}", Address::KANARI_SYSTEM_ADDRESS, Self::GAS_MARKET_MODULE)
+    }
+
+    /// Fully qualified `AdminCap` object type.
+    pub fn admin_cap_type() -> String {
+        format!("{}::{}", Self::module_path(), Self::ADMIN_CAP_STRUCT)
+    }
+
+    /// Fully qualified `FeederCap` object type.
+    pub fn feeder_cap_type() -> String {
+        format!("{}::{}", Self::module_path(), Self::FEEDER_CAP_STRUCT)
+    }
+
+    /// Fully qualified `PriceTable` object type.
+    pub fn price_table_type() -> String {
+        format!("{}::{}", Self::module_path(), Self::PRICE_TABLE_STRUCT)
     }
 
     /// USD fee for `gas_units`, in micro-USD.
