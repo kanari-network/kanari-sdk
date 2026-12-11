@@ -56,6 +56,8 @@ impl PackageModule {
         let Ok(tag) = StructTag::from_str(type_name) else {
             return false;
         };
-        tag.module_id().name().as_str() == Self::MODULE && tag.name.as_str() == Self::PACKAGE_STRUCT
+        tag.address == Address::kanari_system_account_address()
+            && tag.module_id().name().as_str() == Self::MODULE
+            && tag.name.as_str() == Self::PACKAGE_STRUCT
     }
 }

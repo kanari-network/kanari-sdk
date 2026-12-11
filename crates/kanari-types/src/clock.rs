@@ -72,7 +72,12 @@ impl ClockModule {
     /// Whether a type name is a `Clock` object type, matching the module and
     /// struct name regardless of the publishing address.
     pub fn is_clock_type(type_name: &str) -> bool {
-        type_name.contains(&format!("::{}::{}", Self::CLOCK_MODULE, Self::CLOCK_STRUCT))
+        // Address-strict: only the canonical system clock type counts, so a
+        // look-alike `Clock` struct from another publisher's `clock`
+        // module never inherits shared-clock treatment.
+        type_name
+            .strip_prefix(Address::KANARI_SYSTEM_ADDRESS)
+            .is_some_and(|rest| rest == format!("::{}::{}", Self::CLOCK_MODULE, Self::CLOCK_STRUCT))
     }
 }
 

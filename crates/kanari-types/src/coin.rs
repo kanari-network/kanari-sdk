@@ -258,7 +258,13 @@ impl CoinModule {
 
     /// Whether an object type is a `Coin<T>` object type.
     pub fn is_coin_object_type(object_type: &str) -> bool {
-        object_type.contains(&format!("::{}::{}<", Self::COIN_MODULE, Self::COIN_STRUCT))
+        // Canonical system coin only: address-strict prefix, so a
+        // look-alike `Coin` struct from another publisher's `coin` module
+        // (any address) never classifies as a canonical coin.
+        let Some(rest) = object_type.strip_prefix(Address::KANARI_SYSTEM_ADDRESS) else {
+            return false;
+        };
+        rest.starts_with(&format!("::{}::{}<", Self::COIN_MODULE, Self::COIN_STRUCT))
     }
 
     /// Extract the inner type `T` of a `Coin<T>` object type string
@@ -294,14 +300,19 @@ impl CoinModule {
     /// Whether a struct tag is the canonical `0x2::coin::Coin<T>`.
     #[must_use]
     pub fn is_coin_struct_tag(struct_tag: &StructTag) -> bool {
-        struct_tag.module.as_str() == Self::COIN_MODULE
+        // Address-strict: a same-named struct from another publisher's
+        // `coin` module is not the canonical system coin (supply
+        // accounting must never count it).
+        struct_tag.address == Address::kanari_system_account_address()
+            && struct_tag.module.as_str() == Self::COIN_MODULE
             && struct_tag.name.as_str() == Self::COIN_STRUCT
     }
 
     /// Whether a struct tag is the canonical `0x2::coin::TreasuryCap<T>`.
     #[must_use]
     pub fn is_treasury_cap_struct_tag(struct_tag: &StructTag) -> bool {
-        struct_tag.module.as_str() == Self::COIN_MODULE
+        struct_tag.address == Address::kanari_system_account_address()
+            && struct_tag.module.as_str() == Self::COIN_MODULE
             && struct_tag.name.as_str() == Self::TREASURY_CAP_STRUCT
     }
 

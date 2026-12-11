@@ -27,7 +27,8 @@ fn transfer_helper_builds_native_execute_function() {
         Transaction::PublishModule { .. }
         | Transaction::PublishPackage { .. }
         | Transaction::UpgradeModule { .. }
-        | Transaction::UpgradePackage { .. } => {
+        | Transaction::UpgradePackage { .. }
+        | Transaction::Programmable { .. } => {
             panic!("transfer helper must build a call")
         }
     }
@@ -65,7 +66,8 @@ fn transfer_helper_builds_execute_function_with_coin_input() {
         Transaction::PublishModule { .. }
         | Transaction::PublishPackage { .. }
         | Transaction::UpgradeModule { .. }
-        | Transaction::UpgradePackage { .. } => {
+        | Transaction::UpgradePackage { .. }
+        | Transaction::Programmable { .. } => {
             panic!("object transfer helper must build a call")
         }
     }
@@ -261,7 +263,8 @@ fn tampering_transaction_after_signing_invalidates_signature_cache() {
         Transaction::PublishModule { .. }
         | Transaction::PublishPackage { .. }
         | Transaction::UpgradeModule { .. }
-        | Transaction::UpgradePackage { .. } => {
+        | Transaction::UpgradePackage { .. }
+        | Transaction::Programmable { .. } => {
             unreachable!()
         }
     }
@@ -305,7 +308,8 @@ fn verified_transaction_rejects_tampered_signed_payload() {
         Transaction::PublishModule { .. }
         | Transaction::PublishPackage { .. }
         | Transaction::UpgradeModule { .. }
-        | Transaction::UpgradePackage { .. } => {
+        | Transaction::UpgradePackage { .. }
+        | Transaction::Programmable { .. } => {
             unreachable!()
         }
     }
@@ -435,4 +439,240 @@ fn bcs_round_trips_sparse_transaction_effects() {
     };
     let bytes = bcs::to_bytes(&effects).unwrap();
     assert_eq!(bcs::from_bytes::<TransactionEffects>(&bytes).unwrap(), effects);
+}
+
+fn ptb_test_input(object_id: &str) -> ObjectInput {
+    ObjectInput {
+        object_ref: ObjectRef::new(object_id.to_string(), 1, "digest".to_string()),
+        owner: Some(ObjectOwnerKind::AddressOwner("0x1".to_string())),
+        mutable: true,
+    }
+}
+
+fn ptb_test_tx() -> Transaction {
+    Transaction::Programmable {
+        sender: "0x1".to_string(),
+        commands: vec![
+            PtbCommand::MoveCall(PtbMoveCall {
+                package: "0x2".to_string(),
+                module: "pay".to_string(),
+                function: "split_and_transfer".to_string(),
+                type_args: vec!["0x2::kanari::KANARI".to_string()],
+                args: vec![
+                    PtbArg::Pure(vec![9u8; 32]),
+                    PtbArg::Result { command: 0, index: 0 },
+                    PtbArg::CreatedObject { command: 0, index: 1 },
+                    PtbArg::NestedResult { command: 0, result: 0, index: 2 },
+                ],
+                object_inputs: vec![ptb_test_input("0x1")],
+            }),
+            PtbCommand::TransferObjects {
+                objects: vec![PtbArg::CreatedObject { command: 0, index: 0 }],
+                address: PtbArg::Pure(vec![4u8; 32]),
+                object_inputs: vec![],
+            },
+            PtbCommand::SplitCoins {
+                coin: PtbArg::Pure(vec![2u8; 32]),
+                amounts: vec![PtbArg::Pure(vec![1, 0, 0, 0, 0, 0, 0, 0])],
+                object_inputs: vec![ptb_test_input("0x2")],
+            },
+            PtbCommand::MergeCoins {
+                destination: PtbArg::Pure(vec![3u8; 32]),
+                sources: vec![PtbArg::Result { command: 2, index: 0 }],
+                object_inputs: vec![ptb_test_input("0x3"), ptb_test_input("0x4")],
+            },
+            PtbCommand::MakeMoveVec {
+                elements: vec![
+                    PtbArg::Pure(vec![7u8; 8]),
+                    PtbArg::NestedResult { command: 2, result: 0, index: 0 },
+                ],
+                object_inputs: vec![],
+            },
+            PtbCommand::Publish {
+                modules: vec![PublishedModule {
+                    module_name: "m".to_string(),
+                    module_bytes: vec![1, 2, 3],
+                }],
+                dependencies: vec!["0x2".to_string()],
+                object_inputs: vec![],
+            },
+            PtbCommand::Upgrade {
+                modules: vec![PublishedModule {
+                    module_name: "m".to_string(),
+                    module_bytes: vec![4, 5],
+                }],
+                dependencies: vec![],
+                object_inputs: vec![],
+            },
+        ],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![ObjectRef::new("0x9", 1, "gas-digest".to_string())],
+            owner: "0x1".to_string(),
+            budget: 1_000_000,
+            price: 1,
+            coin_type: None,
+            price_version: None,
+        }),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    }
+}
+
+#[test]
+fn ptb_bcs_round_trips_all_command_and_arg_kinds() {
+    let tx = ptb_test_tx();
+    let bytes = bcs::to_bytes(&tx).unwrap();
+    let decoded: Transaction = bcs::from_bytes(&bytes).unwrap();
+    assert_eq!(bcs::to_bytes(&decoded).unwrap(), bytes);
+    assert_eq!(decoded.hash(), tx.hash());
+    assert!(matches!(decoded, Transaction::Programmable { .. }));
+}
+
+#[test]
+fn ptb_object_inputs_union_includes_native_commands() {
+    let tx = ptb_test_tx();
+    let ids: Vec<String> =
+        tx.object_inputs().iter().map(|input| input.object_ref.object_id.clone()).collect();
+    assert_eq!(ids, vec!["0x1", "0x2", "0x3", "0x4"]);
+
+    let keys = tx.object_access_keys();
+    for expected in ["object:0x1", "object:0x2", "object:0x3", "object:0x4", "object:0x9"] {
+        assert!(
+            keys.iter().any(|key| key == expected),
+            "missing access key {expected} in {keys:?}"
+        );
+    }
+}
+
+#[test]
+fn ptb_pure_helpers_encode_expected_bcs() {
+    assert_eq!(PtbArg::pure_u64(42), PtbArg::Pure(vec![42, 0, 0, 0, 0, 0, 0, 0]));
+    assert_eq!(PtbArg::pure_u64(100_000), PtbArg::Pure(vec![160, 134, 1, 0, 0, 0, 0, 0]));
+    assert_eq!(PtbArg::pure_bool(true), PtbArg::Pure(vec![1]));
+    assert_eq!(
+        PtbArg::pure_u128(1),
+        PtbArg::Pure(vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(PtbArg::pure_string("hi"), PtbArg::Pure(vec![2, b'h', b'i']));
+    let addr = AccountAddress::from_hex_literal("0x2").unwrap();
+    assert_eq!(PtbArg::pure_address(&addr), PtbArg::Pure(addr.to_vec()));
+    assert_eq!(PtbArg::pure_bytes(vec![9, 8, 7]), PtbArg::Pure(vec![9, 8, 7]));
+    // Round-trip through BCS like the others.
+    let bytes = bcs::to_bytes(&PtbArg::pure_u64(7)).unwrap();
+    assert_eq!(bcs::from_bytes::<PtbArg>(&bytes).unwrap(), PtbArg::pure_u64(7));
+}
+
+#[test]
+fn ptb_builder_threads_split_handles_into_transfer() {
+    let mut builder = PtbBuilder::new("0x1");
+    let coins =
+        builder.split_coins(PtbBuilderArg::object(ptb_test_input("0x1")).unwrap(), vec![100, 200]);
+    builder.transfer_objects(vec![coins[1].clone()], PtbBuilderArg::pure_u64(7));
+    let Transaction::Programmable { commands, .. } = builder.build() else {
+        panic!("builder always builds a Programmable transaction");
+    };
+    assert_eq!(commands.len(), 2);
+    match &commands[0] {
+        PtbCommand::SplitCoins { amounts, object_inputs, .. } => {
+            assert_eq!(amounts[0], PtbArg::pure_u64(100));
+            assert_eq!(amounts[1], PtbArg::pure_u64(200));
+            assert_eq!(object_inputs.len(), 1, "coin input registered by object() arg");
+            assert_eq!(object_inputs[0].object_ref.object_id, "0x1");
+        }
+        other => panic!("expected SplitCoins, got {other:?}"),
+    }
+    match &commands[1] {
+        PtbCommand::TransferObjects { objects, address, object_inputs } => {
+            assert_eq!(objects[0], PtbArg::NestedResult { command: 0, result: 0, index: 1 });
+            assert_eq!(*address, PtbArg::pure_u64(7));
+            assert!(object_inputs.is_empty(), "created coins need no declaration");
+        }
+        other => panic!("expected TransferObjects, got {other:?}"),
+    }
+}
+
+#[test]
+fn ptb_builder_move_call_handles_and_input_dedup() {
+    let mut builder = PtbBuilder::new("0x1");
+    // Same object arg twice in one call: registered once, both args resolve
+    // to its address bytes.
+    let coin_arg = PtbBuilderArg::object(ptb_test_input("0x2")).unwrap();
+    let call = builder.move_call(
+        "0x2",
+        "coin",
+        "value",
+        vec!["0x2::kanari::KANARI".to_string()],
+        vec![coin_arg.clone(), coin_arg],
+    );
+    assert_eq!(call.command(), 0);
+    builder.move_call(
+        "0x2",
+        "pay",
+        "split_and_transfer",
+        vec![],
+        vec![call.result(0), call.nested(0, 1), call.created(2)],
+    );
+    let Transaction::Programmable { commands, gas_limit, gas_price, .. } = builder.build() else {
+        panic!("builder always builds a Programmable transaction");
+    };
+    assert_eq!((gas_limit, gas_price), (1_000_000, 1));
+    match &commands[0] {
+        PtbCommand::MoveCall(call) => {
+            assert_eq!(call.object_inputs.len(), 1, "duplicate object args register once");
+            assert_eq!(call.args[0], call.args[1]);
+        }
+        other => panic!("expected MoveCall, got {other:?}"),
+    }
+    match &commands[1] {
+        PtbCommand::MoveCall(call) => {
+            assert_eq!(call.args[0], PtbArg::Result { command: 0, index: 0 });
+            assert_eq!(call.args[1], PtbArg::NestedResult { command: 0, result: 0, index: 1 });
+            assert_eq!(call.args[2], PtbArg::CreatedObject { command: 0, index: 2 });
+        }
+        other => panic!("expected MoveCall, got {other:?}"),
+    }
+}
+
+#[test]
+fn ptb_builder_tx_level_input_attaches_once_and_gas_coin_arg() {
+    let mut builder = PtbBuilder::new("0x1");
+    let coin_arg = builder.object_input(ptb_test_input("0x7")).unwrap();
+    // Re-registering the same object returns the same tx-level handle.
+    let coin_arg_again = builder.object_input(ptb_test_input("0x7")).unwrap();
+    assert_eq!(coin_arg, coin_arg_again);
+
+    builder.move_call("0x2", "coin", "value", vec![], vec![coin_arg.clone()]);
+    builder.move_call("0x2", "coin", "value", vec![], vec![coin_arg, builder.gas_coin()]);
+
+    let Transaction::Programmable { commands, .. } = builder.build() else {
+        panic!("builder always builds a Programmable transaction");
+    };
+    match &commands[0] {
+        PtbCommand::MoveCall(call) => {
+            assert_eq!(call.object_inputs.len(), 1, "tx input attaches on first use");
+            assert_eq!(call.args[0], PtbArg::Input(0));
+        }
+        other => panic!("expected MoveCall, got {other:?}"),
+    }
+    match &commands[1] {
+        PtbCommand::MoveCall(call) => {
+            assert!(call.object_inputs.is_empty(), "already attached on command 0");
+            assert_eq!(call.args[0], PtbArg::Input(0));
+            assert_eq!(call.args[1], PtbArg::GasCoin);
+        }
+        other => panic!("expected MoveCall, got {other:?}"),
+    }
+}
+
+#[test]
+fn ptb_all_args_covers_every_command_kind() {
+    let tx = ptb_test_tx();
+    let Transaction::Programmable { commands, .. } = &tx else {
+        panic!("expected programmable transaction");
+    };
+    let arg_counts: Vec<usize> = commands.iter().map(|command| command.all_args().len()).collect();
+    assert_eq!(arg_counts, vec![4, 2, 2, 2, 2, 0, 0]);
+    assert!(matches!(commands[0].all_args()[1], PtbArg::Result { .. }));
+    assert!(matches!(commands[0].all_args()[3], PtbArg::NestedResult { .. }));
+    assert!(matches!(commands[4].all_args()[1], PtbArg::NestedResult { .. }));
 }
