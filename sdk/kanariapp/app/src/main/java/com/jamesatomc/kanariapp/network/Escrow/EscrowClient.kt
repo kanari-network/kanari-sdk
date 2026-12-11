@@ -7,12 +7,13 @@ import com.jamesatomc.kanariapp.network.DEFAULT_GAS_SETTINGS
 import com.jamesatomc.kanariapp.network.GasSettings
 import com.jamesatomc.kanariapp.network.KanariClient
 import com.jamesatomc.kanariapp.network.bcsEncodeU64
-import com.jamesatomc.kanariapp.network.buildCallFunction
-import com.jamesatomc.kanariapp.network.models.CallFunctionData
+import com.jamesatomc.kanariapp.network.PtbArg
+import com.jamesatomc.kanariapp.network.PtbCommand
+import com.jamesatomc.kanariapp.network.PtbMoveCall
+import com.jamesatomc.kanariapp.network.ProgrammableTransactionData
 import com.jamesatomc.kanariapp.network.models.EscrowDeployment
 import com.jamesatomc.kanariapp.network.models.KanariEnvironment
-import kotlinx.serialization.json.addAll
-import kotlinx.serialization.json.buildJsonArray
+import com.jamesatomc.kanariapp.network.models.ObjectInfo
 
 internal const val ESCROW_MODULE = "escrow"
 
@@ -38,27 +39,30 @@ suspend fun KanariClient.buildEscrowCreateDeal(
     sellerAddress: String,
     amount: Long,
     description: String,
-    coinObjectId: String,
+    coin: ObjectInfo,
     tokenType: String,
     gas: GasSettings = DEFAULT_GAS_SETTINGS
-): CallFunctionData {
-    // Pass object IDs as args and let node infer object inputs from bytecode (DeepBook-style).
-    val normalizedCoin = normalizeAddress(coinObjectId)
-    return buildCallFunction(
-        sender = sender,
-        packageId = deployment.packageId,
-        module = ESCROW_MODULE,
-        function = "create_deal",
-        typeArgs = listOf(tokenType),
-        args = buildJsonArray {
-            add(buildJsonArray { addAll(bcsEncodeString(dealId)) })
-            add(buildJsonArray { addAll(hexToBytes(normalizeAddress(sellerAddress)).map { it.toInt() and 0xFF }) })
-            add(buildJsonArray { addAll(bcsEncodeU64(amount)) })
-            add(buildJsonArray { addAll(bcsEncodeString(description)) })
-            add(buildJsonArray { addAll(hexToBytes(normalizedCoin).map { it.toInt() and 0xFF }) })
-        },
-        gas = gas
+): ProgrammableTransactionData {
+    val commands = listOf(
+        PtbCommand.MoveCall(
+            PtbMoveCall(
+                packageAddr = deployment.packageId,
+                module = ESCROW_MODULE,
+                function = "create_deal",
+                typeArgs = listOf(tokenType),
+                args = listOf(
+                    PtbArg.Pure(bcsEncodeString(dealId)),
+                    PtbArg.Pure(hexToBytes(normalizeAddress(sellerAddress)).map { it.toInt() and 0xFF }),
+                    PtbArg.Pure(bcsEncodeU64(amount)),
+                    PtbArg.Pure(bcsEncodeString(description)),
+                    PtbArg.InputRef(0),
+                ),
+                objectInputs = listOf(ptbObjectInput(coin, mutable = true)),
+            )
+        )
     )
+    return buildProgrammableTransaction(sender, commands, gas)
+        ?: throw Exception("Failed to build escrow create deal: RPC returned no data")
 }
 
 suspend fun KanariClient.buildEscrowConfirmDelivery(
@@ -68,21 +72,26 @@ suspend fun KanariClient.buildEscrowConfirmDelivery(
     proofObjectId: String,
     coinType: String,
     gas: GasSettings = DEFAULT_GAS_SETTINGS
-): CallFunctionData {
-    val normalizedDealId = normalizeAddress(dealObjectId)
-    val normalizedProofId = normalizeAddress(proofObjectId)
-    return buildCallFunction(
-        sender = sender,
-        packageId = deployment.packageId,
-        module = ESCROW_MODULE,
-        function = "confirm_delivery",
-        typeArgs = listOf(coinType),
-        args = buildJsonArray {
-            add(buildJsonArray { addAll(hexToBytes(normalizedDealId).map { it.toInt() and 0xFF }) })
-            add(buildJsonArray { addAll(hexToBytes(normalizedProofId).map { it.toInt() and 0xFF }) })
-        },
-        gas = gas
+): ProgrammableTransactionData {
+    val deal = getObject(dealObjectId)
+    val proof = getObject(proofObjectId)
+    val commands = listOf(
+        PtbCommand.MoveCall(
+            PtbMoveCall(
+                packageAddr = deployment.packageId,
+                module = ESCROW_MODULE,
+                function = "confirm_delivery",
+                typeArgs = listOf(coinType),
+                args = listOf(PtbArg.InputRef(0), PtbArg.InputRef(1)),
+                objectInputs = listOf(
+                    ptbObjectInput(deal, mutable = true),
+                    ptbObjectInput(proof, mutable = true),
+                ),
+            )
+        )
     )
+    return buildProgrammableTransaction(sender, commands, gas)
+        ?: throw Exception("Failed to build escrow confirm delivery: RPC returned no data")
 }
 
 suspend fun KanariClient.buildEscrowReleaseFunds(
@@ -92,21 +101,26 @@ suspend fun KanariClient.buildEscrowReleaseFunds(
     proofObjectId: String,
     coinType: String,
     gas: GasSettings = DEFAULT_GAS_SETTINGS
-): CallFunctionData {
-    val normalizedDealId = normalizeAddress(dealObjectId)
-    val normalizedProofId = normalizeAddress(proofObjectId)
-    return buildCallFunction(
-        sender = sender,
-        packageId = deployment.packageId,
-        module = ESCROW_MODULE,
-        function = "release_funds",
-        typeArgs = listOf(coinType),
-        args = buildJsonArray {
-            add(buildJsonArray { addAll(hexToBytes(normalizedDealId).map { it.toInt() and 0xFF }) })
-            add(buildJsonArray { addAll(hexToBytes(normalizedProofId).map { it.toInt() and 0xFF }) })
-        },
-        gas = gas
+): ProgrammableTransactionData {
+    val deal = getObject(dealObjectId)
+    val proof = getObject(proofObjectId)
+    val commands = listOf(
+        PtbCommand.MoveCall(
+            PtbMoveCall(
+                packageAddr = deployment.packageId,
+                module = ESCROW_MODULE,
+                function = "release_funds",
+                typeArgs = listOf(coinType),
+                args = listOf(PtbArg.InputRef(0), PtbArg.InputRef(1)),
+                objectInputs = listOf(
+                    ptbObjectInput(deal, mutable = true),
+                    ptbObjectInput(proof, mutable = true),
+                ),
+            )
+        )
     )
+    return buildProgrammableTransaction(sender, commands, gas)
+        ?: throw Exception("Failed to build escrow release funds: RPC returned no data")
 }
 
 suspend fun KanariClient.buildEscrowRaiseDispute(
@@ -117,20 +131,28 @@ suspend fun KanariClient.buildEscrowRaiseDispute(
     reason: String,
     coinType: String,
     gas: GasSettings = DEFAULT_GAS_SETTINGS
-): CallFunctionData {
-    val normalizedDealId = normalizeAddress(dealObjectId)
-    val normalizedProofId = normalizeAddress(proofObjectId)
-    return buildCallFunction(
-        sender = sender,
-        packageId = deployment.packageId,
-        module = ESCROW_MODULE,
-        function = "raise_dispute",
-        typeArgs = listOf(coinType),
-        args = buildJsonArray {
-            add(buildJsonArray { addAll(hexToBytes(normalizedDealId).map { it.toInt() and 0xFF }) })
-            add(buildJsonArray { addAll(hexToBytes(normalizedProofId).map { it.toInt() and 0xFF }) })
-            add(buildJsonArray { addAll(bcsEncodeString(reason)) })
-        },
-        gas = gas
+): ProgrammableTransactionData {
+    val deal = getObject(dealObjectId)
+    val proof = getObject(proofObjectId)
+    val commands = listOf(
+        PtbCommand.MoveCall(
+            PtbMoveCall(
+                packageAddr = deployment.packageId,
+                module = ESCROW_MODULE,
+                function = "raise_dispute",
+                typeArgs = listOf(coinType),
+                args = listOf(
+                    PtbArg.InputRef(0),
+                    PtbArg.InputRef(1),
+                    PtbArg.Pure(bcsEncodeString(reason)),
+                ),
+                objectInputs = listOf(
+                    ptbObjectInput(deal, mutable = true),
+                    ptbObjectInput(proof, mutable = true),
+                ),
+            )
+        )
     )
+    return buildProgrammableTransaction(sender, commands, gas)
+        ?: throw Exception("Failed to build escrow raise dispute: RPC returned no data")
 }

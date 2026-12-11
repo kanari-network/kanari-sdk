@@ -1,5 +1,6 @@
 package com.jamesatomc.kanariapp.ui.screens
 
+import com.jamesatomc.kanariapp.network.DEFAULT_GAS_RESERVE_MIST
 import com.jamesatomc.kanariapp.network.models.AccountInfo
 import com.jamesatomc.kanariapp.network.models.ObjectInfo
 import com.jamesatomc.kanariapp.network.models.TokenBalance
@@ -18,7 +19,9 @@ class MaxSpendableAmountTest {
             )
         )
 
-        assertEquals(4_000_000L, maxSpendableAmount(token(USD, "USD", usdBalance), account))
+        // Only the 4M USD coin covers the current 1M USD gas reserve, so
+        // it is kept whole as the gas coin and only the 600k coin spends.
+        assertEquals(600_000L, maxSpendableAmount(token(USD, "USD", usdBalance), account))
     }
 
     @Test
@@ -27,7 +30,7 @@ class MaxSpendableAmountTest {
         val account = AccountInfo(
             ownedObjects = listOf(
                 coin("0x1", USD, 4_000_000uL),
-                coin("0x2", KANARI, 100_000uL),
+                coin("0x2", KANARI, DEFAULT_GAS_RESERVE_MIST),
             )
         )
 

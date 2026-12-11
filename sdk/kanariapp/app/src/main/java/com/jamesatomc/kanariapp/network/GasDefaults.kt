@@ -4,7 +4,14 @@ import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.put
 
 internal const val DEFAULT_GAS_PRICE: ULong = 1uL
-internal const val DEFAULT_GAS_LIMIT: ULong = 100_000uL
+
+// Mirrors the node's own default when a transaction carries no explicit
+// gas limit (entry execution defaults to 1M units). The older 100k cap
+// predates production native pricing: flows that share/freeze objects or
+// emit several events (e.g. escrow create_deal) now exceed it and abort
+// OUT_OF_GAS on-chain. The limit is a ceiling, not a charge — settlement
+// debits only gas actually used.
+internal const val DEFAULT_GAS_LIMIT: ULong = 1_000_000uL
 
 data class GasSettings(
     val limit: ULong = DEFAULT_GAS_LIMIT,
