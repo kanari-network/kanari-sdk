@@ -154,7 +154,7 @@ ethnum = { version = "1.5.3", default-features = true }                         
 # ============================================================================
 # Cryptography - Post-Quantum (PQC)
 # ============================================================================
-ml-dsa = { version = "0.1.2", features = ["zeroize"] }                              # Pure Rust FIPS 204 ML-DSA signatures
+ml-dsa = { version = "0.1.3", features = ["zeroize"] }                              # Pure Rust FIPS 204 ML-DSA signatures
 slh-dsa = { version = "0.2.0", features = ["zeroize"] }                        # Pure Rust FIPS 205 SLH-DSA signatures
 ## Classical crypto via AWS-LC (KEM / key-agreement support). Uses prebuilt NASM.
 falcon = { package = "falcon-rs", version = "0.4.0", features = ["std"] }           # Pure Rust FIPS 206 FN-DSA/Falcon signatures
@@ -178,7 +178,7 @@ zstd = "0.14.5"                                                                 
 # Caching & Performance Optimization
 # ============================================================================
 lru = "0.19.2"                                                                      # LRU cache
-ahash = "0.8.16"                                                                    # Fast non-cryptographic hasher
+ahash = "0.8.17"                                                                    # Fast non-cryptographic hasher
 
 # ============================================================================
 # Error Handling & Result Types
@@ -239,7 +239,7 @@ ark-crypto-primitives = { version = "0.6.1", features = ["constraints", "crh"] }
 # ============================================================================
 # Time & Date Handling
 # ============================================================================
-chrono = { version = "0.4.45", features = ["serde"] }
+chrono = { version = "0.4.46", features = ["serde"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 # ============================================================================
@@ -268,7 +268,7 @@ tikv-jemallocator = { git = "https://github.com/jamesatomc/jemallocator.git", fe
 # ============================================================================
 # Database
 # ============================================================================
-rusqlite = { version = "0.43.0", features = ["bundled", "chrono", "serde_json"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "chrono", "serde_json"] }
 
 # ============================================================================
 # Proc Macro Dependencies
