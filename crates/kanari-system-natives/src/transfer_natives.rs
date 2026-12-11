@@ -101,7 +101,13 @@ fn object_id_hex_from_data(obj_data: &[u8]) -> PartialVMResult<String> {
         ));
     }
 
-    Ok(format!("0x{}", hex::encode(&obj_data[..AccountAddress::LENGTH])))
+    kanari_types::object::object_id_from_address_bytes(&obj_data[..AccountAddress::LENGTH])
+        .ok_or_else(|| {
+            PartialVMError::new(move_core_types::vm_status::StatusCode::INTERNAL_TYPE_ERROR)
+                .with_message(
+                    "Transferred object has no valid UID; refusing to persist transfer".to_string(),
+                )
+        })
 }
 
 fn record_transferred_object(context: &mut NativeContext, obj: TransferredObject) {
@@ -161,26 +167,99 @@ pub fn make_all(gas_params: GasParameters) -> impl Iterator<Item = (String, Nati
 
 // transfer::transfer_with_uid<T: key + store>(obj: T, recipient: address)
 // Tracks transferred objects in the transaction-local native context extensions
+// transfer::transfer_with_uid<T: key + store>(obj: T, recipient: address)
+// Tracks transferred objects in the transaction-local native context extensions
 fn native_transfer_with_uid(
     gas_params: &TransferWithUidGasParameters,
+    context: &mut NativeContext,
+    ty_args: Vec<Type>,
+    arguments: VecDeque<move_vm_types::values::Value>,
+) -> PartialVMResult<NativeResult> {
+    native_transfer_impl(
+        TransferKind::Transfer,
+        gas_params.base,
+        gas_params.per_byte,
+        context,
+        ty_args,
+        arguments,
+    )
+}
+
+// transfer::freeze_object<T: key + store>(obj: T)
+// Freezes the object (makes it immutable) and tracks it in native context
+fn native_freeze_object(
+    gas_params: &FreezeObjectGasParameters,
+    context: &mut NativeContext,
+    ty_args: Vec<Type>,
+    arguments: VecDeque<move_vm_types::values::Value>,
+) -> PartialVMResult<NativeResult> {
+    native_transfer_impl(
+        TransferKind::Freeze,
+        gas_params.base,
+        gas_params.per_byte,
+        context,
+        ty_args,
+        arguments,
+    )
+}
+
+// transfer::share_object<T: key + store>(obj: T)
+// Marks the object shared: anyone can use it as a mutable transaction input.
+// Shared objects stay mutable (unlike frozen) but lose single-owner control.
+fn native_share_object(
+    gas_params: &ShareObjectGasParameters,
+    context: &mut NativeContext,
+    ty_args: Vec<Type>,
+    arguments: VecDeque<move_vm_types::values::Value>,
+) -> PartialVMResult<NativeResult> {
+    native_transfer_impl(
+        TransferKind::Share,
+        gas_params.base,
+        gas_params.per_byte,
+        context,
+        ty_args,
+        arguments,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum TransferKind {
+    Transfer,
+    Freeze,
+    Share,
+}
+
+/// Shared implementation for transfer_with_uid / freeze_object /
+/// share_object: identical pop/validate/charge/serialize/record flow,
+/// differing only in argument shape (recipient present only for
+/// transfer) and the recorded ownership flags.
+fn native_transfer_impl(
+    kind: TransferKind,
+    base: InternalGas,
+    per_byte: InternalGasPerByte,
     context: &mut NativeContext,
     ty_args: Vec<Type>,
     mut arguments: VecDeque<move_vm_types::values::Value>,
 ) -> PartialVMResult<NativeResult> {
     use move_vm_types::natives::function::NativeResult as NR;
 
-    expect_native_signature(arguments.len(), 2, ty_args.len(), 1)?;
+    let expected_args = match kind {
+        TransferKind::Transfer => 2,
+        TransferKind::Freeze | TransferKind::Share => 1,
+    };
+    expect_native_signature(arguments.len(), expected_args, ty_args.len(), 1)?;
 
-    // Pop arguments: recipient (address), obj (generic T with key+store)
-    let recipient = pop_arg!(arguments, AccountAddress);
+    // transfer_with_uid pops (recipient, obj); freeze/share pop obj only.
+    let recipient = match kind {
+        TransferKind::Transfer => pop_arg!(arguments, AccountAddress),
+        TransferKind::Freeze | TransferKind::Share => AccountAddress::ZERO,
+    };
     let obj_val = arguments.pop_back().ok_or_else(|| {
         PartialVMError::new(move_core_types::vm_status::StatusCode::INTERNAL_TYPE_ERROR)
             .with_message("Missing object argument".to_string())
     })?;
 
     let ty = &ty_args[0];
-
-    // Extract type information and convert runtime Type -> TypeTag -> human-readable string
     let type_tag = context.type_to_type_tag(ty)?;
     let type_str = format!("{}", type_tag);
 
@@ -191,136 +270,25 @@ fn native_transfer_with_uid(
         return Ok(NR::err(context.gas_used(), E_TYPE_NAME_TOO_LONG));
     }
 
-    native_charge_gas_early_exit!(context, gas_params.base);
+    native_charge_gas_early_exit!(context, base);
 
-    // Persist only fully serialized objects with a real UID.
-    // Object identity and state reconciliation must come from VM object bytes.
     let obj_data = serialize_object_data(context, ty, &obj_val)?;
-
-    // Capture data length for gas metering before moving obj_data
-    let data_len = obj_data.len() as u64;
-    native_charge_gas_early_exit!(context, gas_params.per_byte * NumBytes::new(data_len));
-
-    // Extract real UID from object data (first 32 bytes)
-    // In Kanari/Sui Move, objects with `key` have `UID` as the first field.
-    // `UID` -> `ID` -> `address` (32 bytes).
-    // So the first 32 bytes of the BCS serialized data represent the Object ID.
+    native_charge_gas_early_exit!(context, per_byte * NumBytes::new(obj_data.len() as u64));
     let object_id_hex = object_id_hex_from_data(&obj_data)?;
 
-    // Store transfer in the transaction-local native context extension
-    // Limit the mutable borrow of the extensions to a small scope to avoid
-    // borrow conflicts with later calls on `context`.
+    let (is_frozen, is_shared) = match kind {
+        TransferKind::Transfer => (false, false),
+        TransferKind::Freeze => (true, false),
+        TransferKind::Share => (false, true),
+    };
     let obj = TransferredObject {
         object_id: object_id_hex,
         object_type: type_str,
         recipient,
         data: obj_data,
         should_persist: true,
-        is_frozen: false,
-        is_shared: false,
-    };
-    record_transferred_object(context, obj);
-
-    Ok(NR::ok(context.gas_used(), smallvec![]))
-}
-
-// transfer::freeze_object<T: key + store>(obj: T)
-// Freezes the object (makes it immutable) and tracks it in native context
-fn native_freeze_object(
-    gas_params: &FreezeObjectGasParameters,
-    context: &mut NativeContext,
-    ty_args: Vec<Type>,
-    mut arguments: VecDeque<move_vm_types::values::Value>,
-) -> PartialVMResult<NativeResult> {
-    use move_vm_types::natives::function::NativeResult as NR;
-
-    expect_native_signature(arguments.len(), 1, ty_args.len(), 1)?;
-
-    // Pop argument: obj (generic T with key+store)
-    let obj_val = arguments.pop_back().ok_or_else(|| {
-        PartialVMError::new(move_core_types::vm_status::StatusCode::INTERNAL_TYPE_ERROR)
-            .with_message("Missing object argument".to_string())
-    })?;
-
-    let ty = &ty_args[0];
-
-    let type_tag = context.type_to_type_tag(ty)?;
-    let type_str = format!("{}", type_tag);
-
-    if type_str.len() > TYPE_NAME_MAX_LEN {
-        return Ok(NR::err(context.gas_used(), E_TYPE_NAME_TOO_LONG));
-    }
-
-    native_charge_gas_early_exit!(context, gas_params.base);
-
-    let obj_data = serialize_object_data(context, ty, &obj_val)?;
-
-    let data_len = obj_data.len() as u64;
-    native_charge_gas_early_exit!(context, gas_params.per_byte * NumBytes::new(data_len));
-
-    // Extract real UID from object data (first 32 bytes)
-    // Objects with `key` have `UID` as the first field.
-    let object_id_hex = object_id_hex_from_data(&obj_data)?;
-
-    let obj = TransferredObject {
-        object_id: object_id_hex,
-        object_type: type_str,
-        recipient: AccountAddress::ZERO, // Frozen objects don't have a specific owner
-        data: obj_data,
-        should_persist: true,
-        is_frozen: true,
-        is_shared: false,
-    };
-    record_transferred_object(context, obj);
-
-    Ok(NR::ok(context.gas_used(), smallvec![]))
-}
-
-// transfer::share_object<T: key + store>(obj: T)
-// Marks the object shared: anyone can use it as a mutable transaction input.
-// Shared objects stay mutable (unlike frozen) but lose single-owner control.
-fn native_share_object(
-    gas_params: &ShareObjectGasParameters,
-    context: &mut NativeContext,
-    ty_args: Vec<Type>,
-    mut arguments: VecDeque<move_vm_types::values::Value>,
-) -> PartialVMResult<NativeResult> {
-    use move_vm_types::natives::function::NativeResult as NR;
-
-    expect_native_signature(arguments.len(), 1, ty_args.len(), 1)?;
-
-    // Pop argument: obj (generic T with key+store)
-    let obj_val = arguments.pop_back().ok_or_else(|| {
-        PartialVMError::new(move_core_types::vm_status::StatusCode::INTERNAL_TYPE_ERROR)
-            .with_message("Missing object argument".to_string())
-    })?;
-
-    let ty = &ty_args[0];
-
-    let type_tag = context.type_to_type_tag(ty)?;
-    let type_str = format!("{}", type_tag);
-
-    if type_str.len() > TYPE_NAME_MAX_LEN {
-        return Ok(NR::err(context.gas_used(), E_TYPE_NAME_TOO_LONG));
-    }
-
-    native_charge_gas_early_exit!(context, gas_params.base);
-
-    let obj_data = serialize_object_data(context, ty, &obj_val)?;
-
-    let data_len = obj_data.len() as u64;
-    native_charge_gas_early_exit!(context, gas_params.per_byte * NumBytes::new(data_len));
-
-    let object_id_hex = object_id_hex_from_data(&obj_data)?;
-
-    let obj = TransferredObject {
-        object_id: object_id_hex,
-        object_type: type_str,
-        recipient: AccountAddress::ZERO, // Shared objects have no single owner
-        data: obj_data,
-        should_persist: true,
-        is_frozen: false,
-        is_shared: true,
+        is_frozen,
+        is_shared,
     };
     record_transferred_object(context, obj);
 

@@ -19,7 +19,6 @@ move-vm-runtime = { workspace = true }
 move-vm-types = { workspace = true }
 
 log = { workspace = true }
-blake2 = { workspace = true }
 sha3 = { workspace = true }
 sha2 = { workspace = true }
 

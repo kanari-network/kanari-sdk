@@ -1,7 +1,6 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use blake2::{Blake2b, Digest, digest::consts::U32};
 use move_core_types::account_address::AccountAddress;
 use move_core_types::gas_algebra::{InternalGas, InternalGasPerByte, NumBytes};
 use move_vm_runtime::native_charge_gas_early_exit;
@@ -73,23 +72,13 @@ fn native_derive_id(
 }
 
 fn derive_object_address(tx_hash: &[u8], ids_created: u64) -> PartialVMResult<AccountAddress> {
-    if tx_hash.len() != 32 {
-        return Err(PartialVMError::new(
-            move_core_types::vm_status::StatusCode::INTERNAL_TYPE_ERROR,
-        )
-        .with_message(format!("Transaction digest must be 32 bytes, got {}", tx_hash.len())));
-    }
-
-    let mut hasher = Blake2b::<U32>::new();
-    hasher.update([0xf1]);
-    hasher.update(tx_hash);
-    hasher.update(ids_created.to_le_bytes());
-    let digest = hasher.finalize();
-
-    AccountAddress::from_bytes(digest.as_slice()).map_err(|error| {
-        PartialVMError::new(move_core_types::vm_status::StatusCode::INTERNAL_TYPE_ERROR)
-            .with_message(format!("Failed to create object address from digest: {error}"))
-    })
+    // Single canonical implementation lives in kanari-types so native PTB
+    // commands in the core executor derive ids identically.
+    kanari_types::tx_context::TxContextModule::derive_object_address(tx_hash, ids_created)
+        .ok_or_else(|| {
+            PartialVMError::new(move_core_types::vm_status::StatusCode::INTERNAL_TYPE_ERROR)
+                .with_message(format!("Transaction digest must be 32 bytes, got {}", tx_hash.len()))
+        })
 }
 
 #[cfg(test)]
