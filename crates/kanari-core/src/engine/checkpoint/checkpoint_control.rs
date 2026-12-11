@@ -50,8 +50,27 @@ impl super::BlockchainEngine {
         Ok(())
     }
 
+    /// Multi-authority requirement gate (pure predicate for testability):
+    /// with `required` set, checkpoint production refuses to run under a
+    /// single-authority configuration.
+    pub(crate) fn multi_authority_requirement(
+        authority_count: usize,
+        required: bool,
+    ) -> Result<()> {
+        if required && authority_count < 2 {
+            anyhow::bail!(
+                "KANARI_REQUIRE_MULTI_AUTHORITY=1 requires multiple configured authorities (found {authority_count}); configure authorities and consensus signing keys, or unset the flag for single-node devnet operation"
+            );
+        }
+        Ok(())
+    }
+
     /// Produces a checkpoint, using the fast path when only owned objects are involved.
     pub fn produce_checkpoint(&self) -> Result<CheckpointProductionInfo> {
+        Self::multi_authority_requirement(
+            self.authorities.len(),
+            Self::env_flag_enabled("KANARI_REQUIRE_MULTI_AUTHORITY"),
+        )?;
         if self.authorities.len() <= 1 {
             let started_at = std::time::Instant::now();
             let transactions = self.pending_owned_fast_path_transactions_snapshot();

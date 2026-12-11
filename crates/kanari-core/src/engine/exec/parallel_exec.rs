@@ -66,7 +66,8 @@ impl super::BlockchainEngine {
                     false,
                     timestamp,
                     persist_objects,
-                    state_overlay.clone(),
+                    kanari_move_runtime_v2::overlay_view(state_overlay.clone()),
+                    0,
                 )
             })
             .collect::<Vec<_>>();

@@ -52,7 +52,7 @@ impl super::BlockchainEngine {
             serialized_tx_bytes <= MAX_TRANSACTION_BYTES,
             "Transaction exceeds {MAX_TRANSACTION_BYTES} byte admission limit"
         );
-        let object_count = tx.object_inputs_ref().len()
+        let object_count = tx.object_inputs().len()
             + tx.gas_payment_ref().map_or(0, |payment| payment.payment_objects.len());
         ensure!(
             object_count <= MAX_TRANSACTION_OBJECTS,
@@ -62,7 +62,7 @@ impl super::BlockchainEngine {
         // the canonical full form, so a non-hex id can never resolve.
         // Rejecting at admission keeps every downstream canonicalization
         // infallible on execution paths.
-        for input in tx.object_inputs_ref() {
+        for input in &tx.object_inputs() {
             ensure!(
                 kanari_types::object::canonical_object_id(&input.object_ref.object_id).is_some(),
                 "Object input id {} is not a valid hex object address",
@@ -134,6 +134,163 @@ impl super::BlockchainEngine {
                 .context("Invalid entry-function module name")?;
             for type_arg in type_args {
                 parse_type_tag(type_arg).ok_or_else(|| anyhow::anyhow!("Invalid type argument"))?;
+            }
+        }
+        if let Transaction::Programmable { commands, .. } = tx {
+            ensure!(
+                !commands.is_empty(),
+                "Programmable transaction must contain at least one command"
+            );
+            ensure!(
+                commands.len() <= kanari_types::transaction::MAX_PTB_COMMANDS,
+                "Programmable transaction exceeds {} commands",
+                kanari_types::transaction::MAX_PTB_COMMANDS
+            );
+            let total_declared_inputs: usize =
+                commands.iter().map(|command| command.object_inputs().len()).sum();
+            for (command_index, command) in commands.iter().enumerate() {
+                match command {
+                    kanari_types::transaction::PtbCommand::MoveCall(call) => {
+                        KanariAddress::parse_to_account_address(&call.package)
+                            .context("Invalid PTB command package address")?;
+                        move_core_types::identifier::Identifier::new(call.module.as_str())
+                            .context("Invalid PTB command module name")?;
+                        move_core_types::identifier::Identifier::new(call.function.as_str())
+                            .context("Invalid PTB command function name")?;
+                        for type_arg in &call.type_args {
+                            parse_type_tag(type_arg).ok_or_else(|| {
+                                anyhow::anyhow!("Invalid PTB command type argument")
+                            })?;
+                        }
+                    }
+                    kanari_types::transaction::PtbCommand::TransferObjects { objects, .. } => {
+                        ensure!(
+                            !objects.is_empty(),
+                            "PTB TransferObjects requires at least one object"
+                        );
+                    }
+                    kanari_types::transaction::PtbCommand::SplitCoins { amounts, .. } => {
+                        ensure!(!amounts.is_empty(), "PTB SplitCoins requires at least one amount");
+                    }
+                    kanari_types::transaction::PtbCommand::MergeCoins { sources, .. } => {
+                        ensure!(
+                            !sources.is_empty(),
+                            "PTB MergeCoins requires at least one source coin"
+                        );
+                    }
+                    kanari_types::transaction::PtbCommand::Publish {
+                        modules,
+                        dependencies,
+                        ..
+                    }
+                    | kanari_types::transaction::PtbCommand::Upgrade {
+                        modules,
+                        dependencies,
+                        ..
+                    } => {
+                        ensure!(
+                            !modules.is_empty(),
+                            "PTB Publish/Upgrade requires at least one module"
+                        );
+                        for dependency in dependencies {
+                            KanariAddress::parse_to_account_address(dependency)
+                                .context("Invalid PTB publish dependency address")?;
+                        }
+                        for module in modules {
+                            move_core_types::identifier::Identifier::new(
+                                module.module_name.as_str(),
+                            )
+                            .context("Invalid PTB publish module name")?;
+                            ensure!(
+                                !module.module_bytes.is_empty(),
+                                "PTB publish module {} has empty bytecode",
+                                module.module_name
+                            );
+                        }
+                    }
+                    kanari_types::transaction::PtbCommand::MakeMoveVec { .. } => {}
+                }
+                // Native commands bypass VM object-binding ownership checks,
+                // so a pre-existing object named by a bare Pure address must
+                // be declared as a mutable input on this command. The
+                // executor enforces the same rule at execution time; rejecting
+                // here keeps invalid blocks out of the mempool entirely.
+                let native_object_args: Vec<&kanari_types::transaction::PtbArg> = match command {
+                    kanari_types::transaction::PtbCommand::TransferObjects { objects, .. } => {
+                        objects.iter().collect()
+                    }
+                    kanari_types::transaction::PtbCommand::SplitCoins { coin, .. } => {
+                        vec![coin]
+                    }
+                    kanari_types::transaction::PtbCommand::MergeCoins {
+                        destination,
+                        sources,
+                        ..
+                    } => std::iter::once(destination).chain(sources.iter()).collect(),
+                    _ => Vec::new(),
+                };
+                if !native_object_args.is_empty() {
+                    let mut declared_mutable: Vec<String> = Vec::new();
+                    for input in command.object_inputs().iter().filter(|input| input.mutable) {
+                        let canonical =
+                            kanari_types::object::canonical_object_id(&input.object_ref.object_id)
+                                .with_context(|| {
+                                    format!(
+                                        "PTB declared input object id {} is not a valid address",
+                                        input.object_ref.object_id
+                                    )
+                                })?;
+                        declared_mutable.push(canonical);
+                    }
+                    for arg in native_object_args {
+                        if let kanari_types::transaction::PtbArg::Pure(bytes) = arg
+                            && bytes.len() == 32
+                        {
+                            let object_id = kanari_types::object::object_id_from_address_bytes(
+                                bytes,
+                            )
+                            .context("PTB native command object arg is not a valid address")?;
+                            ensure!(
+                                declared_mutable.contains(&object_id),
+                                "PTB native command object {object_id} must be declared as a mutable object input"
+                            );
+                        }
+                    }
+                }
+                for arg in command.all_args() {
+                    match arg {
+                        &kanari_types::transaction::PtbArg::CreatedObject {
+                            command: src, ..
+                        } => {
+                            ensure!(
+                                (src as usize) < command_index,
+                                "PTB CreatedObject ref must point to an earlier command"
+                            );
+                        }
+                        &kanari_types::transaction::PtbArg::Result { command: src, .. } => {
+                            ensure!(
+                                (src as usize) < command_index,
+                                "PTB Result ref must point to an earlier command"
+                            );
+                        }
+                        &kanari_types::transaction::PtbArg::NestedResult {
+                            command: src, ..
+                        } => {
+                            ensure!(
+                                (src as usize) < command_index,
+                                "PTB NestedResult ref must point to an earlier command"
+                            );
+                        }
+                        &kanari_types::transaction::PtbArg::Input(index) => {
+                            ensure!(
+                                (index as usize) < total_declared_inputs,
+                                "PTB Input ref {index} out of range"
+                            );
+                        }
+                        kanari_types::transaction::PtbArg::GasCoin => {}
+                        kanari_types::transaction::PtbArg::Pure(_) => {}
+                    }
+                }
             }
         }
         ensure!(tx.gas_limit() > 0, "Transaction gas limit must be non-zero");

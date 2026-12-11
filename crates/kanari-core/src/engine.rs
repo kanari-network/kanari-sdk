@@ -152,6 +152,8 @@ mod produce_dag_vertex;
 mod access_sets;
 #[path = "engine/exec/admission.rs"]
 mod admission;
+#[path = "engine/exec/blockstm.rs"]
+mod blockstm;
 #[path = "engine/exec/execution.rs"]
 mod execution;
 #[path = "engine/exec/failed_changeset.rs"]
@@ -160,6 +162,8 @@ mod failed_changeset;
 mod object_access;
 #[path = "engine/exec/parallel_exec.rs"]
 mod parallel_exec;
+#[path = "engine/exec/programmable.rs"]
+mod programmable;
 #[path = "engine/exec/scheduling.rs"]
 mod scheduling;
 #[path = "engine/exec/tx_wave_exec.rs"]
@@ -307,6 +311,10 @@ impl BlockchainEngine {
         kanari_types::hash::bcs_blake3_hex(entries)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/support.rs"]
+pub(crate) mod test_support;
 
 #[cfg(test)]
 #[path = "../tests/unit/engine_tests.rs"]

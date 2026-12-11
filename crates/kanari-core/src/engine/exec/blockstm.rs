@@ -1,0 +1,504 @@
+// Copyright (c) KanariNetwork, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Block-STM-style execution for one speculative wave.
+//!
+//! This module owns the incarnation/validation loop that used to live
+//! inline in the wave executor. The protocol is the classic
+//! optimistic-parallel-execution shape, adapted to Kanari's object state:
+//!
+//! 1. Every transaction in the wave runs in parallel (the *first
+//!    incarnation*) through a reader-pinned, read-tracking multi-version
+//!    view. On success it immediately publishes its speculative changeset
+//!    delta into the wave's [`MultiVersionState`], so successors starting
+//!    later in the same pass observe predecessor writes without waiting
+//!    for commits. Every key read is recorded as the (writer, generation)
+//!    version observed.
+//! 2. The validator walks the wave in order. An incarnation may commit
+//!    only if classic Block-STM read validation passes — every recorded
+//!    read still resolves to the same (writer, generation) version, and
+//!    every key it overwrites from a committed predecessor is a key it
+//!    actually read from that predecessor (no blind writes over committed
+//!    versions) — the state access epoch is unchanged, and applying it to
+//!    a candidate clone passes dependency-aware apply plus
+//!    supply-invariant validation. Incarnations without a read log fall
+//!    back to the historical access-set conflict check. Live state
+//!    therefore only ever advances by validated changesets in wave order.
+//! 3. On commit the exact post-apply overlay delta (gas debits, derived
+//!    indexes, object versions — everything `StateManager` changed) is
+//!    installed into the wave's [`MultiVersionState`] under the
+//!    transaction's index. From that point the version is part of the
+//!    multi-version read surface.
+//! 4. An incarnation that is missing or invalidated by a committed
+//!    predecessor is re-executed together with the not-yet-committed
+//!    suffix. Re-executions run against the *live* committed state for
+//!    engine-side checks and against an MV view pinned at their own wave
+//!    index for every VM-side read (module resolver, object preload and
+//!    binding, dynamic-field/child/witness natives): per key they observe
+//!    the latest committed version written by a predecessor, without any
+//!    snapshot clone of `StateManager`.
+//! 5. After a bounded number of re-execution rounds per transaction (or
+//!    immediately when the access epoch changed underneath the wave), the
+//!    transaction falls back to strict serial execution on the live state.
+//!    Deterministic execution failures commit the same gas-only failure
+//!    changeset as the serial path, so parallel and serial final states
+//!    — and therefore state roots — are identical.
+//!
+//! Speculative versions *are* published during execution, but they never
+//! reach committed state: a raw changeset delta omits apply-time effects
+//! (gas debits, index maintenance, version assignment), so a successor
+//! may observe a pre-gas-debit balance or an approximate version. That
+//! is exactly the classic Block-STM bargain — speculative reads can be
+//! wrong, and validation makes the committed result exact. When an
+//! incarnation commits, its slot is replaced by the exact post-apply
+//! delta; if those bytes differ from the speculative contents, the
+//! slot's generation bumps and every successor that read the speculative
+//! bytes is invalidated and re-executed against the committed version.
+//! Byte-identical replacements keep the generation. The candidate
+//! apply + supply-invariant check at commit is the final gate: live
+//! state only advances through it, in wave order.
+
+use super::{
+    Arc, ChangeSet, Context, IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator,
+    Result, RwLock, SignedTransaction, StateManager, TransactionEffects, error,
+};
+use kanari_move_runtime_v2::changeset::StateAccessSet;
+use kanari_move_runtime_v2::{MultiVersionState, ReadVersionLog, StateOverlay};
+
+/// Outcome counters for one wave's Block-STM commit loop.
+pub(super) struct BlockStmWaveOutcome {
+    pub executed: usize,
+    pub failed: usize,
+    pub speculative_committed: usize,
+    pub serial_retry: usize,
+}
+
+/// Ordered validator over committed incarnations, keyed by wave index so
+/// read-version validation can relate a candidate's reads to the exact
+/// predecessor versions it built upon.
+struct IncarnationValidator {
+    committed: Vec<(u64, StateAccessSet)>,
+}
+
+impl IncarnationValidator {
+    fn new() -> Self {
+        Self { committed: Vec::new() }
+    }
+
+    /// Historical coarse check: valid iff the access set conflicts with
+    /// no already-committed predecessor. Used for incarnations executed
+    /// without a read-version log.
+    fn validate(&self, access: &StateAccessSet) -> bool {
+        self.committed.iter().all(|(_, prev)| !access.conflicts_with(prev))
+    }
+
+    fn commit(&mut self, index: u64, access: StateAccessSet) {
+        self.committed.push((index, access));
+    }
+
+    /// Forget all commitments (used after a deterministic failure
+    /// changeset, matching the historical wave-executor semantics).
+    fn invalidate_all(&mut self) {
+        self.committed.clear();
+    }
+}
+
+/// Classic Block-STM validation for one incarnation at wave `index`:
+///
+/// - every key in the read log still resolves to the (writer, generation)
+///   version observed during execution (`mv_state.read_versions_valid`);
+/// - no blind writes over committed versions: for every written key
+///   whose latest predecessor writer is already determined, the
+///   incarnation must have read that key from that writer's current
+///   version. (All predecessors `< index` have been processed — and
+///   thus installed exact — before validation reaches `index`, so
+///   `latest_writer` here always names a committed predecessor.)
+///
+/// Without a read log, falls back to the coarse access-conflict check.
+fn incarnation_valid(
+    validator: &IncarnationValidator,
+    access: &StateAccessSet,
+    read_log: Option<&ReadVersionLog>,
+    mv_state: &MultiVersionState,
+    index: u64,
+) -> bool {
+    let Some(read_log) = read_log else {
+        return validator.validate(access);
+    };
+    if !mv_state.read_versions_valid(index, read_log) {
+        return false;
+    }
+    let observed = read_log.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    access.writes.iter().all(|key| match mv_state.latest_writer(index, key) {
+        None => true,
+        Some(writer) => {
+            matches!(observed.get(key), Some(Some((seen_writer, _))) if *seen_writer == writer)
+        }
+    })
+}
+
+/// Install the exact delta a committed apply produced on the canonical
+/// overlay as version `tx_index` of the multi-version store. Runtime
+/// bookkeeping keys (`runtime:` access-version batches) are excluded:
+/// they are commit metadata, never read by the VM, and would otherwise
+/// churn a fresh entry per transaction.
+fn install_committed_version(
+    mv_state: &MultiVersionState,
+    tx_index: u64,
+    before: &StateOverlay,
+    after: &StateOverlay,
+) {
+    let mut delta = kanari_move_runtime_v2::overlay_diff(before, after);
+    delta.retain(|key, _| !key.starts_with(b"runtime:"));
+    mv_state.install(tx_index, delta);
+}
+
+fn deterministic_access_of(cs: &ChangeSet) -> Option<StateAccessSet> {
+    kanari_move_runtime_v2::changeset::deterministic_access_sets(std::slice::from_ref(cs))
+        .into_iter()
+        .next()
+}
+
+impl super::BlockchainEngine {
+    /// Ordered-commit loop for one wave whose first incarnations already
+    /// executed in parallel. `mv_state` must be the store created for this
+    /// wave (base = wave-start overlay); committed versions are installed
+    /// into it as the validator advances.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_wave_blockstm(
+        &self,
+        wave: &[SignedTransaction],
+        incarnation_results: Vec<Result<ChangeSet>>,
+        incarnation_read_logs: Vec<Option<ReadVersionLog>>,
+        reason: Option<&str>,
+        access_epoch: u64,
+        mv_state: &MultiVersionState,
+        state_arc: &Arc<RwLock<StateManager>>,
+        timestamp: Option<u64>,
+        persist_objects: bool,
+        fail_hard: bool,
+        transaction_effects: &mut Vec<TransactionEffects>,
+    ) -> Result<BlockStmWaveOutcome> {
+        const MAX_REEXECUTION_ROUNDS: usize = 3;
+
+        let mut outcome = BlockStmWaveOutcome {
+            executed: 0,
+            failed: 0,
+            speculative_committed: 0,
+            serial_retry: 0,
+        };
+        let mut validator = IncarnationValidator::new();
+        let mut incarnations: Vec<Option<ChangeSet>> =
+            incarnation_results.into_iter().map(|result| result.ok()).collect();
+        let mut read_logs: Vec<Option<ReadVersionLog>> = incarnation_read_logs;
+        read_logs.resize_with(wave.len(), || None);
+        let mut epoch_broken = reason == Some("epoch_changed");
+
+        for (index, signed_tx) in wave.iter().enumerate() {
+            let mut attempts = 0usize;
+            loop {
+                if !epoch_broken
+                    && let Some(access) =
+                        incarnations[index].as_ref().and_then(deterministic_access_of)
+                    && incarnation_valid(
+                        &validator,
+                        &access,
+                        read_logs[index].as_ref(),
+                        mv_state,
+                        index as u64,
+                    )
+                {
+                    // The validation condition above implies `Some`; fall
+                    // through to re-execution defensively instead of
+                    // panicking if that ever stops holding.
+                    let Some(cs) = incarnations[index].as_ref() else {
+                        continue;
+                    };
+                    let mut state_write = state_arc.write().unwrap_or_else(|poisoned| {
+                        error!(
+                            "State lock poisoned during ordered speculative commit; recovering..."
+                        );
+                        poisoned.into_inner()
+                    });
+                    if state_write.access_epoch() == access_epoch {
+                        let pre_overlay = state_write.overlay.clone();
+                        let mut candidate = state_write.clone();
+                        let mut one = vec![cs.clone()];
+                        let apply_ok =
+                            Self::apply_dependency_aware_changesets_without_supply_validation(
+                                &mut candidate,
+                                &mut one,
+                                None,
+                            )
+                            .is_ok();
+                        if apply_ok && candidate.validate_supply_invariants().is_ok() {
+                            *state_write = candidate;
+                            install_committed_version(
+                                mv_state,
+                                index as u64,
+                                &pre_overlay,
+                                &state_write.overlay,
+                            );
+                            let enriched = one.into_iter().next().unwrap_or_else(|| cs.clone());
+                            transaction_effects
+                                .push(enriched.effects(signed_tx.transaction.gas_payment()));
+                            outcome.executed += 1;
+                            validator.commit(index as u64, access);
+                            outcome.speculative_committed += 1;
+                            break;
+                        }
+                    } else {
+                        epoch_broken = true;
+                    }
+                }
+
+                if epoch_broken || attempts >= MAX_REEXECUTION_ROUNDS {
+                    // Drop speculative versions from this index onward: the
+                    // serial incarnation below publishes exact contents,
+                    // and stale speculative slots must not be read as if
+                    // current by any later incarnation.
+                    mv_state.truncate_from(index as u64);
+                    outcome.serial_retry += 1;
+                    let result = self.execute_transaction_with_runtime_internal(
+                        &signed_tx.transaction,
+                        signed_tx.transaction_hash(),
+                        &self.runtime_pool[0],
+                        state_arc,
+                        false,
+                        timestamp,
+                        persist_objects,
+                    );
+                    let cs = match result {
+                        Ok(cs) => cs,
+                        Err(error) if fail_hard => {
+                            return Err(error).with_context(|| {
+                                format!(
+                                    "Serial retry failed for tx {}",
+                                    hex::encode(signed_tx.transaction_hash())
+                                )
+                            });
+                        }
+                        Err(error) => {
+                            let failed = self.failed_changeset_for_error(
+                                &signed_tx.transaction,
+                                state_arc,
+                                &error,
+                            )?;
+                            let mut state_write = state_arc.write().unwrap_or_else(|poisoned| {
+                                error!("State lock poisoned while applying deterministic failure changeset; recovering...");
+                                poisoned.into_inner()
+                            });
+                            let pre_overlay = state_write.overlay.clone();
+                            if let Err(apply_error) = state_write.apply_changeset(&failed) {
+                                return Err(apply_error).context(
+                                    "Failed to apply deterministic failure gas changeset",
+                                );
+                            }
+                            install_committed_version(
+                                mv_state,
+                                index as u64,
+                                &pre_overlay,
+                                &state_write.overlay,
+                            );
+                            transaction_effects
+                                .push(failed.effects(signed_tx.transaction.gas_payment()));
+                            outcome.failed += 1;
+                            validator.invalidate_all();
+                            break;
+                        }
+                    };
+                    let mut state_write =
+                        state_arc.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let pre_overlay = state_write.overlay.clone();
+                    match state_write.apply_changeset(&cs) {
+                        Ok(()) => {
+                            install_committed_version(
+                                mv_state,
+                                index as u64,
+                                &pre_overlay,
+                                &state_write.overlay,
+                            );
+                            match deterministic_access_of(&cs) {
+                                Some(access) => validator.commit(index as u64, access),
+                                None => validator.invalidate_all(),
+                            }
+                            transaction_effects
+                                .push(cs.effects(signed_tx.transaction.gas_payment()));
+                            outcome.executed += 1;
+                        }
+                        Err(error) if fail_hard => {
+                            return Err(error).with_context(|| {
+                                format!(
+                                    "Serial retry apply failed for tx {}",
+                                    hex::encode(signed_tx.transaction_hash())
+                                )
+                            });
+                        }
+                        Err(error) => {
+                            return Err(error).context("Failed to apply serial retry changeset");
+                        }
+                    }
+                    break;
+                }
+
+                // Re-execute the not-yet-committed suffix in parallel. The
+                // validator thread is blocked collecting results, so no
+                // commit can mutate the live state concurrently; engine
+                // reads use the live committed state directly while every
+                // VM read goes through the reader-pinned, read-tracking MV
+                // view. Suffix txs observe committed predecessor versions
+                // at the frontier and may additionally read speculative
+                // versions published by earlier suffix txs in this same
+                // round — read-version validation sorts out which reads
+                // were current once the frontier reaches them.
+                attempts += 1;
+                mv_state.truncate_from(index as u64);
+                let live_epoch = {
+                    let state = state_arc.read().unwrap_or_else(|poisoned| {
+                        error!(
+                            "State lock poisoned while checking re-execution epoch; recovering..."
+                        );
+                        poisoned.into_inner()
+                    });
+                    state.access_epoch()
+                };
+                if live_epoch != access_epoch {
+                    epoch_broken = true;
+                    continue;
+                }
+                let suffix_results: Vec<(Option<ChangeSet>, Option<ReadVersionLog>)> = wave
+                    [index..]
+                    .par_iter()
+                    .enumerate()
+                    .map(|(offset, suffix_tx)| {
+                        let reader = index + offset;
+                        let runtime = &self.runtime_pool[reader % self.runtime_pool.len()];
+                        let read_log = MultiVersionState::new_read_log();
+                        let result = self.execute_transaction_with_runtime_overlay(
+                            &suffix_tx.transaction,
+                            suffix_tx.transaction_hash(),
+                            runtime,
+                            state_arc,
+                            false,
+                            timestamp,
+                            false,
+                            Some(mv_state.view_at_tracked(reader as u64, read_log.clone())),
+                            0,
+                        );
+                        if let Ok(cs) = &result {
+                            mv_state.install(reader as u64, cs.speculative_version_delta());
+                        }
+                        (result.ok(), Some(read_log))
+                    })
+                    .collect();
+                for (offset, (fresh, fresh_log)) in suffix_results.into_iter().enumerate() {
+                    incarnations[index + offset] = fresh;
+                    read_logs[index + offset] = fresh_log;
+                }
+            }
+        }
+
+        Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn access(reads: &[&[u8]], writes: &[&[u8]]) -> StateAccessSet {
+        StateAccessSet {
+            reads: reads.iter().map(|key| key.to_vec()).collect(),
+            writes: writes.iter().map(|key| key.to_vec()).collect(),
+        }
+    }
+
+    #[test]
+    fn validator_rejects_read_write_and_write_write_conflicts() {
+        let mut validator = IncarnationValidator::new();
+        assert!(validator.validate(&access(&[b"k1"], &[])));
+        validator.commit(0, access(&[b"k1"], &[]));
+        // predecessor read k1; a later writer of k1 invalidates successor read
+        assert!(!validator.validate(&access(&[], &[b"k1"])));
+        assert!(validator.validate(&access(&[], &[b"k2"])));
+        validator.commit(1, access(&[], &[b"k2"]));
+        assert!(!validator.validate(&access(&[b"k2"], &[])));
+        assert!(validator.validate(&access(&[b"k3"], &[b"k4"])));
+    }
+
+    #[test]
+    fn validator_invalidate_all_forgets_commitments() {
+        let mut validator = IncarnationValidator::new();
+        validator.commit(0, access(&[], &[b"k"]));
+        assert!(!validator.validate(&access(&[b"k"], &[])));
+        validator.invalidate_all();
+        assert!(validator.validate(&access(&[b"k"], &[])));
+    }
+
+    type ReadLogEntry<'a> = (&'a [u8], Option<(u64, u64)>);
+
+    fn read_log(entries: Vec<ReadLogEntry<'_>>) -> ReadVersionLog {
+        Arc::new(RwLock::new(
+            entries.into_iter().map(|(key, version)| (key.to_vec(), version)).collect(),
+        ))
+    }
+
+    #[test]
+    fn read_version_validation_allows_write_built_on_predecessor() {
+        // Predecessor published a speculative version of k and committed;
+        // successor read k from that version and writes k based on it.
+        let mv_state = MultiVersionState::new(None);
+        let mut delta = kanari_move_runtime_v2::VersionDelta::new();
+        delta.insert(b"k".to_vec(), Some(Some(vec![1u8])));
+        mv_state.install(0, delta);
+        let mut validator = IncarnationValidator::new();
+        validator.commit(0, access(&[], &[b"k"]));
+
+        let built_on = read_log(vec![(b"k", Some((0, 0)))]);
+        assert!(incarnation_valid(
+            &validator,
+            &access(&[b"k"], &[b"k"]),
+            Some(&built_on),
+            &mv_state,
+            1
+        ));
+
+        // Blind write over the committed version (never read k): invalid.
+        let blind = read_log(vec![]);
+        assert!(!incarnation_valid(&validator, &access(&[], &[b"k"]), Some(&blind), &mv_state, 1));
+
+        // Stale generation: successor read an older incarnation of writer 0.
+        let stale = read_log(vec![(b"k", Some((0, 7)))]);
+        assert!(!incarnation_valid(
+            &validator,
+            &access(&[b"k"], &[b"k"]),
+            Some(&stale),
+            &mv_state,
+            1
+        ));
+
+        // No log: coarse access-conflict fallback still applies.
+        assert!(!incarnation_valid(&validator, &access(&[b"k"], &[b"k"]), None, &mv_state, 1));
+        assert!(incarnation_valid(&validator, &access(&[b"other"], &[]), None, &mv_state, 1));
+    }
+
+    #[test]
+    fn committed_version_install_excludes_runtime_bookkeeping() {
+        let mv_state = MultiVersionState::new(None);
+        let before: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        let after: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::from([
+            (b"object:0x1".to_vec(), Some(vec![1])),
+            (b"runtime:state_access_epoch".to_vec(), Some(vec![2])),
+            (b"runtime:state_access_version_batch:1".to_vec(), Some(vec![3])),
+        ]);
+        let before = Arc::new(before);
+        let after = Arc::new(after);
+        install_committed_version(&mv_state, 0, &before, &after);
+        let view = mv_state.view_at(1);
+        assert_eq!(view.get(b"object:0x1"), Some(Some(vec![1])));
+        assert_eq!(view.get(b"runtime:state_access_epoch"), None);
+        assert_eq!(mv_state.latest_writer(1, b"object:0x1"), Some(0));
+        assert_eq!(mv_state.latest_writer(1, b"runtime:state_access_epoch"), None);
+    }
+}
