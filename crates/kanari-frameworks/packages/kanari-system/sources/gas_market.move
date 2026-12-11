@@ -108,42 +108,13 @@ module kanari_system::gas_market {
             max_staleness_checkpoints: 600
         };
 
-        // Seed the same version-1 whitelist the Rust executor enforces, so the
-        // shared PriceTable object is discoverable with both settlement coins
-        // from genesis. The coins' `CoinMetadata<T>` objects remain canonical
-        // objects in `0x2::coin`; this table only stores the gas-market config.
-        vector::push_back(
-            &mut table.configs,
-            GasCoinConfig {
-                coin_type: string::utf8(b"0x2::kanari::KANARI"),
-                decimals: 9,
-                active: true
-            }
-        );
-        vector::push_back(
-            &mut table.prices,
-            PriceTick {
-                price_usd_micros: 2_000_000,
-                updated_at_ms: 0,
-                checkpoint_seq: 0
-            }
-        );
-        vector::push_back(
-            &mut table.configs,
-            GasCoinConfig {
-                coin_type: string::utf8(b"0x2::usd::USD"),
-                decimals: 6,
-                active: true
-            }
-        );
-        vector::push_back(
-            &mut table.prices,
-            PriceTick {
-                price_usd_micros: 1_000_000,
-                updated_at_ms: 0,
-                checkpoint_seq: 0
-            }
-        );
+        // The shared PriceTable starts EMPTY here: the Rust genesis driver
+        // seeds version/base-fee/staleness and the settlement-coin configs
+        // and price ticks from the protocol `GasPriceTable` (the same table
+        // the executor enforces) before committing genesis, and retargets
+        // the caps below from the genesis sender placeholder to the DAO /
+        // dev wallets configured in Rust. No prices, decimals, or wallet
+        // addresses are baked into this bytecode.
 
         transfer::public_transfer(admin, tx_context::sender(ctx));
         transfer::public_transfer(feeder, tx_context::sender(ctx));
@@ -220,7 +191,6 @@ module kanari_system::gas_market {
         checkpoint_seq: u64
     ) {
         let name = string::utf8(coin_type);
-        assert!(is_supported_gas_coin(&name), EUNSUPPORTED_GAS_COIN);
         assert!(decimals <= 9, EINVALID_DECIMALS);
         let i = find_config(table, &name);
         if (i < vector::length(&table.configs)) {
@@ -291,7 +261,6 @@ module kanari_system::gas_market {
         let i = 0;
         while (i < len) {
             let name = vector::borrow(&coin_types, i);
-            assert!(is_supported_gas_coin(name), EUNSUPPORTED_GAS_COIN);
             let j = find_config(table, name);
             assert!(j < vector::length(&table.configs), EUNSUPPORTED_GAS_COIN);
             let tick = vector::borrow_mut(&mut table.prices, j);
@@ -303,9 +272,10 @@ module kanari_system::gas_market {
         table.version = table.version + 1;
     }
 
-    /// Quote gas for `coin_type` against the live table, enforcing whitelist,
-    /// staleness, and the sender's slippage cap. Aborts on violation so the
-    /// failure is explicit in Move execution rather than silent under-charge.
+    /// Quote gas for `coin_type` against the live table, enforcing table
+    /// membership (registration by the admin is the whitelist), staleness,
+    /// and the sender's slippage cap. Aborts on violation so the failure is
+    /// explicit in Move execution rather than silent under-charge.
     public fun quote_for_coin(
         table: &PriceTable,
         coin_type: String,
@@ -313,7 +283,6 @@ module kanari_system::gas_market {
         current_checkpoint: u64,
         max_price_per_unit: u64
     ): u64 {
-        assert!(is_supported_gas_coin(&coin_type), EUNSUPPORTED_GAS_COIN);
         let i = find_config(table, &coin_type);
         assert!(i < vector::length(&table.configs), EUNSUPPORTED_GAS_COIN);
         let cfg = vector::borrow(&table.configs, i);
@@ -350,11 +319,6 @@ module kanari_system::gas_market {
         len
     }
 
-    fun is_supported_gas_coin(coin_type: &String): bool {
-        *coin_type == string::utf8(b"0x2::kanari::KANARI")
-            || *coin_type == string::utf8(b"0x2::usd::USD")
-    }
-
     // --- Getters (used by SDK/RPC, also keeps ENOT_AUTHORIZED referenced) ---
     /// The current price table version. Bumps on each config/publish write.
     public fun version(table: &PriceTable): u64 {
@@ -366,7 +330,7 @@ module kanari_system::gas_market {
         table.usd_per_gas_unit_micros
     }
 
-    /// Number of whitelisted gas coin configs.
+    /// Number of registered gas coin configs.
     public fun num_coins(table: &PriceTable): u64 {
         vector::length(&table.configs)
     }
@@ -383,13 +347,22 @@ module kanari_system::gas_market {
     }
 
     #[test]
-    fun test_gas_coin_allowlist() {
-        let kanari = string::utf8(b"0x2::kanari::KANARI");
-        let usd = string::utf8(b"0x2::usd::USD");
-        let usdc = string::utf8(b"0x2::usdc::USDC");
-        assert!(is_supported_gas_coin(&kanari), EUNSUPPORTED_GAS_COIN);
-        assert!(is_supported_gas_coin(&usd), EUNSUPPORTED_GAS_COIN);
-        assert!(!is_supported_gas_coin(&usdc), EUNSUPPORTED_GAS_COIN);
+    #[expected_failure(abort_code = EUNSUPPORTED_GAS_COIN)]
+    fun test_quote_unknown_coin_aborts() {
+        // Membership in the table (seeded by Rust genesis from the protocol
+        // table, extended only via admin registration) is the whitelist:
+        // a coin with no config must abort instead of quoting.
+        let ctx = tx_context::dummy();
+        let table = PriceTable {
+            id: object::new(&mut ctx),
+            version: 1,
+            usd_per_gas_unit_micros: 1,
+            configs: vector::empty(),
+            prices: vector::empty(),
+            max_staleness_checkpoints: 600
+        };
+        quote_for_coin(&table, string::utf8(b"0x2::usdc::USDC"), 100, 0, 1_000_000_000);
+        transfer::share_object(table);
     }
 
     #[test]

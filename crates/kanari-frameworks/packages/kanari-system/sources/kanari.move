@@ -9,6 +9,7 @@ module kanari_system::kanari {
     use kanari_system::coin;
     use kanari_system::coin::{Coin, TreasuryCap};
     use kanari_system::pay;
+    use kanari_system::tx_context;
     use kanari_system::tx_context::TxContext;
     use kanari_system::transfer;
     use kanari_system::url;
@@ -32,10 +33,11 @@ module kanari_system::kanari {
     #[allow(unused_function)]
     // Register the `KANARI` Coin to acquire its `Supply`.
     // This should be called only once during genesis creation.
-    // Mints the entire supply and transfers it to dev address @0x9.
+    // Mints the entire supply and transfers it to the genesis sender; the
+    // Rust genesis driver retargets these objects to the deployment's
+    // genesis dev wallet (GenesisAddresses) before committing, so no
+    // wallet address is baked into this bytecode.
     fun init(witness: KANARI, ctx: &mut TxContext) {
-        // assert!(tx_context::sender(ctx) == @0x0, ENotSystemAddress); // Sender check might be too strict for init
-        // assert!(tx_context::epoch(ctx) == 0, EAlreadyMinted); // Epoch check might be okay
 
         let (treasury, metadata) = coin::create_currency(
             witness,
@@ -56,8 +58,11 @@ module kanari_system::kanari {
         let treasury_cap = treasury;
 
         // Mint the initial supply into two coin objects so the dev wallet has
-        // a dedicated gas coin from genesis onward.
-        let dev_address: address = @0x3ba63b92aac5f2bff87e580e820b61faf1c5fe9ae12f0bc8addd931a340b3146;
+        // a dedicated gas coin from genesis onward. The recipient is the
+        // genesis sender placeholder (`0x2` during genesis init); Rust
+        // genesis retargets ownership to the configured dev wallet before
+        // the genesis state is committed.
+        let dev_address: address = tx_context::sender(ctx);
         let primary_coin: Coin<KANARI> = coin::mint(
             &mut treasury_cap,
             TOTAL_SUPPLY_MIST - DEV_GAS_RESERVE_MIST,
@@ -67,9 +72,10 @@ module kanari_system::kanari {
         transfer::public_transfer(primary_coin, dev_address);
         transfer::public_transfer(gas_coin, dev_address);
 
-        // Transfer the treasury cap to the dev address (deployer/admin) so that
-        // minting authority lives with a real account that holds a private key,
-        // rather than the framework address 0x2 which has no signer.
+        // Transfer the treasury cap to the same genesis recipient; Rust
+        // genesis retargets it to the dev wallet (deployer/admin) so that
+        // minting authority lives with a real account that holds a private
+        // key, rather than the framework address 0x2 which has no signer.
         transfer::public_transfer(treasury_cap, dev_address);
     }
 
