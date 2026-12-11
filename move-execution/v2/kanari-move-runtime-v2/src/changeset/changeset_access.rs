@@ -4,9 +4,14 @@
 //! Deterministic access manifests for conflict validation.
 
 use crate::changeset::{ChangeSet, StateAccessSet};
+use crate::common::ids::canonical_object_id;
+use crate::storage::object_storage::StoredObject;
+use crate::storage::state_view::VersionDelta;
 use kanari_system_natives::dynamic_field::dynamic_field_object_id;
 use kanari_types::coin::CoinModule;
-use kanari_types::collection::CollectionModule;
+use kanari_types::object::{INITIAL_OBJECT_VERSION, NEW_OBJECT_VERSION_PLACEHOLDER};
+use kanari_types::transaction::ObjectOwnerKind;
+use move_core_types::account_address::AccountAddress;
 
 impl ChangeSet {
     /// Produce a deterministic, conservative access manifest from canonical VM
@@ -101,15 +106,66 @@ impl ChangeSet {
         for key in self.move_writes.keys() {
             access.write(key.clone());
         }
-        for event in &self.events {
-            if CollectionModule::is_mint_log_type(&event.type_tag)
-                && let Some((_, collection_id)) = CollectionModule::mint_log_ids(&event.event_data)
-            {
-                access
-                    .write(format!("collection_members:0x{}", hex::encode(collection_id.as_ref())));
+        access
+    }
+
+    /// Derive the speculative multi-version delta for this incarnation:
+    /// the changeset's object/dynamic-field/move writes translated into
+    /// canonical store keys, for publication into the wave's
+    /// `MultiVersionState` before validation.
+    ///
+    /// This is deliberately an approximation of the post-apply overlay:
+    /// derived indexes (owner/object lists), apply-time gas debits and
+    /// version bumps computed from live state are *not* included, and
+    /// dynamic-field objects carry version 1. That is safe by
+    /// construction in the Block-STM protocol: speculative deltas only
+    /// feed parallel reads of successors, every read is recorded as a
+    /// (writer, generation) version, and at commit the slot is replaced
+    /// by the exact post-apply delta — any incarnation that observed
+    /// different bytes (generation mismatch, or a write to a key it did
+    /// not build on) is invalidated and re-executed. Committed state
+    /// only ever advances through apply + supply validation on a
+    /// candidate clone, never through this delta.
+    #[must_use]
+    pub fn speculative_version_delta(&self) -> VersionDelta {
+        let mut delta = VersionDelta::new();
+        for (object_id, created) in &self.created_objects {
+            let Some(canonical) = canonical_object_id(object_id) else {
+                continue;
+            };
+            let version = if created.version == NEW_OBJECT_VERSION_PLACEHOLDER {
+                INITIAL_OBJECT_VERSION
+            } else {
+                created.version
+            };
+            let stored = created.to_stored_object(&canonical, version);
+            if let Ok(bytes) = bcs::to_bytes(&stored) {
+                delta.insert(crate::common::keys::object_key(&canonical), Some(Some(bytes)));
             }
         }
-        access
+        for object_id in &self.deleted_objects {
+            if let Some(canonical) = canonical_object_id(object_id) {
+                delta.insert(crate::common::keys::object_key(&canonical), Some(None));
+            }
+        }
+        for field in &self.added_dynamic_fields {
+            if let Some((key, stored)) = speculative_dynamic_field_object(field)
+                && let Ok(bytes) = bcs::to_bytes(&stored)
+            {
+                delta.insert(key, Some(Some(bytes)));
+            }
+        }
+        for field in &self.removed_dynamic_fields {
+            let Some(parent_id) = canonical_object_id(&field.parent_id) else {
+                continue;
+            };
+            let field_id = dynamic_field_object_id(&parent_id, &field.name_type, &field.name_bytes);
+            delta.insert(crate::common::keys::object_key(&field_id), Some(None));
+        }
+        for (key, value) in &self.move_writes {
+            delta.insert(key.clone(), Some(value.clone()));
+        }
+        delta
     }
 
     /// Records resolver read keys into the access set.
@@ -180,4 +236,34 @@ pub fn propagate_untraced_dynamic_field_fence(
             }
         }
     }
+}
+
+/// Build the stored `Field<Name, Value>` object for a dynamic-field write,
+/// mirroring `StateManager::apply_dynamic_fields` except for the version
+/// (speculative delta has no access to the existing object's version;
+/// version 1 matches apply's new-field case, and any mismatch against the
+/// exact committed delta is caught by generation-based invalidation).
+fn speculative_dynamic_field_object(
+    field: &crate::changeset::DynamicFieldWrite,
+) -> Option<(Vec<u8>, StoredObject)> {
+    let parent_id = canonical_object_id(&field.parent_id)?;
+    let parent = AccountAddress::from_hex_literal(&parent_id).ok()?;
+    let field_id = dynamic_field_object_id(&parent_id, &field.name_type, &field.name_bytes);
+    let field_address = AccountAddress::from_hex_literal(&field_id).ok()?;
+    let type_name = kanari_system_natives::dynamic_field::dynamic_field_type_name(
+        &field.name_type,
+        &field.value_type,
+    );
+    let mut data = field_address.as_ref().to_vec();
+    data.extend_from_slice(&field.name_bytes);
+    data.extend_from_slice(&field.value_bytes);
+    let object = StoredObject {
+        id: field_id.clone(),
+        owner: parent,
+        owner_kind: ObjectOwnerKind::object_owner(parent_id),
+        type_name,
+        data,
+        version: 1,
+    };
+    Some((crate::common::keys::object_key(&field_id), object))
 }

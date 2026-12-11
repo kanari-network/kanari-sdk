@@ -1,7 +1,10 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{PACKAGE_INDEX_KEY, PrecomputedSmtChanges, Result, StateManager};
+use super::{
+    MODULE_INDEX_KEY, OBJECT_INDEX_KEY, PACKAGE_INDEX_KEY, PrecomputedSmtChanges, Result,
+    StateManager,
+};
 
 impl StateManager {
     /// Raw checkpoint metadata is normally disjoint from canonical objects. If a
@@ -12,8 +15,8 @@ impl StateManager {
         deletes: &[Vec<u8>],
     ) -> bool {
         fn supply_key(key: &[u8]) -> bool {
-            key == b"object_index"
-                || key == b"module_index"
+            key == OBJECT_INDEX_KEY
+                || key == MODULE_INDEX_KEY
                 || key == PACKAGE_INDEX_KEY
                 || key.starts_with(b"object:")
                 || key.starts_with(b"module:")
@@ -67,10 +70,16 @@ impl StateManager {
         // durability work observes it.
         self.flush_index_updates()?;
 
-        // Move the overlay into the write batch.
+        // Move the overlay into the write batch. Derived index entries are
+        // memory-resident only: canonical objects are the sole persisted
+        // authority and indexes rebuild from them (see
+        // `expected_object_indexes`). Tombstones for index keys still
+        // propagate so pre-existing persisted lists are purged.
         for (key, val_opt) in std::mem::take(std::sync::Arc::make_mut(&mut self.overlay)) {
             if let Some(val) = val_opt {
-                updates.push((key, val));
+                if !Self::is_object_derived_index_key(&key) {
+                    updates.push((key, val));
+                }
             } else {
                 deletes.push(key);
             }

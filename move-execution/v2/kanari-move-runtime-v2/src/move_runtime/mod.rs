@@ -35,7 +35,6 @@ use move_vm_runtime::move_vm::MoveVM;
 use move_vm_runtime::native_extensions::NativeContextExtensions;
 use move_vm_runtime::native_functions::NativeFunctionTable;
 use move_vm_runtime::session::Session;
-use sha3::{Digest, Sha3_256};
 mod gas_ops;
 mod helpers;
 pub mod load_system_modules;
@@ -282,7 +281,11 @@ pub struct EntryFunctionObjectContext {
     pub timestamp: Option<u64>,
     pub tx_hash: Option<Vec<u8>>,
     pub persist_runtime_state: bool,
-    pub state_overlay: Option<crate::StateOverlay>,
+    pub state_view: Option<crate::StateViewRef>,
+    /// Starting `ids_created` counter for `tx_context::fresh_object_address`.
+    /// Programmable transactions thread the cumulative count across commands
+    /// so derived object ids stay unique within the transaction.
+    pub ids_created: u64,
 }
 
 #[derive(Clone)]
@@ -294,7 +297,8 @@ struct ExecutionOptions {
     object_inputs: Vec<ObjectInput>,
     persist_runtime_state: bool,
     bypass_entry_check: bool,
-    state_overlay: Option<crate::StateOverlay>,
+    state_view: Option<crate::StateViewRef>,
+    ids_created: u64,
 }
 
 impl ExecutionOptions {
@@ -312,7 +316,8 @@ impl ExecutionOptions {
             object_inputs: Vec::new(),
             persist_runtime_state: true,
             bypass_entry_check: false,
-            state_overlay: None,
+            state_view: None,
+            ids_created: 0,
         }
     }
 
@@ -326,8 +331,13 @@ impl ExecutionOptions {
         self
     }
 
-    fn with_state_overlay(mut self, state_overlay: Option<crate::StateOverlay>) -> Self {
-        self.state_overlay = state_overlay;
+    fn with_state_view(mut self, state_view: Option<crate::StateViewRef>) -> Self {
+        self.state_view = state_view;
+        self
+    }
+
+    fn with_ids_created(mut self, ids_created: u64) -> Self {
+        self.ids_created = ids_created;
         self
     }
 

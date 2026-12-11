@@ -113,11 +113,6 @@ def anchorDeletedObjects : RustAnchor :=
   ⟨"src/state/apply/apply_phases.rs", 17, 99,
     "deleted-object cascade and tombstones", "apply_deleted_objects"⟩
 
-/-- Collection and NFT membership index. -/
-def anchorCollectionIndex : RustAnchor :=
-  ⟨"src/state/apply/apply_phases.rs", 101, 129,
-    "collection membership index", "index_collections"⟩
-
 /-- Generic Move module/system writes. -/
 def anchorMoveWrites : RustAnchor :=
   ⟨"src/state/apply/apply_phases.rs", 133, 157,
@@ -183,7 +178,7 @@ def anchorTreasuryHelpers : RustAnchor :=
 def rustAnchors : List RustAnchor :=
   [ anchorEntryGuards, anchorValidatedWrapper, anchorApplyCore, anchorCreatedObjects,
     anchorGasObjectPass, anchorNativeBurn, anchorNativeCapWrite, anchorDeletedObjects,
-    anchorCollectionIndex, anchorMoveWrites, anchorDynamicFields, anchorObjectInventory,
+    anchorMoveWrites, anchorDynamicFields, anchorObjectInventory,
     anchorLockedDecode, anchorWalletSupply, anchorOwnedBalances, anchorTrackedSet,
     anchorValidation, anchorStrictValidation, anchorSupplyStore, anchorClockPredicates,
     anchorTreasuryHelpers ]

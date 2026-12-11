@@ -19,17 +19,15 @@ use kanari_move_runtime_v2::state::StateManager;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use kanari_types::transaction::{ObjectInput, ObjectOwnerKind, ObjectRef};
 use move_core_types::account_address::AccountAddress;
-use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::ModuleId;
 use move_package::BuildConfig;
 use serde_json::Value as JsonValue;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use tempfile::tempdir;
 
-#[path = "support/move_manifest.rs"]
-mod move_manifest;
+#[path = "support/common.rs"]
+mod common;
+use common::{compile_test_module, create_test_package};
 
 const TESTER_ADDR: &str = "0x43";
 const MODULE_NAME: &str = "deny_list_e2e";
@@ -41,7 +39,7 @@ const SUBJECT: &str = "0xB0B";
 
 #[test]
 fn deny_list_singleton_persists_across_runtime_instances() -> Result<()> {
-    let package_dir = create_test_package()?;
+    let package_dir = create_test_package("DenyListE2E", MODULE_NAME, MOVE_SOURCE, TESTER_ADDR)?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
     let store = Arc::new(PersistentStore::open_in_memory()?);
 
@@ -323,7 +321,8 @@ fn call_entry(
                 digest
             }),
             persist_runtime_state: true,
-            state_overlay: None,
+            state_view: None,
+            ids_created: 0,
         },
     )
 }
@@ -379,38 +378,10 @@ fn call_entry_no_objects(
                 digest
             }),
             persist_runtime_state: true,
-            state_overlay: None,
+            state_view: None,
+            ids_created: 0,
         },
     )
-}
-
-fn create_test_package() -> Result<PathBuf> {
-    let dir = tempdir()?;
-    let package_dir = dir.keep();
-    fs::create_dir_all(package_dir.join("sources"))?;
-
-    let dependency_path = move_manifest::kanari_system_package_path()?;
-    let manifest = format!(
-        "[package]\nname = \"DenyListE2E\"\n\n[dependencies]\nKanariSystem = {{ local = \"{}\" }}\n\n[addresses]\ntester = \"{}\"\n",
-        dependency_path, TESTER_ADDR,
-    );
-    fs::write(package_dir.join("Move.toml"), manifest)?;
-
-    fs::write(package_dir.join("sources").join(format!("{}.move", MODULE_NAME)), MOVE_SOURCE)?;
-
-    Ok(package_dir)
-}
-
-fn compile_test_module(package_dir: &Path) -> Result<(ModuleId, Vec<u8>)> {
-    let package = BuildConfig::default().compile_package(package_dir, &mut Vec::new())?;
-    let unit =
-        package.root_modules().next().context("compiled package should contain a root module")?;
-    let module = &unit.unit;
-    let module_id = ModuleId::new(
-        AccountAddress::new(module.address.into_bytes()),
-        Identifier::new(module.name.to_string())?,
-    );
-    Ok((module_id, module.serialize(None)))
 }
 
 fn object_arg(object_id: &str) -> Result<Vec<u8>> {

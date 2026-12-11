@@ -5,10 +5,10 @@
 
 use super::{
     AccountAddress, BTreeMap, BalanceModule, CoinModule, Context, CreatedObject, FromStr,
-    GENESIS_INITIALIZED_KEY, IDRecord, ObjectOwnerKind, Result, StateManager, StoredObject,
-    StructTag, UIDRecord, canonical_object_id, ensure, extract_balance_from_object_bytes,
-    is_balance_struct, object_key, object_owned_objects_key, owned_objects_key,
-    token_type_from_struct_tag,
+    GENESIS_INITIALIZED_KEY, IDRecord, MODULE_INDEX_KEY, OBJECT_INDEX_KEY, ObjectOwnerKind, Result,
+    StateManager, StoredObject, StructTag, UIDRecord, canonical_object_id, ensure,
+    extract_balance_from_object_bytes, is_balance_struct, object_key, object_owned_objects_key,
+    owned_objects_key, token_type_from_struct_tag,
 };
 
 type CanonicalModuleKeys = ahash::AHashSet<Vec<u8>>;
@@ -61,7 +61,7 @@ impl StateManager {
         &self,
         object_id: &str,
     ) -> Result<Option<crate::state::DeletedObjectRecord>> {
-        let canonical = Self::canonical_owned_object_id(object_id);
+        let canonical = Self::canonical_owned_object_id(object_id)?;
         self.load_internal(&crate::state::deleted_object_key(&canonical))
     }
 
@@ -70,6 +70,16 @@ impl StateManager {
     /// need the stored type and payload use this to avoid per-object parsing.
     pub fn read_stored_object(&self, object_id: &str) -> Result<Option<StoredObject>> {
         Ok(self.load_stored_object_by_any_id(object_id)?.map(|(_, stored)| stored))
+    }
+
+    /// Whether this is the first time `key` was seen without Package
+    /// coverage (process-lifetime dedupe for the root-exclusion warning).
+    fn warn_once_uncovered_module_key(key: &[u8]) -> bool {
+        static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Vec<u8>>>> =
+            std::sync::OnceLock::new();
+        let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let mut set = warned.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.insert(key.to_vec())
     }
 
     pub(crate) fn is_canonical_state_root_key(key: &[u8]) -> bool {
@@ -82,30 +92,32 @@ impl StateManager {
     /// no keep-set: `is_canonical_state_root_key` already retains every
     /// `object:` key, and this validation rejects malformed/non-canonical
     /// object records before any root is computed (unchanged semantics).
+    ///
+    /// The module keep-set derives from `Package` objects, never from the
+    /// `module_index` list contents: derived indexes are memory-resident, so
+    /// whether the index happens to be staged in the overlay must not change
+    /// the root. Every publish/upgrade records a canonical `Package`
+    /// object naming its publisher and modules, which is exactly the
+    /// historical index-narrowed set on every consistent state; stray
+    /// `module:` writes that bypassed the apply path have no `Package`
+    /// object and stay excluded. A present `module_index` entry is still
+    /// BCS-validated so a corrupt canonical index fails closed.
     fn canonical_module_keep_keys(items: &[(&Vec<u8>, &Vec<u8>)]) -> Result<CanonicalModuleKeys> {
+        use kanari_types::package::{Package, PackageModule};
         use rayon::prelude::*;
-        let mut canonical_module_keys = ahash::AHashSet::new();
-        let mut module_index: Option<Result<ahash::AHashSet<Vec<u8>>>> = None;
         let mut object_items = Vec::with_capacity(items.len());
+        let mut present_module_keys: Vec<&Vec<u8>> = Vec::new();
         for (key, value) in items.iter().copied() {
-            if key.as_slice() == b"module_index" {
-                module_index = Some((|| {
-                    let module_ids = bcs::from_bytes::<Vec<String>>(value)
-                        .context("Malformed canonical module index")?;
-                    Ok(module_ids
-                        .into_iter()
-                        .filter(|id| id.starts_with("module:"))
-                        .map(String::into_bytes)
-                        .collect::<ahash::AHashSet<Vec<u8>>>())
-                })());
+            if key.as_slice() == MODULE_INDEX_KEY {
+                bcs::from_bytes::<Vec<String>>(value)
+                    .context("Malformed canonical module index")?;
+            } else if key.starts_with(b"module:") {
+                present_module_keys.push(key);
             } else if key.starts_with(b"object:") {
                 object_items.push((key, value));
             }
         }
-        if let Some(result) = module_index {
-            canonical_module_keys = result?;
-        }
-        let object_results: Vec<Result<()>> = object_items
+        let object_results: Vec<Result<Vec<Vec<u8>>>> = object_items
             .par_iter()
             .map(|(key, value)| {
                 let raw_id = key
@@ -126,11 +138,36 @@ impl StateManager {
                     "Object key {id} does not match stored object id {}",
                     object.id
                 );
-                Ok(())
+                let mut module_keys = Vec::new();
+                if PackageModule::is_package_type(&object.type_name) {
+                    let package = bcs::from_bytes::<Package>(&object.data)
+                        .with_context(|| format!("Malformed Package object {id}"))?;
+                    for name in &package.modules {
+                        module_keys.push(
+                            crate::common::keys::module_key(&package.publisher, name).into_bytes(),
+                        );
+                    }
+                }
+                Ok(module_keys)
             })
             .collect();
+        let mut canonical_module_keys = ahash::AHashSet::new();
         for result in object_results {
-            result?;
+            canonical_module_keys.extend(result?);
+        }
+        // Stray `module:` writes (no covering Package object) stay excluded
+        // from the root exactly like the historical index narrowing, but
+        // surface loudly instead of vanishing silently. Warn once per key:
+        // this runs on every root computation and must not spam per checkpoint.
+        for key in present_module_keys {
+            if !canonical_module_keys.contains(key.as_slice())
+                && Self::warn_once_uncovered_module_key(key)
+            {
+                log::warn!(
+                    "[StateManager] module key without Package coverage excluded from state root: {}",
+                    String::from_utf8_lossy(key)
+                );
+            }
         }
         Ok(canonical_module_keys)
     }
@@ -174,7 +211,9 @@ impl StateManager {
     /// is not an account owner.
     pub fn get_owned_objects(&self, owner: &AccountAddress) -> Result<Vec<String>> {
         let owner_key = owned_objects_key(owner);
-        let mut clean: Vec<String> = self.load_internal(&owner_key)?.unwrap_or_default();
+        // Derived indexes are memory-resident: read through the cache /
+        // expected-rebuild path, never the persistent store.
+        let mut clean: Vec<String> = self.load_index_list(&owner_key)?;
         clean.sort();
         clean.dedup();
         Ok(clean)
@@ -183,7 +222,7 @@ impl StateManager {
     /// Get all object IDs owned by another object.
     pub fn get_owned_objects_by_object(&self, parent: &AccountAddress) -> Result<Vec<String>> {
         let parent_key = object_owned_objects_key(parent);
-        let mut clean: Vec<String> = self.load_internal(&parent_key)?.unwrap_or_default();
+        let mut clean: Vec<String> = self.load_index_list(&parent_key)?;
         clean.sort();
         clean.dedup();
         Ok(clean)
@@ -244,7 +283,8 @@ impl StateManager {
         let Some((stored_id, stored)) = self.load_stored_object_by_any_id(object_id)? else {
             return Ok(None);
         };
-        let normalized_id = crate::common::ids::canonical_object_id_invariant(&stored_id);
+        let normalized_id = crate::common::ids::canonical_object_id(&stored_id)
+            .unwrap_or_else(|| stored_id.clone());
         let uid = AccountAddress::from_hex_literal(&normalized_id).ok().map(UIDRecord::new);
         let id = AccountAddress::from_hex_literal(&normalized_id).ok().map(IDRecord::new);
 
@@ -275,7 +315,7 @@ impl StateManager {
         min_version: Option<u64>,
         max_version: Option<u64>,
     ) -> Result<Vec<(String, CreatedObject)>> {
-        let object_ids = self.load_index_list(b"object_index")?;
+        let object_ids = self.load_index_list(OBJECT_INDEX_KEY)?;
         let mut objects = Vec::new();
 
         for object_id in object_ids {

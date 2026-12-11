@@ -10,21 +10,20 @@ use anyhow::{Context, Result};
 use kanari_move_runtime_v2::changeset::ChangeSet;
 use kanari_move_runtime_v2::move_runtime::{EntryFunctionObjectContext, MoveRuntime};
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
-use kanari_types::transaction::{ObjectInput, ObjectOwnerKind, ObjectRef};
+use kanari_types::transaction::ObjectInput;
 use move_core_types::account_address::AccountAddress;
-use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::{ModuleId, StructTag, TypeTag};
-use move_package::BuildConfig;
 use serde_json::Value as JsonValue;
 use serde_json::json;
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use tempfile::tempdir;
 
-#[path = "support/move_manifest.rs"]
-mod move_manifest;
+#[path = "support/common.rs"]
+mod common;
+use common::{
+    Created, coin_balance, compile_test_module, create_test_package, find_created,
+    find_created_by_id, owned_input,
+};
 
 const TESTER_ADDR: &str = "0x4c";
 const MODULE_NAME: &str = "uniswap_amm";
@@ -43,7 +42,7 @@ const SWAP_IN: u64 = 100_000;
 
 #[test]
 fn uniswap_like_amm_full_cycle() -> Result<()> {
-    let package_dir = create_test_package()?;
+    let package_dir = create_test_package("UniswapLikeAmm", MODULE_NAME, MOVE_SOURCE, TESTER_ADDR)?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
     let sender = *module_id.address();
     assert_eq!(sender, AccountAddress::from_hex_literal(TESTER_ADDR)?);
@@ -241,14 +240,6 @@ impl Nonce {
     }
 }
 
-struct Created {
-    id: String,
-    owner: AccountAddress,
-    data: Vec<u8>,
-    version: u64,
-    digest: String,
-}
-
 /// Execute an entry function, self-persisting on success (`persist_runtime_state`).
 fn entry(
     runtime: &MoveRuntime,
@@ -272,7 +263,8 @@ fn entry(
                 timestamp: None,
                 tx_hash: Some(nonce.next_bytes()),
                 persist_runtime_state: true,
-                state_overlay: None,
+                state_view: None,
+                ids_created: 0,
             },
         )
         .with_context(|| format!("entry {function}"))
@@ -373,34 +365,6 @@ fn view(
 // ChangeSet / argument helpers
 // ---------------------------------------------------------------------------
 
-fn find_created(cs: &ChangeSet, pred: impl Fn(&str) -> bool) -> Result<Created> {
-    cs.created_objects
-        .iter()
-        .find(|(_, created)| pred(&created.type_))
-        .map(|(id, created)| Created {
-            id: id.clone(),
-            owner: created.owner,
-            data: created.data.clone(),
-            version: created.version,
-            digest: created.digest(id),
-        })
-        .context("expected created object not found")
-}
-
-fn find_created_by_id(cs: &ChangeSet, id: &str) -> Result<Created> {
-    cs.created_objects
-        .iter()
-        .find(|(created_id, _)| created_id == id)
-        .map(|(created_id, created)| Created {
-            id: created_id.clone(),
-            owner: created.owner,
-            data: created.data.clone(),
-            version: created.version,
-            digest: created.digest(created_id),
-        })
-        .with_context(|| format!("expected object {id} in transaction effects"))
-}
-
 fn find_event_data<'a>(cs: &'a ChangeSet, type_suffix: &str) -> Result<&'a [u8]> {
     cs.events
         .iter()
@@ -417,11 +381,6 @@ fn event_address(data: &[u8]) -> Vec<u8> {
     data[..32].to_vec()
 }
 
-fn coin_balance(data: &[u8]) -> u64 {
-    assert!(data.len() >= 40, "coin data too short: {}", data.len());
-    u64::from_le_bytes(data[32..40].try_into().expect("u64 coin balance in range"))
-}
-
 fn type_tags(tokens: &[&str]) -> Result<Vec<TypeTag>> {
     tokens
         .iter()
@@ -433,14 +392,6 @@ fn object_arg(object_id: &str) -> Result<Vec<u8>> {
     // Canonical full 32-byte address; leading-zero ids like `0x01...` can be
     // 63 hex digits, so bare `hex::decode` would reject them.
     Ok(AccountAddress::from_hex_literal(object_id)?.to_vec())
-}
-
-fn owned_input(object: &Created, mutable: bool) -> ObjectInput {
-    ObjectInput {
-        object_ref: ObjectRef::new(object.id.clone(), object.version, object.digest.clone()),
-        owner: Some(ObjectOwnerKind::address_owner(&object.owner)),
-        mutable,
-    }
 }
 
 fn immutable_pool_input(pool: &Created) -> Result<ObjectInput> {
@@ -472,31 +423,3 @@ fn expected_swap_out(amount_in: u64, reserve_in: u64, reserve_out: u64) -> u64 {
 // ---------------------------------------------------------------------------
 // Package build helpers (same temp-dir flow as the dynamic-field harness)
 // ---------------------------------------------------------------------------
-
-fn create_test_package() -> Result<PathBuf> {
-    let dir = tempdir()?;
-    let package_dir = dir.keep();
-    fs::create_dir_all(package_dir.join("sources"))?;
-
-    let dependency_path = move_manifest::kanari_system_package_path()?;
-    let manifest = format!(
-        "[package]\nname = \"UniswapLikeAmm\"\n\n[dependencies]\nKanariSystem = {{ local = \"{}\" }}\n\n[addresses]\ntester = \"{}\"\n",
-        dependency_path, TESTER_ADDR,
-    );
-    fs::write(package_dir.join("Move.toml"), manifest)?;
-    fs::write(package_dir.join("sources").join("uniswap_amm.move"), MOVE_SOURCE)?;
-
-    Ok(package_dir)
-}
-
-fn compile_test_module(package_dir: &Path) -> Result<(ModuleId, Vec<u8>)> {
-    let package = BuildConfig::default().compile_package(package_dir, &mut Vec::new())?;
-    let unit =
-        package.root_modules().next().context("compiled package should contain a root module")?;
-    let module = &unit.unit;
-    let module_id = ModuleId::new(
-        AccountAddress::new(module.address.into_bytes()),
-        Identifier::new(module.name.to_string())?,
-    );
-    Ok((module_id, module.serialize(None)))
-}

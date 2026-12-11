@@ -266,7 +266,8 @@ fn call_with_host(
                 digest
             }),
             persist_runtime_state: true,
-            state_overlay: None,
+            state_view: None,
+            ids_created: 0,
         },
     )
 }

@@ -4,12 +4,30 @@
 use super::{
     AccountAddress, ChangeSet, Context, EntryFunctionObjectContext, ExecutionOptions, GasOperation,
     HashSet, IdentStr, KanariAddress, KanariMoveResolver, KanariUnwrapExt, LoadedMutableObject,
-    ModuleId, MoveRuntime, MoveVM, ObjectInput, ObjectOwnerKind, ParamProbe, Result, RuntimeType,
-    Session, SessionNativeOutputs, TxContextModule, TypeTag, blake3, ensure,
+    ModuleId, MoveRuntime, MoveTypeLayout, MoveVM, MoveValue, ObjectInput, ObjectOwnerKind,
+    ParamProbe, Result, RuntimeType, Session, SessionNativeOutputs, TxContextModule, TypeTag,
+    blake3, ensure,
 };
 use kanari_types::coin::CoinModule;
 use kanari_types::layout::MOVE_UID_BYTES;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+
+/// Whether a layout describes an object identity: a bare address, or a
+/// single-field struct wrapping one (the `UID`/`ID` shape). By Move's
+/// rules only `key` structs may contain a `UID` field, so this identifies
+/// object types without depending on ability sets of generic
+/// instantiations (which do not reliably report `key` here).
+fn layout_is_uid_shaped(layout: &MoveTypeLayout) -> bool {
+    match layout {
+        MoveTypeLayout::Address => true,
+        // Objects lead with their UID field (itself a single-field wrapper
+        // around the address); only the first field is inspected.
+        MoveTypeLayout::Struct(struct_layout) => {
+            !struct_layout.0.is_empty() && layout_is_uid_shaped(&struct_layout.0[0])
+        }
+        _ => false,
+    }
+}
 
 impl MoveRuntime {
     /// Execute a Move entry function with the given arguments and context.
@@ -107,7 +125,8 @@ impl MoveRuntime {
             )
             .with_object_inputs(context.object_inputs)
             .with_persistence(context.persist_runtime_state)
-            .with_state_overlay(context.state_overlay)
+            .with_state_view(context.state_view)
+            .with_ids_created(context.ids_created)
             .bypass_entry_check(),
         )
     }
@@ -138,7 +157,8 @@ impl MoveRuntime {
             )
             .with_object_inputs(context.object_inputs)
             .with_persistence(context.persist_runtime_state)
-            .with_state_overlay(context.state_overlay),
+            .with_state_view(context.state_view)
+            .with_ids_created(context.ids_created),
         )
     }
 
@@ -158,7 +178,8 @@ impl MoveRuntime {
             object_inputs,
             persist_runtime_state,
             bypass_entry_check,
-            state_overlay,
+            state_view,
+            ids_created,
         } = options;
 
         // When no explicit tx hash is provided, derive a unique one per execution
@@ -171,11 +192,11 @@ impl MoveRuntime {
         let tx_hash = tx_hash.unwrap();
         let vm_guard = self.read_vm();
         let (resolver, resolver_trace) =
-            self.resolver.tracing_clone_with_overlay(state_overlay.clone());
+            self.resolver.tracing_clone_with_overlay(state_view.clone());
         let mut session = self.create_session_with_resolver(
             &vm_guard,
             resolver,
-            state_overlay.clone(),
+            state_view.clone(),
             Some(resolver_trace.clone()),
         );
         let mut deterministic_reads =
@@ -186,12 +207,12 @@ impl MoveRuntime {
             .into_bytes()]);
 
         let input_policy_snapshots =
-            self.preload_objects_for_execution(&object_inputs, state_overlay.as_deref())?;
+            self.preload_objects_for_execution(&object_inputs, state_view.as_ref())?;
 
         let explicit_object_ids: HashSet<String> = object_inputs
             .iter()
-            .map(|input| {
-                crate::common::ids::canonical_object_id_invariant(&input.object_ref.object_id)
+            .filter_map(|input| {
+                crate::common::ids::canonical_object_id(&input.object_ref.object_id)
             })
             .collect();
         let mut used_explicit_object_bindings = HashSet::new();
@@ -214,11 +235,18 @@ impl MoveRuntime {
             .collect::<Vec<_>>();
         deterministic_reads
             .extend(arg_object_ids.iter().map(|id| format!("object:{id}").into_bytes()));
-        let singleton_policy_snapshot =
-            self.preload_well_known_singletons(state_overlay.as_deref())?;
-        let tx_context_bytes = self.build_tx_context_bytes(sender, timestamp, Some(&tx_hash))?;
+        let singleton_policy_snapshot = self.preload_well_known_singletons(state_view.as_ref())?;
+        let tx_context_bytes =
+            self.build_tx_context_bytes(sender, timestamp, Some(&tx_hash), ids_created)?;
 
         let mut loaded_mutable_objects: Vec<LoadedMutableObject> = Vec::new();
+        // Filled inside the load_function block below (where the function
+        // signature and probe are still in scope) and consumed after the
+        // session finishes: per-return element splitting plus by-value
+        // object candidates for materialization.
+        let mut return_value_elements: Vec<Vec<Vec<u8>>> = Vec::new();
+        let mut returned_object_candidates: Vec<(Vec<u8>, TypeTag)> = Vec::new();
+        let mut return_type_tags: Vec<Option<TypeTag>> = Vec::new();
 
         if let Ok(func) = session.load_function(module_id, ident, &ty_args_loaded) {
             // Skip storage lookups for scalar parameters whose BCS bytes can
@@ -247,7 +275,7 @@ impl MoveRuntime {
             let arg_policy_snapshots = self.preload_object_ids_from_args(
                 &final_args,
                 &scalar_primitive_args,
-                state_overlay.as_deref(),
+                state_view.as_ref(),
             )?;
 
             // Protocol-level regulated-coin input policy: denied senders and
@@ -326,7 +354,7 @@ impl MoveRuntime {
                         &object_inputs,
                         &mut used_explicit_object_bindings,
                         sender,
-                        state_overlay.as_deref(),
+                        state_view.as_ref(),
                         &mut deterministic_reads,
                     )?;
                     final_args[i] = bound;
@@ -390,15 +418,13 @@ impl MoveRuntime {
                     let object_id = crate::common::ids::object_id_for_address(&object_addr);
                     if !bound_from_explicit_input
                         && !explicit_object_ids.is_empty()
-                        && !explicit_object_ids.contains(
-                            &crate::common::ids::canonical_object_id_invariant(&object_id),
-                        )
+                        && !explicit_object_ids.contains(&object_id)
                     {
                         continue;
                     }
 
                     if let Some(stored_obj) =
-                        self.get_object_for_execution(&object_id, state_overlay.as_deref())?
+                        self.get_object_for_execution(&object_id, state_view.as_ref())?
                     {
                         if let Some(expected_type) = probe.type_tag_for_param(param_type) {
                             let actual_type =
@@ -420,11 +446,18 @@ impl MoveRuntime {
                             match &stored_obj.owner_kind {
                                 ObjectOwnerKind::Shared { .. } | ObjectOwnerKind::Immutable => {}
                                 ObjectOwnerKind::AddressOwner(_) => {
-                                    if stored_obj.owner != s_addr
-                                        && stored_obj.owner != AccountAddress::ZERO
-                                        && stored_obj.owner != sys_addr
-                                        && stored_obj.owner != std_addr
-                                    {
+                                    // Zero/system-owned objects stay readable
+                                    // by anyone (framework singletons), but a
+                                    // mutable borrow still requires the sender
+                                    // to be the owner: otherwise anyone could
+                                    // spend coins transferred to 0x0 or held
+                                    // by a system address.
+                                    let system_owned_readonly = (stored_obj.owner
+                                        == AccountAddress::ZERO
+                                        || stored_obj.owner == sys_addr
+                                        || stored_obj.owner == std_addr)
+                                        && object_mutability != Some(true);
+                                    if stored_obj.owner != s_addr && !system_owned_readonly {
                                         anyhow::bail!(
                                             "Object input {object_id} is owned by {}, not transaction sender {s_addr}",
                                             stored_obj.owner
@@ -433,9 +466,8 @@ impl MoveRuntime {
                                 }
                                 ObjectOwnerKind::ObjectOwner(parent_id) => {
                                     let canonical_parent =
-                                        crate::common::ids::canonical_object_id_invariant(
-                                            parent_id,
-                                        );
+                                        crate::common::ids::canonical_object_id(parent_id)
+                                            .unwrap_or_else(|| parent_id.clone());
                                     anyhow::bail!(
                                         "Object input {object_id} is object-owned by {canonical_parent}; child objects are not top-level inputs in the closed-ownership model"
                                     );
@@ -497,6 +529,21 @@ impl MoveRuntime {
                     }
                 }
             }
+            // Capture per-return type tags (unwrapping vectors to their
+            // element type) while the function signature and probe are
+            // still in scope; used after execution to split vector returns
+            // and materialize by-value objects. Object-ness itself is
+            // decided from the return *layout* after execution (see
+            // `layout_is_uid_shaped`): abilities of a generic instantiation
+            // such as `Coin<T>` do not reliably report `key` here because
+            // the type argument is still a type parameter at this point.
+            for return_type in &func.return_ {
+                let tag_ty = match return_type {
+                    RuntimeType::Vector(inner) => Some(inner.as_ref()),
+                    ty => Some(ty),
+                };
+                return_type_tags.push(tag_ty.and_then(|ty| probe.type_tag_for_param(ty)));
+            }
         }
 
         // Extensions are already added by create_session_with_storage_ext() - no need to add again
@@ -531,6 +578,40 @@ impl MoveRuntime {
                 // across commands.
                 let pure_return_values: Vec<Vec<u8>> =
                     return_values.return_values.iter().map(|(bytes, _)| bytes.clone()).collect();
+                // Split vector returns into per-element BCS bytes (layout-
+                // aware, so variable-size elements stay exact) and collect
+                // by-value object returns for materialization below: the VM
+                // does not put returned objects into storage effects, so the
+                // adapter owns them (Sui-style) and must re-create them.
+                // Return-type metadata was captured before execution (above).
+                for (idx, (bytes, layout)) in return_values.return_values.iter().enumerate() {
+                    let parsed = MoveValue::simple_deserialize(bytes, layout);
+                    match (layout, &parsed) {
+                        (MoveTypeLayout::Vector(inner_layout), Ok(MoveValue::Vector(values))) => {
+                            let elements: Vec<Vec<u8>> = values
+                                .iter()
+                                .filter_map(|value| value.simple_serialize())
+                                .collect();
+                            if layout_is_uid_shaped(inner_layout)
+                                && let Some(Some(tag)) = return_type_tags.get(idx)
+                            {
+                                for element in &elements {
+                                    returned_object_candidates.push((element.clone(), tag.clone()));
+                                }
+                            }
+                            return_value_elements.push(elements);
+                        }
+                        (MoveTypeLayout::Struct(_), _) => {
+                            return_value_elements.push(Vec::new());
+                            if layout_is_uid_shaped(layout)
+                                && let Some(Some(tag)) = return_type_tags.get(idx)
+                            {
+                                returned_object_candidates.push((bytes.clone(), tag.clone()));
+                            }
+                        }
+                        _ => return_value_elements.push(Vec::new()),
+                    }
+                }
                 // Extract data from native extensions before finishing the session
                 let SessionNativeOutputs {
                     transferred,
@@ -547,6 +628,51 @@ impl MoveRuntime {
                 // deletion flows through `object::delete` instead.
                 self.parse_move_changeset(&move_changeset, &mut cs)?;
                 self.parse_move_events(&events, &mut cs);
+
+                // Materialize by-value object returns owned by the sender.
+                // Objects already recorded as created (transfers/writes) or
+                // pre-existing in storage are skipped — only genuinely new
+                // returned objects are re-created here.
+                cs.return_value_elements = return_value_elements;
+                if let Some(s_addr) = sender {
+                    for (obj_bytes, type_tag) in &returned_object_candidates {
+                        if obj_bytes.len() < MOVE_UID_BYTES {
+                            continue;
+                        }
+                        let Ok(addr) = AccountAddress::from_bytes(&obj_bytes[..MOVE_UID_BYTES])
+                        else {
+                            continue;
+                        };
+                        let object_id = crate::common::ids::object_id_for_address(&addr);
+                        let Some(canonical_id) =
+                            crate::common::ids::canonical_object_id(&object_id)
+                        else {
+                            continue;
+                        };
+                        if cs.created_objects.iter().any(|(id, _)| {
+                            crate::common::ids::canonical_object_id(id).as_deref()
+                                == Some(canonical_id.as_str())
+                        }) {
+                            continue;
+                        }
+                        if self.get_object_for_execution(&object_id, state_view.as_ref())?.is_some()
+                        {
+                            continue;
+                        }
+                        cs.created_objects.push((
+                            canonical_id,
+                            crate::changeset::CreatedObject {
+                                owner: s_addr,
+                                owner_kind: ObjectOwnerKind::address_owner(&s_addr),
+                                uid: Some(kanari_types::object::UIDRecord::new(addr)),
+                                id: None,
+                                type_: type_tag.to_string(),
+                                data: obj_bytes.clone(),
+                                version: kanari_types::object::INITIAL_OBJECT_VERSION,
+                            },
+                        ));
+                    }
+                }
 
                 let mut processed_ids = HashSet::new();
 
@@ -573,14 +699,14 @@ impl MoveRuntime {
                         &vm_guard,
                         &cs,
                         &transferred,
-                        state_overlay.clone(),
+                        state_view.clone(),
                         &resolver_trace,
                     )?;
                     self.enforce_krc721_output_policy(
                         &vm_guard,
                         &cs,
                         &transferred,
-                        state_overlay.clone(),
+                        state_view.clone(),
                         &resolver_trace,
                     )?;
                 }
@@ -589,7 +715,7 @@ impl MoveRuntime {
                     &mut cs,
                     transferred,
                     persist_runtime_state,
-                    state_overlay.as_ref(),
+                    state_view.as_ref(),
                 )?;
 
                 SessionNativeOutputs::apply_simple_effects(
@@ -602,17 +728,14 @@ impl MoveRuntime {
                 self.record_session_metadata_writes(
                     &mut cs,
                     claimed_witnesses,
-                    state_overlay.as_deref(),
+                    state_view.as_ref(),
                 )?;
 
                 if let Some((gas_limit, gas_price)) = gas_info {
                     let complexity = 1;
                     let gas_op = GasOperation::ExecuteFunction { complexity };
-                    let (written, deleted) = self.calculate_storage_impact(
-                        &move_changeset,
-                        &cs,
-                        state_overlay.as_ref(),
-                    )?;
+                    let (written, deleted) =
+                        self.calculate_storage_impact(&move_changeset, &cs, state_view.as_ref())?;
                     self.apply_gas_info(&mut cs, gas_limit, gas_price, gas_op, written, deleted)?;
                 }
                 cs.set_gas_used(cs.gas_used.max(vm_gas_used));
@@ -698,7 +821,7 @@ impl MoveRuntime {
         object_inputs: &[ObjectInput],
         used_inputs: &mut HashSet<usize>,
         sender: Option<AccountAddress>,
-        state_overlay: Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+        state_view: Option<&crate::StateViewRef>,
         deterministic_reads: &mut BTreeSet<Vec<u8>>,
     ) -> Result<Vec<u8>> {
         const COIN_BCS_LEN: usize = MOVE_UID_BYTES + std::mem::size_of::<u64>();
@@ -745,7 +868,7 @@ impl MoveRuntime {
                 })?;
 
             let stored = self
-                .get_object_for_execution(&canonical_id, state_overlay)?
+                .get_object_for_execution(&canonical_id, state_view)?
                 .with_context(|| format!("Declared coin input {object_id} was not found"))?;
             ensure!(
                 Some(stored.owner) == sender,
@@ -766,14 +889,26 @@ impl MoveRuntime {
                 "Declared coin input {object_id} has invalid BCS data length {}",
                 stored.data.len()
             );
+            // Host-created coins (e.g. fee coins) may carry a zeroed UID
+            // prefix in stored data — the same shape the apply-side
+            // supply validation accepts for fee coins. Accept it by
+            // rebuilding the element from the declared UID plus the
+            // authoritative stored balance instead of trusting either
+            // prefix blindly.
+            let stored_uid_is_zero = stored.data[..MOVE_UID_BYTES].iter().all(|byte| *byte == 0);
             ensure!(
-                stored.data[..MOVE_UID_BYTES] == element[..MOVE_UID_BYTES],
+                stored.data[..MOVE_UID_BYTES] == element[..MOVE_UID_BYTES] || stored_uid_is_zero,
                 "Declared coin input {object_id} UID does not match its stored data"
             );
 
             used_inputs.insert(binding_index);
             deterministic_reads.insert(format!("object:{canonical_id}").into_bytes());
-            bound.extend_from_slice(&stored.data);
+            if stored_uid_is_zero && stored.data[..MOVE_UID_BYTES] != element[..MOVE_UID_BYTES] {
+                bound.extend_from_slice(&element[..MOVE_UID_BYTES]);
+                bound.extend_from_slice(&stored.data[MOVE_UID_BYTES..]);
+            } else {
+                bound.extend_from_slice(&stored.data);
+            }
         }
 
         Ok(bound)

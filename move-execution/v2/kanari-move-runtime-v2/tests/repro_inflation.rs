@@ -1,18 +1,16 @@
 use anyhow::Result;
 use kanari_types::error::KanariUnwrapExt;
-use kanari_types::transaction::ObjectOwnerKind;
 
 use kanari_move_runtime_v2::{ChangeSet, changeset::CreatedObject, state::StateManager};
 use move_core_types::account_address::AccountAddress;
-
-fn address_owner(owner: AccountAddress) -> ObjectOwnerKind {
-    ObjectOwnerKind::address_owner(&owner)
-}
 
 fn canonical_object_id(object_id: &str) -> String {
     kanari_types::object::canonical_object_id(object_id).invariant("object id should be valid hex")
 }
 
+#[path = "support/common.rs"]
+mod common;
+use common::address_owner;
 const JAMES_COIN_TYPE: &str = "0x2::james::JAMES";
 const TREASURY_OWNER: &str = "0x9999";
 

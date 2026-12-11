@@ -2,10 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    Context, KanariUnwrapExt, PACKAGE_INDEX_KEY, PrecomputedSmtChanges, RUNTIME_STATE_SCHEMA_KEY,
-    RUNTIME_STATE_SCHEMA_VERSION, Result, SmtDiagnostics, StateManager, smt,
+    Context, KanariUnwrapExt, MODULE_INDEX_KEY, OBJECT_INDEX_KEY, PACKAGE_INDEX_KEY,
+    PrecomputedSmtChanges, RUNTIME_STATE_SCHEMA_KEY, RUNTIME_STATE_SCHEMA_VERSION, Result,
+    SmtDiagnostics, StateManager, smt,
 };
 use std::collections::BTreeMap;
+
+/// Keys that can survive canonical root retention: `object:`/`system:`
+/// entries and every `module:` entry (retention later narrows these to the
+/// Package-object keep-set). Filtering at collect time avoids cloning index
+/// and `runtime:` bookkeeping values that retention would discard anyway;
+/// the retained result is unchanged.
+fn root_collect_key(key: &[u8]) -> bool {
+    key.starts_with(b"object:")
+        || key.starts_with(b"system:")
+        || key.starts_with(b"module:")
+        || key == MODULE_INDEX_KEY
+}
 
 impl StateManager {
     /// Runtime state diagnostics (SMT DB is owned by `crates/smt`, not runtime-v2).
@@ -18,8 +31,8 @@ impl StateManager {
         let overlay_updates = self.overlay.values().filter(|v| v.is_some()).count();
         let overlay_deletes = overlay_entries.saturating_sub(overlay_updates);
         let canonical_membership_changed = self.overlay.iter().any(|(key, value)| {
-            (key == b"object_index"
-                || key == b"module_index"
+            (key == OBJECT_INDEX_KEY
+                || key == MODULE_INDEX_KEY
                 || key == PACKAGE_INDEX_KEY
                 || key.starts_with(b"object:")
                 || key.starts_with(b"module:"))
@@ -53,8 +66,10 @@ impl StateManager {
         let profile = kanari_types::env::env_flag("KANARI_STATE_ROOT_PROFILE");
         let profile_started_at = std::time::Instant::now();
         if self.overlay.is_empty() {
-            let mut entries =
-                self.store.logical_entries().context("Failed to read canonical state entries")?;
+            let mut entries = self
+                .store
+                .logical_entries_filtered(root_collect_key)
+                .context("Failed to read canonical state entries")?;
             let collected_at = std::time::Instant::now();
             Self::retain_canonical_state_root_entries_vec(&mut entries)?;
             let retained_at = std::time::Instant::now();
@@ -75,12 +90,17 @@ impl StateManager {
         // `logical_entries` is key-sorted and `overlay` is a BTreeMap, so merge
         // the two sorted streams directly instead of rebuilding a BTreeMap
         // (and re-cloning every overlay value through map insertion).
-        let base_entries =
-            self.store.logical_entries().context("Failed to read canonical state entries")?;
+        let base_entries = self
+            .store
+            .logical_entries_filtered(root_collect_key)
+            .context("Failed to read canonical state entries")?;
         let mut entries: Vec<(Vec<u8>, Vec<u8>)> =
             Vec::with_capacity(base_entries.len() + self.overlay.len());
         let mut base_iter = base_entries.into_iter().peekable();
         for (key, val_opt) in self.overlay.iter() {
+            if !root_collect_key(key) {
+                continue;
+            }
             while let Some((base_key, _)) = base_iter.peek() {
                 if base_key.as_slice() < key.as_slice() {
                     entries.push(base_iter.next().expect("peeked entry"));
@@ -137,13 +157,16 @@ impl StateManager {
     pub fn try_canonical_state_snapshot(&self) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
         let mut entries: BTreeMap<Vec<u8>, Vec<u8>> = self
             .store
-            .logical_entries()
+            .logical_entries_filtered(root_collect_key)
             .context("Failed to read canonical state entries")?
             .into_iter()
             .collect();
 
         if !self.overlay.is_empty() {
             for (key, val_opt) in self.overlay.iter() {
+                if !root_collect_key(key) {
+                    continue;
+                }
                 if let Some(val) = val_opt {
                     entries.insert(key.clone(), val.clone());
                 } else {

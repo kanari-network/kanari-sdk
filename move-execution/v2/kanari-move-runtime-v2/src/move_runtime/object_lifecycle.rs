@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    AccountAddress, ChangeSet, Clock, ClockModule, Context, Digest, GenesisModule, KanariUnwrapExt,
-    MoveRuntime, ObjectOwnerKind, Result, Sha3_256, StateManager, StoredObject, UIDRecord, blake3,
+    AccountAddress, ChangeSet, Clock, ClockModule, Context, GenesisModule, KanariUnwrapExt,
+    MoveRuntime, ObjectOwnerKind, Result, StateManager, StoredObject, UIDRecord,
     default_owner_kind_for_type, ensure,
 };
 use kanari_types::layout::{MOVE_U64_BYTES, MOVE_UID_BYTES};
@@ -140,6 +140,14 @@ impl MoveRuntime {
     }
 
     /// Preload an object snapshot into the object cache before execution.
+    ///
+    /// The owner kind is inferred from the type (Clock → Shared,
+    /// CoinMetadata → Immutable, otherwise address-owned). Callers that
+    /// hold the authoritative `CreatedObject` should prefer
+    /// [`Self::preload_object_snapshot_with_kind`]: inference silently
+    /// downgrades shared objects (owner = zero address) to
+    /// address-owned-by-zero, which entry binding then rejects for
+    /// mutable borrows.
     pub fn preload_object_snapshot(
         &self,
         object_id: &str,
@@ -148,30 +156,37 @@ impl MoveRuntime {
         data: Vec<u8>,
         version: u64,
     ) -> Result<()> {
+        self.preload_object_snapshot_with_kind(
+            object_id,
+            owner,
+            default_owner_kind_for_type(type_name, owner),
+            type_name,
+            data,
+            version,
+        )
+    }
+
+    /// Preload an object snapshot preserving its authoritative owner kind
+    /// (e.g. `Shared` for objects created via `transfer::share_object`,
+    /// whose stored owner field is the zero address).
+    pub fn preload_object_snapshot_with_kind(
+        &self,
+        object_id: &str,
+        owner: AccountAddress,
+        owner_kind: kanari_types::transaction::ObjectOwnerKind,
+        type_name: &str,
+        data: Vec<u8>,
+        version: u64,
+    ) -> Result<()> {
         let stored = StoredObject {
             id: object_id.to_string(),
             owner,
-            owner_kind: default_owner_kind_for_type(type_name, owner),
+            owner_kind,
             type_name: type_name.to_string(),
             data,
             version,
         };
         self.object_storage.store_object(stored).require("Object storage operation failed")
-    }
-
-    /// Deterministic address of a host-created genesis sub-object.
-    ///
-    /// blake3 of the domain seed, extended with a zero sequence number
-    /// through SHA3-256. Both the system clock and the deny-list `Bag`
-    /// sub-object are derived this way, so distinct domain seeds cannot
-    /// collide and the ids stay reproducible on every node.
-    fn derive_genesis_object_id(domain_seed: &[u8]) -> Result<AccountAddress> {
-        let mut hasher = Sha3_256::new();
-        hasher.update(blake3(domain_seed));
-        hasher.update(GenesisModule::INITIAL_ORDINAL.to_le_bytes());
-        let digest = hasher.finalize();
-        AccountAddress::from_bytes(&digest[..AccountAddress::LENGTH])
-            .context("failed to derive a genesis object id")
     }
 
     /// Ensure the canonical system clock object exists.
@@ -180,7 +195,7 @@ impl MoveRuntime {
             return Ok(id);
         }
 
-        let addr = Self::derive_genesis_object_id(GenesisModule::CLOCK_TX_HASH_SEED)?;
+        let addr = crate::common::ids::derive_genesis_object_id(GenesisModule::CLOCK_TX_HASH_SEED)?;
         let clock =
             Clock { id: UIDRecord::new(addr), timestamp_ms: GenesisModule::GENESIS_TIMESTAMP_MS };
         let clock_type = {
@@ -208,7 +223,6 @@ impl MoveRuntime {
             },
         ));
         self.commit_genesis_changeset(state, &changeset, SupplyValidation::Skip)?;
-        state.set_system_clock_object_id(addr)?;
         Ok(addr)
     }
 
@@ -220,7 +234,9 @@ impl MoveRuntime {
 
         // Deterministic address for the embedded `Bag` sub-object, domain
         // separated from the clock so the two never collide.
-        let bag_addr = Self::derive_genesis_object_id(GenesisModule::DENY_LIST_BAG_TX_HASH_SEED)?;
+        let bag_addr = crate::common::ids::derive_genesis_object_id(
+            GenesisModule::DENY_LIST_BAG_TX_HASH_SEED,
+        )?;
 
         // `DenyList { id: UID, lists: Bag { id: UID, size: u64 } }`.
         let mut data = Vec::with_capacity(2 * MOVE_UID_BYTES + MOVE_U64_BYTES);

@@ -30,9 +30,19 @@ pub use changeset::ChangeSet;
 
 /// Immutable view of uncommitted canonical state used by speculative execution.
 pub type StateOverlay = std::sync::Arc<std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>>;
-pub type StateOverlayView<'a> = Option<&'a StateOverlay>;
+pub use storage::state_view::{
+    ChainedStateView, MultiVersionState, OverlayStateView, ReadVersionLog, StateView, StateViewRef,
+    VersionDelta, overlay_diff, overlay_view,
+};
+
+pub type StateViewView<'a> = Option<&'a StateViewRef>;
+pub type StateOverlayView<'a> = StateViewView<'a>;
 
 /// Grouped runtime exports. Prefer these paths for new code.
 pub mod runtime {
     pub use crate::move_runtime::MoveRuntime;
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/support.rs"]
+pub(crate) mod test_support;

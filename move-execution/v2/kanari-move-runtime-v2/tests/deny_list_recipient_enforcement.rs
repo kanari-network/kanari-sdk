@@ -14,18 +14,17 @@ use kanari_move_runtime_v2::move_runtime::EntryFunctionObjectContext;
 use kanari_move_runtime_v2::move_runtime::MoveRuntime;
 use kanari_move_runtime_v2::state::StateManager;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
-use kanari_types::transaction::{ObjectInput, ObjectRef};
+use kanari_types::transaction::ObjectInput;
 use move_core_types::account_address::AccountAddress;
-use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::ModuleId;
-use move_package::BuildConfig;
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tempfile::tempdir;
 
-#[path = "support/move_manifest.rs"]
-mod move_manifest;
+#[path = "support/common.rs"]
+mod common;
+use common::{
+    compile_test_module, create_test_package, delivered_piece, object_arg, object_input,
+    object_of_type,
+};
 
 const TESTER_ADDR: &str = "0x43";
 const MODULE_NAME: &str = "deny_recipient_e2e";
@@ -40,7 +39,8 @@ const ALLOWED_ADDR: &str = "0xC0DE";
 
 #[test]
 fn denied_recipient_cannot_receive_coin_via_plain_transfer() -> Result<()> {
-    let package_dir = create_test_package()?;
+    let package_dir =
+        create_test_package("DenyRecipientE2E", MODULE_NAME, MOVE_SOURCE, TESTER_ADDR)?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
     let store = Arc::new(PersistentStore::open_in_memory()?);
 
@@ -228,25 +228,7 @@ fn attempt_transfer(
 }
 
 /// Find the id of the created object whose type contains `type_marker`.
-fn object_of_type(changes: &ChangeSet, type_marker: &str) -> Option<String> {
-    changes
-        .created_objects
-        .iter()
-        .find(|(_, object)| object.type_.contains(type_marker))
-        .map(|(id, _)| id.clone())
-}
-
 /// Find the id of the coin created in `changes` whose owner is `owner_hex`.
-fn delivered_piece(changes: &ChangeSet, owner_hex: &str) -> Option<String> {
-    changes
-        .created_objects
-        .iter()
-        .find(|(_, object)| {
-            object.type_.contains("::Coin<") && object.owner.to_hex_literal() == owner_hex
-        })
-        .map(|(id, _)| id.clone())
-}
-
 fn execute(
     runtime: &MoveRuntime,
     module_id: &ModuleId,
@@ -272,54 +254,8 @@ fn execute(
                 digest
             }),
             persist_runtime_state: true,
-            state_overlay: None,
+            state_view: None,
+            ids_created: 0,
         },
     )
-}
-
-fn object_input(state: &StateManager, object_id: &str, mutable: bool) -> Result<ObjectInput> {
-    let object = state.get_object(object_id)?.context("object input must exist")?;
-    // Shared refs use `initial_shared_version` (not the latest version) plus the
-    // current object digest; owned refs use their current version.
-    let version = object.owner_kind.initial_shared_version().unwrap_or(object.version);
-    Ok(ObjectInput {
-        object_ref: ObjectRef::new(object_id.to_string(), version, object.digest(object_id)),
-        owner: Some(object.owner_kind),
-        mutable,
-    })
-}
-
-fn create_test_package() -> Result<PathBuf> {
-    let dir = tempdir()?;
-    let package_dir = dir.keep();
-    fs::create_dir_all(package_dir.join("sources"))?;
-
-    let dependency_path = move_manifest::kanari_system_package_path()?;
-    let manifest = format!(
-        "[package]\nname = \"DenyRecipientE2E\"\n\n[dependencies]\nKanariSystem = {{ local = \"{}\" }}\n\n[addresses]\ntester = \"{}\"\n",
-        dependency_path, TESTER_ADDR,
-    );
-    fs::write(package_dir.join("Move.toml"), manifest)?;
-
-    fs::write(package_dir.join("sources").join(format!("{}.move", MODULE_NAME)), MOVE_SOURCE)?;
-
-    Ok(package_dir)
-}
-
-fn compile_test_module(package_dir: &Path) -> Result<(ModuleId, Vec<u8>)> {
-    let package = BuildConfig::default().compile_package(package_dir, &mut Vec::new())?;
-    let unit =
-        package.root_modules().next().context("compiled package should contain a root module")?;
-    let module = &unit.unit;
-    let module_id = ModuleId::new(
-        AccountAddress::new(module.address.into_bytes()),
-        Identifier::new(module.name.to_string())?,
-    );
-    Ok((module_id, module.serialize(None)))
-}
-
-fn object_arg(object_id: &str) -> Result<Vec<u8>> {
-    // Canonicalize to the full 32-byte address; raw hex-decode of short
-    // literals like `0x403` would fail (odd digit count).
-    Ok(AccountAddress::from_hex_literal(object_id)?.to_vec())
 }

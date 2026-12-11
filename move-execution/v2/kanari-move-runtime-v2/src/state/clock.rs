@@ -1,25 +1,28 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! System clock object id pointer.
+//! System clock identity: deterministic genesis derivation, never stored.
+//!
+//! The canonical clock's address is a pure function of the genesis seed
+//! (the same derivation genesis uses to create the object), so no pointer
+//! key is persisted anywhere. Existence is checked against the live object.
 
-use super::{AccountAddress, Result, SYSTEM_CLOCK_OBJECT_ID_KEY, StateManager};
+use super::{AccountAddress, Result, StateManager};
+use kanari_types::genesis::GenesisModule;
+
+/// Deterministic address of the canonical system clock object.
+fn derived_system_clock_id() -> Result<AccountAddress> {
+    crate::common::ids::derive_genesis_object_id(GenesisModule::CLOCK_TX_HASH_SEED)
+}
 
 impl StateManager {
-    /// Load the configured system clock object ID.
+    /// The canonical system clock id if the genesis clock object exists.
     pub(crate) fn get_system_clock_object_id(&self) -> Result<Option<AccountAddress>> {
-        let bytes_opt: Option<Vec<u8>> = self.load_internal(SYSTEM_CLOCK_OBJECT_ID_KEY)?;
-        match bytes_opt {
+        let id = derived_system_clock_id()?;
+        let object_id = crate::common::ids::object_id_for_address(&id);
+        match self.get_object(&object_id)? {
+            Some(_) => Ok(Some(id)),
             None => Ok(None),
-            Some(bytes) => {
-                let addr = AccountAddress::from_bytes(bytes)?;
-                Ok(Some(addr))
-            }
         }
-    }
-
-    /// Set the system clock object ID.
-    pub(crate) fn set_system_clock_object_id(&mut self, id: AccountAddress) -> Result<()> {
-        self.save_internal(SYSTEM_CLOCK_OBJECT_ID_KEY, &id.as_ref().to_vec())
     }
 }

@@ -24,23 +24,38 @@ impl MoveRuntime {
         &'r self,
         vm_guard: &'r std::sync::RwLockReadGuard<'r, MoveVM>,
         resolver: KanariMoveResolver,
-        state_overlay: Option<crate::StateOverlay>,
+        state_view: Option<crate::StateViewRef>,
         dynamic_field_read_trace: Option<Arc<Mutex<BTreeSet<Vec<u8>>>>>,
     ) -> Session<'r, 'r, KanariMoveResolver> {
         // Register the core extensions used by object, event, and dynamic-field natives.
         let mut extensions = NativeContextExtensions::default();
         extensions.add(DynamicFieldsExt::default());
         extensions
-            .add(self.dynamic_field_storage_ext(state_overlay.clone(), dynamic_field_read_trace));
+            .add(self.dynamic_field_storage_ext(state_view.clone(), dynamic_field_read_trace));
         extensions.add(EventsExt::default());
         extensions.add(DeletedObjectsExt::default());
         extensions.add(TransferredObjectsExt::default());
 
         // Type-convention and dynamic-object-field metadata registries.
-        extensions.add(self.claim_witness_ext(state_overlay.clone()));
-        extensions.add(self.child_index_ext(state_overlay));
+        extensions.add(self.claim_witness_ext(state_view.clone()));
+        extensions.add(self.child_index_ext(state_view));
 
         vm_guard.new_session_with_extensions(resolver, extensions)
+    }
+
+    /// Tracing session for deny-list output-policy reads: resolver and
+    /// native extensions share the caller's read trace and state view so
+    /// every dynamic-field read lands in the same changeset manifest.
+    fn deny_policy_session<'r>(
+        &'r self,
+        vm_guard: &'r std::sync::RwLockReadGuard<'r, MoveVM>,
+        state_view: Option<crate::StateViewRef>,
+        read_trace: &Arc<Mutex<BTreeSet<Vec<u8>>>>,
+    ) -> Session<'r, 'r, KanariMoveResolver> {
+        let resolver = self
+            .resolver
+            .tracing_clone_with_overlay_and_trace(state_view.clone(), read_trace.clone());
+        self.create_session_with_resolver(vm_guard, resolver, state_view, Some(read_trace.clone()))
     }
 
     /// Output-policy candidate: a coin-type object landing at a non-zero
@@ -56,11 +71,43 @@ impl MoveRuntime {
         Some((inner, owner))
     }
 
-    /// Execute a framework `deny_list_*` read and decode its `bool` result.
+    /// Execute a framework deny-list predicate read and decode its `bool`
+    /// result. Shared by the coin and KRC-721 policy gates: both are
+    /// framework functions returning a single `bool`, differing only in
+    /// module, type arguments, and log label.
     ///
     /// A read that cannot be performed (unloadable or failing function) is
-    /// logged and yields `Ok(None)`; the caller decides how to fail open. Real
-    /// state errors surface from the main execution path itself.
+    /// logged and yields `Ok(None)`; the caller decides how to fail closed.
+    /// Real state errors surface from the main execution path itself.
+    fn read_framework_bool_flag(
+        session: &mut move_vm_runtime::session::Session<
+            crate::storage::resolver::KanariMoveResolver,
+        >,
+        module_id: &ModuleId,
+        function_name: &str,
+        ty_args: Vec<RuntimeType>,
+        args: Vec<Vec<u8>>,
+        gas: &mut crate::kanari_gas_meter::KanariGasMeter,
+        label: &str,
+    ) -> Result<Option<bool>> {
+        let ident = IdentStr::new(function_name)?;
+        match session.execute_function_bypass_visibility(module_id, ident, ty_args, args, gas) {
+            Ok(values) => Ok(Some(
+                values
+                    .return_values
+                    .first()
+                    .is_some_and(|(bytes, _)| !bytes.is_empty() && bytes[0] != 0),
+            )),
+            Err(error) => {
+                log::warn!(
+                    "[RUNTIME] deny policy read {function_name} failed for {label}: {error:?}"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// Read a generic coin `deny_list_*` predicate (coin type argument).
     fn read_deny_list_flag(
         session: &mut move_vm_runtime::session::Session<
             crate::storage::resolver::KanariMoveResolver,
@@ -72,33 +119,18 @@ impl MoveRuntime {
         gas: &mut crate::kanari_gas_meter::KanariGasMeter,
         coin_type_name: &str,
     ) -> Result<Option<bool>> {
-        let ident = IdentStr::new(function_name)?;
-        match session.execute_function_bypass_visibility(
+        Self::read_framework_bool_flag(
+            session,
             coin_module,
-            ident,
+            function_name,
             vec![coin_type],
             args,
             gas,
-        ) {
-            Ok(values) => Ok(Some(
-                values
-                    .return_values
-                    .first()
-                    .is_some_and(|(bytes, _)| !bytes.is_empty() && bytes[0] != 0),
-            )),
-            Err(error) => {
-                log::warn!(
-                    "[RUNTIME] deny policy read {function_name} failed for {coin_type_name}: {error:?}"
-                );
-                Ok(None)
-            }
-        }
+            coin_type_name,
+        )
     }
 
-    /// Read a non-generic KRC-721 deny-list predicate.  Like the generic
-    /// coin reader above, a failed read is deliberately returned as `None` so
-    /// every consensus caller can fail closed with context appropriate to its
-    /// phase (input or output).
+    /// Read a non-generic KRC-721 deny-list predicate.
     fn read_krc721_deny_flag(
         session: &mut move_vm_runtime::session::Session<
             crate::storage::resolver::KanariMoveResolver,
@@ -108,28 +140,15 @@ impl MoveRuntime {
         gas: &mut crate::kanari_gas_meter::KanariGasMeter,
         collection: AccountAddress,
     ) -> Result<Option<bool>> {
-        let ident = IdentStr::new(function_name)?;
-        match session.execute_function_bypass_visibility(
+        Self::read_framework_bool_flag(
+            session,
             &Krc721Module::module_id(),
-            ident,
+            function_name,
             vec![],
             args,
             gas,
-        ) {
-            Ok(values) => Ok(Some(
-                values
-                    .return_values
-                    .first()
-                    .is_some_and(|(bytes, _)| !bytes.is_empty() && bytes[0] != 0),
-            )),
-            Err(error) => {
-                log::warn!(
-                    "[RUNTIME] KRC-721 deny policy read {function_name} failed for collection {}: {error:?}",
-                    collection.to_hex_literal(),
-                );
-                Ok(None)
-            }
-        }
+            &format!("KRC-721 collection {}", collection.to_hex_literal()),
+        )
     }
 
     /// Return the collection carried by a canonical KRC-721 object, or a
@@ -400,7 +419,7 @@ impl MoveRuntime {
         vm_guard: &std::sync::RwLockReadGuard<'_, MoveVM>,
         cs: &ChangeSet,
         transferred: &[TransferredObject],
-        state_overlay: Option<crate::StateOverlay>,
+        state_view: Option<crate::StateViewRef>,
         read_trace: &Arc<Mutex<BTreeSet<Vec<u8>>>>,
     ) -> Result<()> {
         use std::str::FromStr;
@@ -425,10 +444,8 @@ impl MoveRuntime {
             return Ok(());
         }
 
-        let Some(singleton) = self.get_object_for_execution(
-            &Self::deny_list_singleton_full_id(),
-            state_overlay.as_deref(),
-        )?
+        let Some(singleton) = self
+            .get_object_for_execution(&Self::deny_list_singleton_full_id(), state_view.as_ref())?
         else {
             anyhow::bail!(
                 "deny-list output policy: shared deny-list singleton {} is missing; \
@@ -436,15 +453,7 @@ impl MoveRuntime {
                 Self::deny_list_singleton_full_id(),
             );
         };
-        let resolver = self
-            .resolver
-            .tracing_clone_with_overlay_and_trace(state_overlay.clone(), read_trace.clone());
-        let mut session = self.create_session_with_resolver(
-            vm_guard,
-            resolver,
-            state_overlay,
-            Some(read_trace.clone()),
-        );
+        let mut session = self.deny_policy_session(vm_guard, state_view, read_trace);
         let coin_module = ModuleId::new(
             kanari_types::address::Address::kanari_system_account_address(),
             move_core_types::identifier::Identifier::new(CoinModule::COIN_MODULE)?,
@@ -536,7 +545,7 @@ impl MoveRuntime {
         vm_guard: &std::sync::RwLockReadGuard<'_, MoveVM>,
         _cs: &ChangeSet,
         transferred: &[TransferredObject],
-        state_overlay: Option<crate::StateOverlay>,
+        state_view: Option<crate::StateViewRef>,
         read_trace: &Arc<Mutex<BTreeSet<Vec<u8>>>>,
     ) -> Result<()> {
         // Unlike fungible coins, a freshly minted KRC-721 object is not a
@@ -563,25 +572,15 @@ impl MoveRuntime {
             return Ok(());
         }
 
-        let Some(singleton) = self.get_object_for_execution(
-            &Self::deny_list_singleton_full_id(),
-            state_overlay.as_deref(),
-        )?
+        let Some(singleton) = self
+            .get_object_for_execution(&Self::deny_list_singleton_full_id(), state_view.as_ref())?
         else {
             anyhow::bail!(
                 "KRC-721 output policy: shared deny-list singleton {} is missing; refusing NFT delivery",
                 Self::deny_list_singleton_full_id(),
             );
         };
-        let resolver = self
-            .resolver
-            .tracing_clone_with_overlay_and_trace(state_overlay.clone(), read_trace.clone());
-        let mut session = self.create_session_with_resolver(
-            vm_guard,
-            resolver,
-            state_overlay,
-            Some(read_trace.clone()),
-        );
+        let mut session = self.deny_policy_session(vm_guard, state_view, read_trace);
         let mut policy_gas = crate::kanari_gas_meter::KanariGasMeter::new(DENY_POLICY_GAS_BUDGET);
         for (collection, recipient) in targets {
             let collection_bytes = bcs::to_bytes(&collection)?;

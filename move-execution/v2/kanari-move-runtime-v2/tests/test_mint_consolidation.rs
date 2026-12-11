@@ -8,12 +8,12 @@ use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
 use kanari_move_runtime_v2::state::StateManager;
 use kanari_types::coin::CoinModule;
 use kanari_types::error::KanariUnwrapExt;
-use kanari_types::transaction::ObjectOwnerKind;
 use move_core_types::account_address::AccountAddress;
 
-fn address_owner(owner: AccountAddress) -> ObjectOwnerKind {
-    ObjectOwnerKind::address_owner(&owner)
-}
+#[path = "support/common.rs"]
+mod common;
+
+use common::address_owner;
 
 fn coin_data(marker: u8, amount: u64) -> Vec<u8> {
     let mut data = vec![0u8; 40];

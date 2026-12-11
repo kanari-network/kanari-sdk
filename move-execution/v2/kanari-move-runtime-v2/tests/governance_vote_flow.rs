@@ -28,17 +28,13 @@ use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::transaction::{ObjectInput, ObjectOwnerKind};
 use move_core_types::account_address::AccountAddress;
-use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::ModuleId;
-use move_package::BuildConfig;
 use serde_json::Value as JsonValue;
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tempfile::tempdir;
 
-#[path = "support/move_manifest.rs"]
-mod move_manifest;
+#[path = "support/common.rs"]
+mod common;
+use common::{compile_test_module, create_test_package_with_deps};
 
 const TESTER_ADDR: &str = "0x43";
 const TREASURY_CAP_OWNER: &str = KanariAddress::DEV_ADDRESS;
@@ -58,7 +54,15 @@ const DEPOSIT: u64 = 10_000;
 
 #[test]
 fn governance_staked_vote_flow_end_to_end() -> Result<()> {
-    let package_dir = create_test_package()?;
+    let package_dir = create_test_package_with_deps(
+        "GovernanceE2E",
+        TESTER_ADDR,
+        &[
+            ("KanariSystem", common::move_manifest::kanari_system_package_path()?),
+            ("KanariGovernance", common::move_manifest::kanari_governance_package_path()?),
+        ],
+        &[(&format!("{MODULE_NAME}.move"), MOVE_SOURCE)],
+    )?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
     let store = Arc::new(PersistentStore::open_in_memory()?);
 
@@ -544,7 +548,8 @@ fn call_entry(
             // The test applies each returned changeset through StateManager;
             // runtime-side persistence would mutate the same object indexes twice.
             persist_runtime_state: false,
-            state_overlay: None,
+            state_view: None,
+            ids_created: 0,
         },
     )
 }
@@ -655,34 +660,4 @@ fn shared_object_input(
 
 fn object_arg(object_id: &str) -> Result<Vec<u8>> {
     Ok(AccountAddress::from_hex_literal(object_id)?.to_vec())
-}
-
-fn create_test_package() -> Result<PathBuf> {
-    let dir = tempdir()?;
-    let package_dir = dir.keep();
-    fs::create_dir_all(package_dir.join("sources"))?;
-
-    let system_path = move_manifest::kanari_system_package_path()?;
-    let governance_path = move_manifest::kanari_governance_package_path()?;
-    let manifest = format!(
-        "[package]\nname = \"GovernanceE2E\"\n\n[dependencies]\nKanariSystem = {{ local = \"{}\" }}\nKanariGovernance = {{ local = \"{}\" }}\n\n[addresses]\ntester = \"{}\"\n",
-        system_path, governance_path, TESTER_ADDR,
-    );
-    fs::write(package_dir.join("Move.toml"), manifest)?;
-
-    fs::write(package_dir.join("sources").join(format!("{}.move", MODULE_NAME)), MOVE_SOURCE)?;
-
-    Ok(package_dir)
-}
-
-fn compile_test_module(package_dir: &Path) -> Result<(ModuleId, Vec<u8>)> {
-    let package = BuildConfig::default().compile_package(package_dir, &mut Vec::new())?;
-    let unit =
-        package.root_modules().next().context("compiled package should contain a root module")?;
-    let module = &unit.unit;
-    let module_id = ModuleId::new(
-        AccountAddress::new(module.address.into_bytes()),
-        Identifier::new(module.name.to_string())?,
-    );
-    Ok((module_id, module.serialize(None)))
 }

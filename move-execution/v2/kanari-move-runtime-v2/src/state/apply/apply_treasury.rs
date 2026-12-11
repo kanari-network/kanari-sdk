@@ -9,9 +9,13 @@ use super::{
 };
 
 impl StateManager {
-    /// Canonical owned-object id used as the index key.
-    pub(crate) fn canonical_owned_object_id(object_id: &str) -> String {
-        crate::common::ids::canonical_object_id_invariant(object_id)
+    /// Canonical owned-object id used as the index key. Fallible: ids
+    /// reaching this helper include store/index entries, so malformed
+    /// (corrupt or attacker-influenced) spellings must error instead of
+    /// panicking the node.
+    pub(crate) fn canonical_owned_object_id(object_id: &str) -> Result<String> {
+        crate::common::ids::canonical_object_id(object_id)
+            .ok_or_else(|| anyhow::anyhow!("invalid object id {object_id}"))
     }
 
     /// Lower the native cap for an explicitly authorised native burn.
@@ -52,10 +56,10 @@ impl StateManager {
         let Some(owner_key) = owned_index_key(&owner, owner_kind) else {
             return Ok(());
         };
-        let canonical_id = Self::canonical_owned_object_id(object_id);
+        let canonical_id = Self::canonical_owned_object_id(object_id)?;
         self.remove_from_index_list(&owner_key, &canonical_id)?;
         if let Some(stored_id) = stored_id {
-            let stored_canonical = Self::canonical_owned_object_id(stored_id);
+            let stored_canonical = Self::canonical_owned_object_id(stored_id)?;
             if stored_canonical != canonical_id {
                 self.remove_from_index_list(&owner_key, &stored_canonical)?;
             }
@@ -81,7 +85,7 @@ impl StateManager {
         let Some(owner_key) = owned_index_key(&owner, owner_kind) else {
             return Ok(());
         };
-        self.add_to_index_list(&owner_key, Self::canonical_owned_object_id(object_id))
+        self.add_to_index_list(&owner_key, Self::canonical_owned_object_id(object_id)?)
     }
 
     pub(crate) fn refresh_owned_object_index(

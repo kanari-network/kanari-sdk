@@ -182,7 +182,9 @@ A rebuilt index set must be identical to the incrementally maintained one.
 - `StateManager::verify_indexes()` compares the live indexes against the
   object-derived expectation and names the first missing/unexpected membership.
 - Collection indexes (`nft_collection_index`, `collection_members:*`) are
-  event-derived and are intentionally outside this rebuild.
+  object-derived like every other index: collections from `Collection`
+  objects, membership from the `collection` address embedded in each
+  KRC-721 `Nft` object. They are memory-resident only.
 
 Enforced by `state/apply/mod.rs`, `state/indexes.rs`, `common/keys.rs`; tested
 by `tests/object_ownership_cascade.rs` (`incremental_indexes_match_a_rebuild`).

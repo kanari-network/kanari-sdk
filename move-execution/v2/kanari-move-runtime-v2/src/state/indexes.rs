@@ -2,26 +2,39 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Derived index lists (owners, owned objects, collections).
+//!
+//! Object-derived indexes (`object_index`, owner/owned lists, package,
+//! module and collection indexes) are memory-resident only: they are
+//! never flushed to the persistent store and are recomputed from live
+//! canonical objects on demand (`expected_object_indexes`). Collection
+//! membership derives from the `collection` address embedded in each
+//! KRC-721 `Nft` object (the same value `MintLog` events carried), so no
+//! event replay or persisted membership list is needed.
 
 use super::{
-    BTreeMap, BTreeSet, Context, OWNER_INDEX_KEY, ObjectOwnerKind, PACKAGE_INDEX_KEY, Result,
-    StateManager, StoredObject, canonical_object_id, collection_members_key, ensure,
-    owned_index_key,
+    BTreeMap, BTreeSet, Context, MODULE_INDEX_KEY, NFT_COLLECTION_INDEX_KEY, OBJECT_INDEX_KEY,
+    OWNER_INDEX_KEY, ObjectOwnerKind, PACKAGE_INDEX_KEY, Result, StateManager, StoredObject,
+    collection_members_key, ensure, owned_index_key,
 };
+use crate::common::keys::{
+    COLLECTION_MEMBERS_PREFIX, OWNED_BY_OBJECT_PREFIX, OWNED_OBJECTS_PREFIX,
+};
+use kanari_types::collection::CollectionModule;
+use kanari_types::krc_721::Krc721Module;
 
 impl StateManager {
     /// Remove `object_index` entries that no longer have a backing object record.
     /// This keeps index/object invariants consistent when external persistence
     /// paths (runtime object storage) updated objects directly.
     pub(crate) fn prune_stale_object_index(&mut self) -> Result<()> {
-        let ids = self.load_index_list(b"object_index")?;
+        let ids = self.load_index_list(OBJECT_INDEX_KEY)?;
         if ids.is_empty() {
             return Ok(());
         }
         let mut kept = Vec::with_capacity(ids.len());
         let mut changed = false;
         for id in ids {
-            let canonical = Self::canonical_owned_object_id(&id);
+            let canonical = Self::canonical_owned_object_id(&id)?;
             let exists = self.read_stored_object(&canonical)?.is_some();
             if exists {
                 kept.push(canonical);
@@ -30,20 +43,51 @@ impl StateManager {
             }
         }
         if changed {
-            self.save_internal(b"object_index", &kept)?;
+            self.save_internal(OBJECT_INDEX_KEY, &kept)?;
         }
         Ok(())
     }
 
+    /// Collection membership has no incremental maintenance path (it derives
+    /// purely from live objects at read time), so a cached snapshot taken
+    /// before a later publish/mint would go permanently stale. Collection
+    /// keys are therefore never served from (or populated into) the cache.
+    fn is_collection_index_key(key: &[u8]) -> bool {
+        key == NFT_COLLECTION_INDEX_KEY || key.starts_with(COLLECTION_MEMBERS_PREFIX)
+    }
+
     pub(crate) fn load_index_list(&self, key: &[u8]) -> Result<Vec<String>> {
-        if let Some(cached) = self.index_cache.get(key) {
+        if !Self::is_collection_index_key(key)
+            && let Some(cached) = self.index_cache.get(key)
+        {
             // Cache sets are unordered hash sets; preserve the sorted-list
             // contract at this boundary.
             let mut ids: Vec<String> = cached.iter().cloned().collect();
             ids.sort_unstable();
             return Ok(ids);
         }
+        if Self::is_object_derived_index_key(key) {
+            // Derived indexes have no persisted authority: recompute from
+            // live canonical objects instead of reading any stored list.
+            let expected = self.expected_object_indexes()?;
+            return Ok(expected.get(key).cloned().unwrap_or_default().into_iter().collect());
+        }
         Ok(self.load_internal(key)?.unwrap_or_default())
+    }
+
+    /// Current in-memory/overlay contents of an index without triggering
+    /// a rebuild â€” used by `verify_indexes` to audit actual state.
+    fn load_index_list_raw(&self, key: &[u8]) -> Result<Vec<String>> {
+        if let Some(cached) = self.index_cache.get(key) {
+            let mut ids: Vec<String> = cached.iter().cloned().collect();
+            ids.sort_unstable();
+            return Ok(ids);
+        }
+        match self.overlay.get(key) {
+            Some(Some(bytes)) => Ok(bcs::from_bytes(bytes)?),
+            Some(None) => Ok(Vec::new()),
+            None => Ok(self.load_internal(key)?.unwrap_or_default()),
+        }
     }
 
     /// Serialize a cached index set with deterministic (sorted) BCS bytes,
@@ -51,7 +95,18 @@ impl StateManager {
     fn serialize_index_set(set: &ahash::AHashSet<String>) -> Result<Vec<u8>> {
         let mut ids: Vec<&String> = set.iter().collect();
         ids.sort_unstable();
-        Ok(bcs::to_bytes(&ids)?)
+        // Manual BCS encoding of Vec<String> (uleb128 count, then uleb128
+        // length + utf8 bytes per item) produces byte-identical output to
+        // bcs::to_bytes(&ids) without the generic serializer's per-item
+        // dispatch; index lists are flushed on every batch apply.
+        let capacity = set.iter().fold(10usize, |total, id| total.saturating_add(id.len() + 10));
+        let mut out = Vec::with_capacity(capacity);
+        kanari_types::bcs_codec::write_uleb128(&mut out, ids.len() as u64);
+        for id in ids {
+            kanari_types::bcs_codec::write_uleb128(&mut out, id.len() as u64);
+            out.extend_from_slice(id.as_bytes());
+        }
+        Ok(out)
     }
 
     /// Read an index as a set through the write buffer. Index mutators use this
@@ -61,10 +116,33 @@ impl StateManager {
         key: &[u8],
     ) -> Result<&mut ahash::AHashSet<String>> {
         if !self.index_cache.contains_key(key) {
-            let ids: Vec<String> = self.load_internal(key)?.unwrap_or_default();
-            self.index_cache.insert(key.to_vec(), ids.into_iter().collect());
+            if Self::is_object_derived_index_key(key) {
+                // Populate every derived index from live objects in one
+                // scan; the persistent store is never consulted for these.
+                let expected = self.expected_object_indexes()?;
+                let cache = std::sync::Arc::make_mut(&mut self.index_cache);
+                for (expected_key, set) in expected {
+                    // Never snapshot collection keys into the cache from a
+                    // populate-all scan: they have no maintenance path, so
+                    // the snapshot would freeze at scan time (see
+                    // `is_collection_index_key`).
+                    if expected_key != key && Self::is_collection_index_key(&expected_key) {
+                        continue;
+                    }
+                    cache.entry(expected_key).or_insert_with(|| set.into_iter().collect());
+                }
+                // The requested key may legitimately be absent from the
+                // expected map (e.g. an owner with no objects yet).
+                cache.entry(key.to_vec()).or_default();
+            } else {
+                let ids: Vec<String> = self.load_internal(key)?.unwrap_or_default();
+                std::sync::Arc::make_mut(&mut self.index_cache)
+                    .insert(key.to_vec(), ids.into_iter().collect());
+            }
         }
-        Ok(self.index_cache.get_mut(key).expect("index cache entry was just ensured"))
+        Ok(std::sync::Arc::make_mut(&mut self.index_cache)
+            .get_mut(key)
+            .expect("index cache entry was just ensured"))
     }
 
     /// Persist the cached set immediately, or mark it for one flush at the end
@@ -75,13 +153,18 @@ impl StateManager {
             // BCS encodes a set and a vec identically (length + elements in
             // iteration order), so serialize the cached set in place instead
             // of cloning every id into a temporary Vec first.
-            match self.index_cache.remove(key) {
+            let removed = self
+                .index_cache
+                .contains_key(key)
+                .then(|| std::sync::Arc::make_mut(&mut self.index_cache).remove(key))
+                .flatten();
+            match removed {
                 Some(set) => {
                     let result = Self::serialize_index_set(&set).map(|bytes| {
                         std::sync::Arc::make_mut(&mut self.overlay)
                             .insert(key.to_vec(), Some(bytes));
                     });
-                    self.index_cache.insert(key.to_vec(), set);
+                    std::sync::Arc::make_mut(&mut self.index_cache).insert(key.to_vec(), set);
                     result?;
                 }
                 None => {
@@ -112,17 +195,31 @@ impl StateManager {
 
     pub(crate) fn flush_index_updates(&mut self) -> Result<()> {
         let dirty = std::mem::take(&mut self.dirty_indexes);
+        // Take the dirty sets out, serialize them in parallel (sorting and
+        // encoding each list is independent), then write the overlay entries
+        // and restore the cache serially in the original key order. The
+        // produced bytes are identical to the previous serial flush.
+        let mut taken: Vec<(Vec<u8>, ahash::AHashSet<String>)> = Vec::with_capacity(dirty.len());
         for key in dirty {
-            let Some(set) = self.index_cache.remove(&key) else {
-                continue;
-            };
-            // See `mark_index_dirty`: serialize sorted references (identical
-            // BCS bytes to the equivalent sorted Vec) instead of cloning ids.
-            let result = Self::serialize_index_set(&set).map(|bytes| {
-                std::sync::Arc::make_mut(&mut self.overlay).insert(key.clone(), Some(bytes));
-            });
-            self.index_cache.insert(key, set);
-            result?;
+            let set = self
+                .index_cache
+                .contains_key(&key)
+                .then(|| std::sync::Arc::make_mut(&mut self.index_cache).remove(&key))
+                .flatten();
+            if let Some(set) = set {
+                taken.push((key, set));
+            }
+        }
+        let serialized: Vec<Vec<u8>> = {
+            use rayon::prelude::*;
+            taken
+                .par_iter()
+                .map(|(_, set)| Self::serialize_index_set(set))
+                .collect::<Result<Vec<_>>>()?
+        };
+        for ((key, set), bytes) in taken.into_iter().zip(serialized) {
+            std::sync::Arc::make_mut(&mut self.overlay).insert(key.clone(), Some(bytes));
+            std::sync::Arc::make_mut(&mut self.index_cache).insert(key, set);
         }
         Ok(())
     }
@@ -143,93 +240,48 @@ impl StateManager {
         Ok(())
     }
 
-    /// Retrieves all Collection IDs from the index
+    /// Retrieves all Collection IDs from the derived index.
     pub fn try_get_all_collection_ids(&self) -> Result<Vec<String>> {
-        self.load_index_list(b"nft_collection_index")
+        self.load_index_list(NFT_COLLECTION_INDEX_KEY)
     }
 
-    /// Retrieve all collection IDs from the index.
-    #[must_use]
-    pub fn get_all_collection_ids(&self) -> Vec<String> {
-        self.try_get_all_collection_ids()
-            .unwrap_or_else(|error| Self::log_index_read_error("nft_collection_index", error))
-    }
-
-    /// Retrieves NFT IDs for the specified collection from the index
+    /// Retrieves NFT IDs for the specified collection from the derived index.
     pub fn try_get_collection_nft_ids(&self, collection_id: &str) -> Result<Vec<String>> {
         self.load_index_list(&collection_members_key(collection_id))
     }
 
-    /// Retrieve NFT IDs for the specified collection.
-    #[must_use]
-    pub fn get_collection_nft_ids(&self, collection_id: &str) -> Vec<String> {
-        self.try_get_collection_nft_ids(collection_id).unwrap_or_else(|error| {
-            Self::log_index_read_error(&format!("collection_members:{collection_id}"), error)
-        })
-    }
-
-    fn is_object_derived_index_key(key: &[u8]) -> bool {
-        key == b"object_index"
+    pub(crate) fn is_object_derived_index_key(key: &[u8]) -> bool {
+        key == OBJECT_INDEX_KEY
             || key == OWNER_INDEX_KEY
             || key == PACKAGE_INDEX_KEY
-            || key.starts_with(b"owned_objects:")
-            || key.starts_with(b"owned_by_object:")
+            || key == MODULE_INDEX_KEY
+            || key.starts_with(OWNED_OBJECTS_PREFIX)
+            || key.starts_with(OWNED_BY_OBJECT_PREFIX)
+            || key == NFT_COLLECTION_INDEX_KEY
+            || key.starts_with(COLLECTION_MEMBERS_PREFIX)
     }
 
     /// Live object set from the persistent store, with overlay writes and
-    /// deletions applied.
+    /// deletions applied. Delegates to the shared storage enumeration so
+    /// every derived view walks exactly the same object set.
     fn collect_live_objects(&self) -> Result<BTreeMap<String, StoredObject>> {
-        let mut objects: BTreeMap<String, StoredObject> = BTreeMap::new();
-        for (key, value) in self
-            .store
-            .logical_entries()
-            .context("Failed to read state entries while rebuilding object indexes")?
-        {
-            let Some(raw_id) = key.strip_prefix(b"object:") else {
-                continue;
-            };
-            let id = std::str::from_utf8(raw_id)
-                .context("Canonical object key contains a non-UTF-8 id")?;
-            let Some(canonical) = canonical_object_id(id) else {
-                continue;
-            };
-            let object: StoredObject =
-                bcs::from_bytes(&value).with_context(|| format!("Malformed object record {id}"))?;
-            objects.insert(canonical, object);
-        }
-        for (key, value) in self.overlay.iter() {
-            let Some(raw_id) = key.strip_prefix(b"object:") else {
-                continue;
-            };
-            let Ok(id) = std::str::from_utf8(raw_id) else {
-                continue;
-            };
-            let Some(canonical) = canonical_object_id(id) else {
-                continue;
-            };
-            match value {
-                Some(bytes) => {
-                    let object: StoredObject = bcs::from_bytes(bytes)
-                        .with_context(|| format!("Malformed object record {id}"))?;
-                    objects.insert(canonical, object);
-                }
-                None => {
-                    objects.remove(&canonical);
-                }
-            }
-        }
-        Ok(objects)
+        let view: crate::StateViewRef =
+            std::sync::Arc::new(crate::OverlayStateView::new(self.overlay.clone()));
+        crate::storage::state_view::live_objects(&self.store, Some(&view))
+            .context("Failed to read state entries while rebuilding object indexes")
     }
 
     /// Complete object-derived index contents computed from live objects only.
-    fn expected_object_indexes(&self) -> Result<BTreeMap<Vec<u8>, BTreeSet<String>>> {
+    pub(crate) fn expected_object_indexes(&self) -> Result<BTreeMap<Vec<u8>, BTreeSet<String>>> {
         let mut indexes: BTreeMap<Vec<u8>, BTreeSet<String>> = BTreeMap::new();
-        indexes.insert(b"object_index".to_vec(), BTreeSet::new());
+        indexes.insert(OBJECT_INDEX_KEY.to_vec(), BTreeSet::new());
         indexes.insert(OWNER_INDEX_KEY.to_vec(), BTreeSet::new());
         indexes.insert(PACKAGE_INDEX_KEY.to_vec(), BTreeSet::new());
+        indexes.insert(NFT_COLLECTION_INDEX_KEY.to_vec(), BTreeSet::new());
+        indexes.insert(MODULE_INDEX_KEY.to_vec(), BTreeSet::new());
 
         for (id, object) in self.collect_live_objects()? {
-            indexes.entry(b"object_index".to_vec()).or_default().insert(id.clone());
+            indexes.entry(OBJECT_INDEX_KEY.to_vec()).or_default().insert(id.clone());
             if let Some(key) = owned_index_key(&object.owner, &object.owner_kind) {
                 indexes.entry(key).or_default().insert(id.clone());
             }
@@ -240,7 +292,48 @@ impl StateManager {
                     .insert(object.owner.to_hex_literal());
             }
             if kanari_types::package::PackageModule::is_package_type(&object.type_name) {
-                indexes.entry(PACKAGE_INDEX_KEY.to_vec()).or_default().insert(id);
+                indexes.entry(PACKAGE_INDEX_KEY.to_vec()).or_default().insert(id.clone());
+                // module_index derives from Package objects (publisher +
+                // module names), exactly like the state-root keep-set:
+                // stray `module:` writes without a Package object never
+                // enter either derived view.
+                let package = bcs::from_bytes::<kanari_types::package::Package>(&object.data)
+                    .with_context(|| format!("Malformed Package object {id}"))?;
+                for name in &package.modules {
+                    indexes
+                        .entry(MODULE_INDEX_KEY.to_vec())
+                        .or_default()
+                        .insert(crate::common::keys::module_key(&package.publisher, name));
+                }
+            }
+            if CollectionModule::is_collection_type(&object.type_name) {
+                indexes.entry(NFT_COLLECTION_INDEX_KEY.to_vec()).or_default().insert(id.clone());
+            }
+            if Krc721Module::is_nft_object_type(&object.type_name) {
+                // `Nft` BCS layout: UID (32 bytes) followed by the embedded
+                // `collection` address — the same value `MintLog` carried,
+                // so membership derives from the object itself. Standalone
+                // mints use the zero address and were never event-indexed.
+                // A truncated payload is corruption, not absence: fail
+                // closed like every other canonical decode on this path.
+                ensure!(
+                    object.data.len() >= 64,
+                    "Malformed KRC-721 Nft object {id}: truncated payload"
+                );
+                let coll_bytes: [u8; 32] = object.data[32..64].try_into().expect("length checked");
+                if coll_bytes.iter().any(|b| *b != 0) {
+                    let coll_addr =
+                        move_core_types::account_address::AccountAddress::from_bytes(coll_bytes)
+                            .with_context(|| {
+                                format!(
+                                    "Malformed KRC-721 Nft object {id}: invalid collection address"
+                                )
+                            })?;
+                    let coll_key = collection_members_key(
+                        &crate::common::ids::object_id_for_address(&coll_addr),
+                    );
+                    indexes.entry(coll_key).or_default().insert(id.clone());
+                }
             }
         }
         Ok(indexes)
@@ -249,9 +342,8 @@ impl StateManager {
     /// Recompute every object-derived index from canonical objects.
     ///
     /// Objects are authority; this makes that explicit and gives operators a
-    /// repair path for a crashed or partially migrated index. Collection
-    /// indexes (`nft_collection_index`, `collection_members:*`) are event-derived
-    /// and are intentionally left untouched.
+    /// repair path for a crashed or partially migrated index. Stale
+    /// persisted index keys from older schemas are dropped in the sweep.
     pub fn rebuild_indexes_from_objects(&mut self) -> Result<()> {
         let expected = self.expected_object_indexes()?;
 
@@ -279,7 +371,7 @@ impl StateManager {
             let values = ids.into_iter().collect::<Vec<_>>();
             self.save_internal(&key, &values)?;
         }
-        self.index_cache.clear();
+        std::sync::Arc::make_mut(&mut self.index_cache).clear();
         self.dirty_indexes.clear();
         Ok(())
     }
@@ -309,7 +401,7 @@ impl StateManager {
         keys.extend(expected.keys().cloned());
 
         for key in keys {
-            let current: BTreeSet<String> = self.load_index_list(&key)?.into_iter().collect();
+            let current: BTreeSet<String> = self.load_index_list_raw(&key)?.into_iter().collect();
             let expected_set = expected.get(&key).cloned().unwrap_or_default();
             if current == expected_set {
                 continue;
@@ -324,10 +416,5 @@ impl StateManager {
             );
         }
         Ok(())
-    }
-
-    pub(crate) fn log_index_read_error(index_name: &str, error: anyhow::Error) -> Vec<String> {
-        log::error!("[StateManager] Failed to load index {index_name}: {error:#}");
-        Vec::new()
     }
 }

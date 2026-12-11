@@ -17,7 +17,7 @@ impl super::MoveRuntime {
         cs: &mut ChangeSet,
         transferred: Vec<TransferredObject>,
         persist_runtime_state: bool,
-        state_overlay: crate::StateOverlayView<'_>,
+        state_view: crate::StateViewView<'_>,
     ) -> anyhow::Result<()> {
         let count = transferred.len();
         debug!("Processing {count} transferred objects");
@@ -51,10 +51,7 @@ impl super::MoveRuntime {
                 continue;
             };
 
-            let existing = self.get_object_for_execution(
-                &canonical_id,
-                state_overlay.map(std::sync::Arc::as_ref),
-            )?;
+            let existing = self.get_object_for_execution(&canonical_id, state_view)?;
             let next_version = existing
                 .as_ref()
                 .map_or(INITIAL_OBJECT_VERSION, |existing| existing.version.saturating_add(1));

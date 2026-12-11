@@ -1,4 +1,9 @@
 use super::*;
+use crate::test_support::{
+    assert_out_of_gas, coin_balance, coin_data, new_runtime_with_metered_event_native,
+    new_runtime_with_metered_sha2_native, new_runtime_with_metered_transfer_native,
+    test_move_package_dir,
+};
 use anyhow::Context;
 use kanari_types::gas_coin::GasModule;
 use move_core_types::identifier::Identifier;
@@ -12,9 +17,9 @@ use std::str::FromStr;
 struct SerializedTxContext {
     sender: AccountAddress,
     tx_hash: Vec<u8>,
-    ids_created: u64,
+    epoch: u64,
     epoch_timestamp_ms: u64,
-    sponsor: u64,
+    ids_created: u64,
 }
 
 #[test]
@@ -60,15 +65,15 @@ fn tx_context_without_timestamp_is_deterministic() -> Result<()> {
     let runtime = MoveRuntime::new_with_natives_in_memory(vec![])?;
     let sender = AccountAddress::from_hex_literal("0x1111")?;
 
-    let first = runtime.build_tx_context_bytes(Some(sender), None, None)?;
-    let second = runtime.build_tx_context_bytes(Some(sender), None, None)?;
+    let first = runtime.build_tx_context_bytes(Some(sender), None, None, 0)?;
+    let second = runtime.build_tx_context_bytes(Some(sender), None, None, 0)?;
     let ctx: SerializedTxContext = bcs::from_bytes(&first)?;
 
     assert_eq!(first, second);
     assert_eq!(ctx.sender, sender);
+    assert_eq!(ctx.epoch, 0);
     assert_eq!(ctx.epoch_timestamp_ms, 0);
     assert_eq!(ctx.ids_created, 0);
-    assert_eq!(ctx.sponsor, 0);
 
     Ok(())
 }
@@ -79,12 +84,13 @@ fn tx_context_uses_canonical_timestamp_and_hash() -> Result<()> {
     let sender = AccountAddress::from_hex_literal("0x1111")?;
     let tx_hash = vec![7u8; 32];
 
-    let bytes = runtime.build_tx_context_bytes(Some(sender), Some(42), Some(&tx_hash))?;
+    let bytes = runtime.build_tx_context_bytes(Some(sender), Some(42), Some(&tx_hash), 3)?;
     let ctx: SerializedTxContext = bcs::from_bytes(&bytes)?;
 
     assert_eq!(ctx.sender, sender);
     assert_eq!(ctx.tx_hash, tx_hash);
     assert_eq!(ctx.epoch_timestamp_ms, 42);
+    assert_eq!(ctx.ids_created, 3);
 
     Ok(())
 }
@@ -93,7 +99,7 @@ fn tx_context_uses_canonical_timestamp_and_hash() -> Result<()> {
 fn tx_context_rejects_non_digest_length() -> Result<()> {
     let runtime = MoveRuntime::new_with_natives_in_memory(vec![])?;
     let error = runtime
-        .build_tx_context_bytes(None, None, Some(&[7; 31]))
+        .build_tx_context_bytes(None, None, Some(&[7; 31]), 0)
         .expect_err("Sui transaction digests are 32 bytes");
 
     assert!(error.to_string().contains("transaction digest must be 32 bytes"));
@@ -313,7 +319,8 @@ fn kanari_transfer_keeps_distinct_sender_gas_coin_objects() -> Result<()> {
             timestamp: None,
             tx_hash: Some(vec![9; 32]),
             persist_runtime_state: false,
-            state_overlay: None,
+            state_view: None,
+            ids_created: 0,
         },
     )?;
 
@@ -395,7 +402,8 @@ fn entry_binds_mutable_coin_from_declared_object_input() -> Result<()> {
             timestamp: Some(1_785_475_231_485),
             tx_hash: Some(vec![3; 32]),
             persist_runtime_state: false,
-            state_overlay: None,
+            state_view: None,
+            ids_created: 0,
         },
     )?;
 
@@ -477,7 +485,8 @@ fn entry_requires_declared_object_input_for_mutable_coin() -> Result<()> {
                 timestamp: Some(1_785_475_231_485),
                 tx_hash: Some(vec![4; 32]),
                 persist_runtime_state: false,
-                state_overlay: None,
+                state_view: None,
+                ids_created: 0,
             },
         )
         .expect_err("sender must not mutably borrow another owner's owned coin");
@@ -523,7 +532,8 @@ fn run_gas_transfer(
                 timestamp: None,
                 tx_hash: Some(vec![0xAA; 32]),
                 persist_runtime_state: false,
-                state_overlay: None,
+                state_view: None,
+                ids_created: 0,
             },
         )
         .map(|_| ())
@@ -628,7 +638,8 @@ fn raw_address_arg_cannot_mutably_borrow_non_coin_object_from_other_owner() -> R
                 timestamp: Some(1_785_475_231_485),
                 tx_hash: Some(vec![5; 32]),
                 persist_runtime_state: false,
-                state_overlay: None,
+                state_view: None,
+                ids_created: 0,
             },
         )
         .expect_err("raw address args must not mutably borrow another owner's object");
@@ -689,7 +700,8 @@ fn explicit_object_input_cannot_mutably_borrow_address_owned_defi_object_from_ot
                 timestamp: Some(1_785_475_231_485),
                 tx_hash: Some(vec![6; 32]),
                 persist_runtime_state: false,
-                state_overlay: None,
+                state_view: None,
+                ids_created: 0,
             },
         )
         .expect_err("address-owned app objects must require sender ownership or shared ownership");
@@ -697,21 +709,6 @@ fn explicit_object_input_cannot_mutably_borrow_address_owned_defi_object_from_ot
     assert!(message.contains("not transaction sender"), "unexpected error: {message}");
 
     Ok(())
-}
-
-fn coin_balance(data: &[u8]) -> u64 {
-    if data.len() < 40 {
-        return 0;
-    }
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&data[32..40]);
-    u64::from_le_bytes(bytes)
-}
-
-fn coin_data(object_id: &str, balance: u64) -> Result<Vec<u8>> {
-    let mut data = AccountAddress::from_hex_literal(object_id)?.to_vec();
-    data.extend_from_slice(&balance.to_le_bytes());
-    Ok(data)
 }
 
 /// Store a pristine deny-list singleton (`DenyList { id, lists }`) at `@0x403`
@@ -734,66 +731,6 @@ fn seed_deny_singleton(runtime: &MoveRuntime) -> Result<()> {
         version: 1,
     })?;
     Ok(())
-}
-
-fn assert_out_of_gas(err: anyhow::Error) {
-    let message = format!("{err:?}");
-    assert!(message.contains("OUT_OF_GAS"), "expected out-of-gas error, got: {message}");
-}
-
-fn new_runtime_with_metered_sha2_native() -> Result<MoveRuntime> {
-    let mut std_gas = move_stdlib_natives::GasParameters::zeros();
-    std_gas.hash.sha2_256.base = 10.into();
-    std_gas.hash.sha2_256.per_byte = 1.into();
-    std_gas.hash.sha2_256.legacy_min_input_len = 0.into();
-
-    let natives = vec![
-        move_stdlib_natives::all_natives(KanariAddress::std_account_address(), std_gas),
-        kanari_system_natives::all_natives(
-            KanariAddress::kanari_system_account_address(),
-            kanari_system_natives::GasParameters::zeros(),
-        ),
-    ];
-
-    MoveRuntime::new_with_natives_in_memory(natives)
-}
-
-fn new_runtime_with_metered_event_native() -> Result<MoveRuntime> {
-    let mut system_gas = kanari_system_natives::GasParameters::zeros();
-    system_gas.event.base = 8.into();
-    system_gas.event.per_byte = 1.into();
-
-    let natives = vec![
-        move_stdlib_natives::all_natives(
-            KanariAddress::std_account_address(),
-            move_stdlib_natives::GasParameters::zeros(),
-        ),
-        kanari_system_natives::all_natives(
-            KanariAddress::kanari_system_account_address(),
-            system_gas,
-        ),
-    ];
-
-    MoveRuntime::new_with_natives_in_memory(natives)
-}
-
-fn new_runtime_with_metered_transfer_native() -> Result<MoveRuntime> {
-    let mut system_gas = kanari_system_natives::GasParameters::zeros();
-    system_gas.transfer.transfer_with_uid.base = 8.into();
-    system_gas.transfer.transfer_with_uid.per_byte = 1.into();
-
-    let natives = vec![
-        move_stdlib_natives::all_natives(
-            KanariAddress::std_account_address(),
-            move_stdlib_natives::GasParameters::zeros(),
-        ),
-        kanari_system_natives::all_natives(
-            KanariAddress::kanari_system_account_address(),
-            system_gas,
-        ),
-    ];
-
-    MoveRuntime::new_with_natives_in_memory(natives)
 }
 
 fn hash_test_package_dir() -> Result<PathBuf> {
@@ -835,7 +772,8 @@ fn entry_function_returns_pure_values_to_caller() -> Result<()> {
             timestamp: None,
             tx_hash: Some(vec![0u8; 32]),
             persist_runtime_state: false,
-            state_overlay: None,
+            state_view: None,
+            ids_created: 0,
         },
     )?;
     assert!(changeset.success);
@@ -944,12 +882,6 @@ fn upgrade_never_reruns_module_init() -> Result<()> {
 
 fn escrow_like_test_package_dir() -> Result<PathBuf> {
     test_move_package_dir("escrow_like_object_input")
-}
-
-/// Resolve a committed Move package fixture. Tests compile the fixture in
-/// place; they no longer copy source into a temp dir or synthesize `Move.toml`.
-pub(crate) fn test_move_package_dir(package_name: &str) -> Result<PathBuf> {
-    Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/move_packages").join(package_name))
 }
 
 pub(crate) fn compile_test_module(package_dir: &Path) -> Result<(ModuleId, Vec<u8>)> {

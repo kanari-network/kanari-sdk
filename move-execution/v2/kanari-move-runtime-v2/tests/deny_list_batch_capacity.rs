@@ -32,18 +32,17 @@ use kanari_move_runtime_v2::move_runtime::EntryFunctionObjectContext;
 use kanari_move_runtime_v2::move_runtime::MoveRuntime;
 use kanari_move_runtime_v2::state::StateManager;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
-use kanari_types::transaction::{ObjectInput, ObjectRef};
+use kanari_types::transaction::ObjectInput;
 use move_core_types::account_address::AccountAddress;
-use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::ModuleId;
-use move_package::BuildConfig;
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tempfile::tempdir;
 
-#[path = "support/move_manifest.rs"]
-mod move_manifest;
+#[path = "support/common.rs"]
+mod common;
+use common::{
+    compile_test_module, create_test_package, delivered_piece, object_arg, object_input,
+    object_of_type,
+};
 
 const TESTER_ADDR: &str = "0x43";
 const MODULE_NAME: &str = "deny_recipient_e2e";
@@ -67,7 +66,8 @@ const ALLOWED_ADDR: &str = "0xC0DE";
 
 #[test]
 fn deny_policy_reads_stay_within_the_fixed_budget_at_scale() -> Result<()> {
-    let package_dir = create_test_package()?;
+    let package_dir =
+        create_test_package("DenyRecipientCapacity", MODULE_NAME, MOVE_SOURCE, TESTER_ADDR)?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
     let store = Arc::new(PersistentStore::open_in_memory()?);
 
@@ -123,7 +123,10 @@ fn deny_policy_reads_stay_within_the_fixed_budget_at_scale() -> Result<()> {
         }
     }
     // The outer transaction budget constrains writes too (append cost grows
-    // with list size); grow the list in fixed-size chunks.
+    // with list size, and dynamic-field writes are metered per byte);
+    // grow the list in fixed-size chunks with an explicit setup budget.
+    // The budget under test is the inner policy-read one below, not this
+    // setup allowance.
     let chunk = 16usize;
     for (start, chunk_addrs) in addrs.chunks(chunk).enumerate() {
         let batch_changes = execute(
@@ -139,7 +142,7 @@ fn deny_policy_reads_stay_within_the_fixed_budget_at_scale() -> Result<()> {
                 object_input(&state, DENY_LIST_ID, true)?,
                 object_input(&state, &deny_cap_id, true)?,
             ],
-            None,
+            Some((10_000_000, 1)),
         )
         .with_context(|| format!("batch add chunk {start} failed"))?;
         state.apply_changeset(&batch_changes)?;
@@ -147,11 +150,14 @@ fn deny_policy_reads_stay_within_the_fixed_budget_at_scale() -> Result<()> {
     }
 
     // --- fresh runtime: enforcement must work against the populated list ----
-    // `gas_info` is deliberately starved: the inner policy read runs on its
-    // own fixed budget, not on the transaction's allowance.
+    // `gas_info` is deliberately starved (10% of the 1M-unit default): the
+    // inner policy read runs on its own fixed budget, not on the
+    // transaction's allowance. The allowance still covers the thin
+    // split+transfer wrapper itself under current per-byte native pricing;
+    // what it must not do is leak into (or starve) the policy read.
     let rt_enforced =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
-    let starved_gas = Some((10_000u64, 1_000));
+    let starved_gas = Some((100_000u64, 1_000));
 
     // Denied recipient: the full-list scan must still complete and answer.
     let error = attempt_transfer(
@@ -235,25 +241,7 @@ fn attempt_transfer(
 }
 
 /// Find the id of the created object whose type contains `type_marker`.
-fn object_of_type(changes: &ChangeSet, type_marker: &str) -> Option<String> {
-    changes
-        .created_objects
-        .iter()
-        .find(|(_, object)| object.type_.contains(type_marker))
-        .map(|(id, _)| id.clone())
-}
-
 /// Find the id of the coin created in `changes` whose owner is `owner_hex`.
-fn delivered_piece(changes: &ChangeSet, owner_hex: &str) -> Option<String> {
-    changes
-        .created_objects
-        .iter()
-        .find(|(_, object)| {
-            object.type_.contains("::Coin<") && object.owner.to_hex_literal() == owner_hex
-        })
-        .map(|(id, _)| id.clone())
-}
-
 fn execute(
     runtime: &MoveRuntime,
     module_id: &ModuleId,
@@ -280,54 +268,8 @@ fn execute(
                 digest
             }),
             persist_runtime_state: true,
-            state_overlay: None,
+            state_view: None,
+            ids_created: 0,
         },
     )
-}
-
-fn object_input(state: &StateManager, object_id: &str, mutable: bool) -> Result<ObjectInput> {
-    let object = state.get_object(object_id)?.context("object input must exist")?;
-    // Shared refs use `initial_shared_version` (not the latest version) plus the
-    // current object digest; owned refs use their current version.
-    let version = object.owner_kind.initial_shared_version().unwrap_or(object.version);
-    Ok(ObjectInput {
-        object_ref: ObjectRef::new(object_id.to_string(), version, object.digest(object_id)),
-        owner: Some(object.owner_kind),
-        mutable,
-    })
-}
-
-fn create_test_package() -> Result<PathBuf> {
-    let dir = tempdir()?;
-    let package_dir = dir.keep();
-    fs::create_dir_all(package_dir.join("sources"))?;
-
-    let dependency_path = move_manifest::kanari_system_package_path()?;
-    let manifest = format!(
-        "[package]\nname = \"DenyRecipientCapacity\"\n\n[dependencies]\nKanariSystem = {{ local = \"{}\" }}\n\n[addresses]\ntester = \"{}\"\n",
-        dependency_path, TESTER_ADDR,
-    );
-    fs::write(package_dir.join("Move.toml"), manifest)?;
-
-    fs::write(package_dir.join("sources").join(format!("{}.move", MODULE_NAME)), MOVE_SOURCE)?;
-
-    Ok(package_dir)
-}
-
-fn compile_test_module(package_dir: &Path) -> Result<(ModuleId, Vec<u8>)> {
-    let package = BuildConfig::default().compile_package(package_dir, &mut Vec::new())?;
-    let unit =
-        package.root_modules().next().context("compiled package should contain a root module")?;
-    let module = &unit.unit;
-    let module_id = ModuleId::new(
-        AccountAddress::new(module.address.into_bytes()),
-        Identifier::new(module.name.to_string())?,
-    );
-    Ok((module_id, module.serialize(None)))
-}
-
-fn object_arg(object_id: &str) -> Result<Vec<u8>> {
-    // Canonicalize to the full 32-byte address; raw hex-decode of short
-    // literals like `0x403` would fail (odd digit count).
-    Ok(AccountAddress::from_hex_literal(object_id)?.to_vec())
 }

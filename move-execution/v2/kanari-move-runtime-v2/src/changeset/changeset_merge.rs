@@ -39,6 +39,8 @@ impl ChangeSet {
         self.dynamic_field_reads_traced &= other.dynamic_field_reads_traced;
 
         self.gas_used = self.gas_used.saturating_add(other.gas_used);
+        self.return_values.extend(other.return_values);
+        self.return_value_elements.extend(other.return_value_elements);
         if !other.success {
             self.success = false;
             self.error_message = other.error_message;
@@ -88,6 +90,8 @@ impl ChangeSet {
         self.dynamic_field_reads_traced &= other.dynamic_field_reads_traced;
 
         self.gas_used = self.gas_used.saturating_add(other.gas_used);
+        self.return_values.extend(other.return_values.iter().cloned());
+        self.return_value_elements.extend(other.return_value_elements.iter().cloned());
         if !other.success {
             self.success = false;
             self.error_message = other.error_message.clone();

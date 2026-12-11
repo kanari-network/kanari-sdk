@@ -60,11 +60,11 @@ impl super::MoveRuntime {
         &self,
         move_cs: &move_core_types::effects::ChangeSet,
         kanari_cs: &ChangeSet,
-        state_overlay: crate::StateOverlayView<'_>,
+        state_view: crate::StateViewView<'_>,
     ) -> Result<(u64, u64)> {
         let mut written = 0;
         let mut deleted = 0;
-        let overlay_state = self.state.with_overlay(state_overlay.cloned());
+        let overlay_state = self.state.with_overlay(state_view.cloned());
 
         // 1. Move VM Changes (Modules & Resources)
         for (addr, changes) in move_cs.accounts() {
@@ -98,9 +98,7 @@ impl super::MoveRuntime {
         // 3. Kanari Objects (Deleted)
         // We look up the object in storage to find its size for the rebate.
         for obj_id in &kanari_cs.deleted_objects {
-            if let Some(obj) =
-                self.get_object_for_execution(obj_id, state_overlay.map(std::sync::Arc::as_ref))?
-            {
+            if let Some(obj) = self.get_object_for_execution(obj_id, state_view)? {
                 deleted += obj.data.len() as u64;
                 deleted += obj.type_name.len() as u64 + 32;
             }
