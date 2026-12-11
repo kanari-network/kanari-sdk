@@ -16,11 +16,7 @@ fn is_canonical_coin_outer(outer: &str) -> bool {
     // Outer address must be the kanari system address (0x2, any spelling).
     let addr_str = outer.split("::").next().unwrap_or("");
     if let Ok(addr) = AccountAddress::from_hex_literal(addr_str) {
-        return addr
-            == AccountAddress::from_hex_literal(
-                kanari_types::address::Address::KANARI_SYSTEM_ADDRESS,
-            )
-            .expect("KANARI_SYSTEM_ADDRESS constant is invalid");
+        return addr == kanari_types::address::Address::kanari_system_account_address();
     }
     // Fallback for non-hex spellings: accept only literal 0x2 variants.
     matches!(addr_str.trim(), "0x2" | "0x02" | "0X2" | "0X02")
@@ -42,13 +38,9 @@ pub(crate) fn coin_token_type_from_object_type(object_type: &str) -> Option<Stri
         && st.module.as_str() == CoinModule::COIN_MODULE
         && st.name.as_str() == CoinModule::COIN_STRUCT
         && let Some(TypeTag::Struct(inner)) = st.type_params.first()
+        && st.address == kanari_types::address::Address::kanari_system_account_address()
     {
-        let expected =
-            AccountAddress::from_hex_literal(kanari_types::address::Address::KANARI_SYSTEM_ADDRESS)
-                .expect("KANARI_SYSTEM_ADDRESS constant is invalid");
-        if st.address == expected {
-            return Some(format!("{}", inner));
-        }
+        return Some(format!("{}", inner));
     }
 
     None

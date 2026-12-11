@@ -54,7 +54,10 @@ fn build_object_info(
     id: String,
     obj: kanari_move_runtime_v2::changeset::CreatedObject,
 ) -> ObjectInfo {
-    let digest = format!("0x{}", hex::encode(blake3::hash(&obj.data).as_bytes()));
+    // Digest must be the canonical object_digest_v1 (same value
+    // `get_object_by_ref` and runtime ref checks compare against);
+    // hashing raw data bytes here produced refs no validator accepts.
+    let digest = obj.digest(&id);
     ObjectInfo {
         id,
         owner: format!("{:#x}", obj.owner),
@@ -368,4 +371,35 @@ pub async fn handle_get_account_packages(
         .collect();
 
     respond_with_serialize(request.id, modules)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kanari_move_runtime_v2::changeset::CreatedObject;
+    use kanari_types::transaction::ObjectOwnerKind;
+    use move_core_types::account_address::AccountAddress;
+
+    #[test]
+    fn object_info_digest_matches_canonical_object_digest() {
+        // Regression: build_object_info once hashed raw data bytes
+        // (blake3(data)) instead of object_digest_v1, so refs built from
+        // getObject responses never matched get_object_by_ref.
+        let owner = AccountAddress::from_hex_literal(
+            "0x3ba63b92aac5f2bff87e580e820b61faf1c5fe9ae12f0bc8addd931a340b3146",
+        )
+        .unwrap();
+        let created = CreatedObject {
+            owner,
+            owner_kind: ObjectOwnerKind::address_owner(&owner),
+            uid: None,
+            id: None,
+            type_: "0x2::coin::Coin<0x2::kanari::KANARI>".to_string(),
+            data: vec![7u8; 40],
+            version: 3,
+        };
+        let id = "0xa0daf7267a6d8a132ea85f2ef522b8d47080e22504e5669a88c8ff7b0c93dd97".to_string();
+        let info = build_object_info(id.clone(), created.clone());
+        assert_eq!(info.digest.as_deref(), Some(created.digest(&id).as_str()));
+    }
 }

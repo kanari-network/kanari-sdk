@@ -11,11 +11,12 @@ use kanari_core::engine::{PendingTransactionMetadata, PendingTransactionRecord};
 use kanari_move_runtime_v2::changeset::ChangeSet;
 use kanari_rpc_api::{
     BuildCallFunctionRequest, BuildKrc1155TransferRequest, BuildNativeCoinConsolidationRequest,
-    BuildNativeTransferRequest, BuildNftTransferRequest, BuildPublishModuleRequest,
-    BuildPublishPackageRequest, BuildTokenTransferRequest, CallFunctionRequest,
-    FungibleAssetTransactionsResponse, GetFungibleAssetTransactionsRequest, ObjectTransferData,
-    PublishModuleRequest, PublishPackageRequest, TransactionDetails, TransactionErrorData,
-    TransactionErrorReason, ViewFunctionRequest, methods,
+    BuildNativeTransferRequest, BuildNftTransferRequest, BuildProgrammableTransactionRequest,
+    BuildPublishModuleRequest, BuildPublishPackageRequest, BuildTokenTransferRequest,
+    CallFunctionRequest, DryRunProgrammableTransactionRequest, FungibleAssetTransactionsResponse,
+    GetFungibleAssetTransactionsRequest, ObjectTransferData, ProgrammableTransactionData,
+    PublishModuleRequest, PublishPackageRequest, SubmitProgrammableTransactionRequest,
+    TransactionDetails, TransactionErrorData, TransactionErrorReason, ViewFunctionRequest, methods,
 };
 use kanari_types::address::Address;
 use kanari_types::coin::CoinModule;
@@ -55,8 +56,8 @@ mod view;
 pub use build::{
     handle_build_call_function, handle_build_krc1155_transfer,
     handle_build_native_coin_consolidation, handle_build_native_transfer,
-    handle_build_nft_transfer, handle_build_publish_module, handle_build_publish_package,
-    handle_build_token_transfer,
+    handle_build_nft_transfer, handle_build_programmable_transaction, handle_build_publish_module,
+    handle_build_publish_package, handle_build_token_transfer,
 };
 pub(crate) use bytecode::{
     extract_functions_from_bytes, function_object_param_indices, lookup_module_functions,
@@ -83,8 +84,8 @@ pub use query::{
 };
 pub(crate) use submit::build_call_signed_tx;
 pub use submit::{
-    handle_call_function, handle_publish_module, handle_publish_package,
-    handle_submit_object_transfer,
+    handle_call_function, handle_dry_run_programmable_transaction, handle_publish_module,
+    handle_publish_package, handle_submit_object_transfer, handle_submit_programmable_transaction,
 };
 pub(crate) use transfers::{
     enrich_transfer_from_effect, lookup_token_decimals, push_transfer_entry,

@@ -30,6 +30,7 @@ move-binary-format = { workspace = true }
 move-core-types = { workspace = true }
 bcs = { workspace = true }
 tower = { workspace = true }
+rayon = { workspace = true }
 
 [dev-dependencies]
 kanari-crypto.workspace = true

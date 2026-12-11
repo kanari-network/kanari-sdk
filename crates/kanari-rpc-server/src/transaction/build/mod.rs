@@ -9,10 +9,12 @@
 use super::*;
 
 mod call;
+mod programmable;
 mod publish;
 mod transfer;
 
 pub use call::handle_build_call_function;
+pub use programmable::handle_build_programmable_transaction;
 pub use publish::{handle_build_publish_module, handle_build_publish_package};
 pub use transfer::{
     handle_build_krc1155_transfer, handle_build_native_coin_consolidation,

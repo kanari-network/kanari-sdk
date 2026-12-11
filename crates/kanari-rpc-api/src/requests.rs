@@ -6,7 +6,7 @@
 use crate::args::deserialize_args;
 use crate::fungible::FungibleAssetHolderCursor;
 use crate::types::RpcObjectOwnerKindFilter;
-use kanari_types::transaction::{GasPayment, ObjectInput, ObjectRef};
+use kanari_types::transaction::{GasPayment, ObjectInput, ObjectRef, PtbCommand};
 use serde::{Deserialize, Serialize};
 
 /// Submit object transfer request
@@ -178,6 +178,53 @@ pub struct BuildCallFunctionRequest {
     pub gas_price: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execute_immediate: Option<bool>,
+}
+
+/// Build a programmable transaction (multi-call) request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildProgrammableTransactionRequest {
+    pub sender: String,
+    pub commands: Vec<PtbCommand>,
+    pub gas_limit: u64,
+    pub gas_price: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execute_immediate: Option<bool>,
+}
+
+/// Prepared programmable transaction returned by the build endpoint.
+/// `transaction_bcs_hex` is the canonical unsigned PTB BCS (with the
+/// selected gas payment filled in); clients sign it as-is and submit via
+/// `kanari_submitProgrammableTransaction`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgrammableTransactionData {
+    pub sender: String,
+    pub commands: Vec<PtbCommand>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gas_payment: Option<GasPayment>,
+    pub gas_limit: u64,
+    pub gas_price: u64,
+    pub transaction_bcs_hex: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transaction_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execute_immediate: Option<bool>,
+}
+
+/// Submit a signed programmable transaction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmitProgrammableTransactionRequest {
+    /// BCS bytes (hex, optional `0x` prefix) of the `SignedTransaction`.
+    pub signed_transaction_bcs_hex: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execute_immediate: Option<bool>,
+}
+
+/// Dry-run a signed programmable transaction: execute it against a state
+/// snapshot and report the outcome without submitting or committing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DryRunProgrammableTransactionRequest {
+    /// BCS bytes (hex, optional `0x` prefix) of the `SignedTransaction`.
+    pub signed_transaction_bcs_hex: String,
 }
 
 /// Claim 100 USD from the web faucet (`kanari_requestUsdFaucet`).

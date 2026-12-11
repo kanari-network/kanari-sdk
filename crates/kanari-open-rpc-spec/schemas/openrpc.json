@@ -1969,6 +1969,138 @@
       ]
     },
     {
+      "name": "kanari_buildProgrammableTransaction",
+      "summary": "Build programmable transaction",
+      "description": "Validates a multi-call programmable transaction, selects gas payment, and returns the canonical unsigned transaction (BCS hex) for signing.",
+      "params": [
+        {
+          "name": "request",
+          "description": "Programmable transaction build payload.",
+          "required": true,
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "transaction",
+        "description": "Prepared programmable transaction data.",
+        "required": true,
+        "schema": {
+          "type": "object"
+        }
+      },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
+      "tags": [
+        {
+          "name": "function"
+        }
+      ]
+    },
+    {
+      "name": "kanari_submitProgrammableTransaction",
+      "summary": "Submit programmable transaction",
+      "description": "Submits a signed programmable transaction (BCS hex of the signed transaction) to the mempool or executes it immediately.",
+      "params": [
+        {
+          "name": "request",
+          "description": "Signed programmable transaction payload.",
+          "required": true,
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "submission",
+        "description": "Submission status payload.",
+        "required": true,
+        "schema": {
+          "type": "object"
+        }
+      },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
+      "tags": [
+        {
+          "name": "function"
+        }
+      ]
+    },
+    {
+      "name": "kanari_dryRunProgrammableTransaction",
+      "summary": "Dry run programmable transaction",
+      "description": "Executes a signed programmable transaction against a state snapshot and reports success, gas used, effects, or the execution error — without submitting or committing anything.",
+      "params": [
+        {
+          "name": "request",
+          "description": "Signed programmable transaction payload.",
+          "required": true,
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "dry_run",
+        "description": "Dry-run execution result.",
+        "required": true,
+        "schema": {
+          "type": "object"
+        }
+      },
+      "errors": [
+        {
+          "code": -32602,
+          "message": "Invalid params",
+          "data": {
+            "type": "object"
+          }
+        },
+        {
+          "code": -32603,
+          "message": "Internal error",
+          "data": {
+            "type": "object"
+          }
+        }
+      ],
+      "tags": [
+        {
+          "name": "function"
+        }
+      ]
+    },
+    {
       "name": "kanari_requestUsdFaucet",
       "summary": "Claim 100 USD from the web faucet",
       "description": "Mints exactly 100 USD as two 50 USD coin objects to an address, with per-address cooldown. The node sponsor pays gas.",
