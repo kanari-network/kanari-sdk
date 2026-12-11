@@ -55,20 +55,15 @@ pub fn compute_framework_manifest_and_hash(
 }
 
 pub fn verify_framework_hash(
-    state: &crate::storage::move_vm_state::MoveVMState,
     framework_id: &str,
     modules: &[DiscoveredModule],
     expected_env_var: &str,
-    changed_warning: &str,
 ) -> Result<()> {
-    let (manifest, hash_hex) = compute_framework_manifest_and_hash(modules);
+    // Hash is computed and checked against the operator-provided pin only;
+    // no manifest/hash is persisted (framework identity in a chain store
+    // is already pinned by the canonical genesis root check at boot).
+    let (_manifest, hash_hex) = compute_framework_manifest_and_hash(modules);
     log::info!("{framework_id} framework hash (disk): {hash_hex}");
-    if let Some(prev) = state.try_get_framework_hash(framework_id)?
-        && prev != hash_hex
-    {
-        warn!("{}", changed_warning.replace("{prev}", &prev).replace("{hash}", &hash_hex));
-    }
-    state.save_framework_manifest(framework_id, &manifest, &hash_hex)?;
     if let Ok(expected) = std::env::var(expected_env_var)
         && expected != hash_hex
     {
@@ -194,15 +189,13 @@ pub struct ModuleSetSpec {
 /// Static description of a loadable framework and the framework module sets it
 /// must be dependency-verified against (in addition to itself).
 pub struct FrameworkSpec {
-    /// Key used for the manifest/hash stored in state (same as the address).
+    /// Framework address, used in log/error text and hash checks.
     id: &'static str,
     /// Lowercase label used in log/error text ("stdlib", "system", "governance").
     label: &'static str,
     set: ModuleSetSpec,
     /// Env var holding the expected framework hash (consensus check).
     expected_hash_env: &'static str,
-    /// Warning template used when the on-disk hash differs from the stored one.
-    changed_warning: &'static str,
     /// Dependency module sets to verify against, in addition to `set`.
     deps: Vec<ModuleSetSpec>,
 }
@@ -256,7 +249,6 @@ pub fn framework_specs() -> Vec<FrameworkSpec> {
             label: "stdlib",
             set: stdlib_set,
             expected_hash_env: "KANARI_FRAMEWORK_EXPECTED_HASH_0X1",
-            changed_warning: "Warning: stdlib framework hash changed (db: {prev}, disk: {hash}). Ensure all validators upgrade together.",
             deps: Vec::new(),
         },
         FrameworkSpec {
@@ -264,7 +256,6 @@ pub fn framework_specs() -> Vec<FrameworkSpec> {
             label: "system",
             set: system_set,
             expected_hash_env: "KANARI_FRAMEWORK_EXPECTED_HASH_0X2",
-            changed_warning: "Warning: system framework hash changed (db: {prev}, disk: {hash}). Ensure all validators upgrade together.",
             deps: vec![stdlib_set],
         },
         FrameworkSpec {
@@ -272,7 +263,6 @@ pub fn framework_specs() -> Vec<FrameworkSpec> {
             label: "governance",
             set: governance_set,
             expected_hash_env: "KANARI_FRAMEWORK_EXPECTED_HASH_0X3",
-            changed_warning: "Warning: governance framework hash changed (db: {prev}, disk: {hash}). Ensure all validators upgrade together.",
             deps: vec![stdlib_set, system_set],
         },
     ]
@@ -338,13 +328,7 @@ pub fn load_framework(
 
     let modules = discover_module_set(&spec.set, use_embedded, true)?;
 
-    verify_framework_hash(
-        &runtime.state,
-        spec.id,
-        &modules,
-        spec.expected_hash_env,
-        spec.changed_warning,
-    )?;
+    verify_framework_hash(spec.id, &modules, spec.expected_hash_env)?;
 
     // Dependency verification against the framework's own modules plus every
     // framework it depends on (stdlib for system; stdlib + system for governance).

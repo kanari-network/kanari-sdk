@@ -228,6 +228,10 @@ impl MoveRuntime {
         let module_ids = self.state.get_all_module_ids()?;
         *kanari_types::sync::rw_write_or_recover(&self.published_modules) =
             module_ids.into_iter().collect();
+        // Committed module blobs arrive via the chain-state apply path,
+        // bypassing `save_module`'s invalidation; drop cached entries so
+        // the reloaded VM cannot serve stale (or negatively cached) bytes.
+        self.state.invalidate_module_read_cache();
         self.reload_vm_cache()
     }
 

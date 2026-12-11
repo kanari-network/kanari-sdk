@@ -4644,6 +4644,40 @@ fn programmable_success_settles_gas_fee() {
 }
 
 #[test]
+fn pending_transactions_survive_restart_via_persisted_mempool() {
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().to_str().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+    let coin_id = "0x000000000000000000000000000000000000000000000000000000000000c701";
+    let gas_id = "0x000000000000000000000000000000000000000000000000000000000000c711";
+
+    let tx_hash = {
+        let engine = BlockchainEngine::new_dir(data_dir).unwrap();
+        fund_sender_with_coin(&engine, &sender.address, coin_id, 1_000_000);
+        fund_sender_with_coin(&engine, &sender.address, gas_id, 1_000_000);
+        let tx = signed_transfer_with_refs(
+            &sender,
+            &recipient.address,
+            coin_id,
+            5_000,
+            gas_id,
+            1_000_000,
+        );
+        let hash = tx.transaction_hash().to_vec();
+        engine.submit_transactions_batch(vec![tx]).unwrap();
+        assert_eq!(engine.get_stats().pending_transactions, 1);
+        hash
+    };
+
+    // A restart before checkpoint commit must not lose the pending tx:
+    // it is reloaded from the persisted mempool entries.
+    let reopened = BlockchainEngine::new_dir(data_dir).unwrap();
+    assert_eq!(reopened.get_stats().pending_transactions, 1);
+    assert!(reopened.find_pending_transaction(&tx_hash).is_some());
+}
+
+#[test]
 fn programmable_same_coin_reused_across_move_calls() {
     // Both commands declare the same coin with the upfront (pre-block)
     // ref. After command 0 mutates it, command 1's declared ref is stale;
@@ -4837,6 +4871,96 @@ fn programmable_publish_then_call_and_spend_end_to_end() {
     assert_eq!(
         transaction_coin_balance(&read.get_object(coin_p).unwrap().unwrap().data),
         1_999_958
+    );
+}
+
+#[test]
+fn programmable_call_after_separate_publish_checkpoint_loads_module() {
+    use kanari_types::transaction::{PtbBuilder, PtbBuilderArg, PublishedModule};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+    let coin_p = "0x000000000000000000000000000000000000000000000000000000000000d901";
+    let gas_p = "0x000000000000000000000000000000000000000000000000000000000000d911";
+    fund_sender_with_coin(&engine, &sender.address, coin_p, 2_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_p, 1_000_000);
+
+    let sender_addr = sender_account(&sender);
+    let dir = tempfile::tempdir().unwrap();
+    let sources = dir.path().join("sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    std::fs::write(
+        dir.path().join("Move.toml"),
+        format!(
+            "[package]\nname = \"ptb_publish_test2\"\n\n[addresses]\ntest_module = \"{}\"\n",
+            sender_addr.to_hex_literal()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        sources.join("test_module.move"),
+        format!(
+            "module {}::test_module {{\n    public entry fun answer(): u64 {{ 42 }}\n}}\n",
+            sender_addr.to_hex_literal()
+        ),
+    )
+    .unwrap();
+    let (_module_id, bytes) = compile_test_module(dir.path()).unwrap();
+
+    // Checkpoint 1: publish alone, committed through the real mempool +
+    // consensus path (not the in-block PTB working state).
+    let mut publish_builder = PtbBuilder::new(sender.tagged_address());
+    publish_builder.publish(
+        vec![PublishedModule { module_name: "test_module".to_string(), module_bytes: bytes }],
+        vec!["0x2".to_string()],
+    );
+    publish_builder.gas_payment(ptb_gas_payment(&sender, gas_p, 1_000_000));
+    engine.submit_transactions_batch(vec![ptb_sign(&sender, publish_builder.build())]).unwrap();
+    drive_consensus_to_height(&engine, 1);
+    assert!(
+        engine.list_all_modules().iter().any(|(_, name)| name == "test_module"),
+        "published module must be listed after its checkpoint commits"
+    );
+
+    // Checkpoint 2 (separate transaction): call the module published above.
+    // Regression: checkpoint execution previously failed here with
+    // LINKER_ERROR "Cannot find ModuleId ... in data cache" because the
+    // module was not loaded into the executing worker's VM cache.
+    let mut call_builder = PtbBuilder::new(sender.tagged_address());
+    let answer = call_builder.move_call(
+        sender_addr.to_hex_literal(),
+        "test_module",
+        "answer",
+        vec![],
+        vec![],
+    );
+    call_builder.move_call(
+        "0x2",
+        "pay",
+        "split_and_transfer",
+        vec![GAS_COIN.to_string()],
+        vec![
+            PtbBuilderArg::object(ptb_coin_input(&sender, coin_p, 2_000_000)).unwrap(),
+            answer.result(0),
+            PtbBuilderArg::pure_address(
+                &AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+            ),
+        ],
+    );
+    call_builder.gas_payment(ptb_gas_payment(&sender, gas_p, 1_000_000));
+    engine.submit_transactions_batch(vec![ptb_sign(&sender, call_builder.build())]).unwrap();
+    drive_consensus_to_height(&engine, 2);
+
+    let read = engine.state_read();
+    assert_eq!(
+        read.resolve_owner_token_balance(
+            AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+            GAS_COIN,
+        )
+        .unwrap(),
+        42,
+        "module published in an earlier checkpoint must load and execute in later checkpoints"
     );
 }
 

@@ -115,10 +115,18 @@ impl MoveVMState {
                 .transpose();
         }
         let raw = self.store.load_raw(key)?;
-        self.read_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key.to_vec(), raw.clone());
+        // Never cache misses: a negative entry recorded before a module
+        // lands in the store (e.g. probed during its own publish execution)
+        // would otherwise poison every later load on this worker for the
+        // process lifetime, because the chain-state apply path writes
+        // module blobs directly to the store without going through
+        // `save_module`'s cache invalidation.
+        if raw.is_some() {
+            self.read_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key.to_vec(), raw.clone());
+        }
         raw.as_ref().map(|bytes| bcs::from_bytes(bytes).map_err(Into::into)).transpose()
     }
 
@@ -126,12 +134,12 @@ impl MoveVMState {
         crate::keys::module_key(module_id.address(), module_id.name().as_str())
     }
 
-    fn framework_manifest_key(name: &str) -> String {
-        format!("framework_manifest:{name}")
-    }
-
-    fn framework_hash_key(name: &str) -> String {
-        format!("framework_hash:{name}")
+    /// Drop cached module entries so post-commit refresh observes the
+    /// blobs the chain state just committed (which bypass `save_module`).
+    pub fn invalidate_module_read_cache(&self) {
+        if let Ok(mut cache) = self.read_cache.lock() {
+            cache.retain(|key, _| !key.starts_with(b"module:"));
+        }
     }
 
     fn object_key(object_id: &AccountAddress) -> String {
@@ -160,7 +168,7 @@ impl MoveVMState {
         Ok(())
     }
 
-    /// Delete a module blob and its index entry (mirror of `save_module`).
+    /// Delete a module blob (mirror of `save_module`).
     pub fn delete_module(&self, module_id: &ModuleId) -> Result<()> {
         let key = Self::module_key(module_id);
         self.store.delete(key.as_bytes())?;
@@ -169,30 +177,6 @@ impl MoveVMState {
             cache.remove(Self::MODULE_INDEX_KEY);
         }
         Ok(())
-    }
-
-    /// Persist framework manifest + hash for operational safety / debugging.
-    pub fn save_framework_manifest(
-        &self,
-        name: &str,
-        manifest: &Vec<(String, String)>,
-        hash_hex: &str,
-    ) -> Result<()> {
-        let manifest_key = Self::framework_manifest_key(name);
-        let hash_key = Self::framework_hash_key(name);
-        self.store.save(manifest_key.as_bytes(), manifest)?;
-        self.store.save(hash_key.as_bytes(), &hash_hex.to_string())?;
-        if let Ok(mut cache) = self.read_cache.lock() {
-            cache.remove(manifest_key.as_bytes());
-            cache.remove(hash_key.as_bytes());
-        }
-        Ok(())
-    }
-
-    /// Load a previously persisted framework hash (if any).
-    pub fn try_get_framework_hash(&self, name: &str) -> Result<Option<String>> {
-        let hash_key = Self::framework_hash_key(name);
-        Ok(self.store.load::<String>(hash_key.as_bytes())?)
     }
 
     /// Get all module IDs available in this store.

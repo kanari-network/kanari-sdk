@@ -186,12 +186,13 @@ impl super::BlockchainEngine {
             // directory. The directory was proven empty before any writes
             // above, so everything present was written by this attempt.
             if let Ok(store) = PersistentStore::open_with_path(Some(target_dir.to_path_buf()))
-                && let Ok(entries) = store.logical_entries() {
-                    for (key, _) in entries {
-                        let _ = store.delete(&key);
-                    }
-                    let _ = store.flush();
+                && let Ok(entries) = store.logical_entries()
+            {
+                for (key, _) in entries {
+                    let _ = store.delete(&key);
                 }
+                let _ = store.flush();
+            }
             return Err(error);
         }
         Ok(snapshot)

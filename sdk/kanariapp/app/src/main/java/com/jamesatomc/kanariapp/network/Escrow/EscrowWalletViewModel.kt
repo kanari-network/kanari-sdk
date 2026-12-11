@@ -132,14 +132,20 @@ suspend fun WalletViewModel.createEscrowDealAndGetId(
     ) ?: return null
     if (!settleWalletTransaction(result)) return null
 
-    // Effects may not be populated on the first (pending) response; retry
-    // fetching the transaction until they arrive (like kanari_pay).
+    // Effects may not be populated on the first (pending) response; poll
+    // until the transaction commits or its effects arrive, whichever comes
+    // first. Immediate execution previews first and commits via checkpoint
+    // production, which can take noticeably longer than a few seconds on a
+    // busy node (the CLI waits up to 20s for the same transition).
     var effects = result.effects
-    if (effects?.objectChanges.isNullOrEmpty()) {
-        var attempts = 0
-        while (attempts < 10) {
-            attempts++
-            kotlinx.coroutines.delay(500.milliseconds)
+    var dealChange =
+        effects?.objectChanges?.firstOrNull {
+            ((it.type ?: it.typeAlternative) ?: "").contains("EscrowDeal")
+        }
+    if (dealChange == null) {
+        val deadline = System.currentTimeMillis() + 20_000
+        while (System.currentTimeMillis() < deadline) {
+            kotlinx.coroutines.delay(400.milliseconds)
             try {
                 val txResp = client.rpcService.getTransaction(
                     com.jamesatomc.kanariapp.network.models.RpcRequest(
@@ -149,16 +155,23 @@ suspend fun WalletViewModel.createEscrowDealAndGetId(
                         }
                     )
                 )
-                if (txResp.result?.effects != null) {
-                    effects = txResp.result.effects
-                    if (effects.objectChanges.isNotEmpty()) break
+                val details = txResp.result ?: continue
+                if (details.effects != null) {
+                    effects = details.effects
+                    dealChange = effects.objectChanges.firstOrNull {
+                        ((it.type ?: it.typeAlternative) ?: "").contains("EscrowDeal")
+                    }
+                    if (dealChange != null) break
                 }
+                if (details.committed) break
             } catch (_: Exception) {
             }
         }
     }
-    val dealChange =
-        effects?.objectChanges?.firstOrNull { ((it.type ?: it.typeAlternative) ?: "").contains("EscrowDeal") }
+    if (dealChange == null) {
+        errorState.value =
+            "Transaction submitted, but the created deal could not be located in its effects yet. Open the Manage tab to refresh your deals."
+    }
     return dealChange?.objectRef?.objectId
 }
 // ---------------------------------------------------------------------------

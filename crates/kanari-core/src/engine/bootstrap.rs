@@ -415,6 +415,11 @@ impl BlockchainEngine {
             observed_network_height: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
 
+        let loaded_pending = engine.reload_persisted_pending_transactions()?;
+        if loaded_pending > 0 {
+            info!("Reloaded {loaded_pending} persisted pending transactions");
+        }
+
         let stats = engine.get_stats();
         tracing::info!(
             height = stats.height,

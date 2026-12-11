@@ -1,0 +1,41 @@
+[
+  {
+    "MoveCall": {
+      "package": "0x3ba63b92aac5f2bff87e580e820b61faf1c5fe9ae12f0bc8addd931a340b3146",
+      "module": "escrow",
+      "function": "create_deal",
+      "type_args": ["0x2::kanari::KANARI"],
+      "args": [
+        {
+          "Pure": [
+            23, 100, 101, 97, 108, 45, 49, 55, 57, 54, 57, 57, 57, 52, 50, 49,
+            48, 54, 53, 45, 57, 54, 55, 52
+          ]
+        },
+        {
+          "Pure": [
+            104, 174, 249, 129, 209, 157, 74, 165, 3, 123, 43, 251, 145, 29, 65,
+            86, 253, 83, 174, 163, 14, 187, 218, 33, 27, 132, 123, 133, 81, 217,
+            30, 129
+          ]
+        },
+        { "Pure": [0, 16, 165, 212, 232, 0, 0, 0] },
+        { "Pure": [0] },
+        { "Input": 0 }
+      ],
+      "object_inputs": [
+        {
+          "object_ref": {
+            "object_id": "0xbadff100698a4fb85a9b68777ca1c4a0653261d572e034897f165f312aa44719",
+            "version": 1,
+            "digest": "0x6620bb849d901e5fc26e44f228d1a645d44b6279e7ab98b653debfcbe151d537"
+          },
+          "owner": {
+            "AddressOwner": "0x3ba63b92aac5f2bff87e580e820b61faf1c5fe9ae12f0bc8addd931a340b3146"
+          },
+          "mutable": true
+        }
+      ]
+    }
+  }
+]
