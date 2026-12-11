@@ -50,9 +50,9 @@ pub fn hash_data_blake3_chunks_array(chunks: &[&[u8]]) -> [u8; 32] {
 
 #[inline]
 fn hash_small(data: &[u8]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(data);
-    *hasher.finalize().as_bytes()
+    // One-shot hashing skips the incremental Hasher state setup; the bytes
+    // are identical to Hasher::new/update/finalize for a single chunk.
+    *blake3::hash(data).as_bytes()
 }
 
 /// BLAKE3 keyed hash (MAC) with a 32-byte key.
