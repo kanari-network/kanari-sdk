@@ -3,7 +3,7 @@
 
 //! Move VM state adapter bridging the VM resolver to Kanari storage.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use move_core_types::account_address::AccountAddress;
 use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::ModuleId;
@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::object_storage::StoredObject;
 use crate::persistent_store::PersistentStore;
+use crate::state_view::{StateViewRef, overlay_view};
 
 type ReadCache = Arc<Mutex<HashMap<Vec<u8>, Option<Vec<u8>>>>>;
 
@@ -21,7 +22,7 @@ type ReadCache = Arc<Mutex<HashMap<Vec<u8>, Option<Vec<u8>>>>>;
 #[allow(clippy::upper_case_acronyms)]
 pub struct MoveVMState {
     store: Arc<PersistentStore>,
-    overlay: Option<crate::StateOverlay>,
+    overlay: Option<StateViewRef>,
     read_cache: ReadCache,
 }
 
@@ -62,9 +63,21 @@ impl MoveVMState {
         })
     }
 
+    /// Attach an execution state view (flat overlay or multi-version view).
+    /// Reads consult the view before the read cache and the persistent
+    /// store, so installed multi-version entries always win over cached
+    /// base values.
     #[must_use]
-    pub fn with_overlay(&self, overlay: Option<crate::StateOverlay>) -> Self {
+    pub fn with_overlay(&self, overlay: Option<StateViewRef>) -> Self {
         Self { store: self.store.clone(), overlay, read_cache: self.read_cache.clone() }
+    }
+
+    /// Attach a flat overlay map, kept for callers that still materialize
+    /// snapshots. New execution paths should pass a [`StateViewRef`] to
+    /// [`Self::with_overlay`] instead.
+    #[must_use]
+    pub fn with_state_overlay(&self, overlay: Option<crate::StateOverlay>) -> Self {
+        self.with_overlay(overlay_view(overlay))
     }
 
     /// Invalidate specific read-cache keys after direct store writes.
@@ -81,8 +94,8 @@ impl MoveVMState {
     }
 
     fn load_with_overlay<T: serde::de::DeserializeOwned>(&self, key: &[u8]) -> Result<Option<T>> {
-        if let Some(overlay) = &self.overlay
-            && let Some(value) = overlay.get(key)
+        if let Some(view) = &self.overlay
+            && let Some(value) = view.get(key)
         {
             return value
                 .as_ref()
@@ -125,19 +138,6 @@ impl MoveVMState {
         format!("object:{}", kanari_types::object::object_id_for_address(object_id))
     }
 
-    fn load_string_index(&self, key: &[u8]) -> Result<Vec<String>> {
-        Ok(self.store.load::<Vec<String>>(key)?.unwrap_or_default())
-    }
-
-    fn add_to_string_index(&self, key: &[u8], value: String) -> Result<()> {
-        let mut index = self.load_string_index(key)?;
-        if !index.iter().any(|entry| entry == &value) {
-            index.push(value);
-            self.store.save(key, &index)?;
-        }
-        Ok(())
-    }
-
     fn parse_module_key(key: &str) -> Option<ModuleId> {
         let parts: Vec<&str> = key.splitn(3, ':').collect();
         if parts.len() != 3 {
@@ -157,7 +157,6 @@ impl MoveVMState {
             cache.remove(key.as_bytes());
             cache.remove(Self::MODULE_INDEX_KEY);
         }
-        self.add_to_string_index(Self::MODULE_INDEX_KEY, key)?;
         Ok(())
     }
 
@@ -169,9 +168,6 @@ impl MoveVMState {
             cache.remove(key.as_bytes());
             cache.remove(Self::MODULE_INDEX_KEY);
         }
-        let mut index = self.load_string_index(Self::MODULE_INDEX_KEY)?;
-        index.retain(|entry| entry != &key);
-        self.store.save(Self::MODULE_INDEX_KEY, &index)?;
         Ok(())
     }
 
@@ -199,11 +195,60 @@ impl MoveVMState {
         Ok(self.store.load::<String>(hash_key.as_bytes())?)
     }
 
-    /// Get all module IDs from the persistent index.
+    /// Get all module IDs available in this store.
+    ///
+    /// The persisted `module_index` list is no longer maintained (derived
+    /// indexes are memory-resident in the chain state), so membership
+    /// derives from live records: Package objects (the chain publish path,
+    /// including PTB Publish which never persisted a runtime index) plus
+    /// module blobs present in the store (runtime-direct framework loads
+    /// have blobs without Package objects). Any attached view's
+    /// inserts/tombstones apply on top of both.
     pub fn get_all_module_ids(&self) -> Result<Vec<ModuleId>> {
+        use kanari_types::package::{Package, PackageModule};
+
+        let objects = crate::state_view::live_objects(&self.store, self.overlay.as_ref())?;
+
+        let mut module_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (id, object) in &objects {
+            if !PackageModule::is_package_type(&object.type_name) {
+                continue;
+            }
+            let package: Package = bcs::from_bytes(&object.data)
+                .with_context(|| format!("Malformed Package object {id}"))?;
+            for name in &package.modules {
+                module_keys.insert(crate::keys::module_key(&package.publisher, name));
+            }
+        }
+        // Runtime-only stores (framework loading straight into MoveVMState)
+        // hold module blobs without Package objects; blob presence in the
+        // store/view is the other authoritative signal for availability.
+        for (key, _) in self.store.logical_entries_filtered(|k| k.starts_with(b"module:"))? {
+            if let Ok(key_str) = std::str::from_utf8(&key) {
+                module_keys.insert(key_str.to_string());
+            }
+        }
+        if let Some(view) = &self.overlay {
+            for (key, value) in view.materialize() {
+                let Ok(key_str) = std::str::from_utf8(&key) else {
+                    continue;
+                };
+                if !key_str.starts_with("module:") {
+                    continue;
+                }
+                match value {
+                    Some(_) => {
+                        module_keys.insert(key_str.to_string());
+                    }
+                    None => {
+                        module_keys.remove(key_str);
+                    }
+                }
+            }
+        }
         let mut modules = Vec::new();
-        for module_key in self.load_string_index(Self::MODULE_INDEX_KEY)? {
-            if let Some(module_id) = Self::parse_module_key(&module_key) {
+        for key in module_keys {
+            if let Some(module_id) = Self::parse_module_key(&key) {
                 modules.push(module_id);
             }
         }

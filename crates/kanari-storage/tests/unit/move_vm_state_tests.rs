@@ -57,14 +57,53 @@ fn overlay_object_update_and_delete_shadow_persistent_state() -> Result<()> {
 
     object.data = vec![2];
     object.version = 2;
-    let updated = state.with_overlay(Some(Arc::new(BTreeMap::from([(
+    let updated = state.with_state_overlay(Some(Arc::new(BTreeMap::from([(
         key.clone(),
         Some(bcs::to_bytes(&object)?),
     )]))));
     assert_eq!(updated.try_get_object(&object_id)?, Some(vec![2]));
 
-    let deleted = state.with_overlay(Some(Arc::new(BTreeMap::from([(key, None)]))));
+    let deleted = state.with_state_overlay(Some(Arc::new(BTreeMap::from([(key, None)]))));
     assert_eq!(deleted.try_get_object(&object_id)?, None);
     assert_eq!(state.try_get_object(&object_id)?, Some(vec![1]));
+    Ok(())
+}
+
+#[test]
+fn get_all_module_ids_derives_from_package_objects_without_persisted_index() -> Result<()> {
+    // No module_index list is ever written: membership derives from the
+    // Package object alone (the PTB-publish path), and an overlay tombstone
+    // for the package removes its modules again.
+    let state = MoveVMState::new_in_memory()?;
+    let publisher = AccountAddress::from_hex_literal("0x42")?;
+    let package_addr = AccountAddress::from_hex_literal("0x99")?;
+    let package_id = kanari_types::object::object_id_for_address(&package_addr);
+    let modules: std::collections::BTreeSet<String> =
+        ["alpha".to_string(), "beta".to_string()].into_iter().collect();
+    let package = kanari_types::package::Package::new(package_addr, publisher, modules);
+    let object = StoredObject {
+        id: package_id.clone(),
+        owner: publisher,
+        owner_kind: kanari_types::transaction::ObjectOwnerKind::Immutable,
+        type_name: kanari_types::package::PackageModule::type_tag(),
+        data: bcs::to_bytes(&package)?,
+        version: 1,
+    };
+    let key = format!("object:{package_id}").into_bytes();
+    state.store.save(&key, &object)?;
+
+    let ids = state.get_all_module_ids()?;
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&move_core_types::language_storage::ModuleId::new(
+        publisher,
+        move_core_types::identifier::Identifier::new("alpha")?,
+    )));
+    assert!(ids.contains(&move_core_types::language_storage::ModuleId::new(
+        publisher,
+        move_core_types::identifier::Identifier::new("beta")?,
+    )));
+
+    let tombstoned = state.with_state_overlay(Some(Arc::new(BTreeMap::from([(key, None)]))));
+    assert!(tombstoned.get_all_module_ids()?.is_empty());
     Ok(())
 }

@@ -302,7 +302,13 @@ impl CompressedMerkleProof {
         let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
         let flag_bytes_needed = count.div_ceil(8);
 
-        if bytes.len() < 4 + flag_bytes_needed + count * 32 {
+        // Checked size arithmetic: a crafted count must not overflow the
+        // length computation (32-bit targets) or trigger a huge allocation
+        // before the length check below rejects the input.
+        let required_len = count.checked_mul(32).and_then(|siblings_len| {
+            4usize.checked_add(flag_bytes_needed)?.checked_add(siblings_len)
+        })?;
+        if bytes.len() < required_len {
             return None;
         }
 
@@ -333,6 +339,15 @@ mod tests {
     use crate::digest;
 
     use super::*;
+
+    #[test]
+    fn compressed_proof_from_bytes_rejects_huge_count() {
+        // A crafted header claiming ~4 billion siblings must be rejected
+        // by the length check, not trigger a huge allocation/abort.
+        let mut bytes = vec![0u8; 8];
+        bytes[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(CompressedMerkleProof::from_bytes(&bytes).is_none());
+    }
 
     #[test]
     fn test_empty_merkle_root() {

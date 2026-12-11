@@ -7,13 +7,6 @@ use kanari_types::transaction::ObjectOwnerKind;
 use move_core_types::account_address::AccountAddress;
 
 #[must_use]
-pub fn collection_members_key(collection_id: &str) -> Vec<u8> {
-    let mut key = b"collection_members:".to_vec();
-    key.extend_from_slice(collection_id.as_bytes());
-    key
-}
-
-#[must_use]
 pub fn object_key(id: &str) -> Vec<u8> {
     let mut key = b"object:".to_vec();
     key.extend_from_slice(id.as_bytes());
