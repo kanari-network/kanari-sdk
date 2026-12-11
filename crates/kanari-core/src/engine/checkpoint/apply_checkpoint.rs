@@ -510,6 +510,12 @@ impl BlockchainEngine {
                 });
             }
         }
+        // Checkpoint metadata is durable at this point, so persisted
+        // pending copies of the committed transactions can go. A crash
+        // before or during deletion is safe: boot reload drops
+        // already-executed entries instead of re-admitting them.
+        let committed_hash_list: Vec<[u8; 32]> = committed_hashes.iter().copied().collect();
+        self.delete_persisted_pending_transactions(&committed_hash_list);
         let mempool_drained_at = std::time::Instant::now();
 
         if profile {

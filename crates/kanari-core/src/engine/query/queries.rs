@@ -589,17 +589,6 @@ impl BlockchainEngine {
         })
     }
 
-    /// Reconstructs a Block from `FullBlockData`.
-    ///
-    /// # Panics
-    /// Panics only when `FullBlockData` contains invalid hex or malformed roots.
-    /// Prefer `try_block_from_full_data` in fallible paths.
-    #[must_use]
-    pub fn block_from_full_data(full_block: &FullBlockData) -> kanari_types::block::Block {
-        Self::try_block_from_full_data(full_block)
-            .expect("FullBlockData must contain valid 32-byte hex prev_hash and state_root")
-    }
-
     /// Syncs a checkpoint from provided data, verifying consistency with local state.
     pub fn sync_checkpoint_from_data(&self, checkpoint_data: &CheckpointSyncData) -> Result<()> {
         let stats = self.try_get_stats()?;

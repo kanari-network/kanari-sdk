@@ -73,7 +73,7 @@ impl super::BlockchainEngine {
         let mut changeset = ChangeSet::new();
         changeset.set_transaction_context(tx.object_inputs(), tx.gas_payment());
         changeset.mark_failed(error_message);
-        Self::apply_gas_and_sequence(
+        self.apply_gas_and_sequence(
             &mut changeset,
             sender_addr,
             gas_cost,

@@ -9,9 +9,9 @@
 use super::{
     Arc, BTreeMap, Blockchain, BlockchainEngine, CHECKPOINT_METADATA_JSON_KEY_PREFIX,
     CHECKPOINT_METADATA_KEY_PREFIX, CHECKPOINT_TRANSACTIONS_KEY_PREFIX, Checkpoint, Context,
-    DEFAULT_AUTHORITY_ID, DEFAULT_MAX_RUNTIME_WORKERS, DEFAULT_PROOF_CACHE_CAPACITY, LruCache,
-    MAX_RUNTIME_WORKERS, MempoolState, MoveRuntime, NonZeroUsize, PersistentStore, Result, RwLock,
-    StateManager, ensure, error, info, num_cpus,
+    DEFAULT_AUTHORITY_ID, DEFAULT_MAX_RUNTIME_WORKERS, DEFAULT_PROOF_CACHE_CAPACITY,
+    GenesisAddresses, LruCache, MAX_RUNTIME_WORKERS, MempoolState, MoveRuntime, NonZeroUsize,
+    PersistentStore, Result, RwLock, StateManager, ensure, error, info, num_cpus,
 };
 
 impl BlockchainEngine {
@@ -99,6 +99,51 @@ impl BlockchainEngine {
         Ok(Some(blockchain))
     }
 
+    const GENESIS_ADDRESSES_KEY: &[u8] = b"genesis_addresses";
+
+    /// Resolve this deployment's genesis-address pair. A persisted pair is
+    /// authoritative and immutable (later environment values are ignored
+    /// with a warning). A fresh empty store takes the pair from
+    /// `GenesisAddresses::from_env` (canonical unless overridden) and
+    /// persists it before any chain state is created. A populated legacy
+    /// store without a record backfills the canonical pair — its chain was
+    /// created under canonical genesis by construction. In-memory engines
+    /// always use the canonical pair.
+    fn load_or_init_genesis_addresses(
+        store: &Option<Arc<PersistentStore>>,
+    ) -> Result<GenesisAddresses> {
+        let Some(store) = store else {
+            return Ok(GenesisAddresses::canonical());
+        };
+        if let Some(persisted) = store
+            .load::<GenesisAddresses>(Self::GENESIS_ADDRESSES_KEY)
+            .context("Failed to load persisted genesis addresses")?
+        {
+            persisted.validate().context("Persisted genesis addresses are invalid")?;
+            if let Ok(env_addresses) = GenesisAddresses::from_env()
+                && env_addresses != persisted
+            {
+                tracing::warn!(
+                    "Genesis address environment overrides differ from the pair persisted at genesis; keeping the persisted pair"
+                );
+            }
+            return Ok(persisted);
+        }
+        let addresses = if Self::persistent_store_has_logical_entries(store)? {
+            tracing::warn!(
+                "Persisted store has no genesis-address record; backfilling the canonical pair"
+            );
+            GenesisAddresses::canonical()
+        } else {
+            GenesisAddresses::from_env()
+                .context("Invalid genesis address environment configuration")?
+        };
+        store
+            .save(Self::GENESIS_ADDRESSES_KEY, &addresses)
+            .context("Failed to persist genesis addresses")?;
+        Ok(addresses)
+    }
+
     fn persistent_store_has_logical_entries(store: &PersistentStore) -> Result<bool> {
         store
             .has_any_logical_entry()
@@ -107,6 +152,7 @@ impl BlockchainEngine {
 
     fn persistent_store_can_use_fresh_genesis_metadata(
         store: &Arc<PersistentStore>,
+        genesis_addresses: GenesisAddresses,
     ) -> Result<bool> {
         if !Self::persistent_store_has_logical_entries(store)? {
             return Ok(true);
@@ -120,12 +166,12 @@ impl BlockchainEngine {
             return Ok(true);
         }
 
-        let state = StateManager::try_new(store.clone())
+        let state = StateManager::try_new_with_genesis_addresses(store.clone(), genesis_addresses)
             .context("Failed to verify existing state before genesis metadata initialization")?;
         let state_root = state.try_compute_state_root().context(
             "Failed to compute existing state root before genesis metadata initialization",
         )?;
-        let fresh_root = crate::canonical_genesis_root();
+        let fresh_root = crate::genesis_root_for_addresses(genesis_addresses);
         Ok(state_root == fresh_root)
     }
 
@@ -133,6 +179,7 @@ impl BlockchainEngine {
         store: &Arc<PersistentStore>,
         reason: &str,
         require_recoverable_metadata: bool,
+        genesis_addresses: GenesisAddresses,
     ) -> Result<Arc<RwLock<Blockchain>>> {
         // Never create fresh genesis metadata over a populated store whose
         // root is not the canonical genesis root: the fresh checkpoint
@@ -143,7 +190,8 @@ impl BlockchainEngine {
         // root) or metadata is corrupt. Snapshot import is unaffected:
         // it writes checkpoint metadata into the target store first, so
         // recovery above succeeds and this fallback is not taken.
-        let can_use_fresh = Self::persistent_store_can_use_fresh_genesis_metadata(store)?;
+        let can_use_fresh =
+            Self::persistent_store_can_use_fresh_genesis_metadata(store, genesis_addresses)?;
         if !can_use_fresh {
             anyhow::bail!(
                 "Refusing to create fresh genesis because persistent store contains state that does not match the canonical genesis root (database was created under a different genesis — framework changed — or metadata is corrupt): {reason}. Reset the database to rebuild genesis, or restore the previous binary."
@@ -230,8 +278,13 @@ impl BlockchainEngine {
         persistent_store: Option<Arc<PersistentStore>>,
         require_recoverable_metadata: bool,
     ) -> Result<Self> {
+        let genesis_addresses = Self::load_or_init_genesis_addresses(&persistent_store)?;
         tracing::info!("Loading blockchain checkpoints");
-        let blockchain = Self::load_blockchain(&persistent_store, require_recoverable_metadata)?;
+        let blockchain = Self::load_blockchain(
+            &persistent_store,
+            require_recoverable_metadata,
+            genesis_addresses,
+        )?;
         if let Some(store) = &persistent_store
             && let Some(checkpoint) = store
                 .load::<Checkpoint>(Self::pending_checkpoint_commit_key())
@@ -272,7 +325,7 @@ impl BlockchainEngine {
             );
         }
         tracing::info!("Opening state database");
-        let state = Self::load_state(&persistent_store)?;
+        let state = Self::load_state(&persistent_store, genesis_addresses)?;
         {
             // Startup is the canonical fail-closed boundary for inherited state.
             // Checkpoint execution re-checks after apply; repeating the same
@@ -352,14 +405,14 @@ impl BlockchainEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .try_compute_state_root()
                 .context("Failed to compute canonical state root at startup")?;
-            let canonical_root = crate::canonical_genesis_root();
+            let expected_genesis_root = crate::genesis_root_for_addresses(genesis_addresses);
             let chain = blockchain.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             let genesis = chain.get_checkpoint(0).context("Genesis checkpoint is missing")?;
-            if genesis.state_root != canonical_root {
+            if genesis.state_root != expected_genesis_root {
                 anyhow::bail!(
-                    "Legacy genesis root detected; rebuild the database instead of migrating roots: persisted={} canonical={}",
+                    "Legacy genesis root detected; rebuild the database instead of migrating roots: persisted={} expected={}",
                     hex::encode(&genesis.state_root),
-                    hex::encode(&canonical_root)
+                    hex::encode(&expected_genesis_root)
                 );
             }
             ensure!(
@@ -395,8 +448,8 @@ impl BlockchainEngine {
              whoever controls those keys controls minting and fee custody. Set \
              KANARI_REQUIRE_MULTI_AUTHORITY=1 to refuse checkpoint production until \
              multiple authorities are configured.",
-            kanari_types::address::Address::DEV_ADDRESS,
-            kanari_types::address::Address::DAO_ADDRESS
+            genesis_addresses.dev().to_hex_literal(),
+            genesis_addresses.dao().to_hex_literal()
         );
 
         let engine = Self {
@@ -405,6 +458,7 @@ impl BlockchainEngine {
             mempool,
             invalid_pending_drop_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             persistent_store,
+            genesis_addresses,
             runtime_pool,
             proof_cache,
             dag_engine: Arc::new(RwLock::new(None)),
@@ -431,6 +485,12 @@ impl BlockchainEngine {
         Ok(engine)
     }
 
+    /// Deployment genesis addresses fixed at this chain's genesis creation.
+    #[must_use]
+    pub fn genesis_addresses(&self) -> GenesisAddresses {
+        self.genesis_addresses
+    }
+
     fn runtime_worker_count() -> usize {
         // Runtime workers are a local execution resource knob: results are
         // collected by canonical input index and state writes are serialized,
@@ -451,6 +511,7 @@ impl BlockchainEngine {
     fn load_blockchain(
         store: &Option<Arc<PersistentStore>>,
         require_recoverable_metadata: bool,
+        genesis_addresses: GenesisAddresses,
     ) -> Result<Arc<RwLock<Blockchain>>> {
         if let Some(store) = store {
             match store.load::<Vec<u8>>(Self::blockchain_json_key()) {
@@ -513,6 +574,7 @@ impl BlockchainEngine {
                     store,
                     "no blockchain metadata or checkpoint recovery records were present",
                     require_recoverable_metadata,
+                    genesis_addresses,
                 )
             }
         } else {
@@ -521,12 +583,18 @@ impl BlockchainEngine {
         }
     }
 
-    fn load_state(store: &Option<Arc<PersistentStore>>) -> Result<Arc<RwLock<StateManager>>> {
+    fn load_state(
+        store: &Option<Arc<PersistentStore>>,
+        genesis_addresses: GenesisAddresses,
+    ) -> Result<Arc<RwLock<StateManager>>> {
         let store = match store.clone() {
             Some(store) => store,
             None => Arc::new(PersistentStore::open_in_memory()?),
         };
         info!("Initializing StateManager with persistent store support (RocksDB)");
-        Ok(Arc::new(RwLock::new(StateManager::try_new(store)?)))
+        Ok(Arc::new(RwLock::new(StateManager::try_new_with_genesis_addresses(
+            store,
+            genesis_addresses,
+        )?)))
     }
 }

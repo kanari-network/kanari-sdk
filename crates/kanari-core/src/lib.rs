@@ -14,7 +14,7 @@ pub mod consensus;
 pub mod engine;
 pub mod file_io;
 
-pub use consensus::{Checkpoint, canonical_genesis_root};
+pub use consensus::{Checkpoint, canonical_genesis_root, genesis_root_for_addresses};
 pub use engine::{
     BlockchainEngine, CheckpointInfo, CheckpointProductionInfo, CheckpointSyncData,
     DagProductionPolicy, DagVertex, decode_hex_exact, normalize_consensus_authority_id,

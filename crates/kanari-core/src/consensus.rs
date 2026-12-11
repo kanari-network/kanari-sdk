@@ -8,6 +8,7 @@
 
 use anyhow::Result;
 use kanari_move_runtime_v2::state::StateManager;
+use kanari_types::address::GenesisAddresses;
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::transaction::{
     ObjectChange, ObjectGraphEdge, SignedTransaction, TransactionEffects,
@@ -167,4 +168,19 @@ fn canonical_genesis_state_root() -> &'static [u8] {
 #[must_use]
 pub fn canonical_genesis_root() -> Vec<u8> {
     canonical_genesis_state_root().to_vec()
+}
+
+/// Expected genesis root for a deployment genesis-address pair. The
+/// canonical pair uses the cached canonical root; a custom pair computes
+/// the root of a fresh genesis state created with those addresses, which
+/// is the only genesis such a deployment may boot (startup-only cost).
+#[must_use]
+pub fn genesis_root_for_addresses(genesis_addresses: GenesisAddresses) -> Vec<u8> {
+    if genesis_addresses.is_canonical() {
+        return canonical_genesis_root();
+    }
+    StateManager::try_new_in_memory_with_genesis_addresses(genesis_addresses)
+        .invariant("failed to compute deployment genesis state")
+        .try_compute_state_root()
+        .invariant("failed to compute deployment genesis state root")
 }

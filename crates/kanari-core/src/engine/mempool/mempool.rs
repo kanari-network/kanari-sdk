@@ -732,6 +732,25 @@ impl BlockchainEngine {
         }
         Ok(loaded)
     }
+
+    /// Delete persisted copies of transactions a committed checkpoint has
+    /// just drained from the in-memory pool. Best-effort per key: the
+    /// checkpoint is already durable when this runs, so a failed delete (or
+    /// a crash mid-loop) only leaves entries that boot-time reload drops
+    /// via the already-executed admission check.
+    pub(crate) fn delete_persisted_pending_transactions(&self, tx_hashes: &[impl AsRef<[u8]>]) {
+        let Some(store) = &self.persistent_store else {
+            return;
+        };
+        for tx_hash in tx_hashes {
+            if let Err(error) = store.delete(&pending_tx_key(tx_hash.as_ref())) {
+                log::warn!(
+                    "[MEMPOOL] Failed to delete persisted pending tx {} after commit: {error}",
+                    hex::encode(tx_hash)
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
