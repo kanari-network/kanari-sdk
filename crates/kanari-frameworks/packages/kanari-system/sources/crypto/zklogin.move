@@ -4,10 +4,14 @@
 /// zkLogin (Sui-style) — Phase 3b (linkable JWT path) + Phase 3c (private
 /// Groth16 path).
 ///
-/// - `verify` / `verify_session`: ephemeral Ed25519 signature + JWT RS256
-///   against a JWK + claim binding (iss/aud/exp/nonce) + `max_epoch` vs the
-///   chain epoch. `sub` and `salt` are visible inputs — simple Google-login
-///   UX, but linkable.
+/// - `verify_pinned` / `verify_pinned_session`: ephemeral Ed25519 signature
+///   + JWT RS256 against a PINNED JWK-set hash + claim binding
+///   (iss/aud/exp/nonce) + `max_epoch` vs the chain epoch. `sub` and `salt`
+///   are visible inputs — simple Google-login UX, but linkable. Unpinned
+///   JWT verification does not exist at this layer: a caller-supplied JWKS
+///   document is attacker-controlled by construction, so accepting it
+///   would let anyone forge identity claims. The unpinned primitives are
+///   module-private and only reachable through the pinned entry points.
 /// - `verify_pinned_proof` / `verify_private_session`: BN254 Groth16 proof
 ///   against a PINNED ceremony VK hash + public inputs. Unpinned proof
 ///   acceptance does not exist at this layer: any other VK aborts with
@@ -67,7 +71,12 @@ module kanari_system::zklogin {
     /// Verify JWT RS256 against `jwks_json` (`{"keys":[...]}`) and check
     /// `iss`/`aud`/expiry at `now_secs`. Returns true on success.
     /// Aborts with the codes above on malformed input.
-    public fun verify(
+    ///
+    /// Module-private on purpose: the JWKS document is caller-supplied
+    /// and therefore untrusted — integrators must use `verify_pinned`,
+    /// which binds the document to a pinned hash before any signature
+    /// work is trusted.
+    fun verify(
         jwt: &vector<u8>,
         jwks_json: &vector<u8>,
         iss: &vector<u8>,
@@ -85,6 +94,23 @@ module kanari_system::zklogin {
         aud: &vector<u8>,
         now_secs: u64
     ): bool;
+
+    /// Pinned-JWKS JWT check: aborts unless `sha2_256(jwks_json)` equals
+    /// the expected JWK-set hash, then verifies the JWT. Deployments pin
+    /// the hash of the issuer's published JWK set; a forged JWKS document
+    /// (own key pair, invented claims) can never match the pin.
+    public fun verify_pinned(
+        expected_jwks_hash: vector<u8>,
+        jwt: &vector<u8>,
+        jwks_json: &vector<u8>,
+        iss: &vector<u8>,
+        aud: &vector<u8>,
+        now_secs: u64
+    ): bool {
+        assert!(vector::length(&expected_jwks_hash) == 32, E_VK_MISMATCH);
+        assert!(std::hash::sha2_256(*jwks_json) == expected_jwks_hash, E_VK_MISMATCH);
+        verify(jwt, jwks_json, iss, aud, now_secs)
+    }
 
     /// Ed25519 check for the ephemeral session key (non-aborting).
     /// Argument order is (sig, pk, msg): the native pops `msg`, then `pk`,
@@ -156,7 +182,11 @@ module kanari_system::zklogin {
     /// compressed `Proof<Bn254>`. No `sub`/`salt`/JWT crosses this boundary,
     /// so a circuit that keeps them private gives real unlinkability.
     /// Aborts `E_INVALID_PROOF` on empty/malformed key or proof.
-    public fun verify_proof(
+    ///
+    /// Module-private on purpose: a caller-supplied verifying key proves
+    /// nothing about the canonical ceremony — integrators must use
+    /// `verify_pinned_proof`, which pins the VK hash before pairing.
+    fun verify_proof(
         vk_bytes: &vector<u8>,
         public_inputs_bytes: &vector<u8>,
         proof_bytes: &vector<u8>
@@ -211,14 +241,16 @@ module kanari_system::zklogin {
             && verify_ephemeral(ephemeral_sig, ephemeral_pubkey, msg)
     }
 
-    /// Full session check: JWT valid AND session live AND nonce bound AND
-    /// ephemeral sig valid. One call for login gates.
+    /// Full pinned session check: JWT valid against the pinned JWK set
+    /// AND session live AND nonce bound AND ephemeral sig valid. One call
+    /// for login gates.
     ///
     /// `max_epoch` is enforced against the chain epoch: sessions from an
     /// older epoch abort with `E_EXPIRED`. This is the on-chain counterpart
     /// of the Rust `check_max_epoch` used at admission — and the ONLY
     /// timeliness bound proof-mode sessions have (they carry no JWT `exp`).
-    public fun verify_session(
+    public fun verify_pinned_session(
+        expected_jwks_hash: vector<u8>,
         jwt: &vector<u8>,
         jwks_json: &vector<u8>,
         iss: &vector<u8>,
@@ -232,7 +264,7 @@ module kanari_system::zklogin {
         ctx: &TxContext
     ): bool {
         assert!(max_epoch >= tx_context::epoch(ctx), E_EXPIRED);
-        verify(jwt, jwks_json, iss, aud, now_secs)
+        verify_pinned(expected_jwks_hash, jwt, jwks_json, iss, aud, now_secs)
             && check_nonce(jwt, ephemeral_pubkey, max_epoch, randomness)
             && verify_ephemeral(ephemeral_sig, ephemeral_pubkey, msg)
     }

@@ -70,10 +70,14 @@ module kanari_system::zklogin_tests {
     // =================================================================
     // JWT path (Phase 3b)
     // =================================================================
+    fun jwks_hash(): vector<u8> {
+        std::hash::sha2_256(jwks())
+    }
+
     #[test]
     fun test_verify_jwt_accepts_fixture() {
         assert!(
-            zklogin::verify(&jwt(), &jwks(), &iss(), &aud(), NOW),
+            zklogin::verify_pinned(jwks_hash(), &jwt(), &jwks(), &iss(), &aud(), NOW),
             0
         );
     }
@@ -82,14 +86,14 @@ module kanari_system::zklogin_tests {
     #[expected_failure(location = kanari_system::zklogin, abort_code = 1)]
     fun test_verify_jwt_wrong_aud_aborts() {
         // Bad signature/audience => E_INVALID_JWT(1); expiry alone => 5.
-        zklogin::verify(&jwt(), &jwks(), &iss(), &b"someone-else", NOW);
+        zklogin::verify_pinned(jwks_hash(), &jwt(), &jwks(), &iss(), &b"someone-else", NOW);
     }
 
     #[test]
     #[expected_failure(location = kanari_system::zklogin, abort_code = 5)]
     fun test_verify_jwt_expired_aborts() {
         // Fixture exp is 2000000000; far-future `now` trips E_EXPIRED only.
-        zklogin::verify(&jwt(), &jwks(), &iss(), &aud(), 2000000100);
+        zklogin::verify_pinned(jwks_hash(), &jwt(), &jwks(), &iss(), &aud(), 2000000100);
     }
 
     #[test]
@@ -140,7 +144,8 @@ module kanari_system::zklogin_tests {
     fun test_verify_session_full_combo() {
         let ctx = tx_context::dummy(); // epoch 0 <= max_epoch 1000
         assert!(
-            zklogin::verify_session(
+            zklogin::verify_pinned_session(
+                jwks_hash(),
                 &jwt(),
                 &jwks(),
                 &iss(),
@@ -164,7 +169,8 @@ module kanari_system::zklogin_tests {
         // Chain epoch 1001 is past max_epoch 1000: session over, even
         // though the JWT itself is still within `exp`.
         let ctx = tx_context::new_from_hint(@0x0, 0, 1001, 0, 0);
-        zklogin::verify_session(
+        zklogin::verify_pinned_session(
+            jwks_hash(),
             &jwt(),
             &jwks(),
             &iss(),
@@ -184,8 +190,9 @@ module kanari_system::zklogin_tests {
     // =================================================================
     #[test]
     fun test_verify_proof_accepts_fixture() {
+        let pin = std::hash::sha2_256(vk());
         assert!(
-            zklogin::verify_proof(&vk(), &proof_inputs(), &proof ()),
+            zklogin::verify_pinned_proof(pin, vk(), &proof_inputs(), &proof ()),
             0
         );
         // Same proof, last input byte flipped: well-formed but false.
@@ -193,7 +200,7 @@ module kanari_system::zklogin_tests {
         let n = std::vector::length(&bad);
         *std::vector::borrow_mut(&mut bad, n - 1) = 0x87;
         assert!(
-            !zklogin::verify_proof(&vk(), &bad, &proof ()),
+            !zklogin::verify_pinned_proof(pin, vk(), &bad, &proof ()),
             1
         );
     }
