@@ -15,12 +15,12 @@ use kanari_types::coin::CoinModule;
 use kanari_types::transaction::ObjectInput;
 
 use move_core_types::language_storage::StructTag;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 struct RuntimeDynamicFieldResolver {
     store: Arc<crate::storage::persistent_store::PersistentStore>,
-    overlay: Option<crate::StateOverlay>,
+    state_view: Option<crate::StateViewRef>,
     read_trace: Option<Arc<Mutex<BTreeSet<Vec<u8>>>>>,
 }
 
@@ -51,22 +51,21 @@ impl DynamicFieldResolver for RuntimeDynamicFieldResolver {
         let field_id = dynamic_field_object_id(&parent_id, name_type, name_bytes);
         let key = crate::common::keys::object_key(&field_id);
         self.record_read(key.clone());
-        let object =
-            if let Some(value) = self.overlay.as_ref().and_then(|overlay| overlay.get(&key)) {
-                match value {
-                    Some(bytes) => Some(
-                        bcs::from_bytes::<crate::storage::object_storage::StoredObject>(bytes)
-                            .map_err(|error| {
-                                format!("overlay dynamic-field object decode failed: {error}")
-                            })?,
-                    ),
-                    None => None,
-                }
-            } else {
-                self.store.load::<crate::storage::object_storage::StoredObject>(&key).map_err(
-                    |error| format!("persistent dynamic-field object read failed: {error}"),
-                )?
-            };
+        let object = if let Some(value) = self.state_view.as_ref().and_then(|view| view.get(&key)) {
+            match value {
+                Some(bytes) => Some(
+                    bcs::from_bytes::<crate::storage::object_storage::StoredObject>(&bytes)
+                        .map_err(|error| {
+                            format!("overlay dynamic-field object decode failed: {error}")
+                        })?,
+                ),
+                None => None,
+            }
+        } else {
+            self.store
+                .load::<crate::storage::object_storage::StoredObject>(&key)
+                .map_err(|error| format!("persistent dynamic-field object read failed: {error}"))?
+        };
         let Some(object) = object else {
             return Ok(None);
         };
@@ -118,11 +117,11 @@ impl DynamicFieldResolver for RuntimeDynamicFieldResolver {
 /// raw bytes are unwrapped before decoding the typed metadata value.
 fn load_metadata<T: serde::de::DeserializeOwned>(
     store: &crate::storage::persistent_store::PersistentStore,
-    overlay: Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+    state_view: Option<&crate::StateViewRef>,
     key: &[u8],
 ) -> anyhow::Result<Option<T>> {
-    let raw: Option<Vec<u8>> = match overlay.and_then(|overlay| overlay.get(key)) {
-        Some(Some(bytes)) => Some(bcs::from_bytes(bytes)?),
+    let raw: Option<Vec<u8>> = match state_view.and_then(|view| view.get(key)) {
+        Some(Some(bytes)) => Some(bcs::from_bytes(&bytes)?),
         Some(None) => return Ok(None),
         None => store.load::<Vec<u8>>(key)?,
     };
@@ -135,12 +134,12 @@ fn load_metadata<T: serde::de::DeserializeOwned>(
 /// Host view of the persisted one-time-witness claim registry.
 struct RuntimeWitnessClaimResolver {
     store: Arc<crate::storage::persistent_store::PersistentStore>,
-    overlay: Option<crate::StateOverlay>,
+    state_view: Option<crate::StateViewRef>,
 }
 
 impl WitnessClaimResolver for RuntimeWitnessClaimResolver {
     fn claimed_witnesses(&self) -> Result<Vec<String>, String> {
-        load_metadata::<Vec<String>>(&self.store, self.overlay.as_deref(), CLAIMED_WITNESSES_KEY)
+        load_metadata::<Vec<String>>(&self.store, self.state_view.as_ref(), CLAIMED_WITNESSES_KEY)
             .map(std::option::Option::unwrap_or_default)
             .map_err(|error| format!("persistent witness-claim read failed: {error}"))
     }
@@ -149,48 +148,24 @@ impl WitnessClaimResolver for RuntimeWitnessClaimResolver {
 /// Host view of live object-owned children.
 struct RuntimeChildIndexResolver {
     store: Arc<crate::storage::persistent_store::PersistentStore>,
-    overlay: Option<crate::StateOverlay>,
+    state_view: Option<crate::StateViewRef>,
 }
 
 impl ChildIndexResolver for RuntimeChildIndexResolver {
     fn child_ids(&self, parent_id: &str) -> Result<Vec<String>, String> {
         let parent_id = crate::common::ids::canonical_object_id(parent_id)
             .ok_or_else(|| format!("invalid child parent id {parent_id}"))?;
-        let object_ids = match self
-            .overlay
-            .as_deref()
-            .and_then(|overlay| overlay.get(b"object_index".as_slice()))
-        {
-            Some(Some(bytes)) => bcs::from_bytes::<Vec<String>>(bytes)
-                .map_err(|error| format!("overlay object index decode failed: {error}"))?,
-            Some(None) => Vec::new(),
-            None => self
-                .store
-                .load::<Vec<String>>(b"object_index")
-                .map_err(|error| format!("persistent object index read failed: {error}"))?
-                .unwrap_or_default(),
-        };
+        // Objects are the sole authority: enumerate live objects from the
+        // shared store+view scan. The derived `object_index` list is
+        // memory-resident only and is never persisted, so reading it from
+        // the store would miss every object after a restart.
+        let objects =
+            crate::storage::state_view::live_objects(&self.store, self.state_view.as_ref())
+                .map_err(|error| format!("live object enumeration failed: {error:#}"))?;
         let mut children = BTreeSet::new();
-        for id in object_ids {
-            let Some(id) = crate::common::ids::canonical_object_id(&id) else {
-                continue;
-            };
-            let key = crate::common::keys::object_key(&id);
-            let object = match self.overlay.as_deref().and_then(|overlay| overlay.get(&key)) {
-                Some(Some(bytes)) => Some(
-                    bcs::from_bytes::<crate::storage::object_storage::StoredObject>(bytes)
-                        .map_err(|error| format!("overlay child object decode failed: {error}"))?,
-                ),
-                Some(None) => None,
-                None => self
-                    .store
-                    .load::<crate::storage::object_storage::StoredObject>(&key)
-                    .map_err(|error| format!("persistent child object read failed: {error}"))?,
-            };
-            if object.is_some_and(|object| {
-                object.owner_kind.owner_object_id() == Some(parent_id.as_str())
-            }) {
-                children.insert(id);
+        for (id, object) in &objects {
+            if object.owner_kind.owner_object_id() == Some(parent_id.as_str()) {
+                children.insert(id.clone());
             }
         }
         Ok(children.into_iter().collect())
@@ -200,12 +175,12 @@ impl ChildIndexResolver for RuntimeChildIndexResolver {
 impl super::MoveRuntime {
     pub(crate) fn dynamic_field_storage_ext(
         &self,
-        overlay: Option<crate::StateOverlay>,
+        state_view: Option<crate::StateViewRef>,
         read_trace: Option<Arc<Mutex<BTreeSet<Vec<u8>>>>>,
     ) -> DynamicFieldStorageExt {
         DynamicFieldStorageExt::new(Arc::new(RuntimeDynamicFieldResolver {
             store: self.state.store(),
-            overlay,
+            state_view,
             read_trace,
         }))
     }
@@ -214,20 +189,20 @@ impl super::MoveRuntime {
     /// durable witness-claim registry.
     pub(crate) fn claim_witness_ext(
         &self,
-        overlay: Option<crate::StateOverlay>,
+        state_view: Option<crate::StateViewRef>,
     ) -> ClaimedWitnessesExt {
         ClaimedWitnessesExt::new(Arc::new(RuntimeWitnessClaimResolver {
             store: self.state.store(),
-            overlay,
+            state_view,
         }))
     }
 
     /// Extension giving `kanari_system::dynamic_object_field` natives read
     /// access to the live object-owned child set.
-    pub(crate) fn child_index_ext(&self, overlay: Option<crate::StateOverlay>) -> ChildIndexExt {
+    pub(crate) fn child_index_ext(&self, state_view: Option<crate::StateViewRef>) -> ChildIndexExt {
         ChildIndexExt::new(Arc::new(RuntimeChildIndexResolver {
             store: self.state.store(),
-            overlay,
+            state_view,
         }))
     }
 
@@ -236,13 +211,13 @@ impl super::MoveRuntime {
         &self,
         cs: &mut crate::changeset::ChangeSet,
         claimed_witnesses: BTreeSet<String>,
-        overlay: Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+        state_view: Option<&crate::StateViewRef>,
     ) -> anyhow::Result<()> {
         let store = self.state.store();
 
         if !claimed_witnesses.is_empty() {
             let mut claimed: BTreeSet<String> =
-                load_metadata::<Vec<String>>(&store, overlay, CLAIMED_WITNESSES_KEY)?
+                load_metadata::<Vec<String>>(&store, state_view, CLAIMED_WITNESSES_KEY)?
                     .unwrap_or_default()
                     .into_iter()
                     .collect();
@@ -257,7 +232,7 @@ impl super::MoveRuntime {
     pub(crate) fn get_object_for_execution(
         &self,
         object_id: &str,
-        overlay: Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+        state_view: Option<&crate::StateViewRef>,
     ) -> anyhow::Result<Option<crate::storage::object_storage::StoredObject>> {
         // Single spelling: canonicalize once, probe each layer exactly once.
         let Some(canonical_id) = crate::common::ids::canonical_object_id(object_id) else {
@@ -265,11 +240,11 @@ impl super::MoveRuntime {
         };
         let key = crate::common::keys::object_key(&canonical_id);
 
-        if let Some(value) = overlay.and_then(|overlay| overlay.get(&key)) {
+        if let Some(value) = state_view.and_then(|view| view.get(&key)) {
             return match value {
                 Some(bytes) => {
                     let mut object: crate::storage::object_storage::StoredObject =
-                        bcs::from_bytes(bytes)?;
+                        bcs::from_bytes(&bytes)?;
                     object.normalize_owner();
                     Ok(Some(object))
                 }
@@ -307,12 +282,12 @@ impl super::MoveRuntime {
     pub(crate) fn preload_objects_for_execution(
         &self,
         object_inputs: &[ObjectInput],
-        overlay: Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+        state_view: Option<&crate::StateViewRef>,
     ) -> anyhow::Result<Vec<PolicyObjectSnapshot>> {
         let mut snapshots = Vec::with_capacity(object_inputs.len());
         for input in object_inputs {
             let raw_id = &input.object_ref.object_id;
-            if let Some(stored_obj) = self.get_object_for_execution(raw_id, overlay)? {
+            if let Some(stored_obj) = self.get_object_for_execution(raw_id, state_view)? {
                 let snapshot =
                     PolicyObjectSnapshot { type_name: stored_obj.type_name, data: stored_obj.data };
                 snapshots.push(snapshot);
@@ -332,7 +307,7 @@ impl super::MoveRuntime {
         &self,
         args: &[Vec<u8>],
         scalar_primitive_args: &[bool],
-        overlay: Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+        state_view: Option<&crate::StateViewRef>,
     ) -> anyhow::Result<Vec<PolicyObjectSnapshot>> {
         let mut snapshots = Vec::with_capacity(args.len());
         for (index, arg) in args.iter().enumerate() {
@@ -357,7 +332,7 @@ impl super::MoveRuntime {
             else {
                 continue;
             };
-            if let Some(stored_obj) = self.get_object_for_execution(&object_id, overlay)? {
+            if let Some(stored_obj) = self.get_object_for_execution(&object_id, state_view)? {
                 snapshots.push(PolicyObjectSnapshot {
                     type_name: stored_obj.type_name,
                     data: stored_obj.data,
@@ -378,11 +353,11 @@ impl super::MoveRuntime {
     /// Load the deny-list snapshot used by host-enforced protocol policy.
     pub(crate) fn preload_well_known_singletons(
         &self,
-        overlay: Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+        state_view: Option<&crate::StateViewRef>,
     ) -> anyhow::Result<Option<PolicyObjectSnapshot>> {
         let object_id = Self::deny_list_singleton_full_id();
         Ok(self
-            .get_object_for_execution(&object_id, overlay)?
+            .get_object_for_execution(&object_id, state_view)?
             .map(|stored| PolicyObjectSnapshot { type_name: stored.type_name, data: stored.data }))
     }
 

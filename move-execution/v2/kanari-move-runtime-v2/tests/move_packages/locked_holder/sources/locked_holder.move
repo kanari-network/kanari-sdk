@@ -2,12 +2,18 @@
 module tester::locked_holder {
 
     use std::option::Option;
+    use kanari_system::balance::Balance;
     use kanari_system::coin::Coin;
     use kanari_system::object::UID;
 
     struct Vault<phantom CoinType> has key, store {
         id: UID,
         funds: Option<Coin<CoinType>>
+    }
+
+    struct BalanceVault<phantom CoinType> has key, store {
+        id: UID,
+        funds: Balance<CoinType>
     }
 
     struct Scalar<phantom CoinType> has key, store {

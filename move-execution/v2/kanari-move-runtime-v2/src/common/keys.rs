@@ -6,8 +6,22 @@
 use kanari_types::transaction::ObjectOwnerKind;
 use move_core_types::account_address::AccountAddress;
 
+/// Canonical keys for derived index lists. These are the single source
+/// for index-key spellings across the runtime; builders and predicates
+/// below (and callers in state modules) must use these constants.
+pub const OBJECT_INDEX_KEY: &[u8] = b"object_index";
+pub const MODULE_INDEX_KEY: &[u8] = b"module_index";
+pub const NFT_COLLECTION_INDEX_KEY: &[u8] = b"nft_collection_index";
+pub const OWNER_INDEX_KEY: &[u8] = b"owner_index";
+/// Index of immutable `0x2::package::Package` objects. It makes published
+/// packages canonical SMT leaves without introducing per-address metadata.
+pub const PACKAGE_INDEX_KEY: &[u8] = b"package_index";
+pub const OWNED_OBJECTS_PREFIX: &[u8] = b"owned_objects:";
+pub const OWNED_BY_OBJECT_PREFIX: &[u8] = b"owned_by_object:";
+pub const COLLECTION_MEMBERS_PREFIX: &[u8] = b"collection_members:";
+
 pub fn collection_members_key(collection_id: &str) -> Vec<u8> {
-    let mut key = b"collection_members:".to_vec();
+    let mut key = COLLECTION_MEMBERS_PREFIX.to_vec();
     key.extend_from_slice(collection_id.as_bytes());
     key
 }
@@ -28,14 +42,14 @@ pub fn module_key(address: &AccountAddress, module_name: &str) -> String {
 /// query can never observe a child object that merely happens to have the same
 /// 32-byte parent id.
 pub fn owned_objects_key(owner: &AccountAddress) -> Vec<u8> {
-    let mut key = b"owned_objects:".to_vec();
+    let mut key = OWNED_OBJECTS_PREFIX.to_vec();
     key.extend_from_slice(owner.as_ref());
     key
 }
 
 /// Index of objects owned by another object (`Owner::Object`).
 pub fn object_owned_objects_key(parent: &AccountAddress) -> Vec<u8> {
-    let mut key = b"owned_by_object:".to_vec();
+    let mut key = OWNED_BY_OBJECT_PREFIX.to_vec();
     key.extend_from_slice(parent.as_ref());
     key
 }
@@ -51,18 +65,5 @@ pub fn owned_index_key(owner: &AccountAddress, owner_kind: &ObjectOwnerKind) -> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn address_and_object_indexes_never_share_a_key() {
-        let owner = AccountAddress::new([7; 32]);
-        let address_key =
-            owned_index_key(&owner, &ObjectOwnerKind::AddressOwner(owner.to_hex_literal()))
-                .expect("address owner has an index");
-        let object_key =
-            owned_index_key(&owner, &ObjectOwnerKind::object_owner(owner.to_hex_literal()))
-                .expect("object owner has an index");
-        assert_ne!(address_key, object_key);
-    }
-}
+#[path = "../../tests/unit/keys_tests.rs"]
+mod tests;

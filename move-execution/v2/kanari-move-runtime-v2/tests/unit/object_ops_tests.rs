@@ -61,6 +61,7 @@ fn transferred_object_version_uses_speculative_overlay_and_transfer_updates_owne
         Some(bcs::to_bytes(&existing).invariant("serialize overlay object")),
     );
     let overlay = Arc::new(overlay);
+    let view = crate::overlay_view(Some(overlay.clone()));
     let transferred = TransferredObject {
         object_id: object_id.clone(),
         object_type: existing.type_name,
@@ -77,7 +78,7 @@ fn transferred_object_version_uses_speculative_overlay_and_transfer_updates_owne
             &mut changeset,
             vec![transferred],
             false,
-            Some(&overlay),
+            view.as_ref(),
         )
         .unwrap();
 
@@ -113,6 +114,7 @@ fn shared_initial_version_is_assigned_on_share_and_preserved_afterward() {
             Some(bcs::to_bytes(&existing).invariant("serialize overlay object")),
         );
         let overlay = Arc::new(overlay);
+        let view = crate::overlay_view(Some(overlay.clone()));
         let transferred = TransferredObject {
             object_id: object_id.clone(),
             object_type: object_type.clone(),
@@ -129,7 +131,7 @@ fn shared_initial_version_is_assigned_on_share_and_preserved_afterward() {
                 &mut changeset,
                 vec![transferred],
                 false,
-                Some(&overlay),
+                view.as_ref(),
             )
             .unwrap();
 

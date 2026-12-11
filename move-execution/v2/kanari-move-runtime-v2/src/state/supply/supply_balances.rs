@@ -10,6 +10,7 @@ use super::{
     KanariUnwrapExt, OWNER_INDEX_KEY, ObjectOwnerKind, ObjectSupplyInventory, Result, StateManager,
     StoredObject, StructTag, canonical_object_id, ensure, object_key, owned_objects_key,
 };
+use crate::common::keys::OBJECT_INDEX_KEY;
 use anyhow::bail;
 use kanari_types::genesis::GenesisModule;
 use kanari_types::layout::{MOVE_U64_BYTES, MOVE_UID_BYTES};
@@ -62,6 +63,22 @@ struct LockedValue {
     token_type: String,
     amount: u64,
     identity: Vec<u8>,
+}
+
+/// Rewrite embedded-`Balance` identities (raw amount bytes at decode time)
+/// into holder-scoped unique identities. Equal amounts in different
+/// holders — or in different fields of the same holder — are distinct
+/// physical balances and must each be counted; identity by amount alone
+/// undercounts locked supply and fails strict validation. The occurrence
+/// counter follows deterministic layout-walk order.
+fn namespace_balance_identities(object_id: &str, values: &mut [LockedValue]) {
+    let mut occurrence = 0u64;
+    for value in values.iter_mut() {
+        if matches!(value.kind, LockedKind::Balance) {
+            value.identity = format!("{object_id}:balance:{occurrence}").into_bytes();
+            occurrence += 1;
+        }
+    }
 }
 
 type ModuleCache = BTreeMap<(AccountAddress, String), CompiledModule>;
@@ -122,7 +139,7 @@ impl StateManager {
             hasher.update(ordinal.to_le_bytes());
             let candidate = format!("0x{}", hex::encode(hasher.finalize()));
             if self.load_stored_object_by_any_id(&candidate)?.is_none() {
-                break Self::canonical_owned_object_id(&candidate);
+                break Self::canonical_owned_object_id(&candidate)?;
             }
             ordinal = ordinal.checked_add(1).require("Coin object id derivation overflow")?;
         };
@@ -136,7 +153,7 @@ impl StateManager {
             version: INITIAL_OBJECT_VERSION,
         };
         self.save_internal(&object_key(&object_id), &stored)?;
-        self.add_to_index_list(b"object_index", object_id.clone())?;
+        self.add_to_index_list(OBJECT_INDEX_KEY, object_id.clone())?;
         self.add_to_index_list(&owned_objects_key(&owner), object_id.clone())?;
         self.add_to_index_list(OWNER_INDEX_KEY, owner.to_hex_literal())?;
         Ok(object_id)
@@ -155,7 +172,26 @@ impl StateManager {
         // checkpoint. Read the canonical `StoredObject` bytes directly from the
         // derived object index instead; a missing or malformed entry still fails
         // closed exactly as `query_objects` would.
-        let object_ids = self.load_index_list(b"object_index")?;
+        // Enumerate objects from the derived index UNION a direct store key
+        // scan: a desynced index (missing entries) must not hide canonical
+        // objects from supply accounting — hidden coins/caps would escape
+        // issued/visible/locked totals and duplicate-cap detection while
+        // remaining spendable by id. Overlay tombstones exclude committed
+        // objects deleted in this view; indexed-but-missing entries still
+        // fail closed in the load below.
+        let mut object_id_set: BTreeSet<String> =
+            self.load_index_list(OBJECT_INDEX_KEY)?.into_iter().collect();
+        for key in self.store.list_keys_with_prefix(b"object:")? {
+            if matches!(self.overlay.get(&key), Some(None)) {
+                continue;
+            }
+            if let Some(id) = key.strip_prefix(b"object:".as_slice())
+                && let Ok(id) = std::str::from_utf8(id)
+            {
+                object_id_set.insert(id.to_string());
+            }
+        }
+        let object_ids: Vec<String> = object_id_set.into_iter().collect();
         // The reads are independent and order-insensitive; rayon's indexed
         // collect preserves the canonical index order for deterministic errors.
         let objects = object_ids
@@ -193,8 +229,6 @@ impl StateManager {
         let mut standalone_coins = BTreeMap::<String, (String, u64, Vec<u8>)>::new();
         let mut standalone_balances =
             BTreeMap::<String, (String, u64, [u8; MOVE_U64_BYTES])>::new();
-        let mut coin_blobs = BTreeSet::<Vec<u8>>::new();
-        let mut balance_values = BTreeSet::<[u8; MOVE_U64_BYTES]>::new();
 
         for (object_id, object) in &objects {
             let Some((token_type, amount)) =
@@ -202,7 +236,7 @@ impl StateManager {
             else {
                 continue;
             };
-            let canonical_id = Self::canonical_owned_object_id(object_id);
+            let canonical_id = Self::canonical_owned_object_id(object_id)?;
             let struct_tag = StructTag::from_str(&object.type_name)
                 .context("Malformed canonical coin object type")?;
             if CoinModule::is_coin_struct_tag(&struct_tag) {
@@ -214,16 +248,24 @@ impl StateManager {
                     )
                     .context("Malformed Coin object payload")?
                     .to_vec();
-                coin_blobs.insert(blob.clone());
                 standalone_coins.insert(canonical_id, (token_type, amount, blob));
             } else {
                 let value = kanari_types::layout::read_tail_u64(&object.data)
                     .context("Malformed Balance object payload")?
                     .to_le_bytes();
-                balance_values.insert(value);
                 standalone_balances.insert(canonical_id, (token_type, amount, value));
             }
         }
+
+        // Standalone coins keyed by their full blob for O(1) locked
+        // matching below (blob embeds the coin UID, so it is unique).
+        let standalone_coins_by_blob: BTreeMap<&Vec<u8>, (&String, &String, &u64)> =
+            standalone_coins
+                .iter()
+                .map(|(object_id, (token_type, amount, blob))| {
+                    (blob, (object_id, token_type, amount))
+                })
+                .collect();
 
         let mut module_cache = ModuleCache::new();
         let mut locked_values: Vec<LockedValue> = Vec::new();
@@ -237,10 +279,29 @@ impl StateManager {
                 continue;
             }
             let holder_types = Self::holder_token_types(&object.type_name);
-            let has_embedded_coin =
-                coin_blobs.iter().any(|blob| contains_bytes(&object.data, blob));
-            let has_embedded_balance =
-                balance_values.iter().any(|value| contains_bytes(&object.data, value));
+            // Fail closed when the holder's module is not published: a
+            // faithfully created object always has a published layout, so
+            // an unpublished holder type means the object's embedded
+            // balances cannot be accounted for. Previously this fell into
+            // the ignore branch below (no canonical embedded bytes matched
+            // and no type parameters), silently undercounting locked
+            // supply until strict validation halted at the checkpoint.
+            {
+                let holder_tag = StructTag::from_str(&object.type_name)
+                    .with_context(|| format!("Malformed holder object type for {object_id}"))?;
+                if self
+                    .load_module(holder_tag.address, holder_tag.module.as_str(), &mut module_cache)
+                    .is_err()
+                {
+                    anyhow::bail!(
+                        "Fail-closed decode of holder object {object_id} ({}): \
+                         published module {}::{} is missing",
+                        object.type_name,
+                        holder_tag.address,
+                        holder_tag.module
+                    );
+                }
+            }
             let decoded = if Self::is_dynamic_field_type(&object.type_name) {
                 self.decode_dynamic_field_locked_values(
                     object_id,
@@ -258,11 +319,16 @@ impl StateManager {
                     &mut module_cache,
                 )
             };
+            // Fail closed on ANY decode failure: this loop only visits
+            // holder-like types whose modules verified as published above,
+            // so a layout-decode failure means stored bytes no longer
+            // match the published layout (corruption or incompatible
+            // upgrade). Silently skipping would undercount locked supply
+            // here and halt later at strict checkpoint validation anyway,
+            // with a less diagnosable error.
             match decoded {
                 Ok(values) => locked_values.extend(values),
-                Err(error)
-                    if has_embedded_coin || has_embedded_balance || !holder_types.is_empty() =>
-                {
+                Err(error) => {
                     return Err(error).with_context(|| {
                         format!(
                             "Fail-closed decode of holder object {object_id} ({})",
@@ -270,9 +336,6 @@ impl StateManager {
                         )
                     });
                 }
-                // An object with no published layout and no canonical embedded
-                // bytes cannot own supply; unrelated objects are ignored.
-                Err(_) => continue,
             }
         }
 
@@ -286,33 +349,25 @@ impl StateManager {
             let mut matched_standalone = false;
             match value.kind {
                 LockedKind::Coin => {
-                    for (object_id, (token_type, amount, blob)) in &standalone_coins {
-                        if *blob == value.identity {
-                            ensure!(
-                                *token_type == value.token_type && *amount == value.amount,
-                                "Embedded Coin payload does not match canonical object {object_id}"
-                            );
-                            matched_standalone = true;
-                            locked_object_ids.insert(object_id.clone());
-                        }
+                    if let Some(&(object_id, token_type, amount)) =
+                        standalone_coins_by_blob.get(&value.identity)
+                    {
+                        ensure!(
+                            token_type.as_str() == value.token_type && *amount == value.amount,
+                            "Embedded Coin payload does not match canonical object {object_id}"
+                        );
+                        matched_standalone = true;
+                        locked_object_ids.insert(object_id.clone());
                     }
                 }
                 LockedKind::Balance => {
-                    let Ok(value_bytes) =
-                        <[u8; MOVE_U64_BYTES]>::try_from(value.identity.as_slice())
-                    else {
-                        bail!("Malformed embedded Balance identity");
-                    };
-                    for (object_id, (token_type, amount, bytes)) in &standalone_balances {
-                        if *bytes == value_bytes {
-                            ensure!(
-                                *token_type == value.token_type && *amount == value.amount,
-                                "Embedded Balance payload does not match canonical object {object_id}"
-                            );
-                            matched_standalone = true;
-                            locked_object_ids.insert(object_id.clone());
-                        }
-                    }
+                    // Embedded balances carry no UID, so amount bytes alone
+                    // cannot identify a standalone Balance object: distinct
+                    // equal-amount balances must each count. The holder-
+                    // scoped identity assigned at decode time dedupes repeat
+                    // decodings of the same embedded balance; matching by
+                    // amount against standalone objects would conflate
+                    // distinct balances and undercount locked supply.
                 }
             }
             // A matched standalone object is reclassified from visible to
@@ -375,6 +430,7 @@ impl StateManager {
                 value.token_type
             );
         }
+        namespace_balance_identities(object_id, &mut values);
         Ok(values)
     }
 
@@ -418,6 +474,7 @@ impl StateManager {
                 value.token_type
             );
         }
+        namespace_balance_identities(object_id, &mut values);
         Ok(values)
     }
 
@@ -793,7 +850,9 @@ impl StateManager {
         let mut seen_objects = BTreeSet::new();
 
         for object_id in self.get_owned_objects(&owner)? {
-            let canonical_id = crate::common::ids::canonical_object_id_invariant(&object_id);
+            let Some(canonical_id) = crate::common::ids::canonical_object_id(&object_id) else {
+                continue;
+            };
             if !seen_objects.insert(canonical_id) {
                 continue;
             }
@@ -829,11 +888,4 @@ const fn fixed_size(layout: &ResolvedType) -> usize {
         ResolvedType::Address => kanari_types::layout::MOVE_UID_BYTES,
         _ => 0,
     }
-}
-
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|window| window == needle)
 }

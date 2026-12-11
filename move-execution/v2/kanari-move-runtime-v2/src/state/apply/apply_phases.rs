@@ -6,10 +6,11 @@
 //! keeps orchestration, timing markers, and shared state.
 
 use super::{
-    AccountAddress, BTreeSet, ChangeSet, CollectionModule, Context, FromStr, ObjectOwnerKind,
-    ObjectRef, Result, StateManager, StoredObject, StructTag, collection_members_key, ensure,
-    object_key, object_owned_objects_key,
+    AccountAddress, BTreeSet, ChangeSet, Context, FromStr, OBJECT_INDEX_KEY, ObjectOwnerKind,
+    ObjectRef, Result, StateManager, StoredObject, StructTag, ensure, object_key,
+    object_owned_objects_key,
 };
+use crate::common::keys::MODULE_INDEX_KEY;
 
 impl StateManager {
     /// Process deleted objects: drop index entries and tombstone overlay keys.
@@ -22,7 +23,7 @@ impl StateManager {
         let mut canonical_deleted = Vec::new();
         let mut seen = BTreeSet::new();
         for obj_id in &changeset.deleted_objects {
-            let canonical = Self::canonical_owned_object_id(obj_id);
+            let canonical = Self::canonical_owned_object_id(obj_id)?;
             if seen.insert(canonical.clone()) {
                 canonical_deleted.push(canonical);
             }
@@ -31,12 +32,12 @@ impl StateManager {
         // Sui-style: an object that is (re)created in the same changeset is
         // not treated as deleted (e.g. a dynamic-field child moved or returned
         // then recreated). Keep the retain before expanding owned descendants.
-        canonical_deleted.retain(|id| {
-            !changeset
-                .created_objects
-                .iter()
-                .any(|(cid, _)| Self::canonical_owned_object_id(cid) == *id)
-        });
+        let created_canonical: BTreeSet<String> = changeset
+            .created_objects
+            .iter()
+            .map(|(cid, _)| Self::canonical_owned_object_id(cid))
+            .collect::<Result<BTreeSet<_>>>()?;
+        canonical_deleted.retain(|id| !created_canonical.contains(id));
 
         // Transitively expand object-owned descendants. `object_descendants`
         // already walks the whole subtree, so one pass per explicit delete is
@@ -51,12 +52,13 @@ impl StateManager {
         }
 
         // Reflect cascaded deletes in the caller-visible effects.
+        let existing_deleted_canonical: BTreeSet<String> = changeset
+            .deleted_objects
+            .iter()
+            .map(|existing| Self::canonical_owned_object_id(existing))
+            .collect::<Result<BTreeSet<_>>>()?;
         for id in &canonical_deleted {
-            if !changeset
-                .deleted_objects
-                .iter()
-                .any(|existing| Self::canonical_owned_object_id(existing) == *id)
-            {
+            if !existing_deleted_canonical.contains(id) {
                 changeset.deleted_objects.push(id.clone());
             }
         }
@@ -93,41 +95,12 @@ impl StateManager {
             std::sync::Arc::make_mut(&mut self.overlay).insert(obj_key, None);
             self.invalidate_supply_inventory_cache();
             if let Some(stored_id) = &stored_id {
-                self.remove_from_index_list(b"object_index", stored_id)?;
+                self.remove_from_index_list(OBJECT_INDEX_KEY, stored_id)?;
             }
-            self.remove_from_index_list(b"object_index", &Self::canonical_owned_object_id(obj_id))?;
-        }
-        Ok(())
-    }
-
-    /// Index collections and NFT collection memberships from created objects
-    /// and `MintLog` events.
-    pub(crate) fn index_collections(&mut self, changeset: &ChangeSet) -> Result<()> {
-        // 1. Check for newly created Objects to index Collections
-        for (obj_id, created) in &changeset.created_objects {
-            // If this is a Collection type Object, record it in the global index
-            if CollectionModule::is_collection_type(&created.type_) {
-                self.add_to_index_list(b"nft_collection_index", obj_id.clone())?;
-            }
-        }
-
-        // 2. Check Events to index NFT <-> Collection relationships
-        for event in &changeset.events {
-            // MintLog payload layout is mirrored by `CollectionModule::mint_log_ids`.
-            if CollectionModule::is_mint_log_type(&event.type_tag) {
-                let Some((nft_id, coll_id)) = CollectionModule::mint_log_ids(&event.event_data)
-                else {
-                    log::warn!(
-                        "Skipping malformed MintLog object ids while indexing collection members"
-                    );
-                    continue;
-                };
-
-                // Record in Collection member index (O(1) Access)
-                let key =
-                    collection_members_key(&crate::common::ids::object_id_for_address(&coll_id));
-                self.add_to_index_list(&key, crate::common::ids::object_id_for_address(&nft_id))?;
-            }
+            self.remove_from_index_list(
+                OBJECT_INDEX_KEY,
+                &Self::canonical_owned_object_id(obj_id)?,
+            )?;
         }
         Ok(())
     }
@@ -150,9 +123,9 @@ impl StateManager {
                 let module_key =
                     String::from_utf8(key.clone()).context("Move module key is not valid UTF-8")?;
                 if value.is_some() {
-                    self.add_to_index_list(b"module_index", module_key)?;
+                    self.add_to_index_list(MODULE_INDEX_KEY, module_key)?;
                 } else {
-                    self.remove_from_index_list(b"module_index", &module_key)?;
+                    self.remove_from_index_list(MODULE_INDEX_KEY, &module_key)?;
                 }
             }
         }
@@ -224,7 +197,7 @@ impl StateManager {
             };
             self.save_internal(&object_key(&field_id), &object)?;
             if existing.is_none() {
-                self.add_to_index_list(b"object_index", field_id.clone())?;
+                self.add_to_index_list(OBJECT_INDEX_KEY, field_id.clone())?;
                 self.add_to_index_list(&object_owned_objects_key(&parent), field_id)?;
             }
             self.invalidate_supply_inventory_cache();
@@ -266,8 +239,8 @@ impl StateManager {
                     &field_id,
                     Some(&stored_id),
                 )?;
-                self.remove_from_index_list(b"object_index", &stored_id)?;
-                self.remove_from_index_list(b"object_index", &field_id)?;
+                self.remove_from_index_list(OBJECT_INDEX_KEY, &stored_id)?;
+                self.remove_from_index_list(OBJECT_INDEX_KEY, &field_id)?;
                 std::sync::Arc::make_mut(&mut self.overlay).insert(object_key(&stored_id), None);
             }
             self.invalidate_supply_inventory_cache();

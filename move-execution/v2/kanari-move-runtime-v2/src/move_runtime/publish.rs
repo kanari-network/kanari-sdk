@@ -509,8 +509,12 @@ impl MoveRuntime {
                 ),
             }
         }
-        let tx_context_bytes =
-            self.build_tx_context_bytes(Some(publisher), timestamp, tx_hash.as_deref())?;
+        let tx_context_bytes = self.build_tx_context_bytes(
+            Some(publisher),
+            timestamp,
+            tx_hash.as_deref(),
+            kanari_types::tx_context::TxContextModule::DEFAULT_IDS_CREATED,
+        )?;
         final_args.push(tx_context_bytes);
 
         session
@@ -620,7 +624,9 @@ impl MoveRuntime {
             modules.into_iter().map(Some).collect();
         let mut ordered = Vec::with_capacity(module_count);
         for index in order {
-            let module = slots[index].take().expect("each package module is ordered exactly once");
+            let module = slots[index]
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("each package module is ordered exactly once"))?;
             ordered.push(module);
         }
         Ok(ordered)

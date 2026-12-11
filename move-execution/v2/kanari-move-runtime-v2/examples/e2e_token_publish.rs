@@ -40,7 +40,8 @@ fn entry_context(
         // reusing a hash across transactions would collide object ids.
         tx_hash: Some(vec![call_tag; 32]),
         persist_runtime_state: true,
-        state_overlay: None,
+        state_view: None,
+        ids_created: 0,
     }
 }
 
@@ -233,9 +234,10 @@ fn main() {
             if let Some((_, cap_obj)) = publish_cs.created_objects.iter().find(|(id, _)| id == &tid)
             {
                 runtime
-                    .preload_object_snapshot(
+                    .preload_object_snapshot_with_kind(
                         &tid,
                         cap_obj.owner,
+                        cap_obj.owner_kind.clone(),
                         &cap_obj.type_,
                         cap_obj.data.clone(),
                         cap_obj.version,
@@ -309,9 +311,10 @@ fn main() {
                             m_cs.created_objects.iter().find(|(id, _)| id == &coin_id)
                         {
                             runtime
-                                .preload_object_snapshot(
+                                .preload_object_snapshot_with_kind(
                                     &coin_id,
                                     coin_obj.owner,
+                                    coin_obj.owner_kind.clone(),
                                     &coin_obj.type_,
                                     coin_obj.data.clone(),
                                     coin_obj.version,

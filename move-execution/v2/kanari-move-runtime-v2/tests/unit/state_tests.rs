@@ -1,4 +1,8 @@
 use super::*;
+use crate::test_support::{
+    coin_object_data, coin_object_data_with_leading_byte, set_native_supply_for_test,
+    test_move_package_dir,
+};
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::layout::{MOVE_U64_BYTES as U64_SIZE, MOVE_UID_BYTES as UID_SIZE};
 use kanari_types::transaction::{ObjectOwnerKind, ObjectRef};
@@ -60,31 +64,11 @@ fn package_object_changeset(publisher: AccountAddress, module_name: &str) -> Cha
     cs
 }
 
-/// Payload of a `Coin<T>` object: a 32-byte UID followed by a u64 amount.
-fn coin_object_data(uid: [u8; UID_SIZE], amount: u64) -> Vec<u8> {
-    let mut data = Vec::with_capacity(UID_SIZE + U64_SIZE);
-    data.extend_from_slice(&uid);
-    data.extend_from_slice(&amount.to_le_bytes());
-    data
-}
-
-/// Same as [`coin_object_data`] but stamping only the first UID byte, which some
-/// tests rely on to keep otherwise-identical ids distinct.
-fn coin_object_data_with_leading_byte(byte: u8, amount: u64) -> Vec<u8> {
-    let mut uid = [0u8; UID_SIZE];
-    uid[0] = byte;
-    coin_object_data(uid, amount)
-}
-
-fn set_native_supply_for_test(state: &mut StateManager, total_supply: u64) -> Result<()> {
-    state.save_native_total_supply(total_supply)
-}
-
 /// Publish the holder layout used by object-derived locked-supply tests.
 /// Returns the canonical module address, so object types can be constructed
 /// with the exact address embedded in the compiled module.
 fn publish_locked_holder_module(state: &mut StateManager) -> Result<String> {
-    use crate::move_runtime::move_runtime_tests::{compile_test_module, test_move_package_dir};
+    use crate::move_runtime::move_runtime_tests::compile_test_module;
 
     let package_dir = test_move_package_dir("locked_holder")?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
@@ -171,8 +155,8 @@ fn concurrent_rocksdb_state_initialization_runs_genesis_once() -> Result<()> {
     assert_eq!(supplies[0], supplies[1]);
     assert_eq!(
         first_store.load::<bool>(GENESIS_INITIALIZED_KEY)?,
-        Some(true),
-        "concurrent initialization must leave one durable genesis marker"
+        None,
+        "genesis identity derives from canonical objects/modules evidence, not a persisted marker"
     );
 
     let reopened = StateManager::try_new(first_store)?;
@@ -194,10 +178,10 @@ fn access_versions_reject_stale_snapshot_and_survive_commit() -> Result<()> {
     let after = state.capture_access_versions(&access);
     assert_eq!(after.get(&key), Some(&1));
 
-    let store = state.store();
+    // The counter survives commit in-process (commit does not reset it);
+    // it is simply never persisted for the next process.
     state.commit()?;
-    let reopened = StateManager::try_new(store)?;
-    assert_eq!(reopened.capture_access_versions(&access).get(&key), Some(&1));
+    assert_eq!(state.capture_access_versions(&access).get(&key), Some(&1));
     Ok(())
 }
 
@@ -215,15 +199,17 @@ fn advance_access_versions_for_keys_dedupes_and_increments_once_per_epoch() -> R
     state.advance_access_versions_for_keys(vec![key.clone(), key.clone()])?;
     assert_eq!(state.access_version_snapshot().get(&key), Some(&2));
 
-    // Persisted epoch/batch replay must preserve the same version.
+    // Counters are execution-local: commit persists nothing and a reopen
+    // starts from an empty map at epoch 0.
     state.commit()?;
+    assert!(store.load::<u64>(b"runtime:state_access_epoch")?.is_none());
     let reopened = StateManager::try_new(store)?;
-    assert_eq!(reopened.access_version_snapshot().get(&key), Some(&2));
+    assert_eq!(reopened.access_version_snapshot().get(&key), None);
     Ok(())
 }
 
 #[test]
-fn object_access_versions_survive_commit_and_reopen() -> Result<()> {
+fn object_access_versions_reset_on_reopen() -> Result<()> {
     let mut state = StateManager::new_in_memory();
     let key = b"object:0xabc".to_vec();
     let mut access = StateAccessSet::default();
@@ -235,7 +221,7 @@ fn object_access_versions_survive_commit_and_reopen() -> Result<()> {
     let store = state.store();
     state.commit()?;
     let reopened = StateManager::try_new(store)?;
-    assert_eq!(reopened.capture_access_versions(&access).get(&key), Some(&1));
+    assert_eq!(reopened.capture_access_versions(&access).get(&key), Some(&0));
     Ok(())
 }
 
@@ -258,36 +244,149 @@ fn access_versions_only_invalidate_keys_that_changed() -> Result<()> {
 }
 
 #[test]
-fn malformed_batched_access_version_fails_startup_closed() -> Result<()> {
+fn access_versions_are_execution_local_and_not_persisted() -> Result<()> {
+    // Access-version counters are snapshot bookkeeping for in-process
+    // speculative execution only: nothing is persisted, a restart starts
+    // at epoch 0, and legacy batch keys in old stores are ignored rather
+    // than replayed (or failing startup).
     let mut state = StateManager::new_in_memory();
-    state.commit()?;
+    let mut cs = ChangeSet::new();
+    cs.record_move_write(b"system:a".to_vec(), Some(vec![1]));
+    state.apply_changeset_without_supply_validation(&cs)?;
+    assert!(state.access_epoch() > 0);
+
     let store = state.store();
-    let mut key = ACCESS_VERSION_BATCH_PREFIX.to_vec();
-    key.extend_from_slice(&1u64.to_be_bytes());
+    let mut key = b"runtime:state_access_version_batch:".to_vec();
+    key.extend_from_slice(&99u64.to_be_bytes());
     store.apply_raw_changes(&[(key, vec![0x80])], &[])?;
 
-    let error = StateManager::try_new(store).unwrap_err();
-    assert!(error.to_string().contains("Malformed batched state access versions"));
+    let reopened = StateManager::try_new(store)?;
+    assert_eq!(reopened.access_epoch(), 0);
     Ok(())
 }
 
 #[test]
-fn owner_addresses_rejects_malformed_owner_index_entries() -> Result<()> {
+fn owner_addresses_ignores_malformed_derived_index_entries() -> Result<()> {
+    // Derived indexes are recomputed from live objects and never read
+    // from persisted/overlay lists, so a malformed stored entry cannot
+    // poison owner resolution.
     let mut state = StateManager::new_in_memory();
     state.save_internal(OWNER_INDEX_KEY, &vec!["not-an-address".to_string()])?;
 
-    let error = state.owner_addresses().unwrap_err();
-    assert!(error.to_string().contains("Owner index contains invalid address"), "{error:#}");
+    let owners = state.owner_addresses()?;
+    assert!(!owners.is_empty(), "genesis owners must still resolve");
     Ok(())
 }
 
 #[test]
-fn query_objects_rejects_missing_object_index_entries() -> Result<()> {
+fn query_objects_ignores_stale_object_index_entries() -> Result<()> {
+    // A stale persisted/overlay object_index entry naming a nonexistent
+    // object is ignored: query results derive from live objects only.
     let mut state = StateManager::new_in_memory();
     state.save_internal(b"object_index", &vec!["0xdead".to_string()])?;
 
-    let error = state.query_objects(None, None, None, None, None).unwrap_err();
-    assert!(error.to_string().contains("Object index references missing object"), "{error:#}");
+    let objects = state.query_objects(None, None, None, None, None)?;
+    assert!(!objects.is_empty(), "genesis objects must be queryable");
+    let dead = crate::common::ids::canonical_object_id_invariant("0xdead");
+    assert!(
+        objects.iter().all(|(id, _)| *id != dead),
+        "stale index entry must not surface in query results"
+    );
+    Ok(())
+}
+
+#[test]
+fn collection_indexes_derive_from_live_objects_without_persisting() -> Result<()> {
+    // Collection membership derives from the `collection` address embedded
+    // in each KRC-721 `Nft` object (BCS offset 32..64, after the UID) —
+    // the same value `MintLog` events carried. Nothing is persisted.
+    let owner = AccountAddress::from_hex_literal("0x1111")?;
+    let collection_id = format!("0x{}", "ab".repeat(32));
+    let nft_id = format!("0x{}", "cd".repeat(32));
+    let standalone_nft_id = format!("0x{}", "ef".repeat(32));
+    let collection_addr = AccountAddress::from_hex_literal(&collection_id)?;
+
+    // Well-formed BCS payloads (supply validation decodes holders strictly):
+    // Collection = UID, name, description, banner_url, website_url, creator,
+    // max_supply. Nft = UID, collection, number, name, description,
+    // image_url, attributes.
+    let mut collection_data = vec![0x33u8; 32];
+    collection_data.extend_from_slice(&bcs::to_bytes("Test Collection").unwrap());
+    collection_data.extend_from_slice(&bcs::to_bytes("").unwrap());
+    collection_data.extend_from_slice(&bcs::to_bytes("").unwrap());
+    collection_data.extend_from_slice(&bcs::to_bytes("").unwrap());
+    collection_data.extend_from_slice(owner.as_ref());
+    collection_data.extend_from_slice(&bcs::to_bytes(&1000u64).unwrap());
+
+    let make_nft_data = |uid_byte: u8, collection: &AccountAddress, number: u64| {
+        let mut data = vec![uid_byte; 32];
+        data.extend_from_slice(collection.as_ref());
+        data.extend_from_slice(&bcs::to_bytes(&number).unwrap());
+        data.extend_from_slice(&bcs::to_bytes("Test NFT").unwrap());
+        data.push(0); // description: None
+        data.push(0); // image_url: None
+        data.push(0); // attributes: empty VecMap
+        data
+    };
+    let nft_data = make_nft_data(0x11, &collection_addr, 7);
+    let standalone_data = make_nft_data(0x22, &AccountAddress::ZERO, 0);
+
+    let mut state = StateManager::new_in_memory();
+    // Simulate a boot-time index populate (supply scan) before the
+    // collection exists: the collection keys must not freeze into the
+    // cache at their pre-publish (empty) snapshot.
+    let _ = state.load_index_set_cached(OBJECT_INDEX_KEY)?;
+    let mut changeset = ChangeSet::new();
+    changeset.created_objects.push((
+        collection_id.clone(),
+        address_owned_object(owner, "0x2::collection::Collection".to_string(), collection_data, 0),
+    ));
+    changeset.created_objects.push((
+        nft_id.clone(),
+        address_owned_object(owner, "0x2::krc_721::Nft".to_string(), nft_data, 0),
+    ));
+    changeset.created_objects.push((
+        standalone_nft_id,
+        address_owned_object(owner, "0x2::krc_721::Nft".to_string(), standalone_data, 0),
+    ));
+    state.apply_changeset(&changeset)?;
+
+    assert!(state.try_get_all_collection_ids()?.contains(&collection_id));
+    assert_eq!(state.try_get_collection_nft_ids(&collection_id)?, vec![nft_id.clone()]);
+    assert!(state.try_get_collection_nft_ids(&format!("0x{}", "00".repeat(32)))?.is_empty());
+
+    state.commit()?;
+    assert!(state.store.load_raw(b"nft_collection_index")?.is_none());
+    assert!(
+        state
+            .store
+            .load_raw(&format!("collection_members:{collection_id}").into_bytes())?
+            .is_none()
+    );
+    assert!(state.try_get_all_collection_ids()?.contains(&collection_id));
+    assert_eq!(state.try_get_collection_nft_ids(&collection_id)?, vec![nft_id]);
+    Ok(())
+}
+
+#[test]
+fn collection_derivation_fails_closed_on_truncated_nft() -> Result<()> {
+    // A truncated KRC-721 `Nft` payload is corruption: derivation must error
+    // rather than silently omit the object from collection membership.
+    let owner = AccountAddress::from_hex_literal("0x1111")?;
+    let nft_id = format!("0x{}", "cd".repeat(32));
+
+    let mut state = StateManager::new_in_memory();
+    let mut changeset = ChangeSet::new();
+    changeset.created_objects.push((
+        nft_id,
+        address_owned_object(owner, "0x2::krc_721::Nft".to_string(), vec![0u8; 10], 0),
+    ));
+    // Bypass supply validation (which would reject the holder decode first)
+    // so the derivation path itself is what must fail closed; it runs during
+    // apply's index verification.
+    let error =
+        state.apply_changeset_without_supply_validation_with_audit(&mut changeset).unwrap_err();
+    assert!(error.to_string().contains("Malformed KRC-721 Nft object"), "{error:#}");
     Ok(())
 }
 
@@ -380,23 +479,13 @@ fn move_writes_commit_with_canonical_state_and_update_module_index() -> Result<(
 
     state.apply_changeset(&changeset)?;
     assert_eq!(state.load_internal::<Vec<u8>>(&module_key)?, Some(module_bytes));
-    assert!(
-        state
-            .load_internal::<Vec<String>>(b"module_index")?
-            .unwrap_or_default()
-            .contains(&"module:0x42:test".to_string())
-    );
+    assert!(state.load_index_list(b"module_index")?.contains(&"module:0x42:test".to_string()));
 
     changeset = ChangeSet::new();
     changeset.record_move_write(module_key.clone(), None);
     state.apply_changeset(&changeset)?;
     assert_eq!(state.load_internal::<Vec<u8>>(&module_key)?, None);
-    assert!(
-        !state
-            .load_internal::<Vec<String>>(b"module_index")?
-            .unwrap_or_default()
-            .contains(&"module:0x42:test".to_string())
-    );
+    assert!(!state.load_index_list(b"module_index")?.contains(&"module:0x42:test".to_string()));
     Ok(())
 }
 
@@ -461,7 +550,10 @@ fn native_object_supply_overflow_is_rejected_without_mutating_state() -> Result<
 
 #[test]
 fn identical_system_clock_replay_does_not_increment_object_version() -> Result<()> {
-    let clock_id = "0xaade8aa25002489bbcfca67637daf4dac78f4c88606e0dfd5724f323cbda6b5d";
+    let clock_addr = crate::common::ids::derive_genesis_object_id(
+        kanari_types::genesis::GenesisModule::CLOCK_TX_HASH_SEED,
+    )?;
+    let clock_id = crate::common::ids::object_id_for_address(&clock_addr);
     let clock_data = coin_object_data([0xAA; UID_SIZE], 7u64);
 
     let mut prologue = ChangeSet::new();
@@ -472,24 +564,23 @@ fn identical_system_clock_replay_does_not_increment_object_version() -> Result<(
             owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
             uid: None,
             id: None,
-            type_: "0x3::clock::Clock".to_string(),
+            type_: "0x2::clock::Clock".to_string(),
             data: clock_data,
             version: 1,
         },
     ));
 
     let mut state = StateManager::new_in_memory();
-    state.set_system_clock_object_id(AccountAddress::from_hex_literal(clock_id)?)?;
     state.apply_changeset(&prologue)?;
     let root_after_first_apply = state.compute_state_root();
     let version_after_first_apply =
-        state.get_object(clock_id)?.invariant("clock must exist after first prologue").version;
+        state.get_object(&clock_id)?.invariant("clock must exist after first prologue").version;
 
     state.apply_changeset(&prologue)?;
 
     assert_eq!(state.compute_state_root(), root_after_first_apply);
     assert_eq!(
-        state.get_object(clock_id)?.invariant("clock must exist after replay").version,
+        state.get_object(&clock_id)?.invariant("clock must exist after replay").version,
         version_after_first_apply,
         "replaying the same clock timestamp must not change its version"
     );
@@ -498,7 +589,7 @@ fn identical_system_clock_replay_does_not_increment_object_version() -> Result<(
     next_prologue.created_objects[0].1.data[UID_SIZE..].copy_from_slice(&8u64.to_le_bytes());
     state.apply_changeset(&next_prologue)?;
     assert_eq!(
-        state.get_object(clock_id)?.invariant("clock must exist after the next timestamp").version,
+        state.get_object(&clock_id)?.invariant("clock must exist after the next timestamp").version,
         version_after_first_apply + 1,
         "a new clock timestamp must advance the object version exactly once"
     );
@@ -607,6 +698,251 @@ fn validate_supply_invariants_allows_native_supply_locked_in_objects() -> Result
 
     state.validate_no_lost_tokens()?;
 
+    Ok(())
+}
+
+#[test]
+fn lookalike_coin_module_objects_do_not_count_as_canonical_supply() -> Result<()> {
+    // Regression: supply classification was address-blind (module+name
+    // only), so an attacker publishing their own `coin` module defining
+    // `Coin<KANARI>`/`TreasuryCap<KANARI>` look-alikes could inflate the
+    // counted supply and permanently halt checkpoint validation. Only
+    // the canonical 0x2 system coin/balance/cap types may count.
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+
+    // Publish the look-alike module at the attacker's address, exactly as
+    // an attacker's publish transaction would (module address == sender).
+    let (module_id, module_bytes) = crate::move_runtime::move_runtime_tests::compile_test_module(
+        &crate::test_support::test_move_package_dir("fake_coin")?,
+    )?;
+    let module_key =
+        crate::common::keys::module_key(module_id.address(), module_id.name().as_str());
+    state.store.save(module_key.as_bytes(), &module_bytes)?;
+    state.add_to_index_list(b"module_index", module_key)?;
+    let fake_addr = module_id.address().to_hex_literal();
+
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        address_owned_object(
+            alice,
+            format!("{fake_addr}::coin::Coin<{}>", GAS_COIN),
+            coin_object_data([0xcc; UID_SIZE], 777_000_000),
+            1,
+        ),
+    ));
+    seed.created_objects.push((
+        "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_string(),
+        address_owned_object(
+            alice,
+            format!("{fake_addr}::coin::TreasuryCap<{}>", GAS_COIN),
+            coin_object_data([0xdd; UID_SIZE], 999_000_000),
+            1,
+        ),
+    ));
+    // The objects themselves are ordinary state entries and apply fine;
+    // they simply must not enter canonical supply accounting.
+    state.apply_changeset(&seed)?;
+    state.validate_no_lost_tokens()?;
+
+    let summary = state.token_supply_summary(GAS_COIN)?;
+    assert_eq!(summary.accounted_supply, summary.total_supply);
+    Ok(())
+}
+
+#[test]
+fn unindexed_coin_objects_still_count_in_supply_inventory() -> Result<()> {
+    // Regression: inventory enumeration trusted the derived object_index
+    // alone, so an object missing from the index (desync) was invisible
+    // to supply validation while remaining spendable by id. Enumeration
+    // now unions the index with a direct store key scan.
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let base = state.token_supply_summary(GAS_COIN)?;
+
+    set_native_supply_for_test(&mut state, base.total_supply + 500)?;
+    let coin = StoredObject {
+        id: "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_string(),
+        owner: alice,
+        owner_kind: ObjectOwnerKind::address_owner(&alice),
+        type_name: CoinModule::coin_type(GAS_COIN),
+        data: coin_object_data([0xdd; UID_SIZE], 500),
+        version: 1,
+    };
+    // Save directly to the store WITHOUT indexing it.
+    state.store.save(&object_key(&coin.id), &coin)?;
+
+    let summary = state.token_supply_summary(GAS_COIN)?;
+    assert_eq!(summary.wallet_visible_supply, base.wallet_visible_supply + 500);
+    state.validate_no_lost_tokens()?;
+    Ok(())
+}
+
+#[test]
+fn apply_rejects_object_type_change() -> Result<()> {
+    // Defense in depth: an existing object's type is part of its
+    // identity â€” a changeset may never transmute it into another type.
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let coin_id = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        coin_id.to_string(),
+        address_owned_object(
+            alice,
+            format!("0x2::coin::Coin<{}>", GAS_COIN),
+            coin_object_data([0xee; UID_SIZE], 500),
+            1,
+        ),
+    ));
+    state.apply_changeset_without_supply_validation(&seed)?;
+
+    let mut transmute = ChangeSet::new();
+    transmute.created_objects.push((
+        coin_id.to_string(),
+        address_owned_object(
+            alice,
+            format!("0x2::balance::Balance<{}>", GAS_COIN),
+            coin_object_data([0xee; UID_SIZE], 500),
+            2,
+        ),
+    ));
+    let error = state.apply_changeset_without_supply_validation(&transmute).unwrap_err();
+    assert!(
+        error.to_string().contains("type changed"),
+        "expected type-change rejection, got: {error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn unpublished_holder_module_fails_closed_in_supply_inventory() -> Result<()> {
+    // Regression: a holder whose module is not published (and whose type
+    // has no type parameters, with an embedded Balance amount matching no
+    // standalone balance) used to be silently ignored by the inventory,
+    // undercounting locked supply. It must now fail closed immediately.
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let base = state.token_supply_summary(GAS_COIN)?;
+    set_native_supply_for_test(&mut state, base.total_supply + 100)?;
+
+    let mut seed = ChangeSet::new();
+    let mut data = [0xabu8; UID_SIZE].to_vec();
+    data.extend_from_slice(&100u64.to_le_bytes());
+    seed.created_objects.push((
+        "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string(),
+        address_owned_object(
+            alice,
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa::scalar::Scalar"
+                .to_string(),
+            data,
+            1,
+        ),
+    ));
+    state.apply_changeset_without_supply_validation(&seed)?;
+
+    let error = state.validate_no_lost_tokens().unwrap_err();
+    assert!(
+        error.to_string().contains("module") && error.to_string().contains("missing"),
+        "expected fail-closed unpublished-module error, got: {error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn apply_rejects_malformed_object_id_without_panicking() -> Result<()> {
+    // Regression: canonicalization used to panic (invariant expect) on
+    // malformed ids reaching apply from store/changeset data. It must
+    // surface as a normal error instead.
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let mut cs = ChangeSet::new();
+    cs.created_objects.push((
+        "not-hex!!".to_string(),
+        address_owned_object(
+            alice,
+            format!("0x2::coin::Coin<{}>", GAS_COIN),
+            coin_object_data([0xee; UID_SIZE], 1),
+            1,
+        ),
+    ));
+    let error = state.apply_changeset_without_supply_validation(&cs).unwrap_err();
+    assert!(
+        error.to_string().contains("invalid object id"),
+        "expected invalid-object-id error, got: {error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_store_object_key_fails_inventory_without_panicking() -> Result<()> {
+    let state = StateManager::new_in_memory();
+    let stored = StoredObject {
+        id: "zz".to_string(),
+        owner: AccountAddress::from_hex_literal("0x1111")?,
+        owner_kind: ObjectOwnerKind::address_owner(&AccountAddress::from_hex_literal("0x1111")?),
+        type_name: CoinModule::coin_type(GAS_COIN),
+        data: coin_object_data([0xdd; UID_SIZE], 100),
+        version: 1,
+    };
+    state.store.save(b"object:zz", &stored)?;
+
+    let error = state.validate_no_lost_tokens().unwrap_err();
+    assert!(
+        error.to_string().contains("invalid object"),
+        "expected invalid-object error, got: {error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn equal_amount_embedded_balances_each_count_locked() -> Result<()> {
+    // Regression: embedded Balance identities were the raw amount bytes,
+    // so two distinct holders each locking Balance(100) deduped to a
+    // single 100 and strict validation failed forever (checkpoint halt).
+    // Equal-amount balances are distinct physical values and must each
+    // count, including alongside a standalone Balance of the same amount.
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let module_address = publish_locked_holder_module(&mut state)?;
+    let base = state.token_supply_summary(GAS_COIN)?;
+
+    set_native_supply_for_test(&mut state, base.total_supply + 300)?;
+    let balance_data = |amount: u64| amount.to_le_bytes().to_vec();
+    let mut seed = ChangeSet::new();
+    // Standalone Balance object of 100 (visible supply).
+    seed.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(
+            alice,
+            format!("0x2::balance::Balance<{}>", GAS_COIN),
+            balance_data(100),
+            1,
+        ),
+    ));
+    // Two vaults each embedding Balance(100) (locked supply).
+    for (vault_id, uid_byte) in [("0xbbbb", 0xbb_u8), ("0xcccc", 0xcc_u8)] {
+        let mut data = [uid_byte; UID_SIZE].to_vec();
+        data.extend_from_slice(&balance_data(100));
+        seed.created_objects.push((
+            vault_id.to_string(),
+            address_owned_object(
+                alice,
+                format!("{}::locked_holder::BalanceVault<{}>", module_address, GAS_COIN),
+                data,
+                1,
+            ),
+        ));
+    }
+    state.apply_changeset(&seed)?;
+
+    let summary = state.token_supply_summary(GAS_COIN)?;
+    assert_eq!(summary.object_locked_supply, 200);
+    assert_eq!(summary.wallet_visible_supply, base.wallet_visible_supply + 100);
+    assert_eq!(summary.accounted_supply, summary.total_supply);
+    state.validate_no_lost_tokens()?;
     Ok(())
 }
 
@@ -1184,7 +1520,7 @@ fn owned_object_index_canonicalizes_object_ids_across_alias_updates() -> Result<
     let mut init = ChangeSet::new();
     init.created_objects.push((
         short_id.clone(),
-        address_owned_object(owner, "0x2::test::Object".to_string(), vec![1, 2, 3], 1),
+        address_owned_object(owner, format!("0x2::coin::Coin<{}>", GAS_COIN), vec![1, 2, 3], 1),
     ));
     state.apply_changeset(&init)?;
 
@@ -1193,7 +1529,7 @@ fn owned_object_index_canonicalizes_object_ids_across_alias_updates() -> Result<
     let mut update = ChangeSet::new();
     update.created_objects.push((
         canonical_id.clone(),
-        address_owned_object(owner, "0x2::test::Object".to_string(), vec![4, 5, 6], 2),
+        address_owned_object(owner, format!("0x2::coin::Coin<{}>", GAS_COIN), vec![4, 5, 6], 2),
     ));
     state.apply_changeset(&update)?;
 
@@ -1204,7 +1540,7 @@ fn owned_object_index_canonicalizes_object_ids_across_alias_updates() -> Result<
 
 /// Removal resolves the requested id to its single canonical spelling, so a
 /// removal keyed by any valid-hex input spelling still removes the canonical
-/// index entry — and unrelated entries survive.
+/// index entry â€” and unrelated entries survive.
 #[test]
 fn remove_owned_object_index_variants_clears_all_input_spellings() -> Result<()> {
     let owner = AccountAddress::from_hex_literal("0x2222")?;
@@ -1578,22 +1914,9 @@ fn batched_index_updates_are_visible_after_flush() -> Result<()> {
 
     state.begin_index_batch();
     state.apply_changeset_without_supply_validation_with_audit(&mut changeset)?;
-    // The object is written immediately, but its derived index entry is still
-    // buffered. Genesis may already have initialized the index list itself, so
-    // assert on membership rather than on the key being absent.
-    assert!(
-        !state
-            .load_internal::<Vec<String>>(b"object_index")?
-            .unwrap_or_default()
-            .contains(&canonical_id)
-    );
-
     state.finish_index_batch()?;
-    assert!(
-        state
-            .load_internal::<Vec<String>>(b"object_index")?
-            .is_some_and(|ids| ids.contains(&canonical_id))
-    );
+    // Derived indexes are memory-resident (never persisted): after the
+    // batch flush they are visible through the cache-backed read path.
     assert!(state.load_index_list(b"object_index")?.contains(&canonical_id));
     assert!(state.get_owned_objects(&owner)?.contains(&canonical_id));
     Ok(())
@@ -2619,7 +2942,7 @@ fn thb_metadata_decimals_six_end_to_end() -> Result<()> {
     let mut state = StateManager::new_in_memory();
     state.apply_changeset(&coin_metadata_changeset(token_type, meta_id, data))?;
 
-    // Decimals must be exactly 6 — no silent 9 default.
+    // Decimals must be exactly 6 â€” no silent 9 default.
     assert_eq!(state.get_token_decimals(token_type)?, Some(6));
     // Name/symbol must not be swapped (parser order matches Move).
     assert_eq!(state.get_token_name(token_type)?.as_deref(), Some("THB Token"));

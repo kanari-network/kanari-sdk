@@ -111,6 +111,7 @@ impl MoveRuntime {
         sender: Option<AccountAddress>,
         timestamp: Option<u64>,
         tx_hash: Option<&[u8]>,
+        ids_created: u64,
     ) -> Result<Vec<u8>> {
         let sender_addr = sender.unwrap_or(AccountAddress::ZERO);
         let epoch_timestamp_ms = timestamp.unwrap_or(TxContextModule::DEFAULT_EPOCH_TIMESTAMP_MS);
@@ -134,7 +135,7 @@ impl MoveRuntime {
             MoveValue::vector_u8(tx_hash),
             MoveValue::U64(TxContextModule::DEFAULT_EPOCH),
             MoveValue::U64(epoch_timestamp_ms),
-            MoveValue::U64(TxContextModule::DEFAULT_IDS_CREATED),
+            MoveValue::U64(ids_created),
         ]));
         move_value.simple_serialize().require("Failed to serialize TxContext MoveValue")
     }

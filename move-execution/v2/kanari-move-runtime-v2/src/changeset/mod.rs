@@ -272,6 +272,17 @@ pub struct ChangeSet {
     /// last so older BCS payloads still decode with the default zero.
     #[serde(default)]
     pub native_burn_amount: u64,
+    /// Entry-function return values (BCS bytes per value), captured for PTB
+    /// `Result`/`NestedResult` threading. Execution-only metadata like
+    /// `previous_object_refs`: not persisted, BCS layout unchanged.
+    #[serde(skip)]
+    pub return_values: Vec<Vec<u8>>,
+    /// Per-return-value element BCS bytes for vector returns (parallel to
+    /// `return_values`; empty for non-vector returns), split with layout
+    /// knowledge at execution time so variable-size elements can be
+    /// threaded exactly. Same execution-only treatment as `return_values`.
+    #[serde(skip)]
+    pub return_value_elements: Vec<Vec<Vec<u8>>>,
 }
 
 impl ChangeSet {
@@ -297,6 +308,8 @@ impl ChangeSet {
             gas_used,
             success,
             error_message,
+            return_values: Vec::new(),
+            return_value_elements: Vec::new(),
         }
     }
 

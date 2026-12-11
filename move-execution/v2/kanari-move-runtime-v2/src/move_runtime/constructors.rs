@@ -6,6 +6,7 @@ use super::{
     KanariUnwrapExt, ModuleId, MoveRuntime, MoveVM, MoveVMState, Mutex, NativeFunctionTable,
     ObjectStorage, ObjectStore, PersistentStore, Result, RwLock, RwLockReadGuard, RwLockWriteGuard,
 };
+use crate::common::keys::MODULE_INDEX_KEY;
 
 impl MoveRuntime {
     pub(super) fn read_vm(&self) -> RwLockReadGuard<'_, MoveVM> {
@@ -87,7 +88,7 @@ impl MoveRuntime {
 
     /// Create a new runtime with Kanari system natives and default storage.
     pub fn new_with_kanari_natives() -> Result<Self> {
-        let natives = Self::get_kanari_natives_list();
+        let natives = Self::get_kanari_natives_list(false);
         let runtime = Self::new_with_natives(natives)?;
         if !cfg!(miri) {
             runtime.load_system_modules()?;
@@ -97,7 +98,7 @@ impl MoveRuntime {
 
     /// Create a new runtime with Kanari system natives using in-memory storage.
     pub fn new_with_kanari_natives_in_memory() -> Result<Self> {
-        let natives = Self::get_kanari_natives_list();
+        let natives = Self::get_kanari_natives_list(false);
         let runtime = Self::new_with_natives_in_memory(natives)?;
         runtime.load_embedded_system_modules()?;
         runtime.ensure_deny_list_singleton()?;
@@ -122,7 +123,7 @@ impl MoveRuntime {
         store: Arc<PersistentStore>,
         use_embedded: bool,
     ) -> Result<Self> {
-        let natives = Self::get_kanari_natives_list();
+        let natives = Self::get_kanari_natives_list(true);
         let runtime = Self::new_with_natives_and_store(natives, store)?;
         if use_embedded {
             runtime.load_embedded_system_modules()?;
@@ -133,20 +134,25 @@ impl MoveRuntime {
         Ok(runtime)
     }
 
-    fn get_kanari_natives_list() -> Vec<NativeFunctionTable> {
+    fn get_kanari_natives_list(production: bool) -> Vec<NativeFunctionTable> {
         let sys_addr = KanariAddress::kanari_system_account_address();
+        // Node execution must price system natives with the production
+        // schedule (heavy crypto natives are otherwise free compute and a
+        // trivial validator-CPU DoS). Test/dev constructors pass `false`
+        // and keep `zeros()` so assertions stay gas-agnostic. The stdlib
+        // native set has no production schedule in the vendored crate and
+        // stays at zeros either way.
+        let system_params = if production {
+            kanari_system_natives::GasParameters::production()
+        } else {
+            kanari_system_natives::GasParameters::zeros()
+        };
         vec![
             move_stdlib_natives::all_natives(
                 KanariAddress::std_account_address(),
                 move_stdlib_natives::GasParameters::zeros(),
             ),
-            // Node execution prices system natives with the production
-            // schedule; tests/dev tooling (move_cli Test, unit tests) keep
-            // `zeros()` so assertions stay gas-agnostic.
-            kanari_system_natives::all_natives(
-                sys_addr,
-                kanari_system_natives::GasParameters::zeros(),
-            ),
+            kanari_system_natives::all_natives(sys_addr, system_params),
         ]
     }
 
@@ -183,15 +189,16 @@ impl MoveRuntime {
         let resolver =
             KanariMoveResolver::without_trace(self.state.clone(), object_storage.clone());
 
-        let published_modules =
-            kanari_types::sync::rw_read_or_recover(&self.published_modules).clone();
-
         let runtime = Self {
             vm: Arc::new(RwLock::new(vm)),
             all_natives: self.all_natives.clone(),
             resolver,
             state: self.state.clone(),
-            published_modules: Arc::new(RwLock::new(published_modules)),
+            // Identity metadata, not an execution cache: share the base
+            // runtime's set so publishes committed through the pool are
+            // visible here without a stale snapshot. VM/object caches and
+            // the publish lock below stay isolated.
+            published_modules: self.published_modules.clone(),
             object_storage,
             type_tag_cache: Arc::new(RwLock::new(HashMap::new())),
             module_publish_lock: Arc::new(Mutex::new(())),
@@ -256,7 +263,10 @@ impl MoveRuntime {
         Ok(())
     }
 
-    /// Apply a Move changeset to persistent storage and update the published module index.
+    /// Apply a Move changeset to persistent storage and update the
+    /// in-memory published-module set. Module membership itself derives
+    /// from Package objects (see `MoveVMState::get_all_module_ids`); no
+    /// persisted module index list is maintained here anymore.
     pub(crate) fn apply_move_changeset(
         &self,
         move_cs: move_core_types::effects::ChangeSet,
@@ -265,11 +275,6 @@ impl MoveRuntime {
         let transaction_guard = store.transaction_guard();
         let mut updates = Vec::<(Vec<u8>, Vec<u8>)>::new();
         let mut deletes = Vec::<Vec<u8>>::new();
-        let mut module_index = store
-            .load::<Vec<String>>(b"module_index")?
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
         let mut published_module_updates = Vec::new();
         let mut published_module_deletes = Vec::new();
         let mut cache_invalidate_keys: Vec<Vec<u8>> = Vec::new();
@@ -293,25 +298,19 @@ impl MoveRuntime {
                     | move_core_types::effects::Op::Modify(bytes) => {
                         updates.push((key.as_bytes().to_vec(), bcs::to_bytes(bytes)?));
                         cache_invalidate_keys.push(key.as_bytes().to_vec());
-                        module_index.insert(key);
                         published_module_updates.push(module_id);
                     }
                     move_core_types::effects::Op::Delete => {
                         deletes.push(key.as_bytes().to_vec());
                         cache_invalidate_keys.push(key.as_bytes().to_vec());
-                        module_index.remove(&key);
                         published_module_deletes.push(module_id);
                     }
                 }
             }
         }
 
-        updates.push((
-            b"module_index".to_vec(),
-            bcs::to_bytes(&module_index.into_iter().collect::<Vec<_>>())?,
-        ));
         store.apply_raw_changes(&updates, &deletes)?;
-        cache_invalidate_keys.push(b"module_index".to_vec());
+        cache_invalidate_keys.push(MODULE_INDEX_KEY.to_vec());
         self.state.invalidate_read_cache_keys(cache_invalidate_keys);
 
         let mut modules = kanari_types::sync::rw_write_or_recover(&self.published_modules);

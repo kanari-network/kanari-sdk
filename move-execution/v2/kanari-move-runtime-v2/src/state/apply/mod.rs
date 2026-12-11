@@ -3,7 +3,8 @@
 //! `Coin<T>`, `TreasuryCap<T>`, `CoinMetadata<T>`, `NftCap`, `Collection` and
 //! `Package` are stored as ordinary `StoredObject` values. Owner/object indexes
 //! are derived from those objects; version and access-version bookkeeping is
-//! runtime-local. The `Clock` object is referenced by `system:clock_object_id`.
+//! runtime-local. The `Clock` object id is derived deterministically from
+//! the genesis seed and never stored as a pointer.
 //!
 //! The public apply path checks a candidate snapshot with
 //! `validate_no_lost_tokens()` before committing it, so an unbacked mint cannot
@@ -11,9 +12,9 @@
 
 use super::{
     AccountAddress, BTreeMap, BTreeSet, ChangeSet, Context, FromStr, GAS_COIN, MOVE_U64_BYTES,
-    OWNER_INDEX_KEY, PACKAGE_INDEX_KEY, Result, StateManager, StoredObject, StructTag,
-    collection_members_key, ensure, extract_balance_from_object_bytes, is_balance_struct,
-    object_key, object_owned_objects_key, owned_index_key, owned_objects_key,
+    OBJECT_INDEX_KEY, OWNER_INDEX_KEY, PACKAGE_INDEX_KEY, Result, StateManager, StoredObject,
+    StructTag, ensure, extract_balance_from_object_bytes, is_balance_struct, object_key,
+    object_owned_objects_key, owned_index_key, owned_objects_key,
 };
 use kanari_system_natives::types::CLAIMED_WITNESSES_KEY;
 use kanari_types::address::Address as KanariAddress;
@@ -255,12 +256,14 @@ impl StateManager {
             .gas_object_refs
             .iter()
             .map(|gas_ref| Self::canonical_owned_object_id(&gas_ref.object_id))
-            .collect::<BTreeSet<_>>();
+            .collect::<Result<BTreeSet<_>>>()?;
         let created_object_owners_by_id = changeset
             .created_objects
             .iter()
-            .map(|(object_id, created)| (Self::canonical_owned_object_id(object_id), created.owner))
-            .collect::<BTreeMap<_, _>>();
+            .map(|(object_id, created)| {
+                Self::canonical_owned_object_id(object_id).map(|cid| (cid, created.owner))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
         let implicit_gas_payer = changeset
             .gas_payment
             .as_ref()
@@ -293,9 +296,9 @@ impl StateManager {
             }
         }
 
-        // Delete objects and refresh the collection membership index.
+        // Delete objects (collection membership is derived from live
+        // objects at read time; there is no collection index to maintain).
         self.apply_deleted_objects(changeset)?;
-        self.index_collections(changeset)?;
         let deletions_at = std::time::Instant::now();
 
         // Write created objects and their derived indexes.
@@ -326,7 +329,7 @@ impl StateManager {
         for (index_key, object_ids) in owned_object_index_additions {
             self.add_many_to_index_list(&index_key, object_ids)?;
         }
-        self.add_many_to_index_list(b"object_index", object_index_additions)?;
+        self.add_many_to_index_list(OBJECT_INDEX_KEY, object_index_additions)?;
         owner_index_additions.extend(object_owner_index_additions);
         self.add_many_to_index_list(OWNER_INDEX_KEY, owner_index_additions)?;
         let indexes_at = std::time::Instant::now();
@@ -419,7 +422,7 @@ impl StateManager {
             let existing_owner = existing_obj.as_ref().map(|(_, existing)| existing.owner);
             let existing_owner_kind =
                 existing_obj.as_ref().map(|(_, existing)| existing.owner_kind.clone());
-            let canonical_obj_id = Self::canonical_owned_object_id(obj_id);
+            let canonical_obj_id = Self::canonical_owned_object_id(obj_id)?;
             let obj_key = object_key(&canonical_obj_id);
 
             if existing_obj.is_none()
@@ -446,6 +449,17 @@ impl StateManager {
                     && existing.data == new_obj.data
                     && existing.owner == new_obj.owner
                     && existing.owner_kind == new_obj.owner_kind;
+                // An existing object's type is part of its identity: a
+                // changeset may never transmute it into another type (the
+                // VM cannot produce this; reject rather than trust the
+                // producer). Identical clock replay already requires
+                // type equality above.
+                anyhow::ensure!(
+                    existing.type_name == new_obj.type_,
+                    "object {canonical_obj_id} type changed from {} to {}",
+                    existing.type_name,
+                    new_obj.type_
+                );
                 // Immutable objects reject any later write (only an identical
                 // clock replay is a no-op).
                 if matches!(existing.owner_kind, ObjectOwnerKind::Immutable)
@@ -581,11 +595,19 @@ impl StateManager {
         object_index_additions: &mut Vec<String>,
         object_owner_index_additions: &mut Vec<String>,
     ) -> Result<()> {
+        // With no fee due there is nothing to debit; missing/mismatched
+        // gas objects below are hard errors rather than silent skips so a
+        // minted fee coin can never exist without its debit (the strict
+        // checkpoint boundary would otherwise reject the whole checkpoint
+        // forever instead of just this transaction).
+        if gas_debit_ctx.total == 0 {
+            return Ok(());
+        }
         let gas_coin_normalized = CoinModule::normalize_token_type(changeset.gas_coin_type());
         let is_native_gas = gas_coin_normalized == GAS_COIN;
 
         for gas_ref in &changeset.gas_object_refs {
-            let canonical_gas_id = Self::canonical_owned_object_id(&gas_ref.object_id);
+            let canonical_gas_id = Self::canonical_owned_object_id(&gas_ref.object_id)?;
             if let Some(owner) = created_object_owners_by_id.get(&canonical_gas_id) {
                 let sender_debit = if is_native_gas {
                     self.owner_native_gas_debit(owner, true, gas_debit_ctx)?
@@ -600,7 +622,10 @@ impl StateManager {
             let Some((stored_id, existing)) =
                 self.load_stored_object_by_any_id(&gas_ref.object_id)?
             else {
-                continue;
+                anyhow::bail!(
+                    "gas object {} missing at debit time (deleted or stale ref)",
+                    gas_ref.object_id
+                );
             };
             let sender_debit = if is_native_gas {
                 self.owner_native_gas_debit(&existing.owner, true, gas_debit_ctx)?
@@ -616,10 +641,16 @@ impl StateManager {
             let Some((token_type, object_amount)) =
                 Self::balance_token_amount(&existing.type_name, &existing.data)
             else {
-                continue;
+                anyhow::bail!(
+                    "gas object {} is not a coin/balance object at debit time",
+                    gas_ref.object_id
+                );
             };
             if CoinModule::normalize_token_type(&token_type) != gas_coin_normalized {
-                continue;
+                anyhow::bail!(
+                    "gas object {} token mismatch at debit time: expected {gas_coin_normalized}, found {token_type}",
+                    gas_ref.object_id
+                );
             }
             ensure!(
                 object_amount >= remaining_debit,
@@ -696,8 +727,15 @@ impl StateManager {
                 };
                 Ok(Self::balance_token_amount(&existing.type_name, &existing.data).and_then(
                     |(token_type, balance)| {
-                        (CoinModule::normalize_token_type(&token_type) == GAS_COIN)
-                            .then_some(balance)
+                        (CoinModule::normalize_token_type(&token_type) == GAS_COIN).then_some((
+                            existing.owner,
+                            existing.version,
+                            matches!(
+                                existing.owner_kind,
+                                kanari_types::transaction::ObjectOwnerKind::Immutable
+                            ),
+                            balance,
+                        ))
                     },
                 ))
             })
@@ -734,8 +772,8 @@ impl StateManager {
 
                 let gas_ref = &changeset.gas_object_refs[0];
                 let (object_id, created) = &changeset.created_objects[0];
-                let canonical_object_id = Self::canonical_owned_object_id(object_id);
-                if Self::canonical_owned_object_id(&gas_ref.object_id) != canonical_object_id {
+                let canonical_object_id = Self::canonical_owned_object_id(object_id)?;
+                if Self::canonical_owned_object_id(&gas_ref.object_id)? != canonical_object_id {
                     return Ok(None);
                 }
                 let (token_type, object_balance) =
@@ -762,9 +800,23 @@ impl StateManager {
                 {
                     return Ok(None);
                 }
-                let Some(stored_balance) = stored_balance else {
+                let Some((existing_owner, existing_version, existing_immutable, stored_balance)) =
+                    stored_balance
+                else {
                     return Ok(None);
                 };
+                // Mirror the generic apply's authority/version rules: the
+                // pre-state coin must be the payment owner's, mutable, and
+                // the changeset must carry exactly its next version.
+                if existing_owner != payment_owner || existing_immutable {
+                    return Ok(None);
+                }
+                let Some(expected_version) = existing_version.checked_add(1) else {
+                    return Ok(None);
+                };
+                if created.version != expected_version {
+                    return Ok(None);
+                }
                 let burn_amount = stored_balance.checked_sub(object_balance).context(
                     "Native owned batch object balance did not decrease; no object-derived burn",
                 )?;
@@ -796,11 +848,20 @@ impl StateManager {
         let mut cached_inventory = self.cached_object_supply_inventory();
         let mut object_writes = Vec::with_capacity(prepared.len());
         let mut written_keys = Vec::with_capacity(prepared.len());
+        let mut seen_object_keys: ahash::AHashSet<Vec<u8>> =
+            ahash::AHashSet::with_capacity(prepared.len());
         let mut burn_total = 0u64;
         for prepared_update in prepared {
             let Some(update) = prepared_update? else {
                 return Ok(false);
             };
+            // Two changesets burning the same coin would sum both burns
+            // into the cap while the coin write is last-write-wins; reject
+            // the batch before any state write (the cap lowering below
+            // must not happen on the fallback path either).
+            if !seen_object_keys.insert(update.object_key.clone()) {
+                return Ok(false);
+            }
             burn_total = burn_total
                 .checked_add(update.burn_amount)
                 .context("Native owned batch burn overflow")?;
@@ -828,6 +889,13 @@ impl StateManager {
             *visible = visible
                 .checked_sub(burn_total)
                 .context("Native owned batch burned more than the cached visible supply")?;
+            // Issued must move with visible: the cap object was lowered by
+            // the same total above, and validate_no_lost_tokens_cached
+            // trusts this cache at the checkpoint boundary.
+            let issued = inventory.issued.entry(GAS_COIN.to_string()).or_insert(0);
+            *issued = issued
+                .checked_sub(burn_total)
+                .context("Native owned batch burned more than the cached issued supply")?;
             self.set_object_supply_inventory_cache(inventory.clone());
         }
         // The rewritten coin objects are the canonical balance; holder lookups
@@ -926,7 +994,12 @@ impl StateManager {
                         // Source is expected to exist and is validated separately.
                         continue;
                     }
-                    if self.exists_internal(&crate::common::keys::object_key(&canonical_id))? {
+                    if self.exists_internal(&crate::common::keys::object_key(&canonical_id))?
+                        || self.deleted_object_record(&canonical_id)?.is_some()
+                    {
+                        // Live-object collision or durable tombstone: the
+                        // generic path rejects recreating a deleted object,
+                        // and this fast path must not resurrect one either.
                         created_conflict = true;
                         break;
                     }
@@ -1012,6 +1085,18 @@ impl StateManager {
                     return Ok(None);
                 }
                 if source_existing.owner != payment_owner || gas_existing.owner != payment_owner {
+                    return Ok(None);
+                }
+                // Mirror the generic path's immutable-object rejection:
+                // neither the mutated source nor the debited gas coin may
+                // be immutable (the generic apply bails on either).
+                if matches!(
+                    source_existing.owner_kind,
+                    kanari_types::transaction::ObjectOwnerKind::Immutable
+                ) || matches!(
+                    gas_existing.owner_kind,
+                    kanari_types::transaction::ObjectOwnerKind::Immutable
+                ) {
                     return Ok(None);
                 }
 
@@ -1169,19 +1254,38 @@ impl StateManager {
         // injective in the canonical id, so the key set detects exactly the
         // same repeats as an id set while feeding the access-version bump
         // below without re-formatting every key.
-        let mut written_keys = ahash::AHashSet::with_capacity(prepared.len() * 4);
+        let mut written_keys: Vec<Vec<u8>> = Vec::with_capacity(prepared.len() * 4);
+
+        // Validate every prepared entry before writing anything. The caller
+        // falls back to the generic apply on `Ok(false)`, so returning after
+        // a partial write would double-apply the already-written prefix
+        // (inflated object versions and a second gas debit). The parallel
+        // preparation reads the pre-state snapshot, so a repeated object id
+        // would also make those reads stale for later writes; both cases
+        // must be detected up front.
+        {
+            let mut seen_keys: ahash::AHashSet<&Vec<u8>> =
+                ahash::AHashSet::with_capacity(prepared.len() * 4);
+            for entry in &prepared {
+                let update = match entry.as_ref().map(|option| option.as_ref()).transpose() {
+                    Some(Ok(update)) => update,
+                    Some(Err(error)) => return Err(anyhow::anyhow!("{error}")),
+                    None => return Ok(false),
+                };
+                if !update.object_keys.iter().all(|key| seen_keys.insert(key)) {
+                    return Ok(false);
+                }
+            }
+        }
 
         for entry in prepared {
+            // Validation above guarantees every entry is `Some(Ok(..))`;
+            // fall back defensively instead of panicking if that ever breaks.
             let Some(update) = entry? else {
                 return Ok(false);
             };
-            // The parallel preparation reads the pre-state snapshot. A repeated
-            // object id would make those reads stale for later writes, so such
-            // a batch must fall back to the ordered generic apply.
-            if !update.object_keys.iter().all(|key| written_keys.insert(key.clone())) {
-                return Ok(false);
-            }
             for (key, bytes) in update.object_keys.into_iter().zip(update.object_bytes) {
+                written_keys.push(key.clone());
                 std::sync::Arc::make_mut(&mut self.overlay).insert(key, Some(bytes));
             }
             object_index_additions.extend(update.object_ids);
@@ -1190,36 +1294,41 @@ impl StateManager {
                 owned_by_owner.entry(owner).or_default().push(id);
             }
         }
+        let overlay_inserted_at = std::time::Instant::now();
 
         // Preload the index sets this batch will touch (per-owner lists plus
-        // the two global indexes) in parallel. Reads go through
-        // `load_internal`, so overlay-first semantics match the lazy cache
-        // fill in `load_index_set_cached`; keys already cached are skipped.
+        // the two global indexes). Derived indexes are memory-resident and
+        // are never read from the persistent store; populate missing keys
+        // from live objects (which already include this batch's overlay
+        // writes above). Keys already cached are skipped.
         {
             let mut index_keys: Vec<Vec<u8>> = Vec::with_capacity(owned_by_owner.len() + 2);
             index_keys.extend(owned_by_owner.keys().map(crate::common::keys::owned_objects_key));
-            index_keys.push(b"object_index".to_vec());
+            index_keys.push(OBJECT_INDEX_KEY.to_vec());
             index_keys.push(OWNER_INDEX_KEY.to_vec());
             let to_load: Vec<Vec<u8>> =
                 index_keys.into_iter().filter(|key| !self.index_cache.contains_key(key)).collect();
-            let loaded: Vec<(Vec<u8>, ahash::AHashSet<String>)> = to_load
-                .par_iter()
-                .map(|key| -> Result<(Vec<u8>, ahash::AHashSet<String>)> {
-                    let ids: Vec<String> = self.load_internal(key)?.unwrap_or_default();
-                    Ok((key.clone(), ids.into_iter().collect()))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            for (key, set) in loaded {
-                self.index_cache.entry(key).or_insert(set);
+            if !to_load.is_empty() {
+                let expected = self.expected_object_indexes()?;
+                let cache = std::sync::Arc::make_mut(&mut self.index_cache);
+                for (key, set) in expected {
+                    if to_load.contains(&key) {
+                        cache.entry(key).or_insert_with(|| set.into_iter().collect());
+                    }
+                }
+                for key in to_load {
+                    cache.entry(key).or_default();
+                }
             }
         }
 
+        let preload_at = std::time::Instant::now();
         self.begin_index_batch();
         let index_result = (|| -> Result<()> {
             for (owner, ids) in owned_by_owner {
                 self.add_many_owned_object_index(owner, ids)?;
             }
-            self.add_many_to_index_list(b"object_index", object_index_additions)?;
+            self.add_many_to_index_list(OBJECT_INDEX_KEY, object_index_additions)?;
             self.add_many_to_index_list(OWNER_INDEX_KEY, owner_index_additions)?;
             Ok(())
         })();
@@ -1234,10 +1343,13 @@ impl StateManager {
         self.advance_access_versions_for_keys(written_keys)?;
         if profile {
             eprintln!(
-                "pay-split apply profile: txs={} read_existing={:.6}s prepare={:.6}s overlay_index={:.6}s access_versions={:.6}s total={:.6}s",
+                "pay-split apply profile: txs={} read_existing={:.6}s prepare={:.6}s overlay_insert={:.6}s preload={:.6}s index_finish={:.6}s overlay_index={:.6}s access_versions={:.6}s total={:.6}s",
                 changesets.len(),
                 existing_read_at.duration_since(profile_started_at).as_secs_f64(),
                 prepared_at.duration_since(existing_read_at).as_secs_f64(),
+                overlay_inserted_at.duration_since(prepared_at).as_secs_f64(),
+                preload_at.duration_since(overlay_inserted_at).as_secs_f64(),
+                indexed_at.duration_since(preload_at).as_secs_f64(),
                 indexed_at.duration_since(prepared_at).as_secs_f64(),
                 profile_started_at.elapsed().as_secs_f64()
                     - indexed_at.duration_since(profile_started_at).as_secs_f64(),
@@ -1249,253 +1361,5 @@ impl StateManager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::state::StateManager;
-    use crate::storage::object_storage::StoredObject;
-    use kanari_types::coin::CoinModule;
-    use kanari_types::gas_coin::GAS_COIN;
-    use kanari_types::transaction::{
-        GasPayment, ObjectChange, ObjectChangeKind, ObjectInput, ObjectOwnerKind, ObjectRef,
-    };
-    use move_core_types::account_address::AccountAddress;
-    use std::collections::BTreeSet;
-
-    fn test_addr(byte: u8) -> AccountAddress {
-        AccountAddress::from_hex_literal(&format!("0x{:0>64x}", byte)).unwrap()
-    }
-
-    fn test_object_id(byte: u8) -> String {
-        format!("0x{:0>64x}", byte)
-    }
-
-    fn coin_bytes(object_id: &str, balance: u64) -> Vec<u8> {
-        let addr = AccountAddress::from_hex_literal(object_id).unwrap();
-        let mut out = Vec::with_capacity(MOVE_UID_BYTES + 8);
-        out.extend_from_slice(addr.as_ref());
-        out.extend_from_slice(&balance.to_le_bytes());
-        out
-    }
-
-    fn stored_coin(
-        object_id: &str,
-        owner: AccountAddress,
-        balance: u64,
-        version: u64,
-    ) -> StoredObject {
-        StoredObject {
-            id: object_id.to_string(),
-            owner,
-            owner_kind: ObjectOwnerKind::AddressOwner(owner.to_hex_literal()),
-            type_name: CoinModule::coin_type(GAS_COIN),
-            data: coin_bytes(object_id, balance),
-            version,
-        }
-    }
-
-    fn created_coin(
-        object_id: &str,
-        owner: AccountAddress,
-        balance: u64,
-        version: u64,
-    ) -> crate::state::CreatedObject {
-        crate::state::CreatedObject {
-            owner,
-            owner_kind: ObjectOwnerKind::AddressOwner(owner.to_hex_literal()),
-            uid: None,
-            id: None,
-            type_: CoinModule::coin_type(GAS_COIN),
-            data: coin_bytes(object_id, balance),
-            version,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn make_changeset(
-        sender: AccountAddress,
-        source_id: &str,
-        gas_id: &str,
-        recipient_id: &str,
-        fee_id: &str,
-        _source_before: u64,
-        source_after: u64,
-        recipient_amount: u64,
-        _gas_before: u64,
-        fee_amount: u64,
-        source_version: u64,
-        gas_version: u64,
-    ) -> ChangeSet {
-        let dao = AccountAddress::from_hex_literal(KanariAddress::DAO_ADDRESS).unwrap();
-        let source_created = created_coin(source_id, sender, source_after, source_version + 1);
-        let recipient_created =
-            created_coin(recipient_id, sender, recipient_amount, NEW_OBJECT_VERSION_PLACEHOLDER);
-        let fee_created = created_coin(fee_id, dao, fee_amount, NEW_OBJECT_VERSION_PLACEHOLDER);
-
-        let recipient_ref = ObjectRef::new(
-            recipient_id.to_string(),
-            INITIAL_OBJECT_VERSION,
-            recipient_created.digest(recipient_id),
-        );
-        let fee_ref =
-            ObjectRef::new(fee_id.to_string(), INITIAL_OBJECT_VERSION, fee_created.digest(fee_id));
-
-        let mk_change = |object_ref: ObjectRef, owner: AccountAddress| ObjectChange {
-            change_type: ObjectChangeKind::Created,
-            object_ref,
-            previous_object_ref: None,
-            type_: Some(CoinModule::coin_type(GAS_COIN)),
-            owner: Some(ObjectOwnerKind::address_owner(&owner)),
-            previous_owner: None,
-            previous_version: None,
-            amount: None,
-        };
-        ChangeSet {
-            success: true,
-            gas_fee_coins: vec![fee_id.to_string()],
-            input_objects: vec![ObjectInput {
-                object_ref: ObjectRef::new(
-                    source_id.to_string(),
-                    source_version,
-                    "digest-source".to_string(),
-                ),
-                owner: Some(ObjectOwnerKind::address_owner(&sender)),
-                mutable: true,
-            }],
-            gas_payment: Some(GasPayment {
-                payment_objects: vec![ObjectRef::new(
-                    gas_id.to_string(),
-                    gas_version,
-                    "digest-gas".to_string(),
-                )],
-                owner: sender.to_hex_literal(),
-                budget: fee_amount,
-                price: 1,
-                coin_type: Some(GAS_COIN.to_string()),
-                price_version: None,
-            }),
-            gas_object_refs: vec![ObjectRef::new(
-                gas_id.to_string(),
-                gas_version,
-                "digest-gas".to_string(),
-            )],
-            created_objects: vec![
-                (source_id.to_string(), source_created.clone()),
-                (recipient_id.to_string(), recipient_created.clone()),
-                (fee_id.to_string(), fee_created.clone()),
-            ],
-            explicit_object_changes: vec![
-                mk_change(source_created.object_ref(source_id), sender),
-                mk_change(recipient_ref, sender),
-                mk_change(fee_ref, dao),
-            ],
-            ..Default::default()
-        }
-    }
-
-    fn decode_index_list(bytes: &[u8]) -> Vec<String> {
-        bcs::from_bytes(bytes).unwrap()
-    }
-
-    fn read_index_list(sm: &StateManager, key: &[u8]) -> Vec<String> {
-        if let Some(v) = sm.overlay.get(key) {
-            return v.as_ref().map(|b| decode_index_list(b)).unwrap_or_default();
-        }
-        sm.store.load_raw(key).unwrap().map(|b| decode_index_list(&b)).unwrap_or_default()
-    }
-
-    #[test]
-    fn pay_split_batch_fast_path_dedupes_many_duplicate_owners() {
-        let mut sm = StateManager::new_in_memory();
-        let sender = test_addr(0xAA);
-        let dao = AccountAddress::from_hex_literal(KanariAddress::DAO_ADDRESS).unwrap();
-
-        let mut changesets = Vec::new();
-        let mut expected_fee_ids = Vec::new();
-        for i in 0..40u8 {
-            let source_id = test_object_id(0x10 + i);
-            let gas_id = test_object_id(0x50 + i);
-            let recipient_id = test_object_id(0x90 + i);
-            let fee_id = test_object_id(0xD0 + i);
-            let source = stored_coin(&source_id, sender, 1_000, 1);
-            let gas = stored_coin(&gas_id, sender, 500, 1);
-            sm.store.save(&object_key(&source_id), &source).unwrap();
-            sm.store.save(&object_key(&gas_id), &gas).unwrap();
-            let owner_kind = ObjectOwnerKind::address_owner(&sender);
-            sm.add_owned_object_index(sender, &owner_kind, &source_id).unwrap();
-            sm.add_owned_object_index(sender, &owner_kind, &gas_id).unwrap();
-
-            changesets.push(make_changeset(
-                sender,
-                &source_id,
-                &gas_id,
-                &recipient_id,
-                &fee_id,
-                1_000,
-                900,
-                100,
-                500,
-                10,
-                1,
-                1,
-            ));
-            expected_fee_ids.push(fee_id);
-        }
-
-        let applied = sm
-            .try_apply_owned_pay_split_batch_without_supply_validation(&changesets)
-            .expect("batch apply should not error");
-        assert!(applied, "synthetic pay-split batch should take fast path");
-
-        let sender_key = owned_objects_key(&sender);
-        let sender_owned = read_index_list(&sm, &sender_key);
-        let sender_set: BTreeSet<_> = sender_owned.iter().cloned().collect();
-        assert_eq!(
-            sender_set.len(),
-            sender_owned.len(),
-            "sender owner index must not contain duplicates"
-        );
-        for i in 0..40u8 {
-            assert!(sender_set.contains(&test_object_id(0x10 + i)), "source id missing");
-            assert!(sender_set.contains(&test_object_id(0x50 + i)), "gas id missing");
-            assert!(sender_set.contains(&test_object_id(0x90 + i)), "recipient id missing");
-        }
-
-        let dao_key = owned_objects_key(&dao);
-        let dao_owned = read_index_list(&sm, &dao_key);
-        let dao_set: BTreeSet<_> = dao_owned.iter().cloned().collect();
-        assert_eq!(dao_set.len(), dao_owned.len(), "DAO owner index must not contain duplicates");
-        for id in &expected_fee_ids {
-            assert!(dao_set.contains(id), "fee object missing from DAO owner index: {id}");
-        }
-
-        let object_index = read_index_list(&sm, b"object_index");
-        let object_set: BTreeSet<_> = object_index.iter().cloned().collect();
-        assert_eq!(
-            object_set.len(),
-            object_index.len(),
-            "object index must not contain duplicates"
-        );
-
-        let read_obj = |sm: &StateManager, id: &str| -> StoredObject {
-            let key = object_key(id);
-            if let Some(v) = sm.overlay.get(&key) {
-                return bcs::from_bytes(v.as_ref().unwrap()).unwrap();
-            }
-            bcs::from_bytes(&sm.store.load_raw(&key).unwrap().unwrap()).unwrap()
-        };
-        let sample_source = read_obj(&sm, &test_object_id(0x10));
-        let sample_gas = read_obj(&sm, &test_object_id(0x50));
-        let sample_recipient = read_obj(&sm, &test_object_id(0x90));
-        let sample_fee = read_obj(&sm, &test_object_id(0xD0));
-        assert_eq!(
-            u64::from_le_bytes(sample_source.data[MOVE_UID_BYTES..].try_into().unwrap()),
-            900
-        );
-        assert_eq!(u64::from_le_bytes(sample_gas.data[MOVE_UID_BYTES..].try_into().unwrap()), 490);
-        assert_eq!(
-            u64::from_le_bytes(sample_recipient.data[MOVE_UID_BYTES..].try_into().unwrap()),
-            100
-        );
-        assert_eq!(u64::from_le_bytes(sample_fee.data[MOVE_UID_BYTES..].try_into().unwrap()), 10);
-    }
-}
+#[path = "../../../tests/unit/apply_tests.rs"]
+mod tests;

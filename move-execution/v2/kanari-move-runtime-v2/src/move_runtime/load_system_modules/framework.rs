@@ -211,6 +211,16 @@ pub struct FrameworkSpec {
 ///
 /// Centralising them here removes the per-framework duplication: adding a new
 /// framework (e.g. `0x4`) only requires one more entry in this list.
+/// Look up a framework spec by label. A missing entry is a build-time
+/// programming error, surfaced as a normal startup error instead of a
+/// panic so misconfigured framework sets fail cleanly.
+fn framework_spec(label: &str) -> Result<FrameworkSpec> {
+    framework_specs()
+        .into_iter()
+        .find(|s| s.label == label)
+        .ok_or_else(|| anyhow!("framework spec {label} is always defined"))
+}
+
 pub fn framework_specs() -> Vec<FrameworkSpec> {
     let stdlib_set = ModuleSetSpec {
         address: KanariAddress::STD_ADDRESS,
@@ -374,197 +384,48 @@ pub fn load_framework(
 impl super::super::MoveRuntime {
     /// Load move-stdlib modules (`0x1::`*)
     pub(crate) fn load_move_stdlib(&self, use_embedded: bool) -> Result<()> {
-        let spec = framework_specs()
-            .into_iter()
-            .find(|s| s.label == "stdlib")
-            .expect("stdlib framework spec is always defined");
+        let spec = framework_spec("stdlib")?;
         load_framework(self, &spec, use_embedded)
     }
 
     /// Load Kanari system modules (`0x2::`*)
     pub(crate) fn load_kanari_system(&self, use_embedded: bool) -> Result<()> {
-        let spec = framework_specs()
-            .into_iter()
-            .find(|s| s.label == "system")
-            .expect("system framework spec is always defined");
+        let spec = framework_spec("system")?;
         load_framework(self, &spec, use_embedded)
     }
 
     /// Load Kanari governance modules (`0x3::`*)
     pub(crate) fn load_kanari_governance(&self, use_embedded: bool) -> Result<()> {
-        let spec = framework_specs()
-            .into_iter()
-            .find(|s| s.label == "governance")
-            .expect("governance framework spec is always defined");
+        let spec = framework_spec("governance")?;
         load_framework(self, &spec, use_embedded)
     }
 }
 
 pub fn load_embedded_move_stdlib_modules() -> Result<Vec<DiscoveredModule>> {
-    let spec = framework_specs()
-        .into_iter()
-        .find(|s| s.label == "stdlib")
-        .expect("stdlib framework spec is always defined");
+    let spec = framework_spec("stdlib")?;
     let set = spec.set;
     let std_addr = AccountAddress::from_hex_literal(set.address)?;
     topo_sort_modules(discover_embedded_modules(set.embedded, std_addr))
 }
 
 pub fn load_embedded_kanari_governance_modules() -> Result<Vec<DiscoveredModule>> {
-    let spec = framework_specs()
-        .into_iter()
-        .find(|s| s.label == "governance")
-        .expect("governance framework spec is always defined");
+    let spec = framework_spec("governance")?;
     let set = spec.set;
     let governance_addr = AccountAddress::from_hex_literal(set.address)?;
     topo_sort_modules(discover_embedded_modules(set.embedded, governance_addr))
 }
 
 pub fn load_embedded_kanari_system_modules() -> Result<Vec<DiscoveredModule>> {
-    let spec = framework_specs()
-        .into_iter()
-        .find(|s| s.label == "system")
-        .expect("system framework spec is always defined");
+    let spec = framework_spec("system")?;
     let set = spec.set;
     let system_addr = AccountAddress::from_hex_literal(set.address)?;
     topo_sort_modules(discover_embedded_modules(set.embedded, system_addr))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::move_runtime::MoveRuntime;
-    use kanari_types::error::KanariUnwrapExt;
-    use move_binary_format::file_format::{IdentifierIndex, StructFieldInformation};
-    use move_core_types::identifier::Identifier;
-    use std::ffi::OsString;
-    use std::sync::Mutex;
-
-    const OVERRIDE_ENV: &str = "KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE";
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    /// Restores the previous value even if the assertion fails, so this test
-    /// cannot leak the override into other framework-loading tests.
-    struct EnvGuard {
-        previous: Option<OsString>,
-    }
-
-    impl EnvGuard {
-        fn remove() -> Self {
-            let previous = std::env::var_os(OVERRIDE_ENV);
-            // SAFETY: access is serialized by ENV_LOCK and reverted on drop.
-            unsafe { std::env::remove_var(OVERRIDE_ENV) };
-            Self { previous }
-        }
-
-        fn set(value: &str) -> Self {
-            let previous = std::env::var_os(OVERRIDE_ENV);
-            // SAFETY: access is serialized by ENV_LOCK and reverted on drop.
-            unsafe { std::env::set_var(OVERRIDE_ENV, value) };
-            Self { previous }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            // SAFETY: same serialized access as the constructors above.
-            unsafe {
-                match self.previous.take() {
-                    Some(value) => std::env::set_var(OVERRIDE_ENV, value),
-                    None => std::env::remove_var(OVERRIDE_ENV),
-                }
-            }
-        }
-    }
-
-    fn incompatible_framework_module() -> DiscoveredModule {
-        let runtime = MoveRuntime::new_with_kanari_natives_in_memory().invariant("runtime");
-        let (module_id, mut compiled) = runtime
-            .list_modules()
-            .into_iter()
-            .filter_map(|id| {
-                let bytes = runtime.get_module_bytes(&id)?;
-                let compiled = CompiledModule::deserialize_with_defaults(&bytes).ok()?;
-                Some((id, compiled))
-            })
-            .find(|(_, compiled)| {
-                compiled.struct_defs.iter().any(|s| {
-                    matches!(
-                        &s.field_information,
-                        StructFieldInformation::Declared(fields) if !fields.is_empty()
-                    )
-                })
-            })
-            .invariant("expected a module with declared struct fields");
-
-        let replacement_name =
-            Identifier::new("incompatible_override_field").invariant("identifier");
-        let replacement_idx = IdentifierIndex(compiled.identifiers.len() as u16);
-        compiled.identifiers.push(replacement_name);
-        for struct_def in &mut compiled.struct_defs {
-            if let StructFieldInformation::Declared(fields) = &mut struct_def.field_information
-                && let Some(field) = fields.first_mut()
-            {
-                field.name = replacement_idx;
-                break;
-            }
-        }
-
-        let mut bytes = Vec::new();
-        compiled.serialize(&mut bytes).invariant("serialize module");
-        DiscoveredModule {
-            module_id,
-            module_name: "incompatible_override".to_string(),
-            file_name: "incompatible_override.mv".to_string(),
-            bytes,
-            compiled,
-            deps: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn incompatible_framework_upgrade_requires_explicit_override() {
-        let _lock = ENV_LOCK.lock().expect("framework env lock poisoned");
-
-        {
-            let _no_override = EnvGuard::remove();
-            let runtime = MoveRuntime::new_with_kanari_natives_in_memory().invariant("runtime");
-            let err =
-                save_framework_modules(&runtime, vec![incompatible_framework_module()], "stdlib")
-                    .expect_err("incompatible framework upgrade must fail without override");
-            assert!(
-                err.to_string().contains("KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE=1"),
-                "unexpected error: {err}"
-            );
-        }
-
-        let _override = EnvGuard::set("1");
-        let runtime = MoveRuntime::new_with_kanari_natives_in_memory().invariant("runtime");
-        save_framework_modules(&runtime, vec![incompatible_framework_module()], "stdlib")
-            .invariant("explicit override must allow the incompatible framework upgrade");
-    }
-}
+#[path = "../../../tests/unit/framework_tests.rs"]
+mod tests;
 
 #[cfg(test)]
-mod embedded_framework_tests {
-    use super::*;
-
-    #[test]
-    fn embedded_kanari_framework_is_nonempty_and_address_bound() {
-        let modules = load_embedded_kanari_system_modules().unwrap();
-        assert!(!modules.is_empty());
-        let expected =
-            AccountAddress::from_hex_literal(KanariAddress::KANARI_SYSTEM_ADDRESS).unwrap();
-        assert!(modules.iter().all(|module| *module.module_id.address() == expected));
-    }
-
-    #[test]
-    fn embedded_kanari_governance_is_nonempty_and_address_bound() {
-        let modules = load_embedded_kanari_governance_modules().unwrap();
-        assert!(!modules.is_empty());
-        let expected =
-            AccountAddress::from_hex_literal(KanariAddress::KANARI_GOVERNANCE_ADDRESS).unwrap();
-        assert!(modules.iter().all(|module| *module.module_id.address() == expected));
-    }
-}
+#[path = "../../../tests/unit/embedded_framework_tests.rs"]
+mod embedded_framework_tests;

@@ -12,6 +12,10 @@ use crate::common::balance::{
     extract_balance_from_object_bytes, is_balance_struct, token_type_from_struct_tag,
 };
 use crate::common::ids::canonical_object_id;
+pub(crate) use crate::common::keys::{
+    MODULE_INDEX_KEY, NFT_COLLECTION_INDEX_KEY, OBJECT_INDEX_KEY, OWNER_INDEX_KEY,
+    PACKAGE_INDEX_KEY,
+};
 use crate::common::keys::{
     collection_members_key, object_key, object_owned_objects_key, owned_index_key,
     owned_objects_key,
@@ -48,16 +52,13 @@ mod packages;
 mod roots;
 mod supply;
 
-const SYSTEM_CLOCK_OBJECT_ID_KEY: &[u8] = b"system:clock_object_id";
+/// Legacy genesis marker key. Never written by current code (genesis
+/// identity derives from canonical objects/modules evidence); retained
+/// only so root retention keeps excluding entries persisted by older
+/// binaries, keeping their roots stable.
 const GENESIS_INITIALIZED_KEY: &[u8] = b"system:genesis_initialized";
-const OWNER_INDEX_KEY: &[u8] = b"owner_index";
-/// Index of immutable `0x2::package::Package` objects. It makes published
-/// packages canonical SMT leaves without introducing per-address metadata.
-const PACKAGE_INDEX_KEY: &[u8] = b"package_index";
 const RUNTIME_STATE_SCHEMA_KEY: &[u8] = b"runtime:state_schema_version";
 const RUNTIME_STATE_SCHEMA_VERSION: u32 = 1;
-const ACCESS_VERSION_BATCH_PREFIX: &[u8] = b"runtime:state_access_version_batch:";
-const ACCESS_EPOCH_KEY: &[u8] = b"runtime:state_access_epoch";
 /// Durable delete tombstone prefix.
 const DELETED_OBJECT_KEY_PREFIX: &[u8] = b"system:deleted_object:";
 
@@ -149,8 +150,10 @@ pub struct StateManager {
     /// Derived index lists are buffered during a batch apply: rewriting the
     /// whole `object_index`/`owner_index` per transaction is quadratic. Objects
     /// remain the only source of truth; these are write-through caches flushed
-    /// once before strict validation and commit.
-    index_cache: ahash::AHashMap<Vec<u8>, ahash::AHashSet<String>>,
+    /// once before strict validation and commit. Shared by clone and copied
+    /// on first mutation (like `overlay`/`access_versions`) so speculative
+    /// candidate clones do not deep-copy every cached list.
+    index_cache: Arc<ahash::AHashMap<Vec<u8>, ahash::AHashSet<String>>>,
     dirty_indexes: BTreeSet<Vec<u8>>,
     index_batch_depth: usize,
 
@@ -210,32 +213,12 @@ impl StateManager {
     /// The canonical state root is always computed from canonical state entries.
     /// Canonical state root is computed from canonical state entries (no persisted SMT DB in runtime-v2).
     pub fn try_new(store: Arc<PersistentStore>) -> Result<Self> {
-        let genesis_marker = store
-            .load::<bool>(GENESIS_INITIALIZED_KEY)
-            .context("Failed to load genesis initialization marker")?
-            .unwrap_or(false);
-
-        let mut access_versions: ahash::AHashMap<Vec<u8>, u64> = ahash::AHashMap::new();
-        let mut highest_access_epoch = store
-            .load::<u64>(ACCESS_EPOCH_KEY)
-            .context("Failed to load state access epoch")?
-            .unwrap_or(0);
-        for (key, value) in
-            store.logical_entries().context("Failed to load batched state access versions")?
-        {
-            let Some(epoch_bytes) = key.strip_prefix(ACCESS_VERSION_BATCH_PREFIX) else {
-                continue;
-            };
-            let epoch_bytes: [u8; MOVE_U64_BYTES] =
-                epoch_bytes.try_into().context("Malformed batched state access version key")?;
-            let epoch = u64::from_be_bytes(epoch_bytes);
-            highest_access_epoch = highest_access_epoch.max(epoch);
-            let deltas = bcs::from_bytes::<BTreeMap<Vec<u8>, u64>>(&value)
-                .context("Malformed batched state access versions")?;
-            // Batch keys are ordered by big-endian epoch, so later writes
-            // correctly override earlier versions for the same state key.
-            access_versions.extend(deltas);
-        }
+        // Access versions are execution-local snapshot bookkeeping: they
+        // are never persisted, so a fresh process starts at epoch 0 with an
+        // empty map. No speculative incarnation survives a restart, so
+        // nothing needs the previous process's counters.
+        let access_versions: ahash::AHashMap<Vec<u8>, u64> = ahash::AHashMap::new();
+        let highest_access_epoch = 0;
 
         // Genesis identity comes from canonical objects and modules. A DB with
         // no marker but with canonical objects was already initialized; only an
@@ -245,12 +228,11 @@ impl StateManager {
             .context("Failed to inspect state for genesis evidence")?
             .into_iter()
             .any(|(key, _)| {
-                key == b"module_index"
-                    || key.starts_with(b"module:")
+                key.starts_with(b"module:")
                     || key.starts_with(b"object:")
                     || key.starts_with(b"system:")
             });
-        let genesis_already_initialized = genesis_marker || canonical_genesis_evidence;
+        let genesis_already_initialized = canonical_genesis_evidence;
 
         let mut state = Self {
             store,
@@ -258,18 +240,14 @@ impl StateManager {
             events: Vec::new(),
             access_versions: Arc::new(access_versions),
             access_epoch: highest_access_epoch,
-            index_cache: ahash::AHashMap::new(),
+            index_cache: Arc::new(ahash::AHashMap::new()),
             dirty_indexes: BTreeSet::new(),
             index_batch_depth: 0,
             supply_inventory_cache: Arc::new(None),
         };
 
-        if genesis_already_initialized && !genesis_marker {
-            state
-                .save_internal(GENESIS_INITIALIZED_KEY, &true)
-                .context("Failed to stage genesis initialization marker")?;
-            state.commit().context("Failed to persist genesis initialization marker")?;
-        }
+        // Genesis identity comes from canonical evidence in the store; no
+        // marker key is written (see canonical_genesis_evidence above).
 
         // Genesis identity is explicit. Supply is protocol state and may legitimately be zero.
         // The check, initialization, and commit must remain under the same lock: a
@@ -281,13 +259,15 @@ impl StateManager {
 
             let initialized_while_waiting = state
                 .store
-                .load::<bool>(GENESIS_INITIALIZED_KEY)
-                .context("Failed to re-check genesis initialization marker")?
-                .unwrap_or(false);
+                .logical_entries()
+                .context("Failed to re-check genesis evidence")?
+                .into_iter()
+                .any(|(key, _)| {
+                    key.starts_with(b"module:")
+                        || key.starts_with(b"object:")
+                        || key.starts_with(b"system:")
+                });
             if !initialized_while_waiting {
-                state
-                    .save_internal(GENESIS_INITIALIZED_KEY, &true)
-                    .context("Failed to stage genesis initialization marker")?;
                 crate::genesis::init_genesis(&mut state)
                     .context("Genesis initialization failed")?;
                 // Flush genesis state to DB immediately while still holding the
