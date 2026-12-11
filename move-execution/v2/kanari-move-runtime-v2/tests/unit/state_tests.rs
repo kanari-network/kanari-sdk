@@ -99,12 +99,22 @@ fn locked_mixed_data(uid: [u8; UID_SIZE], coin_data: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn new_state_persists_runtime_schema_version() -> Result<()> {
+fn new_state_does_not_persist_runtime_schema_version() -> Result<()> {
+    use kanari_types::address::GenesisAddresses;
+
+    // Fresh stores carry no runtime schema marker: the key is legacy-only
+    // bookkeeping that current code reads (to refuse mismatched stores)
+    // but never writes.
     let state = StateManager::new_in_memory();
-    assert_eq!(
-        state.load_internal::<u32>(RUNTIME_STATE_SCHEMA_KEY)?,
-        Some(RUNTIME_STATE_SCHEMA_VERSION)
+    assert_eq!(state.load_internal::<u32>(RUNTIME_STATE_SCHEMA_KEY)?, None);
+
+    // A legacy store carrying a mismatched schema version is still refused.
+    state.store.save(RUNTIME_STATE_SCHEMA_KEY, &999u32)?;
+    let refused = StateManager::try_new_with_genesis_addresses(
+        state.store.clone(),
+        GenesisAddresses::canonical(),
     );
+    assert!(refused.is_err());
     Ok(())
 }
 

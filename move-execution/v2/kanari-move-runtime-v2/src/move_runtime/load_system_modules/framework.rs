@@ -280,6 +280,13 @@ pub fn capitalize_first(s: &str) -> String {
     }
 }
 
+/// Serializes on-disk discovery (including the production rebuild of
+/// test-mode artifacts) within this process: parallel engine startups must
+/// not read a package `build/` directory while another thread's rebuild is
+/// rewriting its `.mv` files, which previously surfaced as incomplete
+/// module sets failing dependency verification.
+static DISK_DISCOVERY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Discover and topologically sort the modules of a module set, preferring
 /// on-disk build artifacts and using the embedded bytecode otherwise.
 ///
@@ -293,6 +300,11 @@ pub fn discover_module_set(
     let segments = module_bytecode_segments(set);
     let modules_dir = find_modules_dir(set.modules_dir_env, &segments);
     let use_disk = !use_embedded && modules_dir.exists();
+    let _disk_guard = if use_disk {
+        Some(DISK_DISCOVERY_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    } else {
+        None
+    };
     if use_disk && ensure_production {
         ensure_production_build_artifacts(&modules_dir)?;
     }

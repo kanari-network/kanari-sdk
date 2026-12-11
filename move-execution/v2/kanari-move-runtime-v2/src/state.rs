@@ -23,6 +23,7 @@ use crate::common::keys::{
 use crate::storage::object_storage::StoredObject;
 use crate::storage::persistent_store::PersistentStore;
 use anyhow::{Context, Result, ensure};
+use kanari_types::address::GenesisAddresses;
 use kanari_types::balance::BalanceModule;
 use kanari_types::clock::ClockModule;
 use kanari_types::coin::CoinModule;
@@ -163,6 +164,13 @@ pub struct StateManager {
     /// conservation-proof fast path may carry it across a batch. `None` always
     /// forces a fresh scan, so a stale cache can never authorize tokens.
     supply_inventory_cache: Arc<Option<ObjectSupplyInventory>>,
+
+    /// Deployment genesis addresses (dev supply recipient + DAO fee
+    /// collector) fixed when this state's genesis was created. The
+    /// canonical pair unless a deployment overrode it at genesis time.
+    /// Copied by clone like the other shared fields so speculative
+    /// candidates settle fees to the same collector.
+    pub(crate) genesis_addresses: GenesisAddresses,
 }
 
 impl StateManager {
@@ -194,6 +202,23 @@ impl StateManager {
         Self::try_new(store)
     }
 
+    /// Create an in-memory state manager whose fresh genesis uses the given
+    /// deployment addresses instead of the canonical pair.
+    pub fn try_new_in_memory_with_genesis_addresses(
+        genesis_addresses: GenesisAddresses,
+    ) -> Result<Self> {
+        let store = Arc::new(
+            PersistentStore::open_in_memory().context("Failed to create in-memory store")?,
+        );
+        Self::try_new_with_genesis_addresses(store, genesis_addresses)
+    }
+
+    /// Deployment genesis addresses this state was created with.
+    #[must_use]
+    pub fn genesis_addresses(&self) -> GenesisAddresses {
+        self.genesis_addresses
+    }
+
     /// Get a clone of the underlying persistent store.
     #[must_use]
     pub fn store(&self) -> Arc<PersistentStore> {
@@ -212,6 +237,17 @@ impl StateManager {
     /// The canonical state root is always computed from canonical state entries.
     /// Canonical state root is computed from canonical state entries (no persisted SMT DB in runtime-v2).
     pub fn try_new(store: Arc<PersistentStore>) -> Result<Self> {
+        Self::try_new_with_genesis_addresses(store, GenesisAddresses::canonical())
+    }
+
+    /// Create new state bound to a deployment genesis-address pair. The
+    /// pair only matters when this store is empty and genesis runs; for an
+    /// existing store it is recorded so fee settlement uses the same
+    /// collector the chain was created with.
+    pub fn try_new_with_genesis_addresses(
+        store: Arc<PersistentStore>,
+        genesis_addresses: GenesisAddresses,
+    ) -> Result<Self> {
         // Access versions are execution-local snapshot bookkeeping: they
         // are never persisted, so a fresh process starts at epoch 0 with an
         // empty map. No speculative incarnation survives a restart, so
@@ -243,6 +279,7 @@ impl StateManager {
             dirty_indexes: BTreeSet::new(),
             index_batch_depth: 0,
             supply_inventory_cache: Arc::new(None),
+            genesis_addresses,
         };
 
         // Genesis identity comes from canonical evidence in the store; no

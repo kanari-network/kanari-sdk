@@ -10,12 +10,16 @@
 use crate::ChangeSet;
 use crate::move_runtime::{MoveRuntime, SupplyValidation, load_system_modules};
 use crate::state::StateManager;
-use anyhow::{Context, Result};
-use kanari_types::address::Address as KanariAddress;
-use kanari_types::gas_market::GasMarketModule;
+use anyhow::{Context, Result, ensure};
+use kanari_types::address::{Address as KanariAddress, GenesisAddresses};
+use kanari_types::coin::CoinModule;
+use kanari_types::gas_coin::{GAS_COIN, GasModule};
+use kanari_types::gas_market::{GasMarketModule, GasPriceTable};
 use kanari_types::genesis::GenesisModule;
 use kanari_types::hash::blake3;
+use kanari_types::transaction::ObjectOwnerKind;
 use move_core_types::account_address::AccountAddress;
+use serde::{Deserialize, Serialize};
 
 use std::format;
 
@@ -33,7 +37,8 @@ struct GenesisInit {
 
 /// `kanari::init(witness, ctx)` and `usd::init(witness, ctx)` run after their
 /// modules are published and take an empty witness encoding. `gas_market::init(ctx)`
-/// seeds the shared `PriceTable` with the protocol-fixed native and USD configs.
+/// creates the empty shared `PriceTable` and caps; Rust genesis then seeds the
+/// table from the protocol `GasPriceTable` and retargets the caps.
 fn system_inits() -> Vec<GenesisInit> {
     vec![
         GenesisInit {
@@ -249,7 +254,26 @@ fn execute_framework_init(
         Some(GenesisModule::GENESIS_TIMESTAMP_MS),
         Some(init_tx_hash),
     ) {
-        Ok(init_changeset) => {
+        Ok(mut init_changeset) => {
+            // `kanari::init` mints the supply and TreasuryCap to the genesis
+            // sender (the module address, `0x2`) because no wallet address
+            // is baked into framework bytecode. Rust genesis owns the
+            // target: retarget those exact objects to this deployment's
+            // genesis dev wallet here, before commit.
+            if module_name == GasModule::GAS_MODULE {
+                retarget_genesis_dev_ownership(
+                    &mut init_changeset,
+                    module_addr,
+                    state.genesis_addresses(),
+                );
+            }
+            if module_name == GasMarketModule::GAS_MARKET_MODULE {
+                seed_gas_market_from_protocol(
+                    &mut init_changeset,
+                    module_addr,
+                    state.genesis_addresses(),
+                )?;
+            }
             log::info!(
                 "   ✓ {module_name}::init() executed ({} objects created, {} events)",
                 init_changeset.created_objects.len(),
@@ -286,3 +310,132 @@ fn execute_framework_init(
         }
     }
 }
+
+/// Move the genesis `Coin<KANARI>` objects and `TreasuryCap<KANARI>` from
+/// the genesis sender placeholder ownership used inside `kanari::init`
+/// (the module address, because no wallet is baked into the bytecode) to
+/// this deployment's genesis dev wallet. Only objects owned by the
+/// placeholder with those exact types are touched.
+fn retarget_genesis_dev_ownership(
+    cs: &mut ChangeSet,
+    placeholder_owner: AccountAddress,
+    genesis_addresses: GenesisAddresses,
+) {
+    let dev = genesis_addresses.dev();
+    if dev == placeholder_owner {
+        return;
+    }
+    let coin_type = CoinModule::coin_type(GAS_COIN);
+    let treasury_type = CoinModule::treasury_cap_type(GAS_COIN);
+    for (_, obj) in &mut cs.created_objects {
+        if obj.owner == placeholder_owner && (obj.type_ == coin_type || obj.type_ == treasury_type)
+        {
+            obj.owner = dev;
+            obj.owner_kind = ObjectOwnerKind::address_owner(&dev);
+        }
+    }
+}
+
+/// Seed genesis `gas_market` state from Rust: retarget `AdminCap` to the
+/// DAO wallet and `FeederCap` to the dev wallet (both created under the
+/// genesis sender placeholder in `init`), and rewrite the shared
+/// `PriceTable` object's data from the protocol [`GasPriceTable`] the
+/// executor enforces. `gas_market::init` itself creates only an empty
+/// table, so no prices, decimals, or wallet addresses live in bytecode.
+fn seed_gas_market_from_protocol(
+    cs: &mut ChangeSet,
+    placeholder_owner: AccountAddress,
+    genesis_addresses: GenesisAddresses,
+) -> Result<()> {
+    let table = GasPriceTable::protocol();
+    let admin_type = GasMarketModule::admin_cap_type();
+    let feeder_type = GasMarketModule::feeder_cap_type();
+    let price_table_type = GasMarketModule::price_table_type();
+    let mut seeded_table = false;
+    for (_, obj) in &mut cs.created_objects {
+        if obj.owner == placeholder_owner && obj.type_ == admin_type {
+            let dao = genesis_addresses.dao();
+            obj.owner = dao;
+            obj.owner_kind = ObjectOwnerKind::address_owner(&dao);
+        } else if obj.owner == placeholder_owner && obj.type_ == feeder_type {
+            let dev = genesis_addresses.dev();
+            obj.owner = dev;
+            obj.owner_kind = ObjectOwnerKind::address_owner(&dev);
+        } else if obj.type_ == price_table_type {
+            obj.data = encode_price_table_data(&obj.data, table)?;
+            seeded_table = true;
+        }
+    }
+    ensure!(seeded_table, "gas_market::init did not create a PriceTable object");
+    Ok(())
+}
+
+/// BCS mirror of the Move `PriceTable` layout (field-declaration order).
+/// `gas_market::init` creates this struct with empty vectors; Rust genesis
+/// re-encodes it seeded from the protocol table, keeping the UID prefix.
+#[derive(Serialize, Deserialize)]
+struct PriceTableData {
+    version: u64,
+    usd_per_gas_unit_micros: u64,
+    configs: Vec<GasCoinConfigData>,
+    prices: Vec<PriceTickData>,
+    max_staleness_checkpoints: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct GasCoinConfigData {
+    coin_type: String,
+    decimals: u8,
+    active: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PriceTickData {
+    price_usd_micros: u64,
+    updated_at_ms: u64,
+    checkpoint_seq: u64,
+}
+
+/// Re-encode the placeholder `PriceTable` from `gas_market::init` (empty
+/// configs/prices) as the protocol table. The BCS prefix is the fixed
+/// 32-byte Move `object::ID` address (no length prefix). Fails closed if
+/// the placeholder is not exactly the empty table `init` creates.
+fn encode_price_table_data(existing: &[u8], table: &GasPriceTable) -> Result<Vec<u8>> {
+    ensure!(existing.len() >= 32, "truncated PriceTable UID");
+    let placeholder: PriceTableData =
+        bcs::from_bytes(&existing[32..]).context("invalid placeholder PriceTable layout")?;
+    ensure!(
+        placeholder.configs.is_empty() && placeholder.prices.is_empty(),
+        "expected empty placeholder PriceTable from gas_market::init"
+    );
+    let seeded = PriceTableData {
+        version: table.version,
+        usd_per_gas_unit_micros: table.usd_per_gas_unit_micros,
+        configs: table
+            .entries
+            .iter()
+            .map(|entry| GasCoinConfigData {
+                coin_type: entry.coin_type.clone(),
+                decimals: entry.decimals,
+                active: entry.active,
+            })
+            .collect(),
+        prices: table
+            .entries
+            .iter()
+            .map(|entry| PriceTickData {
+                price_usd_micros: entry.price_usd_micros,
+                updated_at_ms: 0,
+                checkpoint_seq: 0,
+            })
+            .collect(),
+        max_staleness_checkpoints: table.max_staleness_versions,
+    };
+    let mut data = existing[..32].to_vec();
+    data.extend(bcs::to_bytes(&seeded)?);
+    Ok(data)
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/genesis_tests.rs"]
+mod tests;
