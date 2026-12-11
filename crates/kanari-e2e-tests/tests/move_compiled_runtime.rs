@@ -160,7 +160,14 @@ fn addr_literal(id: &str) -> String {
 fn preload_created(runtime: &MoveRuntime, cs: &kanari_move_runtime_v2::changeset::ChangeSet) {
     for (id, obj) in &cs.created_objects {
         runtime
-            .preload_object_snapshot(id, obj.owner, &obj.type_, obj.data.clone(), obj.version)
+            .preload_object_snapshot_with_kind(
+                id,
+                obj.owner,
+                obj.owner_kind.clone(),
+                &obj.type_,
+                obj.data.clone(),
+                obj.version,
+            )
             .unwrap_or_else(|e| panic!("failed to preload object {id}: {e:?}"));
     }
 }
@@ -224,7 +231,8 @@ fn exec(
                     tx_hash.to_vec()
                 }),
                 persist_runtime_state: true,
-                state_overlay: None,
+                state_view: None,
+                ids_created: 0,
             },
         )
         .map_err(|e| anyhow::anyhow!("{fn_name}: {e:?}"))
