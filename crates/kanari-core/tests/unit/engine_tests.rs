@@ -2485,15 +2485,17 @@ fn gas_application_creates_dao_coin_object_without_ledger_credit() {
         }),
     );
 
-    BlockchainEngine::apply_gas_and_sequence(
-        &mut changeset,
-        sender,
-        10,
-        10,
-        kanari_types::gas_coin::GAS_COIN,
-        &tx.hash(),
-    )
-    .unwrap();
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    engine
+        .apply_gas_and_sequence(
+            &mut changeset,
+            sender,
+            10,
+            10,
+            kanari_types::gas_coin::GAS_COIN,
+            &tx.hash(),
+        )
+        .unwrap();
 
     let dao = AccountAddress::from_hex_literal(KanariAddress::DAO_ADDRESS).unwrap();
     assert_eq!(changeset.gas_fee_total(), 10);
@@ -2513,11 +2515,21 @@ fn gas_application_creates_dao_coin_object_without_ledger_credit() {
     state.apply_changeset_without_supply_validation(&changeset).unwrap();
     assert_eq!(state.resolve_owner_native_balance(sender).unwrap(), 0);
     assert_eq!(state.resolve_owner_native_balance(dao).unwrap(), 10);
-    assert_eq!(
-        state.get_owned_objects(&dao).unwrap().len(),
-        1,
-        "gas fees must materialize as DAO-owned Coin objects"
-    );
+    // DAO also owns the genesis AdminCap (retargeted from the placeholder
+    // by Rust genesis), so count only Coin objects: exactly one fee coin.
+    let dao_coins = state
+        .get_owned_objects(&dao)
+        .unwrap()
+        .into_iter()
+        .filter(|id| {
+            state
+                .get_object(id)
+                .ok()
+                .flatten()
+                .is_some_and(|object| object.type_ == CoinModule::coin_type(GAS_COIN))
+        })
+        .count();
+    assert_eq!(dao_coins, 1, "gas fees must materialize as DAO-owned Coin objects");
 }
 
 #[test]
@@ -4675,6 +4687,44 @@ fn pending_transactions_survive_restart_via_persisted_mempool() {
     let reopened = BlockchainEngine::new_dir(data_dir).unwrap();
     assert_eq!(reopened.get_stats().pending_transactions, 1);
     assert!(reopened.find_pending_transaction(&tx_hash).is_some());
+}
+
+#[test]
+fn committed_transactions_are_removed_from_persisted_mempool() {
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().to_str().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+    let coin_id = "0x000000000000000000000000000000000000000000000000000000000000c801";
+    let gas_id = "0x000000000000000000000000000000000000000000000000000000000000c811";
+
+    let engine = BlockchainEngine::new_dir(data_dir).unwrap();
+    assert!(engine.genesis_addresses().is_canonical());
+    fund_sender_with_coin(&engine, &sender.address, coin_id, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_id, 1_000_000);
+    let tx =
+        signed_transfer_with_refs(&sender, &recipient.address, coin_id, 5_000, gas_id, 1_000_000);
+    engine.submit_transactions_batch(vec![tx]).unwrap();
+
+    let persisted_prefix: &[u8] = b"pending_tx:";
+    let persisted_pending = |engine: &BlockchainEngine| {
+        engine
+            .persistent_store
+            .as_ref()
+            .expect("persistent store")
+            .logical_entries_filtered(|k| k.starts_with(persisted_prefix))
+            .expect("scan persisted pending keys")
+            .len()
+    };
+    assert_eq!(persisted_pending(&engine), 1);
+
+    drive_consensus_to_height(&engine, 1);
+    assert_eq!(engine.get_stats().pending_transactions, 0);
+    assert_eq!(
+        persisted_pending(&engine),
+        0,
+        "committed transactions must not leave persisted pending copies behind"
+    );
 }
 
 #[test]

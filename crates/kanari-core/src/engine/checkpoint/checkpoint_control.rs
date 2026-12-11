@@ -6,8 +6,8 @@
 //! It is used by the blockchain engine to coordinate checkpoint production and validation across authorities in the network.
 use super::{
     AccountAddress, Arc, BTreeMap, ChangeSet, Checkpoint, CheckpointInfo, CheckpointProductionInfo,
-    Context, DagProductionPolicy, DagVertex, KanariAddress, Ordering, Result, RwLock,
-    SignedTransaction, ensure, normalize_consensus_authority_id,
+    Context, DagProductionPolicy, DagVertex, Ordering, Result, RwLock, SignedTransaction, ensure,
+    normalize_consensus_authority_id,
 };
 
 impl super::BlockchainEngine {
@@ -32,6 +32,7 @@ impl super::BlockchainEngine {
     }
 
     pub(super) fn apply_gas_and_sequence(
+        &self,
         changeset: &mut ChangeSet,
         _sender: AccountAddress,
         gas_cost: u64,
@@ -43,7 +44,7 @@ impl super::BlockchainEngine {
         // reads that object to debit the declared gas coin; there is no fee
         // amount, recipient or settlement-coin metadata on the changeset.
         if gas_cost > 0 {
-            let dao_addr = AccountAddress::from_hex_literal(KanariAddress::DAO_ADDRESS)?;
+            let dao_addr = self.genesis_addresses.dao();
             changeset.add_gas_fee_coin_object(dao_addr, gas_coin, gas_cost, tx_hash);
         }
         changeset.set_gas_used(gas_used);
@@ -277,6 +278,7 @@ impl super::BlockchainEngine {
             mempool: self.mempool.clone(),
             invalid_pending_drop_count: self.invalid_pending_drop_count.clone(),
             persistent_store: self.persistent_store.clone(),
+            genesis_addresses: self.genesis_addresses,
             runtime_pool: self.runtime_pool.clone(),
             proof_cache: self.proof_cache.clone(),
             dag_engine: Arc::new(RwLock::new(None)),

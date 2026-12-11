@@ -99,7 +99,7 @@ fn pinned_genesis_manifests_use_canonical_object_root() {
     let canonical_root = hex::encode(crate::canonical_genesis_root());
     let canonical_hash = hex::encode(Checkpoint::genesis().hash().unwrap());
     let engine = BlockchainEngine::new_in_memory().unwrap();
-    let genesis_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join("genesis");
+    let genesis_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("genesis");
     for network in ["devnet", "testnet", "mainnet"] {
         let path = genesis_dir.join(format!("{network}-genesis.json"));
         let manifest = BlockchainEngine::read_genesis_manifest(&path).unwrap();

@@ -116,7 +116,7 @@ impl super::BlockchainEngine {
             let charged_gas_cost = charged_gas_units
                 .checked_mul(unit_price)
                 .context("Transaction gas cost overflow")?;
-            Self::apply_gas_and_sequence(
+            self.apply_gas_and_sequence(
                 &mut changeset,
                 sender_addr,
                 charged_gas_cost,
@@ -212,7 +212,7 @@ impl super::BlockchainEngine {
                     "Insufficient balance for maximum gas: need {max_gas_cost}, have {balance}"
                 );
                 changeset.mark_failed(msg);
-                Self::apply_gas_and_sequence(
+                self.apply_gas_and_sequence(
                     &mut changeset,
                     sender_addr,
                     base_gas_cost.min(balance),
@@ -231,7 +231,7 @@ impl super::BlockchainEngine {
                     "Insufficient gas object balance for maximum gas: need {max_gas_cost}, have {payment_object_balance}"
                 );
                 changeset.mark_failed(msg);
-                Self::apply_gas_and_sequence(
+                self.apply_gas_and_sequence(
                     &mut changeset,
                     sender_addr,
                     base_gas_cost.min(payment_object_balance),
@@ -336,7 +336,7 @@ impl super::BlockchainEngine {
                             changeset.mark_failed(format!("Execution failed: {e}"));
                         }
                     }
-                    Self::apply_gas_and_sequence(
+                    self.apply_gas_and_sequence(
                         &mut changeset,
                         sender_addr,
                         base_gas_cost,
@@ -363,7 +363,7 @@ impl super::BlockchainEngine {
                             None
                         }
                     };
-                    Self::apply_gas_and_sequence(
+                    self.apply_gas_and_sequence(
                         &mut changeset,
                         sender_addr,
                         base_gas_cost,
@@ -471,7 +471,7 @@ impl super::BlockchainEngine {
         );
         let charged_gas_cost =
             charged_gas_units.checked_mul(unit_price).context("Transaction gas cost overflow")?;
-        Self::apply_gas_and_sequence(
+        self.apply_gas_and_sequence(
             &mut changeset,
             sender_addr,
             charged_gas_cost,

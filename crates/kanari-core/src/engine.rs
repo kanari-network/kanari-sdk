@@ -15,7 +15,7 @@ use kanari_move_runtime_v2::state::StateManager;
 use kanari_move_runtime_v2::storage::object_storage::StoredObject;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use kanari_rpc_api::ObjectInfo;
-use kanari_types::address::Address as KanariAddress;
+use kanari_types::address::{Address as KanariAddress, GenesisAddresses};
 use kanari_types::coin::CoinModule;
 use kanari_types::collection::CollectionModule;
 use kanari_types::env::{
@@ -278,6 +278,10 @@ pub struct BlockchainEngine {
     mempool: Arc<RwLock<MempoolState>>,
     invalid_pending_drop_count: Arc<AtomicU64>,
     pub persistent_store: Option<Arc<PersistentStore>>,
+    /// Deployment genesis addresses fixed at genesis creation (dev supply
+    /// recipient + DAO fee collector). Persisted in the chain store for
+    /// persistent engines; canonical for in-memory engines.
+    pub(crate) genesis_addresses: GenesisAddresses,
     // Reusable pool of MoveRuntime instances for parallel execution
     pub runtime_pool: Vec<kanari_move_runtime_v2::move_runtime::MoveRuntime>,
     // LRU cache for frequently requested merkle proofs
