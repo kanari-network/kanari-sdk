@@ -225,7 +225,23 @@ fn validate_start_authority_config(
     authorities: &Option<Vec<String>>,
 ) -> Result<()> {
     match (authority_id.as_ref(), authorities.as_ref()) {
-        (Some(_), Some(authorities)) if !authorities.is_empty() => Ok(()),
+        (Some(_), Some(authorities)) if !authorities.is_empty() => {
+            // Single-authority DAG startup is a deliberate, explicit
+            // opt-in: one authority can equivocate undetectably, so the
+            // operator must acknowledge it instead of drifting into it by
+            // omission. The Local command remains the local-only path and
+            // is unaffected.
+            if authorities.len() == 1
+                && std::env::var("KANARI_ALLOW_SINGLE_AUTHORITY").ok().as_deref() != Some("1")
+            {
+                anyhow::bail!(
+                    "single-authority DAG startup requires explicit opt-in: set \
+                     KANARI_ALLOW_SINGLE_AUTHORITY=1 to run with one authority, or \
+                     configure multiple authorities"
+                );
+            }
+            Ok(())
+        }
         (Some(_), Some(_)) => {
             anyhow::bail!("DAG multi-node start requires a non-empty --authorities list")
         }

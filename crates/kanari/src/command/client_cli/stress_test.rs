@@ -165,9 +165,9 @@ pub struct StressTest {
     #[arg(short, long, default_value_t = 1000)]
     pub count: u64,
 
-    /// Wallet password
+    /// Wallet password. If omitted, KANARI_WALLET_PASSWORD or the interactive prompt is used.
     #[arg(short, long)]
-    pub password: String,
+    pub password: Option<String>,
 
     /// Request tokens from dev faucet first (funds the sender)
     #[arg(long)]
@@ -217,7 +217,7 @@ impl StressTest {
         let mut rpc = rpc_endpoints[active_rpc_index].clone();
         let from_addr = resolve_sender(self.from.clone())?;
         let to_addr = normalize_addr(&self.to)?;
-        let wallet = load_wallet_for(&from_addr, Some(self.password.clone()))?;
+        let wallet = load_wallet_for(&from_addr, self.password.clone())?;
         let (gas_limit, gas_price) = resolve_transaction_gas(None, None);
 
         let amount_mist = kanari_types::gas_coin::GasModule::parse_kanari_to_mist(&self.amount)

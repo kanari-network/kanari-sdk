@@ -1,13 +1,12 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::command::client_cli::tx_submit::wait_for_commit_if_needed;
 use crate::command::common::{
     check_node_connection, get_rpc_endpoint, get_sender_for_tx, load_wallet_for, resolve_sender,
     resolve_transaction_gas,
 };
-use crate::command::rpc_helpers::{
-    should_wait_for_commit, sign_and_call_function, wait_for_transaction_commit,
-};
+use crate::command::rpc_helpers::sign_and_call_function;
 use crate::command::tx_output::print_transaction_status;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
@@ -15,7 +14,6 @@ use kanari_rpc_api::{BuildCallFunctionRequest, BuildNativeCoinConsolidationReque
 use kanari_rpc_client::RpcClient;
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::gas_coin::GasModule;
-use std::time::Duration;
 
 const MAX_AUTO_CONSOLIDATION_STEPS: usize = 16;
 
@@ -27,9 +25,9 @@ pub struct Burn {
     /// Amount in Kanari to burn (exact decimal, e.g. "12.5")
     #[arg(short, long)]
     pub amount: String,
-    /// Wallet password
+    /// Wallet password. If omitted, KANARI_WALLET_PASSWORD or the interactive prompt is used.
     #[arg(short, long)]
-    pub password: String,
+    pub password: Option<String>,
 
     /// RPC endpoint
     #[clap(long = "rpc")]
@@ -43,35 +41,10 @@ impl Burn {
             || message.contains("Native burn requires one Coin<")
     }
 
-    async fn wait_for_commit_if_needed(
-        client: &RpcClient,
-        status: &kanari_rpc_api::TransactionStatus,
-        label: &str,
-    ) -> Result<()> {
-        if should_wait_for_commit(
-            status.success,
-            status.previewed,
-            status.submitted,
-            status.committed,
-        ) {
-            let committed = wait_for_transaction_commit(
-                client,
-                &status.hash,
-                Duration::from_secs(20),
-                Duration::from_millis(400),
-            )
-            .await
-            .with_context(|| format!("{label} transaction did not commit in time"))?;
-            print_transaction_status(&format!("  {label} Final: "), &committed);
-        }
-
-        Ok(())
-    }
-
     pub async fn execute(&self) -> Result<()> {
         let rpc = get_rpc_endpoint(self.rpc_endpoint.clone());
         let from_addr = resolve_sender(self.from.clone())?;
-        let wallet = load_wallet_for(&from_addr, Some(self.password.clone()))?;
+        let wallet = load_wallet_for(&from_addr, self.password.clone())?;
         let (gas_limit, gas_price) = resolve_transaction_gas(None, None);
 
         eprintln!("Burning Kanari tokens...");
@@ -144,8 +117,7 @@ impl Burn {
                         .await
                         .context("Failed to submit native coin consolidation for burn")?;
                     print_transaction_status("  Consolidate: ", &consolidate_status);
-                    Self::wait_for_commit_if_needed(&client, &consolidate_status, "Consolidate")
-                        .await?;
+                    wait_for_commit_if_needed(&client, &consolidate_status, "Consolidate").await?;
                 }
                 Err(error) => {
                     return Err(error).with_context(|| {
@@ -172,7 +144,7 @@ impl Burn {
             .await
             .context("Failed to submit burn transaction")?;
         print_transaction_status("  ", &status);
-        Self::wait_for_commit_if_needed(&client, &status, "Burn").await?;
+        wait_for_commit_if_needed(&client, &status, "Burn").await?;
 
         Ok(())
     }

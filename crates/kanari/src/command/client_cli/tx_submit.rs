@@ -10,7 +10,10 @@ use crate::command::common::{
     check_node_connection, get_rpc_endpoint, get_sender_for_tx, load_wallet_for, normalize_addr,
     resolve_sender, resolve_transaction_gas,
 };
-use crate::command::rpc_helpers::{object_input_from_object_id, sign_and_call_function};
+use crate::command::rpc_helpers::{
+    object_input_from_object_id, should_wait_for_commit, sign_and_call_function,
+    wait_for_transaction_commit,
+};
 use crate::command::tx_output::print_transaction_status;
 use anyhow::{Context, Result};
 use kanari_rpc_api::BuildCallFunctionRequest;
@@ -41,6 +44,13 @@ pub async fn resolve_tx(
     gas_price: Option<u64>,
 ) -> Result<(ResolvedTx, RpcClient)> {
     let rpc = get_rpc_endpoint(rpc_endpoint);
+    if is_plaintext_remote_endpoint(&rpc) {
+        eprintln!(
+            "Warning: RPC endpoint {rpc} uses plaintext HTTP on a non-loopback host. \
+             A compromised or spoofed endpoint could alter prepared transactions \
+             before signing. Prefer HTTPS or a loopback/tunneled endpoint."
+        );
+    }
     let sender_normalized = resolve_sender(from)?;
     let wallet = load_wallet_for(&sender_normalized, password)?;
     let (gas_limit, gas_price) = resolve_transaction_gas(gas_limit, gas_price);
@@ -108,6 +118,45 @@ pub async fn submit_entry(
     Ok(())
 }
 
+/// Wait for a submitted transaction to commit when the node only previewed
+/// or submitted it, printing the final status. Shared by every client_cli
+/// command that submits then finalizes a transaction.
+pub async fn wait_for_commit_if_needed(
+    client: &RpcClient,
+    status: &kanari_rpc_api::TransactionStatus,
+    label: &str,
+) -> Result<()> {
+    wait_for_commit_with_timeout(client, status, label, std::time::Duration::from_secs(20)).await?;
+    Ok(())
+}
+
+/// Like [`wait_for_commit_if_needed`] but with a caller-chosen timeout and
+/// returning the final status (the input status unchanged when no wait was
+/// needed), for long-running maintenance flows such as consolidation
+/// batches on slow nodes.
+pub async fn wait_for_commit_with_timeout(
+    client: &RpcClient,
+    status: &kanari_rpc_api::TransactionStatus,
+    label: &str,
+    timeout: std::time::Duration,
+) -> Result<kanari_rpc_api::TransactionStatus> {
+    if should_wait_for_commit(status.success, status.previewed, status.submitted, status.committed)
+    {
+        let committed = wait_for_transaction_commit(
+            client,
+            &status.hash,
+            timeout,
+            std::time::Duration::from_millis(400),
+        )
+        .await
+        .with_context(|| format!("{label} transaction did not commit in time"))?;
+        print_transaction_status(&format!("  {label} Final: "), &committed);
+        Ok(committed)
+    } else {
+        Ok(status.clone())
+    }
+}
+
 pub fn bcs_addr(addr_normalized: &str) -> Result<Vec<u8>> {
     bcs::to_bytes(
         &move_core_types::account_address::AccountAddress::from_hex_literal(addr_normalized)
@@ -126,4 +175,42 @@ pub fn bcs_bool(v: bool) -> Result<Vec<u8>> {
 
 pub fn bcs_string(s: &str) -> Result<Vec<u8>> {
     bcs::to_bytes(&s.as_bytes().to_vec()).context("Failed to BCS-encode string")
+}
+
+/// True when `endpoint` is plaintext HTTP to a non-loopback host (the
+/// signing flows would send prepared transactions to it unsigned-response
+/// blind). Loopback and HTTPS endpoints are not flagged.
+fn is_plaintext_remote_endpoint(endpoint: &str) -> bool {
+    let Some(rest) = endpoint.strip_prefix("http://") else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        after_bracket.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") || host == "::1" {
+        return false;
+    }
+    !host.parse::<std::net::Ipv4Addr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_plaintext_remote_endpoint;
+
+    #[test]
+    fn plaintext_remote_detection() {
+        // Loopback / HTTPS are fine.
+        assert!(!is_plaintext_remote_endpoint("http://127.0.0.1:6767"));
+        assert!(!is_plaintext_remote_endpoint("http://127.0.0.2:6767"));
+        assert!(!is_plaintext_remote_endpoint("http://localhost:6767"));
+        assert!(!is_plaintext_remote_endpoint("http://[::1]:6767"));
+        assert!(!is_plaintext_remote_endpoint("https://node.example.com:443"));
+        // Plaintext to a LAN/remote host is flagged.
+        assert!(is_plaintext_remote_endpoint("http://192.168.1.100:19001"));
+        assert!(is_plaintext_remote_endpoint("http://node.example.com:6767"));
+        assert!(is_plaintext_remote_endpoint("http://0.0.0.0:6767"));
+    }
 }
