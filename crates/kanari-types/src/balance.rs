@@ -95,7 +95,8 @@ impl BalanceModule {
     /// Whether a struct tag is the canonical `0x2::balance::Balance<T>`.
     #[must_use]
     pub fn is_balance_struct_tag(struct_tag: &StructTag) -> bool {
-        struct_tag.module.as_str() == Self::BALANCE_MODULE
+        struct_tag.address == Address::kanari_system_account_address()
+            && struct_tag.module.as_str() == Self::BALANCE_MODULE
             && struct_tag.name.as_str() == Self::BALANCE_STRUCT
     }
 

@@ -27,6 +27,22 @@ pub(super) enum PreferredAccess<'a> {
 }
 
 pub(super) fn preferred_access(tx: &Transaction) -> PreferredAccess<'_> {
+    // Programmable transactions carry per-command inputs; apply the same
+    // precedence across the union of all commands.
+    if let Transaction::Programmable { commands, .. } = tx {
+        if let Some(input) = commands
+            .iter()
+            .flat_map(|command| command.object_inputs().iter())
+            .find(|input| input.mutable)
+        {
+            return PreferredAccess::MutObject(input);
+        }
+        if let Some(input) =
+            commands.iter().flat_map(|command| command.object_inputs().iter()).next()
+        {
+            return PreferredAccess::Object(input);
+        }
+    }
     let inputs = tx.object_inputs_ref();
     if let Some(input) = inputs.iter().find(|input| input.mutable) {
         return PreferredAccess::MutObject(input);

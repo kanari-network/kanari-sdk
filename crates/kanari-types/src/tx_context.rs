@@ -91,6 +91,27 @@ impl TxContextModule {
     /// Fresh `TxContext` values start with no ids created.
     pub const DEFAULT_IDS_CREATED: u64 = 0;
 
+    /// Derive the fresh object address for `(tx_hash, ids_created)`, exactly
+    /// as the `derive_id` native does (`0xf1 || tx_hash || counter`, Blake2b-256).
+    /// Returns `None` unless `tx_hash` is a 32-byte transaction digest. Native
+    /// PTB commands (e.g. `SplitCoins`) use this to mint ids that cannot
+    /// collide with ids derived inside Move calls of the same transaction.
+    pub fn derive_object_address(
+        tx_hash: &[u8],
+        ids_created: u64,
+    ) -> Option<move_core_types::account_address::AccountAddress> {
+        use blake2::{Blake2b, Digest};
+        if tx_hash.len() != Self::TX_HASH_LENGTH as usize {
+            return None;
+        }
+        let mut hasher = Blake2b::<blake2::digest::consts::U32>::new();
+        hasher.update([0xf1]);
+        hasher.update(tx_hash);
+        hasher.update(ids_created.to_le_bytes());
+        let digest = hasher.finalize();
+        move_core_types::account_address::AccountAddress::from_bytes(digest.as_slice()).ok()
+    }
+
     /// Abort codes from `tx_context.move`.
     pub const E_BAD_TX_HASH_LENGTH: u64 = 0;
     pub const E_NO_IDS_CREATED: u64 = 1;
@@ -161,6 +182,21 @@ mod tests {
         assert_eq!(ctx.tx_hash(), &tx_hash);
         assert_eq!(ctx.epoch_timestamp_ms(), 1_600_000_000);
         assert_eq!(ctx.ids_created(), 2);
+    }
+
+    #[test]
+    fn derive_object_address_matches_sui_vector() {
+        let tx_digest: Vec<u8> = (0..32).collect();
+        let object_id =
+            TxContextModule::derive_object_address(&tx_digest, 7).expect("valid digest");
+        assert_eq!(
+            object_id,
+            AccountAddress::from_hex_literal(
+                "0x8ed0605189df8c9a7532bdf2ca8d5287d20c5b569e30219263b04bccab9b23bd"
+            )
+            .unwrap()
+        );
+        assert!(TxContextModule::derive_object_address(&[0; 31], 0).is_none());
     }
 
     #[test]

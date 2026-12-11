@@ -22,6 +22,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 hex = { workspace = true }
 sha3 = { workspace = true }
+blake2 = { workspace = true }
 kanari-crypto = { workspace = true }
 tracing = { workspace = true }
 bcs = { workspace = true }

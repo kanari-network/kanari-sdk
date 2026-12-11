@@ -8,7 +8,9 @@ use move_core_types::account_address::AccountAddress;
 use serde::{Deserialize, Serialize};
 use tracing::error;
 
-use super::{GasPayment, NativeCall, ObjectInput, ObjectOwnerKind, ObjectRef, PublishedModule};
+use super::{
+    GasPayment, NativeCall, ObjectInput, ObjectOwnerKind, ObjectRef, PtbCommand, PublishedModule,
+};
 
 /// Transaction types in Kanari blockchain
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +61,23 @@ pub enum Transaction {
         gas_limit: u64,
         gas_price: u64,
     },
+    /// Programmable transaction block (PTB v1): a sequence of Move calls
+    /// executed atomically as one transaction. Appended last so existing
+    /// variant discriminants (and persisted BCS) are unchanged.
+    ///
+    /// Each command declares its own object inputs and full positional args.
+    /// Later commands may reference objects created by earlier commands via
+    /// `PtbArg::CreatedObject`, return values via `PtbArg::Result`, and
+    /// vector elements via `PtbArg::NestedResult`. Publish/upgrade commands
+    /// are not part of the block language; publish with the standalone
+    /// package transactions instead.
+    Programmable {
+        sender: String,
+        commands: Vec<PtbCommand>,
+        gas_payment: Option<GasPayment>,
+        gas_limit: u64,
+        gas_price: u64,
+    },
 }
 
 impl Transaction {
@@ -88,6 +107,7 @@ impl Transaction {
             | Transaction::UpgradeModule { sender, .. }
             | Transaction::UpgradePackage { sender, .. } => sender,
             Transaction::ExecuteFunction { sender, .. } => sender,
+            Transaction::Programmable { sender, .. } => sender,
         }
     }
 
@@ -102,6 +122,7 @@ impl Transaction {
             | Transaction::UpgradeModule { gas_limit, .. }
             | Transaction::UpgradePackage { gas_limit, .. } => *gas_limit,
             Transaction::ExecuteFunction { gas_limit, .. } => *gas_limit,
+            Transaction::Programmable { gas_limit, .. } => *gas_limit,
         }
     }
 
@@ -112,6 +133,7 @@ impl Transaction {
             | Transaction::UpgradeModule { gas_price, .. }
             | Transaction::UpgradePackage { gas_price, .. } => *gas_price,
             Transaction::ExecuteFunction { gas_price, .. } => *gas_price,
+            Transaction::Programmable { gas_price, .. } => *gas_price,
         }
     }
 
@@ -177,7 +199,7 @@ impl Transaction {
             | Transaction::UpgradePackage { modules, .. } => {
                 keys.extend(modules.iter().map(|module| format!("module:{}", module.module_name)));
             }
-            Transaction::ExecuteFunction { .. } => {}
+            Transaction::ExecuteFunction { .. } | Transaction::Programmable { .. } => {}
         }
         keys.sort();
         keys.dedup();
@@ -185,17 +207,27 @@ impl Transaction {
     }
 
     pub fn object_inputs(&self) -> Vec<ObjectInput> {
-        self.object_inputs_ref().to_vec()
+        match self {
+            Transaction::Programmable { commands, .. } => commands
+                .iter()
+                .flat_map(|command| command.object_inputs().iter().cloned())
+                .collect(),
+            _ => self.object_inputs_ref().to_vec(),
+        }
     }
 
     /// Borrowed object inputs for hot admission paths that only read metadata.
+    /// Programmable transactions carry per-command inputs with no single
+    /// contiguous slice, so this returns `&[]` for them; callers that need
+    /// the union use [`Self::object_inputs`] or [`Self::object_access_keys`].
     pub fn object_inputs_ref(&self) -> &[ObjectInput] {
         match self {
             Transaction::ExecuteFunction { object_inputs, .. } => object_inputs.as_slice(),
             Transaction::PublishModule { .. }
             | Transaction::PublishPackage { .. }
             | Transaction::UpgradeModule { .. }
-            | Transaction::UpgradePackage { .. } => &[],
+            | Transaction::UpgradePackage { .. }
+            | Transaction::Programmable { .. } => &[],
         }
     }
 
@@ -206,7 +238,8 @@ impl Transaction {
             | Transaction::PublishModule { gas_payment, .. }
             | Transaction::PublishPackage { gas_payment, .. }
             | Transaction::UpgradeModule { gas_payment, .. }
-            | Transaction::UpgradePackage { gas_payment, .. } => gas_payment.as_ref(),
+            | Transaction::UpgradePackage { gas_payment, .. }
+            | Transaction::Programmable { gas_payment, .. } => gas_payment.as_ref(),
         }
     }
 
@@ -215,6 +248,10 @@ impl Transaction {
         match self {
             Transaction::ExecuteFunction { object_inputs, .. } => object_inputs
                 .iter()
+                .any(|input| matches!(input.owner, Some(ObjectOwnerKind::Shared { .. }))),
+            Transaction::Programmable { commands, .. } => commands
+                .iter()
+                .flat_map(|command| command.object_inputs().iter())
                 .any(|input| matches!(input.owner, Some(ObjectOwnerKind::Shared { .. }))),
             _ => false,
         }
@@ -226,7 +263,8 @@ impl Transaction {
             Transaction::PublishModule { gas_payment, .. }
             | Transaction::PublishPackage { gas_payment, .. }
             | Transaction::UpgradeModule { gas_payment, .. }
-            | Transaction::UpgradePackage { gas_payment, .. } => gas_payment.clone(),
+            | Transaction::UpgradePackage { gas_payment, .. }
+            | Transaction::Programmable { gas_payment, .. } => gas_payment.clone(),
         }
     }
 
@@ -238,17 +276,25 @@ impl Transaction {
                 | Transaction::PublishPackage { .. }
                 | Transaction::UpgradeModule { .. }
                 | Transaction::UpgradePackage { .. }
+                | Transaction::Programmable { .. }
         )
     }
 
     pub fn object_access_keys(&self) -> Vec<String> {
-        let mut keys = self
-            .object_inputs_ref()
-            .iter()
-            // Conflict identity is the object itself. Access role must not create a
-            // separate namespace, otherwise read/write and gas/input aliases look disjoint.
-            .map(|input| format!("object:{}", input.object_ref.object_id))
-            .collect::<Vec<_>>();
+        // Conflict identity is the object itself. Access role must not create a
+        // separate namespace, otherwise read/write and gas/input aliases look disjoint.
+        let mut keys = match self {
+            Transaction::Programmable { commands, .. } => commands
+                .iter()
+                .flat_map(|command| command.object_inputs().iter())
+                .map(|input| format!("object:{}", input.object_ref.object_id))
+                .collect::<Vec<_>>(),
+            _ => self
+                .object_inputs_ref()
+                .iter()
+                .map(|input| format!("object:{}", input.object_ref.object_id))
+                .collect::<Vec<_>>(),
+        };
 
         if let Some(gas_payment) = self.gas_payment_ref() {
             keys.extend(
@@ -362,6 +408,7 @@ impl Transaction {
                 names.burn
             }
             Transaction::ExecuteFunction { .. } => "call",
+            Transaction::Programmable { .. } => "programmable",
         }
     }
 
