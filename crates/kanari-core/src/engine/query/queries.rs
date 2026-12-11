@@ -176,17 +176,6 @@ impl BlockchainEngine {
             .collect())
     }
 
-    /// Dumps the canonical state snapshot as key-value pairs.
-    ///
-    /// # Panics
-    /// Panics only when persistent state cannot be read or is malformed. Prefer
-    /// `try_canonical_state_snapshot_dump` in fallible paths.
-    #[must_use]
-    pub fn canonical_state_snapshot_dump(&self, limit: Option<usize>) -> Vec<(String, String)> {
-        self.try_canonical_state_snapshot_dump(limit)
-            .expect("canonical snapshot dump requires readable, well-formed persistent state")
-    }
-
     /// Describes the first diverging entry between two maps, if any.
     /// Key/value rendering is injected so byte maps and string maps share
     /// one comparison loop with identical conflict decisions.
@@ -243,18 +232,6 @@ impl BlockchainEngine {
             |key| String::from_utf8_lossy(key).into_owned(),
             |value| hex::encode(value),
         ))
-    }
-
-    /// Returns the first diverging key between two engines' canonical states.
-    ///
-    /// # Panics
-    /// Panics only when persistent state cannot be read or is malformed. Prefer
-    /// `try_first_canonical_state_divergence` in fallible paths.
-    #[must_use]
-    pub fn first_canonical_state_divergence(&self, other: &Self) -> Option<String> {
-        self.try_first_canonical_state_divergence(other).expect(
-            "canonical state divergence check requires readable, well-formed persistent state",
-        )
     }
 
     /// Returns the hex-encoded hash of the latest checkpoint.
@@ -423,21 +400,25 @@ impl BlockchainEngine {
     /// Returns the bytecode of a module at the given address, or None if not found.
     #[must_use]
     pub fn get_module_bytecode(&self, address: &str, module_name: &str) -> Option<Vec<u8>> {
-        use move_core_types::{identifier::Identifier, language_storage::ModuleId};
+        use move_core_types::identifier::Identifier;
 
         let addr = match KanariAddress::parse_to_account_address(address) {
             Ok(a) => a,
             Err(_) => return None,
         };
 
-        let ident = match Identifier::new(module_name) {
-            Ok(i) => i,
-            Err(_) => return None,
-        };
+        // Validate the module name parses as an identifier (same gate the
+        // runtime cache path applied) before building the storage key.
+        if Identifier::new(module_name).is_err() {
+            return None;
+        }
 
-        let module_id = ModuleId::new(addr, ident);
-        let runtime = &self.runtime_pool[0];
-        runtime.get_module_bytes(&module_id)
+        // Single authoritative source: canonical engine state. Runtime
+        // module caches are execution-local accelerators and must not be
+        // consulted here — they miss modules published before this
+        // process started or through other runtime instances.
+        let key = kanari_move_runtime_v2::storage::keys::module_key(&addr, module_name);
+        self.state_read().load_internal::<Vec<u8>>(key.as_bytes()).ok().flatten()
     }
 
     /// Lists all deployed modules as (address, `module_name`) pairs.

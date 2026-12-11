@@ -5,6 +5,11 @@
 use super::BlockchainEngine;
 use super::runtime_guards::strict_guard_required;
 use crate::consensus::Checkpoint;
+use crate::engine::test_support::{
+    fund_sender_with_coin, fund_sender_with_coin_type, native_coin_data, native_coin_object_ref,
+    native_coin_object_ref_legacy, ptb_sign, sender_account, signed_native_burn_with_gas_object,
+    signed_transfer_from, signed_transfer_with_refs, snapshot_preview, transaction_coin_balance,
+};
 use crate::engine::{
     MAX_PENDING_PER_PRIMARY_ACCESS_LANE, MAX_PENDING_PER_SENDER, MAX_TRANSACTION_OBJECTS,
     ObjectRaceError, PersistedTransactionLocation, decode_hex_exact,
@@ -53,180 +58,6 @@ fn atomic_file_write_replaces_existing_contents() {
     write_file_atomically(&path, b"second").unwrap();
 
     assert_eq!(std::fs::read(path).unwrap(), b"second");
-}
-
-fn snapshot_preview(engine: &BlockchainEngine, limit: usize) -> String {
-    format!("{:?}", engine.canonical_state_snapshot_dump(Some(limit)))
-}
-
-fn native_coin_object_ref(sender_address: &str, object_id: &str, balance: u64) -> ObjectRef {
-    let coin_data = native_coin_data(object_id, balance);
-    let owner_kind = kanari_types::transaction::ObjectOwnerKind::AddressOwner(
-        AccountAddress::from_hex_literal(sender_address).unwrap().to_hex_literal(),
-    );
-    let digest =
-        object_digest_v1(object_id, 1, &owner_kind, &CoinModule::coin_type(GAS_COIN), &coin_data);
-    ObjectRef::new(object_id.to_string(), 1, digest)
-}
-
-/// Legacy helper for tests that don't have a clear sender address.
-/// Uses the object_id as the owner (incorrect but matches old test expectations).
-fn native_coin_object_ref_legacy(object_id: &str, balance: u64) -> ObjectRef {
-    native_coin_object_ref(object_id, object_id, balance)
-}
-
-fn native_coin_data(object_id: &str, balance: u64) -> Vec<u8> {
-    let mut coin_data = vec![0u8; 40];
-    if let Ok(addr) = AccountAddress::from_hex_literal(object_id) {
-        coin_data[..32].copy_from_slice(addr.as_ref());
-    }
-    coin_data[32..40].copy_from_slice(&balance.to_le_bytes());
-    coin_data
-}
-
-fn signed_transfer_from(sender: &kanari_crypto::keys::KeyPair) -> SignedTransaction {
-    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
-    let sender_addr = &sender.address;
-    let tx = Transaction::new_transfer_with_object_ref(
-        sender.tagged_address(),
-        native_coin_object_ref(sender_addr, "0xaaaa", 1_000_000),
-        recipient.address,
-        1,
-    );
-    let mut signed_tx = SignedTransaction::new(tx);
-    signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
-    signed_tx
-}
-
-fn signed_transfer_with_refs(
-    sender: &kanari_crypto::keys::KeyPair,
-    recipient: &str,
-    coin_object_id: &str,
-    coin_balance: u64,
-    gas_object_id: &str,
-    gas_balance: u64,
-) -> SignedTransaction {
-    let sender_addr = &sender.address;
-    let mut tx = Transaction::new_transfer_with_object_ref_and_gas(
-        sender.tagged_address(),
-        native_coin_object_ref(sender_addr, coin_object_id, coin_balance),
-        recipient.to_string(),
-        1,
-        100_000,
-        1,
-    );
-    if let Transaction::ExecuteFunction { gas_payment: Some(gas_payment), .. } = &mut tx {
-        gas_payment.payment_objects =
-            vec![native_coin_object_ref(sender_addr, gas_object_id, gas_balance)];
-    }
-    let mut signed_tx = SignedTransaction::new(tx);
-    signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
-    signed_tx
-}
-
-fn signed_native_burn_with_gas_object(
-    sender: &kanari_crypto::keys::KeyPair,
-    coin_object_id: &str,
-    coin_balance: u64,
-) -> SignedTransaction {
-    let sender_addr = &sender.address;
-    let mut tx = Transaction::new_burn_with_gas(sender.tagged_address(), 1, 100_000, 1);
-    if let Transaction::ExecuteFunction { gas_payment, .. } = &mut tx {
-        *gas_payment = Some(GasPayment {
-            payment_objects: vec![native_coin_object_ref(
-                sender_addr,
-                coin_object_id,
-                coin_balance,
-            )],
-            owner: sender.address.clone(),
-            budget: 100_000,
-            price: 1,
-            coin_type: None,
-            price_version: None,
-        });
-    }
-    let mut signed_tx = SignedTransaction::new(tx);
-    signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
-    signed_tx
-}
-
-fn transaction_coin_balance(data: &[u8]) -> u64 {
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&data[32..40]);
-    u64::from_le_bytes(bytes)
-}
-
-fn fund_sender_with_coin(
-    engine: &BlockchainEngine,
-    address: &str,
-    coin_object_id: &str,
-    balance: u64,
-) {
-    fund_sender_with_coin_type(engine, address, coin_object_id, balance, GAS_COIN);
-}
-
-fn fund_sender_with_coin_type(
-    engine: &BlockchainEngine,
-    address: &str,
-    coin_object_id: &str,
-    balance: u64,
-    token_type: &str,
-) {
-    let addr = AccountAddress::from_hex_literal(address).unwrap();
-    let coin_data = native_coin_data(coin_object_id, balance);
-    let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
-
-    let mut create_coin = ChangeSet::new();
-    create_coin.created_objects.push((
-        coin_object_id.to_string(),
-        CreatedObject {
-            owner: addr,
-            owner_kind: kanari_types::transaction::ObjectOwnerKind::AddressOwner(
-                addr.to_hex_literal(),
-            ),
-            uid: None,
-            id: None,
-            type_: CoinModule::coin_type(token_type),
-            data: coin_data,
-            version: 1,
-        },
-    ));
-    // Track non-native supply in the treasury object so supply invariants
-    // (visible <= total) hold when the funded coin is later used as gas.
-    // Updating the TreasuryCap object's data keeps the on-chain total in step
-    // with the visible balance, and persist_treasury_cap_state syncs the
-    // persisted supply record for subsequent mints to read. Native supply is
-    // derived from the coin objects themselves, so no scalar update is needed.
-    let normalized = CoinModule::normalize_token_type(token_type);
-    let cap_type = format!("0x2::coin::TreasuryCap<{}>", normalized);
-    if let Ok(caps) = state.query_objects(None, None, Some(&cap_type), None, None) {
-        if let Some((cap_id, _)) = caps.into_iter().next() {
-            if let Ok(Some(stored)) = state.get_object(&cap_id) {
-                let current = if stored.data.len() >= 40 {
-                    u64::from_le_bytes(stored.data[32..40].try_into().unwrap_or([0; 8]))
-                } else {
-                    0
-                };
-                let next_total = current.saturating_add(balance);
-                let mut updated = stored;
-                updated.data[32..40].copy_from_slice(&next_total.to_le_bytes());
-                updated.version = updated.version.saturating_add(1);
-                create_coin.created_objects.push((
-                    cap_id,
-                    kanari_move_runtime_v2::changeset::CreatedObject {
-                        owner: updated.owner,
-                        owner_kind: updated.owner_kind,
-                        uid: updated.uid,
-                        id: updated.id,
-                        type_: updated.type_,
-                        data: updated.data,
-                        version: updated.version,
-                    },
-                ));
-            }
-        }
-    }
-    state.apply_changeset_without_supply_validation(&create_coin).unwrap();
 }
 
 #[test]
@@ -626,6 +457,85 @@ fn pay_split_transaction_keeps_owner_indexes_unique_and_verifiable() {
         uniq.dedup();
         assert_eq!(owned.len(), uniq.len(), "owner index must not contain duplicates");
     }
+}
+
+#[test]
+fn execution_deleting_gas_coin_fails_deterministically_without_halting() {
+    // Regression: a Move call that deletes its own gas coin (here
+    // `coin::join_entry` consuming the gas coin by value) used to produce
+    // a successful changeset whose fee coin had no corresponding debit.
+    // Strict supply validation then rejected the whole checkpoint
+    // forever. Execution must convert it to a deterministic failure that
+    // debits the still-existing gas coin instead.
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let primary_coin_id = "0x000000000000000000000000000000000000000000000000000000000000db01";
+    let gas_coin_id = "0x000000000000000000000000000000000000000000000000000000000000db02";
+    fund_sender_with_coin(&engine, &sender.address, primary_coin_id, 2_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_coin_id, 1_000_000);
+
+    let tx = Transaction::ExecuteFunction {
+        sender: sender.tagged_address(),
+        module: "0x2::coin".to_string(),
+        function: "join_entry".to_string(),
+        type_args: vec![GAS_COIN.to_string()],
+        args: vec![
+            bcs::to_bytes(&AccountAddress::from_hex_literal(primary_coin_id).unwrap()).unwrap(),
+            bcs::to_bytes(&AccountAddress::from_hex_literal(gas_coin_id).unwrap()).unwrap(),
+        ],
+        object_inputs: vec![
+            ObjectInput {
+                object_ref: native_coin_object_ref(&sender.address, primary_coin_id, 2_000_000),
+                owner: Some(ObjectOwnerKind::AddressOwner(sender.address.clone())),
+                mutable: true,
+            },
+            ObjectInput {
+                object_ref: native_coin_object_ref(&sender.address, gas_coin_id, 1_000_000),
+                owner: Some(ObjectOwnerKind::AddressOwner(sender.address.clone())),
+                mutable: true,
+            },
+        ],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![native_coin_object_ref(&sender.address, gas_coin_id, 1_000_000)],
+            owner: sender.address.clone(),
+            budget: 100_000,
+            price: 1,
+            coin_type: Some(GAS_COIN.to_string()),
+            price_version: None,
+        }),
+        gas_limit: 100_000,
+        gas_price: 1,
+    };
+    let mut signed = SignedTransaction::new(tx);
+    signed.sign(&sender.private_key, sender.curve_type).unwrap();
+
+    let changeset = engine
+        .execute_transaction_with_runtime_internal(
+            &signed.transaction,
+            signed.transaction_hash(),
+            &engine.runtime_pool[0],
+            &engine.state,
+            false,
+            Some(123),
+            false,
+        )
+        .unwrap();
+    assert!(!changeset.success, "deleting the gas coin must fail deterministically, got success");
+    assert!(
+        changeset.error_message.as_deref().is_some_and(|msg| msg.contains("gas coin")),
+        "failure must name the gas coin deletion: {:?}",
+        changeset.error_message
+    );
+
+    // The failed changeset applies cleanly: no join happened, the gas
+    // coin still exists and was debited exactly the fee.
+    let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
+    state.apply_changeset(&changeset).unwrap();
+    let primary = state.get_object(primary_coin_id).unwrap().expect("primary coin survives");
+    assert_eq!(transaction_coin_balance(&primary.data), 2_000_000);
+    let gas = state.get_object(gas_coin_id).unwrap().expect("gas coin must survive");
+    assert!(transaction_coin_balance(&gas.data) < 1_000_000);
+    state.validate_no_lost_tokens().unwrap();
 }
 
 #[test]
@@ -1532,6 +1442,176 @@ fn restarted_engine_allows_empty_dag_progress_without_committing_checkpoint() {
 }
 
 #[test]
+fn legacy_genesis_database_is_always_refused() {
+    // A database created under a previous framework genesis (different
+    // canonical root) must refuse to boot with a clear reset message.
+    // There is deliberately no legacy-boot opt-in: the removed
+    // KANARI_ALLOW_LEGACY_GENESIS env var must have no effect.
+    let temp_dir = tempfile::tempdir().unwrap();
+    let data_dir = temp_dir.path().to_str().unwrap();
+
+    let _tx_hash = {
+        let engine = BlockchainEngine::new_dir(data_dir).unwrap();
+        let sender = generate_keypair(CurveType::Ed25519).unwrap();
+        let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+        fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 2_000_000);
+        fund_sender_with_coin(&engine, &sender.address, "0x1001", 1_000_000);
+        let signed = signed_transfer_with_refs(
+            &sender,
+            &recipient.address,
+            "0xaaaa",
+            2_000_000,
+            "0x1001",
+            1_000_000,
+        );
+        let hash = signed.transaction_hash().to_vec();
+        engine.submit_transactions_batch(vec![signed]).unwrap();
+        engine.produce_checkpoint().unwrap();
+        assert_eq!(engine.get_stats().height, 1);
+        hash
+    };
+
+    // Simulate a previous-framework genesis: rewrite the genesis
+    // checkpoint record with a legacy root, re-link checkpoint 1's
+    // prev-hash to it, and drop the blockchain snapshot blobs so
+    // recovery must rebuild the chain from per-checkpoint records.
+    {
+        use kanari_types::protocol::{
+            BLOCKCHAIN_JSON_KEY, BLOCKCHAIN_KEY, CHECKPOINT_METADATA_JSON_KEY_PREFIX,
+            CHECKPOINT_METADATA_KEY_PREFIX,
+        };
+        let store = PersistentStore::open_with_path(Some(temp_dir.path().to_path_buf())).unwrap();
+        let meta_key =
+            |seq: u64| format!("{CHECKPOINT_METADATA_KEY_PREFIX}/{seq:020}").into_bytes();
+        let meta_json_key =
+            |seq: u64| format!("{CHECKPOINT_METADATA_JSON_KEY_PREFIX}/{seq:020}").into_bytes();
+
+        // Mirror load_checkpoint_metadata: JSON record first, then BCS.
+        let load_cp = |seq: u64| -> Option<Checkpoint> {
+            if let Ok(Some(bytes)) = store.load::<Vec<u8>>(&meta_json_key(seq))
+                && let Ok(cp) = serde_json::from_slice::<Checkpoint>(&bytes)
+            {
+                return Some(cp);
+            }
+            store.load::<Checkpoint>(&meta_key(seq)).unwrap_or(None)
+        };
+        let mut genesis = load_cp(0).unwrap_or_else(Checkpoint::genesis);
+        genesis.state_root = vec![9u8; 32];
+        let genesis_hash = genesis.hash().unwrap();
+        store.save(&meta_key(0), &genesis).unwrap();
+        store.save(&meta_json_key(0), &serde_json::to_vec(&genesis).unwrap()).unwrap();
+
+        let mut first: Checkpoint = load_cp(1).expect("checkpoint 1 metadata exists");
+        first.prev_checkpoint_hash = genesis_hash;
+        store.save(&meta_key(1), &first).unwrap();
+        store.save(&meta_json_key(1), &serde_json::to_vec(&first).unwrap()).unwrap();
+
+        store.delete(BLOCKCHAIN_KEY).unwrap();
+        store.delete(BLOCKCHAIN_JSON_KEY).unwrap();
+    }
+
+    // Startup refuses with the reset guidance.
+    let refused = match BlockchainEngine::new_dir(data_dir) {
+        Ok(_) => panic!("legacy genesis boot must be refused"),
+        Err(error) => error,
+    };
+    let message = format!("{refused:#}");
+    assert!(
+        message.contains("Refusing to create fresh genesis"),
+        "expected fresh-genesis refusal, got: {message}"
+    );
+
+    // The removed opt-in env var must not relax the genesis pin.
+    unsafe {
+        std::env::set_var("KANARI_ALLOW_LEGACY_GENESIS", "1");
+    }
+    let refused_with_env = BlockchainEngine::new_dir(data_dir);
+    unsafe {
+        std::env::remove_var("KANARI_ALLOW_LEGACY_GENESIS");
+    }
+    let message = match refused_with_env {
+        Ok(_) => {
+            panic!("legacy genesis boot must stay refused even with KANARI_ALLOW_LEGACY_GENESIS=1")
+        }
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        message.contains("Refusing to create fresh genesis"),
+        "expected fresh-genesis refusal with legacy env set, got: {message}"
+    );
+}
+
+#[test]
+fn multi_authority_requirement_blocks_single_authority_production() {
+    // Pure predicate behind KANARI_REQUIRE_MULTI_AUTHORITY: required mode
+    // refuses fewer than two authorities; devnet default is unaffected.
+    assert!(BlockchainEngine::multi_authority_requirement(1, true).is_err());
+    assert!(BlockchainEngine::multi_authority_requirement(0, true).is_err());
+    assert!(BlockchainEngine::multi_authority_requirement(2, true).is_ok());
+    assert!(BlockchainEngine::multi_authority_requirement(1, false).is_ok());
+}
+
+#[test]
+fn startup_refuses_fresh_genesis_over_non_genesis_persistent_state() {
+    // Regression: when checkpoint metadata recovery fails (e.g. the DB
+    // was created under a different genesis after a framework change),
+    // bootstrap used to create fresh genesis metadata over the existing
+    // state and then abort with a confusing root mismatch. It must
+    // refuse up front with a clear reset instruction instead.
+    let temp_dir = tempfile::tempdir().unwrap();
+    let data_dir = temp_dir.path().to_str().unwrap();
+
+    {
+        // Populate the store with committed-looking state but no
+        // blockchain checkpoint metadata at all.
+        let store = PersistentStore::open_with_path(Some(temp_dir.path().to_path_buf())).unwrap();
+        let owner = AccountAddress::from_hex_literal("0x1111").unwrap();
+        let coin_id = kanari_types::object::object_id_for_address(
+            &AccountAddress::from_hex_literal("0xabcd").unwrap(),
+        );
+        let mut data = vec![0u8; 40];
+        data[32..40].copy_from_slice(&123_456u64.to_le_bytes());
+        let stored = kanari_move_runtime_v2::storage::object_storage::StoredObject {
+            id: coin_id.clone(),
+            owner,
+            owner_kind: ObjectOwnerKind::address_owner(&owner),
+            type_name: CoinModule::coin_type(GAS_COIN),
+            data,
+            version: 1,
+        };
+        store.save(&kanari_move_runtime_v2::storage::keys::object_key(&coin_id), &stored).unwrap();
+        // Matching TreasuryCap so the seeded state is supply-consistent:
+        // startup must reach the fresh-genesis guard (root mismatch),
+        // not fail earlier on supply validation inside the probe.
+        let cap_id = kanari_types::object::object_id_for_address(
+            &AccountAddress::from_hex_literal("0xbeef").unwrap(),
+        );
+        let mut cap_data = vec![0u8; 40];
+        cap_data[32..40].copy_from_slice(&123_456u64.to_le_bytes());
+        let cap = kanari_move_runtime_v2::storage::object_storage::StoredObject {
+            id: cap_id.clone(),
+            owner,
+            owner_kind: ObjectOwnerKind::address_owner(&owner),
+            type_name: CoinModule::treasury_cap_type(GAS_COIN),
+            data: cap_data,
+            version: 1,
+        };
+        store.save(&kanari_move_runtime_v2::storage::keys::object_key(&cap_id), &cap).unwrap();
+        store.save(b"object_index", &vec![coin_id, cap_id]).unwrap();
+    }
+
+    let error = match BlockchainEngine::new_dir(data_dir) {
+        Ok(_) => panic!("startup over non-genesis state must be refused"),
+        Err(error) => error,
+    };
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("Refusing to create fresh genesis"),
+        "expected clear refusal, got: {message}"
+    );
+}
+
+#[test]
 fn restart_recovers_checkpoint_metadata_from_durable_commit_marker() {
     let temp_dir = tempfile::tempdir().unwrap();
     let data_dir = temp_dir.path().to_str().unwrap();
@@ -1665,7 +1745,7 @@ fn restarted_engine_preserves_replay_protection_and_multi_checkpoint_progress() 
         }
 
         assert_eq!(engine.get_stats().height, 2);
-        engine.canonical_state_snapshot_dump(None)
+        engine.try_canonical_state_snapshot_dump(None).expect("canonical snapshot dump")
     };
 
     let mut restarted = BlockchainEngine::new_dir(data_dir).unwrap();
@@ -1676,13 +1756,16 @@ fn restarted_engine_preserves_replay_protection_and_multi_checkpoint_progress() 
 
     assert_eq!(restarted.get_stats().height, 2);
     assert_eq!(
-        restarted.canonical_state_snapshot_dump(None),
+        restarted.try_canonical_state_snapshot_dump(None).expect("canonical snapshot dump"),
         persisted_checkpoint_two_dump,
         "restart snapshot mismatch after checkpoint 2; restarted_preview={}",
         snapshot_preview(&restarted, 8)
     );
     assert!(
-        restarted.first_canonical_state_divergence(&restarted).is_none(),
+        restarted
+            .try_first_canonical_state_divergence(&restarted)
+            .expect("canonical state divergence check")
+            .is_none(),
         "self comparison should never diverge"
     );
 
@@ -2075,13 +2158,17 @@ fn in_memory_and_persistent_engines_materialize_same_objects_across_checkpoints(
     // Separate consensus runs intentionally use different wall-clock commit
     // timestamps. Compare all application materialization while excluding the
     // singleton system clock object whose value is expected to differ.
-    const CLOCK_KEY: &str =
-        "object:0xaade8aa25002489bbcfca67637daf4dac78f4c88606e0dfd5724f323cbda6b5d";
+    let clock_key = {
+        let mut guard = persistent.state_write();
+        let addr = persistent.runtime_pool[0].ensure_system_clock(&mut guard).unwrap();
+        format!("object:{}", kanari_types::object::object_id_for_address(&addr))
+    };
     let without_clock = |engine: &BlockchainEngine| {
         engine
-            .canonical_state_snapshot_dump(None)
+            .try_canonical_state_snapshot_dump(None)
+            .expect("canonical snapshot dump")
             .into_iter()
-            .filter(|(key, _)| key != CLOCK_KEY)
+            .filter(|(key, _)| key != &clock_key)
             .collect::<Vec<_>>()
     };
     assert_eq!(
@@ -3086,6 +3173,1915 @@ fn mvcc_lite_intra_group_created_object_dependency_replays_to_strict_serial() {
     assert!(
         !middle_owned.iter().any(|id| id == &created_coin_id),
         "middle must have spent the created coin; owned={middle_owned:?}"
+    );
+}
+
+#[test]
+fn join_vec_and_pay_joins_many_coins_and_pays_in_one_transaction() {
+    // The atomic join+pay path the CLI transfer fallback relies on: three
+    // 400k coins (none alone covering the 1M payment) are joined and paid
+    // in a single `pay::join_vec_and_pay` entry call. The two joined coins
+    // must be consumed, the primary coin must retain the 200k remainder,
+    // and the recipient must be credited exactly 1M.
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient_addr = AccountAddress::from_hex_literal(&recipient.address).unwrap();
+
+    let coin_ids = [
+        "0x000000000000000000000000000000000000000000000000000000000000a101",
+        "0x000000000000000000000000000000000000000000000000000000000000a102",
+        "0x000000000000000000000000000000000000000000000000000000000000a103",
+    ];
+    let gas_id = "0x000000000000000000000000000000000000000000000000000000000000a111";
+    for id in coin_ids {
+        fund_sender_with_coin(&engine, &sender.address, id, 400_000);
+    }
+    fund_sender_with_coin(&engine, &sender.address, gas_id, 1_000_000);
+
+    let coins_arg = {
+        let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut arg = Vec::new();
+        kanari_types::bcs_codec::write_uleb128(&mut arg, coin_ids.len() as u64);
+        for id in coin_ids {
+            let stored = state.get_object(id).unwrap().unwrap();
+            assert_eq!(stored.data.len(), 40);
+            arg.extend_from_slice(&stored.data);
+        }
+        arg
+    };
+
+    let tx = Transaction::ExecuteFunction {
+        sender: sender.tagged_address(),
+        module: kanari_types::pay::PayModule::module_path(),
+        function: kanari_types::pay::PayModule::function_names().join_vec_and_pay.to_string(),
+        type_args: vec![GAS_COIN.to_string()],
+        args: vec![coins_arg, bcs::to_bytes(&1_000_000u64).unwrap(), recipient_addr.to_vec()],
+        object_inputs: coin_ids
+            .iter()
+            .map(|id| ObjectInput {
+                object_ref: native_coin_object_ref(&sender.address, id, 400_000),
+                owner: Some(ObjectOwnerKind::AddressOwner(
+                    AccountAddress::from_hex_literal(&sender.address).unwrap().to_hex_literal(),
+                )),
+                mutable: true,
+            })
+            .collect(),
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![native_coin_object_ref(&sender.address, gas_id, 1_000_000)],
+            owner: sender.address.clone(),
+            budget: 100_000,
+            price: 1,
+            coin_type: None,
+            price_version: None,
+        }),
+        gas_limit: 100_000,
+        gas_price: 1,
+    };
+    let mut signed = SignedTransaction::new(tx);
+    signed.sign(&sender.private_key, sender.curve_type).unwrap();
+
+    let changeset = engine
+        .execute_transaction_with_runtime_internal(
+            &signed.transaction,
+            signed.transaction_hash(),
+            &engine.runtime_pool[0],
+            &engine.state,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(changeset.success, "{:?}", changeset.error_message);
+    {
+        let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
+        state.apply_changeset(&changeset).unwrap();
+    }
+
+    let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(state.resolve_owner_token_balance(recipient_addr, GAS_COIN).unwrap(), 1_000_000);
+    // Primary (last vector element) keeps the 200k remainder.
+    let primary = state.get_object(coin_ids[2]).unwrap().unwrap();
+    assert_eq!(kanari_types::coin::CoinModule::read_balance(&primary.data), Some(200_000));
+    // Joined source coins are consumed by the join.
+    assert!(state.get_object(coin_ids[0]).unwrap().is_none());
+    assert!(state.get_object(coin_ids[1]).unwrap().is_none());
+    state.validate_no_lost_tokens().unwrap();
+}
+
+fn ptb_transfer_command(
+    sender: &kanari_crypto::keys::KeyPair,
+    coin_id: &str,
+    coin_balance: u64,
+    amount: u64,
+    recipient: &str,
+) -> kanari_types::transaction::PtbCommand {
+    let recipient_addr = AccountAddress::from_hex_literal(recipient).unwrap();
+    kanari_types::transaction::PtbCommand::MoveCall(kanari_types::transaction::PtbMoveCall {
+        package: "0x2".to_string(),
+        module: "pay".to_string(),
+        function: "split_and_transfer".to_string(),
+        type_args: vec![GAS_COIN.to_string()],
+        args: vec![
+            kanari_types::transaction::PtbArg::Pure(
+                AccountAddress::from_hex_literal(coin_id).unwrap().to_vec(),
+            ),
+            kanari_types::transaction::PtbArg::Pure(bcs::to_bytes(&amount).unwrap()),
+            kanari_types::transaction::PtbArg::Pure(recipient_addr.to_vec()),
+        ],
+        object_inputs: vec![ObjectInput {
+            object_ref: native_coin_object_ref(&sender.address, coin_id, coin_balance),
+            owner: Some(ObjectOwnerKind::address_owner(&sender_account(sender))),
+            mutable: true,
+        }],
+    })
+}
+
+/// Run one PTB through both the strict-serial and deterministic-parallel
+/// executors, asserting identical counts/effects/state roots, and return the
+/// parallel state for balance assertions.
+fn ptb_run_both(
+    engine: &BlockchainEngine,
+    txs: Vec<SignedTransaction>,
+) -> (usize, usize, Arc<RwLock<kanari_move_runtime_v2::state::StateManager>>) {
+    engine.state.write().unwrap_or_else(|e| e.into_inner()).commit().unwrap();
+    let base_state = engine.state_read().clone();
+    let strict_state = Arc::new(RwLock::new(base_state.clone()));
+    let parallel_state = Arc::new(RwLock::new(base_state));
+
+    let (strict_executed, strict_failed, strict_effects) = engine
+        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(999), false, true, false)
+        .unwrap();
+    let (executed, failed, actual_effects) = engine
+        .execute_tx_waves_deterministic_parallel_with_effects(
+            txs,
+            &parallel_state,
+            Some(999),
+            false,
+        )
+        .unwrap();
+
+    if failed > 0 {
+        for (i, effect) in actual_effects.iter().enumerate() {
+            eprintln!(
+                "DEBUG ptb_run_both tx{i} status={} error={:?}",
+                effect.status, effect.error_message
+            );
+        }
+    }
+    assert_eq!((executed, failed), (strict_executed, strict_failed));
+    assert_eq!(actual_effects, strict_effects);
+    assert_eq!(
+        parallel_state.read().unwrap_or_else(|e| e.into_inner()).compute_state_root(),
+        strict_state.read().unwrap_or_else(|e| e.into_inner()).compute_state_root()
+    );
+    (executed, failed, parallel_state)
+}
+
+fn ptb_coin_input(
+    sender: &kanari_crypto::keys::KeyPair,
+    coin_id: &str,
+    balance: u64,
+) -> ObjectInput {
+    ObjectInput {
+        object_ref: native_coin_object_ref(&sender.address, coin_id, balance),
+        owner: Some(ObjectOwnerKind::address_owner(&sender_account(sender))),
+        mutable: true,
+    }
+}
+
+fn ptb_gas_payment(
+    sender: &kanari_crypto::keys::KeyPair,
+    gas_id: &str,
+    gas_balance: u64,
+) -> GasPayment {
+    GasPayment {
+        payment_objects: vec![native_coin_object_ref(&sender.address, gas_id, gas_balance)],
+        owner: sender.address.clone(),
+        budget: 1_000_000,
+        price: 1,
+        coin_type: None,
+        price_version: None,
+    }
+}
+
+#[test]
+fn programmable_two_transfers_apply_atomically() {
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient1 = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient2 = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_a = "0x000000000000000000000000000000000000000000000000000000000000b201";
+    let coin_b = "0x000000000000000000000000000000000000000000000000000000000000b202";
+    let gas_c = "0x000000000000000000000000000000000000000000000000000000000000b211";
+    fund_sender_with_coin(&engine, &sender.address, coin_a, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, coin_b, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_c, 1_000_000);
+
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![
+            ptb_transfer_command(&sender, coin_a, 1_000_000, 100_000, &recipient1.address),
+            ptb_transfer_command(&sender, coin_b, 1_000_000, 200_000, &recipient2.address),
+        ],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![native_coin_object_ref(&sender.address, gas_c, 1_000_000)],
+            owner: sender.address.clone(),
+            budget: 1_000_000,
+            price: 1,
+            coin_type: None,
+            price_version: None,
+        }),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let mut signed = SignedTransaction::new(ptb);
+    signed.sign(&sender.private_key, sender.curve_type).unwrap();
+    let txs = vec![signed];
+
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (1, 0));
+
+    let parallel_read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        parallel_read
+            .resolve_owner_token_balance(
+                AccountAddress::from_hex_literal(&recipient1.address).unwrap(),
+                GAS_COIN,
+            )
+            .unwrap(),
+        100_000
+    );
+    assert_eq!(
+        parallel_read
+            .resolve_owner_token_balance(
+                AccountAddress::from_hex_literal(&recipient2.address).unwrap(),
+                GAS_COIN,
+            )
+            .unwrap(),
+        200_000
+    );
+    let coin_a_after = parallel_read.get_object(coin_a).unwrap().unwrap();
+    assert_eq!(transaction_coin_balance(&coin_a_after.data), 900_000);
+    let coin_b_after = parallel_read.get_object(coin_b).unwrap().unwrap();
+    assert_eq!(transaction_coin_balance(&coin_b_after.data), 800_000);
+}
+
+#[test]
+fn programmable_failure_aborts_atomically() {
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_a = "0x000000000000000000000000000000000000000000000000000000000000b301";
+    let gas_c = "0x000000000000000000000000000000000000000000000000000000000000b311";
+    fund_sender_with_coin(&engine, &sender.address, coin_a, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_c, 1_000_000);
+
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![
+            ptb_transfer_command(&sender, coin_a, 1_000_000, 100_000, &recipient.address),
+            kanari_types::transaction::PtbCommand::MoveCall(
+                kanari_types::transaction::PtbMoveCall {
+                    package: "0x2".to_string(),
+                    module: "module_that_does_not_exist".to_string(),
+                    function: "missing".to_string(),
+                    type_args: vec![],
+                    args: vec![],
+                    object_inputs: vec![],
+                },
+            ),
+        ],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![native_coin_object_ref(&sender.address, gas_c, 1_000_000)],
+            owner: sender.address.clone(),
+            budget: 1_000_000,
+            price: 1,
+            coin_type: None,
+            price_version: None,
+        }),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let mut signed = SignedTransaction::new(ptb);
+    signed.sign(&sender.private_key, sender.curve_type).unwrap();
+    let txs = vec![signed];
+
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (0, 1));
+
+    // Atomicity: the first command's transfer must NOT have landed; only the
+    // gas coin is debited.
+    let parallel_read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        parallel_read
+            .resolve_owner_token_balance(
+                AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+                GAS_COIN,
+            )
+            .unwrap(),
+        0
+    );
+    let coin_a_after = parallel_read.get_object(coin_a).unwrap().unwrap();
+    assert_eq!(transaction_coin_balance(&coin_a_after.data), 1_000_000);
+    let gas_after = parallel_read.get_object(gas_c).unwrap().unwrap();
+    assert!(
+        transaction_coin_balance(&gas_after.data) < 1_000_000,
+        "gas must be charged on failure"
+    );
+}
+
+#[test]
+fn programmable_created_object_ref_spends_coin_from_earlier_command() {
+    // Command 0 splits coin_e in half (the new coin is created mid-block);
+    // command 1 spends exactly that created coin via a CreatedObject
+    // reference — no upfront declaration and no predicted object id.
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let final_recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_e = "0x000000000000000000000000000000000000000000000000000000000000b401";
+    let gas_e = "0x000000000000000000000000000000000000000000000000000000000000b411";
+    fund_sender_with_coin(&engine, &sender.address, coin_e, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_e, 1_000_000);
+
+    let divide_command = kanari_types::transaction::PtbMoveCall {
+        package: "0x2".to_string(),
+        module: "pay".to_string(),
+        function: "divide_and_keep".to_string(),
+        type_args: vec![GAS_COIN.to_string()],
+        args: vec![
+            kanari_types::transaction::PtbArg::Pure(
+                AccountAddress::from_hex_literal(coin_e).unwrap().to_vec(),
+            ),
+            kanari_types::transaction::PtbArg::Pure(bcs::to_bytes(&2u64).unwrap()),
+        ],
+        object_inputs: vec![ObjectInput {
+            object_ref: native_coin_object_ref(&sender.address, coin_e, 1_000_000),
+            owner: Some(ObjectOwnerKind::address_owner(&sender_account(&sender))),
+            mutable: true,
+        }],
+    };
+    let spend_created_command = kanari_types::transaction::PtbMoveCall {
+        package: "0x2".to_string(),
+        module: "pay".to_string(),
+        function: "split_and_transfer".to_string(),
+        type_args: vec![GAS_COIN.to_string()],
+        args: vec![
+            kanari_types::transaction::PtbArg::CreatedObject { command: 0, index: 0 },
+            kanari_types::transaction::PtbArg::Pure(bcs::to_bytes(&500_000u64).unwrap()),
+            kanari_types::transaction::PtbArg::Pure(
+                AccountAddress::from_hex_literal(&final_recipient.address).unwrap().to_vec(),
+            ),
+        ],
+        object_inputs: vec![],
+    };
+
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![
+            kanari_types::transaction::PtbCommand::MoveCall(divide_command),
+            kanari_types::transaction::PtbCommand::MoveCall(spend_created_command),
+        ],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![native_coin_object_ref(&sender.address, gas_e, 1_000_000)],
+            owner: sender.address.clone(),
+            budget: 1_000_000,
+            price: 1,
+            coin_type: None,
+            price_version: None,
+        }),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let mut signed = SignedTransaction::new(ptb);
+    signed.sign(&sender.private_key, sender.curve_type).unwrap();
+    let txs = vec![signed];
+
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (1, 0));
+
+    let parallel_read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        parallel_read
+            .resolve_owner_token_balance(
+                AccountAddress::from_hex_literal(&final_recipient.address).unwrap(),
+                GAS_COIN,
+            )
+            .unwrap(),
+        500_000
+    );
+    let coin_e_after = parallel_read.get_object(coin_e).unwrap().unwrap();
+    assert_eq!(transaction_coin_balance(&coin_e_after.data), 500_000);
+}
+
+#[test]
+fn programmable_native_split_merge_transfer_apply_atomically() {
+    use kanari_types::transaction::PtbCommand;
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_s = "0x000000000000000000000000000000000000000000000000000000000000b501";
+    let gas_s = "0x000000000000000000000000000000000000000000000000000000000000b511";
+    fund_sender_with_coin(&engine, &sender.address, coin_s, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_s, 1_000_000);
+
+    let split_command = PtbCommand::SplitCoins {
+        coin: kanari_types::transaction::PtbArg::Pure(
+            AccountAddress::from_hex_literal(coin_s).unwrap().to_vec(),
+        ),
+        amounts: vec![
+            kanari_types::transaction::PtbArg::Pure(bcs::to_bytes(&300_000u64).unwrap()),
+            kanari_types::transaction::PtbArg::Pure(bcs::to_bytes(&200_000u64).unwrap()),
+        ],
+        object_inputs: vec![ObjectInput {
+            object_ref: native_coin_object_ref(&sender.address, coin_s, 1_000_000),
+            owner: Some(ObjectOwnerKind::address_owner(&sender_account(&sender))),
+            mutable: true,
+        }],
+    };
+    let merge_command = PtbCommand::MergeCoins {
+        destination: kanari_types::transaction::PtbArg::CreatedObject { command: 0, index: 0 },
+        sources: vec![kanari_types::transaction::PtbArg::CreatedObject { command: 0, index: 1 }],
+        object_inputs: vec![],
+    };
+    let transfer_command = PtbCommand::TransferObjects {
+        objects: vec![kanari_types::transaction::PtbArg::CreatedObject { command: 0, index: 0 }],
+        address: kanari_types::transaction::PtbArg::Pure(
+            AccountAddress::from_hex_literal(&recipient.address).unwrap().to_vec(),
+        ),
+        object_inputs: vec![],
+    };
+
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![split_command, merge_command, transfer_command],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![native_coin_object_ref(&sender.address, gas_s, 1_000_000)],
+            owner: sender.address.clone(),
+            budget: 1_000_000,
+            price: 1,
+            coin_type: None,
+            price_version: None,
+        }),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let tx_hash = ptb.hash();
+    let mut signed = SignedTransaction::new(ptb);
+    signed.sign(&sender.private_key, sender.curve_type).unwrap();
+    let txs = vec![signed];
+
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (1, 0));
+
+    let first_split_id =
+        kanari_types::tx_context::TxContextModule::derive_object_address(&tx_hash, 0)
+            .unwrap()
+            .to_hex_literal();
+    let second_split_id =
+        kanari_types::tx_context::TxContextModule::derive_object_address(&tx_hash, 1)
+            .unwrap()
+            .to_hex_literal();
+
+    let parallel_read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    // Merged 300k + 200k coin transferred to the recipient.
+    assert_eq!(
+        parallel_read
+            .resolve_owner_token_balance(
+                AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+                GAS_COIN,
+            )
+            .unwrap(),
+        500_000
+    );
+    let source_after = parallel_read.get_object(coin_s).unwrap().unwrap();
+    assert_eq!(transaction_coin_balance(&source_after.data), 500_000);
+    // Second split coin was merged away (deleted), first one now belongs to recipient.
+    assert!(parallel_read.get_object(&second_split_id).unwrap().is_none());
+    let first_after = parallel_read.get_object(&first_split_id).unwrap().unwrap();
+    assert_eq!(transaction_coin_balance(&first_after.data), 500_000);
+    assert_eq!(
+        first_after.owner_kind,
+        ObjectOwnerKind::AddressOwner(
+            AccountAddress::from_hex_literal(&recipient.address).unwrap().to_hex_literal()
+        )
+    );
+}
+
+#[test]
+fn programmable_native_commands_reject_undeclared_pure_object() {
+    use kanari_types::transaction::PtbCommand;
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let attacker = generate_keypair(CurveType::Ed25519).unwrap();
+    let victim = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let victim_coin = "0x000000000000000000000000000000000000000000000000000000000000b801";
+    let gas_a = "0x000000000000000000000000000000000000000000000000000000000000b811";
+    fund_sender_with_coin(&engine, &victim.address, victim_coin, 1_000_000);
+    fund_sender_with_coin(&engine, &attacker.address, gas_a, 1_000_000);
+
+    // The attacker knows the victim coin id (ids are public) but neither owns
+    // it nor declares it as an input. Native commands must refuse to touch it.
+    let steal = PtbCommand::SplitCoins {
+        coin: kanari_types::transaction::PtbArg::Pure(
+            AccountAddress::from_hex_literal(victim_coin).unwrap().to_vec(),
+        ),
+        amounts: vec![kanari_types::transaction::PtbArg::Pure(bcs::to_bytes(&100_000u64).unwrap())],
+        object_inputs: vec![],
+    };
+    let ptb = Transaction::Programmable {
+        sender: attacker.tagged_address(),
+        commands: vec![steal],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![native_coin_object_ref(&attacker.address, gas_a, 1_000_000)],
+            owner: attacker.address.clone(),
+            budget: 1_000_000,
+            price: 1,
+            coin_type: None,
+            price_version: None,
+        }),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let mut signed = SignedTransaction::new(ptb);
+    signed.sign(&attacker.private_key, attacker.curve_type).unwrap();
+    let txs = vec![signed];
+
+    engine.state.write().unwrap_or_else(|e| e.into_inner()).commit().unwrap();
+    let base_state = engine.state_read().clone();
+    let strict_state = Arc::new(RwLock::new(base_state.clone()));
+    let (executed, failed, _) = engine
+        .execute_tx_waves_parallel_inner(txs, &strict_state, Some(999), false, true, false)
+        .unwrap();
+
+    assert_eq!((executed, failed), (0, 1), "undeclared Pure object must be rejected");
+    let strict_read = strict_state.read().unwrap_or_else(|e| e.into_inner());
+    let victim_after = strict_read.get_object(victim_coin).unwrap().unwrap();
+    assert_eq!(transaction_coin_balance(&victim_after.data), 1_000_000);
+}
+
+#[test]
+fn programmable_admission_rejects_undeclared_native_pure_object() {
+    use kanari_types::transaction::{PtbArg, PtbCommand};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let attacker = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let victim_coin = "0x000000000000000000000000000000000000000000000000000000000000c401";
+    let ptb = Transaction::Programmable {
+        sender: attacker.tagged_address(),
+        commands: vec![PtbCommand::SplitCoins {
+            coin: PtbArg::Pure(AccountAddress::from_hex_literal(victim_coin).unwrap().to_vec()),
+            amounts: vec![PtbArg::Pure(bcs::to_bytes(&100_000u64).unwrap())],
+            object_inputs: vec![],
+        }],
+        gas_payment: Some(ptb_gas_payment(&attacker, victim_coin, 1_000_000)),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+
+    let error = engine
+        .validate_transaction_admission_shape(&ptb)
+        .expect_err("undeclared native Pure object must be rejected at admission");
+    assert!(
+        error.to_string().contains("must be declared as a mutable object input"),
+        "unexpected admission error: {error:#}"
+    );
+}
+
+#[test]
+fn programmable_native_theft_with_lying_declared_owner_fails_atomically() {
+    use kanari_types::transaction::{PtbArg, PtbCommand};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let attacker = generate_keypair(CurveType::Ed25519).unwrap();
+    let victim = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let victim_coin = "0x000000000000000000000000000000000000000000000000000000000000c601";
+    let gas_a = "0x000000000000000000000000000000000000000000000000000000000000c611";
+    fund_sender_with_coin(&engine, &victim.address, victim_coin, 1_000_000);
+    fund_sender_with_coin(&engine, &attacker.address, gas_a, 1_000_000);
+
+    // The attacker declares the victim's coin as a mutable input but lies
+    // about the owner (claims to own it). Digest/version are the real
+    // on-chain values (public), so only the ownership check can stop this.
+    let lying_input = ObjectInput {
+        object_ref: native_coin_object_ref(&victim.address, victim_coin, 1_000_000),
+        owner: Some(ObjectOwnerKind::address_owner(&sender_account(&attacker))),
+        mutable: true,
+    };
+    let split_and_steal = vec![
+        PtbCommand::SplitCoins {
+            coin: PtbArg::Pure(AccountAddress::from_hex_literal(victim_coin).unwrap().to_vec()),
+            amounts: vec![PtbArg::Pure(bcs::to_bytes(&900_000u64).unwrap())],
+            object_inputs: vec![lying_input.clone()],
+        },
+        PtbCommand::TransferObjects {
+            objects: vec![PtbArg::CreatedObject { command: 0, index: 0 }],
+            address: PtbArg::Pure(
+                AccountAddress::from_hex_literal(&attacker.address).unwrap().to_vec(),
+            ),
+            object_inputs: vec![],
+        },
+    ];
+    let transfer_directly = vec![PtbCommand::TransferObjects {
+        objects: vec![PtbArg::Pure(
+            AccountAddress::from_hex_literal(victim_coin).unwrap().to_vec(),
+        )],
+        address: PtbArg::Pure(
+            AccountAddress::from_hex_literal(&attacker.address).unwrap().to_vec(),
+        ),
+        object_inputs: vec![lying_input],
+    }];
+
+    for (label, commands) in
+        [("split+transfer", split_and_steal), ("direct transfer", transfer_directly)]
+    {
+        let ptb = Transaction::Programmable {
+            sender: attacker.tagged_address(),
+            commands,
+            gas_payment: Some(ptb_gas_payment(&attacker, gas_a, 1_000_000)),
+            gas_limit: 1_000_000,
+            gas_price: 1,
+        };
+        let txs = vec![ptb_sign(&attacker, ptb)];
+        let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+        assert_eq!((executed, failed), (0, 1), "{label} theft attempt must fail");
+        let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+        let victim_after = read.get_object(victim_coin).unwrap().unwrap();
+        assert_eq!(
+            transaction_coin_balance(&victim_after.data),
+            1_000_000,
+            "{label}: victim coin must be untouched"
+        );
+        assert_eq!(
+            victim_after.owner_kind,
+            ObjectOwnerKind::address_owner(&sender_account(&victim)),
+            "{label}: victim coin ownership must not move"
+        );
+    }
+}
+
+#[test]
+fn programmable_nested_result_spends_coin_from_divide() {
+    use kanari_types::transaction::PtbCommand;
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let final_recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_e = "0x000000000000000000000000000000000000000000000000000000000000b601";
+    let gas_e = "0x000000000000000000000000000000000000000000000000000000000000b611";
+    fund_sender_with_coin(&engine, &sender.address, coin_e, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_e, 1_000_000);
+
+    let divide_command = PtbCommand::MoveCall(kanari_types::transaction::PtbMoveCall {
+        package: "0x2".to_string(),
+        module: "coin".to_string(),
+        function: "divide_into_n".to_string(),
+        type_args: vec![GAS_COIN.to_string()],
+        args: vec![
+            kanari_types::transaction::PtbArg::Pure(
+                AccountAddress::from_hex_literal(coin_e).unwrap().to_vec(),
+            ),
+            kanari_types::transaction::PtbArg::Pure(bcs::to_bytes(&2u64).unwrap()),
+        ],
+        object_inputs: vec![ObjectInput {
+            object_ref: native_coin_object_ref(&sender.address, coin_e, 1_000_000),
+            owner: Some(ObjectOwnerKind::address_owner(&sender_account(&sender))),
+            mutable: true,
+        }],
+    });
+    // Spend the coin returned inside divide_and_keep's vector<Coin> result.
+    let spend_command = PtbCommand::MoveCall(kanari_types::transaction::PtbMoveCall {
+        package: "0x2".to_string(),
+        module: "pay".to_string(),
+        function: "split_and_transfer".to_string(),
+        type_args: vec![GAS_COIN.to_string()],
+        args: vec![
+            kanari_types::transaction::PtbArg::NestedResult { command: 0, result: 0, index: 0 },
+            kanari_types::transaction::PtbArg::Pure(bcs::to_bytes(&500_000u64).unwrap()),
+            kanari_types::transaction::PtbArg::Pure(
+                AccountAddress::from_hex_literal(&final_recipient.address).unwrap().to_vec(),
+            ),
+        ],
+        object_inputs: vec![],
+    });
+
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![divide_command, spend_command],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![native_coin_object_ref(&sender.address, gas_e, 1_000_000)],
+            owner: sender.address.clone(),
+            budget: 1_000_000,
+            price: 1,
+            coin_type: None,
+            price_version: None,
+        }),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let mut signed = SignedTransaction::new(ptb);
+    signed.sign(&sender.private_key, sender.curve_type).unwrap();
+    let txs = vec![signed];
+
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (1, 0));
+
+    let parallel_read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        parallel_read
+            .resolve_owner_token_balance(
+                AccountAddress::from_hex_literal(&final_recipient.address).unwrap(),
+                GAS_COIN,
+            )
+            .unwrap(),
+        500_000
+    );
+    let coin_e_after = parallel_read.get_object(coin_e).unwrap().unwrap();
+    assert_eq!(transaction_coin_balance(&coin_e_after.data), 500_000);
+}
+
+#[test]
+fn programmable_make_move_vec_threads_amount_via_nested_result() {
+    use kanari_types::transaction::PtbCommand;
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_g = "0x000000000000000000000000000000000000000000000000000000000000b701";
+    let gas_g = "0x000000000000000000000000000000000000000000000000000000000000b711";
+    fund_sender_with_coin(&engine, &sender.address, coin_g, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_g, 1_000_000);
+
+    let make_vec = PtbCommand::MakeMoveVec {
+        elements: vec![kanari_types::transaction::PtbArg::Pure(bcs::to_bytes(&42u64).unwrap())],
+        object_inputs: vec![],
+    };
+    let spend = PtbCommand::MoveCall(kanari_types::transaction::PtbMoveCall {
+        package: "0x2".to_string(),
+        module: "pay".to_string(),
+        function: "split_and_transfer".to_string(),
+        type_args: vec![GAS_COIN.to_string()],
+        args: vec![
+            kanari_types::transaction::PtbArg::Pure(
+                AccountAddress::from_hex_literal(coin_g).unwrap().to_vec(),
+            ),
+            kanari_types::transaction::PtbArg::NestedResult { command: 0, result: 0, index: 0 },
+            kanari_types::transaction::PtbArg::Pure(
+                AccountAddress::from_hex_literal(&recipient.address).unwrap().to_vec(),
+            ),
+        ],
+        object_inputs: vec![ObjectInput {
+            object_ref: native_coin_object_ref(&sender.address, coin_g, 1_000_000),
+            owner: Some(ObjectOwnerKind::address_owner(&sender_account(&sender))),
+            mutable: true,
+        }],
+    });
+
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![make_vec, spend],
+        gas_payment: Some(GasPayment {
+            payment_objects: vec![native_coin_object_ref(&sender.address, gas_g, 1_000_000)],
+            owner: sender.address.clone(),
+            budget: 1_000_000,
+            price: 1,
+            coin_type: None,
+            price_version: None,
+        }),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let mut signed = SignedTransaction::new(ptb);
+    signed.sign(&sender.private_key, sender.curve_type).unwrap();
+    let txs = vec![signed];
+
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (1, 0));
+
+    let parallel_read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        parallel_read
+            .resolve_owner_token_balance(
+                AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+                GAS_COIN,
+            )
+            .unwrap(),
+        42
+    );
+}
+
+#[test]
+fn programmable_split_coins_result_spends_second_coin_via_nested_result() {
+    use kanari_types::transaction::{PtbArg, PtbCommand};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_s = "0x000000000000000000000000000000000000000000000000000000000000b901";
+    let gas_s = "0x000000000000000000000000000000000000000000000000000000000000b911";
+    fund_sender_with_coin(&engine, &sender.address, coin_s, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_s, 1_000_000);
+
+    let split = PtbCommand::SplitCoins {
+        coin: PtbArg::Pure(AccountAddress::from_hex_literal(coin_s).unwrap().to_vec()),
+        amounts: vec![
+            PtbArg::Pure(bcs::to_bytes(&100_000u64).unwrap()),
+            PtbArg::Pure(bcs::to_bytes(&200_000u64).unwrap()),
+        ],
+        object_inputs: vec![ptb_coin_input(&sender, coin_s, 1_000_000)],
+    };
+    let spend_second = PtbCommand::MoveCall(kanari_types::transaction::PtbMoveCall {
+        package: "0x2".to_string(),
+        module: "pay".to_string(),
+        function: "split_and_transfer".to_string(),
+        type_args: vec![GAS_COIN.to_string()],
+        args: vec![
+            PtbArg::NestedResult { command: 0, result: 0, index: 1 },
+            PtbArg::Pure(bcs::to_bytes(&200_000u64).unwrap()),
+            PtbArg::Pure(AccountAddress::from_hex_literal(&recipient.address).unwrap().to_vec()),
+        ],
+        object_inputs: vec![],
+    });
+
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![split, spend_second],
+        gas_payment: Some(ptb_gas_payment(&sender, gas_s, 1_000_000)),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let tx_hash = ptb.hash();
+    let txs = vec![ptb_sign(&sender, ptb)];
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (1, 0));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        read.resolve_owner_token_balance(
+            AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+            GAS_COIN,
+        )
+        .unwrap(),
+        200_000
+    );
+    let source_after = read.get_object(coin_s).unwrap().unwrap();
+    assert_eq!(transaction_coin_balance(&source_after.data), 700_000);
+    // The first split coin (100k, derived id counter 0) stays with the sender.
+    let first_split_id =
+        kanari_types::tx_context::TxContextModule::derive_object_address(&tx_hash, 0)
+            .unwrap()
+            .to_hex_literal();
+    let first_after = read.get_object(&first_split_id).unwrap().unwrap();
+    assert_eq!(transaction_coin_balance(&first_after.data), 100_000);
+    assert_eq!(first_after.owner_kind, ObjectOwnerKind::address_owner(&sender_account(&sender)));
+}
+
+#[test]
+fn programmable_result_threads_coin_value_into_transfer() {
+    use kanari_types::transaction::{PtbArg, PtbCommand};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_v = "0x000000000000000000000000000000000000000000000000000000000000ba01";
+    let gas_v = "0x000000000000000000000000000000000000000000000000000000000000ba11";
+    fund_sender_with_coin(&engine, &sender.address, coin_v, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_v, 1_000_000);
+
+    // Command 0 returns the coin's full balance as a pure u64; command 1
+    // spends exactly that amount via a whole-value Result reference.
+    let read_value = PtbCommand::MoveCall(kanari_types::transaction::PtbMoveCall {
+        package: "0x2".to_string(),
+        module: "coin".to_string(),
+        function: "value".to_string(),
+        type_args: vec![GAS_COIN.to_string()],
+        args: vec![PtbArg::Pure(AccountAddress::from_hex_literal(coin_v).unwrap().to_vec())],
+        object_inputs: vec![ObjectInput {
+            object_ref: native_coin_object_ref(&sender.address, coin_v, 1_000_000),
+            owner: Some(ObjectOwnerKind::address_owner(&sender_account(&sender))),
+            mutable: false,
+        }],
+    });
+    let spend_all = PtbCommand::MoveCall(kanari_types::transaction::PtbMoveCall {
+        package: "0x2".to_string(),
+        module: "pay".to_string(),
+        function: "split_and_transfer".to_string(),
+        type_args: vec![GAS_COIN.to_string()],
+        args: vec![
+            PtbArg::Pure(AccountAddress::from_hex_literal(coin_v).unwrap().to_vec()),
+            PtbArg::Result { command: 0, index: 0 },
+            PtbArg::Pure(AccountAddress::from_hex_literal(&recipient.address).unwrap().to_vec()),
+        ],
+        object_inputs: vec![ptb_coin_input(&sender, coin_v, 1_000_000)],
+    });
+
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![read_value, spend_all],
+        gas_payment: Some(ptb_gas_payment(&sender, gas_v, 1_000_000)),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let txs = vec![ptb_sign(&sender, ptb)];
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (1, 0));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        read.resolve_owner_token_balance(
+            AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+            GAS_COIN,
+        )
+        .unwrap(),
+        1_000_000
+    );
+    let source_after = read.get_object(coin_v).unwrap().unwrap();
+    assert_eq!(transaction_coin_balance(&source_after.data), 0);
+}
+
+#[test]
+fn programmable_merge_into_declared_coin() {
+    use kanari_types::transaction::{PtbArg, PtbCommand};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let dest = "0x000000000000000000000000000000000000000000000000000000000000bb01";
+    let src1 = "0x000000000000000000000000000000000000000000000000000000000000bb02";
+    let src2 = "0x000000000000000000000000000000000000000000000000000000000000bb03";
+    let gas_m = "0x000000000000000000000000000000000000000000000000000000000000bb11";
+    fund_sender_with_coin(&engine, &sender.address, dest, 400_000);
+    fund_sender_with_coin(&engine, &sender.address, src1, 300_000);
+    fund_sender_with_coin(&engine, &sender.address, src2, 250_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_m, 1_000_000);
+
+    let merge = PtbCommand::MergeCoins {
+        destination: PtbArg::Pure(AccountAddress::from_hex_literal(dest).unwrap().to_vec()),
+        sources: vec![
+            PtbArg::Pure(AccountAddress::from_hex_literal(src1).unwrap().to_vec()),
+            PtbArg::Pure(AccountAddress::from_hex_literal(src2).unwrap().to_vec()),
+        ],
+        object_inputs: vec![
+            ptb_coin_input(&sender, dest, 400_000),
+            ptb_coin_input(&sender, src1, 300_000),
+            ptb_coin_input(&sender, src2, 250_000),
+        ],
+    };
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![merge],
+        gas_payment: Some(ptb_gas_payment(&sender, gas_m, 1_000_000)),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let txs = vec![ptb_sign(&sender, ptb)];
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (1, 0));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    let dest_after = read.get_object(dest).unwrap().unwrap();
+    assert_eq!(transaction_coin_balance(&dest_after.data), 950_000);
+    assert!(read.get_object(src1).unwrap().is_none(), "merged source must be deleted");
+    assert!(read.get_object(src2).unwrap().is_none(), "merged source must be deleted");
+}
+
+#[test]
+fn programmable_transfer_declared_coin_to_recipient() {
+    use kanari_types::transaction::{PtbArg, PtbCommand};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_t = "0x000000000000000000000000000000000000000000000000000000000000bc01";
+    let gas_t = "0x000000000000000000000000000000000000000000000000000000000000bc11";
+    fund_sender_with_coin(&engine, &sender.address, coin_t, 777_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_t, 1_000_000);
+
+    let transfer = PtbCommand::TransferObjects {
+        objects: vec![PtbArg::Pure(AccountAddress::from_hex_literal(coin_t).unwrap().to_vec())],
+        address: PtbArg::Pure(
+            AccountAddress::from_hex_literal(&recipient.address).unwrap().to_vec(),
+        ),
+        object_inputs: vec![ptb_coin_input(&sender, coin_t, 777_000)],
+    };
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![transfer],
+        gas_payment: Some(ptb_gas_payment(&sender, gas_t, 1_000_000)),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let txs = vec![ptb_sign(&sender, ptb)];
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (1, 0));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        read.resolve_owner_token_balance(
+            AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+            GAS_COIN,
+        )
+        .unwrap(),
+        777_000
+    );
+    let coin_after = read.get_object(coin_t).unwrap().unwrap();
+    assert_eq!(
+        coin_after.owner_kind,
+        ObjectOwnerKind::AddressOwner(
+            AccountAddress::from_hex_literal(&recipient.address).unwrap().to_hex_literal()
+        )
+    );
+}
+
+#[test]
+fn programmable_transfer_rejects_shared_object() {
+    use kanari_types::transaction::{PtbArg, PtbCommand};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let shared_coin = "0x000000000000000000000000000000000000000000000000000000000000bd01";
+    let gas_s = "0x000000000000000000000000000000000000000000000000000000000000bd11";
+    fund_sender_with_coin(&engine, &sender.address, gas_s, 1_000_000);
+
+    // Fund through the helper first so the TreasuryCap total tracks the coin,
+    // then convert it to a shared object (stored version bumps to 2 while
+    // refs keep pinning the initial shared version, 1).
+    fund_sender_with_coin(&engine, &sender.address, shared_coin, 500_000);
+    let owner_kind = ObjectOwnerKind::Shared { initial_shared_version: 1 };
+    let coin_data = native_coin_data(shared_coin, 500_000);
+    let digest =
+        object_digest_v1(shared_coin, 2, &owner_kind, &CoinModule::coin_type(GAS_COIN), &coin_data);
+    {
+        let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut cs = ChangeSet::new();
+        cs.created_objects.push((
+            shared_coin.to_string(),
+            CreatedObject {
+                owner: AccountAddress::ZERO,
+                owner_kind: owner_kind.clone(),
+                uid: None,
+                id: None,
+                type_: CoinModule::coin_type(GAS_COIN),
+                data: coin_data,
+                version: 2,
+            },
+        ));
+        state.apply_changeset_without_supply_validation(&cs).unwrap();
+    }
+
+    let transfer_shared = PtbCommand::TransferObjects {
+        objects: vec![PtbArg::Pure(
+            AccountAddress::from_hex_literal(shared_coin).unwrap().to_vec(),
+        )],
+        address: PtbArg::Pure(
+            AccountAddress::from_hex_literal(&recipient.address).unwrap().to_vec(),
+        ),
+        object_inputs: vec![ObjectInput {
+            object_ref: ObjectRef::new(shared_coin.to_string(), 1, digest),
+            owner: Some(owner_kind.clone()),
+            mutable: true,
+        }],
+    };
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![transfer_shared],
+        gas_payment: Some(ptb_gas_payment(&sender, gas_s, 1_000_000)),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let txs = vec![ptb_sign(&sender, ptb)];
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (0, 1));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    let shared_after = read.get_object(shared_coin).unwrap().unwrap();
+    assert_eq!(shared_after.owner_kind, owner_kind);
+    assert_eq!(transaction_coin_balance(&shared_after.data), 500_000);
+}
+
+#[test]
+fn programmable_split_exceeds_balance_aborts_atomically() {
+    use kanari_types::transaction::{PtbArg, PtbCommand};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_a = "0x000000000000000000000000000000000000000000000000000000000000be01";
+    let coin_b = "0x000000000000000000000000000000000000000000000000000000000000be02";
+    let gas_s = "0x000000000000000000000000000000000000000000000000000000000000be11";
+    fund_sender_with_coin(&engine, &sender.address, coin_a, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, coin_b, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_s, 1_000_000);
+
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![
+            ptb_transfer_command(&sender, coin_a, 1_000_000, 100_000, &recipient.address),
+            PtbCommand::SplitCoins {
+                coin: PtbArg::Pure(AccountAddress::from_hex_literal(coin_b).unwrap().to_vec()),
+                amounts: vec![PtbArg::Pure(bcs::to_bytes(&2_000_000u64).unwrap())],
+                object_inputs: vec![ptb_coin_input(&sender, coin_b, 1_000_000)],
+            },
+        ],
+        gas_payment: Some(ptb_gas_payment(&sender, gas_s, 1_000_000)),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let txs = vec![ptb_sign(&sender, ptb)];
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (0, 1));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        read.resolve_owner_token_balance(
+            AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+            GAS_COIN,
+        )
+        .unwrap(),
+        0,
+        "first command's payment must roll back with the block"
+    );
+    assert_eq!(
+        transaction_coin_balance(&read.get_object(coin_a).unwrap().unwrap().data),
+        1_000_000
+    );
+    assert_eq!(
+        transaction_coin_balance(&read.get_object(coin_b).unwrap().unwrap().data),
+        1_000_000
+    );
+}
+
+#[test]
+fn programmable_merge_token_type_mismatch_fails() {
+    use kanari_types::transaction::{PtbArg, PtbCommand};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let kanari_coin = "0x000000000000000000000000000000000000000000000000000000000000bf01";
+    let usd_coin = "0x000000000000000000000000000000000000000000000000000000000000bf02";
+    let gas_m = "0x000000000000000000000000000000000000000000000000000000000000bf11";
+    fund_sender_with_coin(&engine, &sender.address, kanari_coin, 400_000);
+    fund_sender_with_coin_type(&engine, &sender.address, usd_coin, 500_000, USD_COIN);
+    fund_sender_with_coin(&engine, &sender.address, gas_m, 1_000_000);
+
+    let usd_owner = ObjectOwnerKind::address_owner(&sender_account(&sender));
+    let usd_data = native_coin_data(usd_coin, 500_000);
+    let usd_digest =
+        object_digest_v1(usd_coin, 1, &usd_owner, &CoinModule::coin_type(USD_COIN), &usd_data);
+    let merge = PtbCommand::MergeCoins {
+        destination: PtbArg::Pure(AccountAddress::from_hex_literal(kanari_coin).unwrap().to_vec()),
+        sources: vec![PtbArg::Pure(AccountAddress::from_hex_literal(usd_coin).unwrap().to_vec())],
+        object_inputs: vec![
+            ptb_coin_input(&sender, kanari_coin, 400_000),
+            ObjectInput {
+                object_ref: ObjectRef::new(usd_coin.to_string(), 1, usd_digest),
+                owner: Some(usd_owner),
+                mutable: true,
+            },
+        ],
+    };
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![merge],
+        gas_payment: Some(ptb_gas_payment(&sender, gas_m, 1_000_000)),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let txs = vec![ptb_sign(&sender, ptb)];
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (0, 1));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        transaction_coin_balance(&read.get_object(kanari_coin).unwrap().unwrap().data),
+        400_000
+    );
+    assert_eq!(
+        transaction_coin_balance(&read.get_object(usd_coin).unwrap().unwrap().data),
+        500_000
+    );
+}
+
+#[test]
+fn programmable_cumulative_gas_exhaustion_aborts_atomically() {
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient1 = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient2 = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_a = "0x000000000000000000000000000000000000000000000000000000000000c001";
+    let coin_b = "0x000000000000000000000000000000000000000000000000000000000000c002";
+    let gas_c = "0x000000000000000000000000000000000000000000000000000000000000c011";
+    fund_sender_with_coin(&engine, &sender.address, coin_a, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, coin_b, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_c, 1_000_000);
+
+    // Two transfers cannot both fit in a 1200-unit cumulative budget: the
+    // block must fail atomically with neither recipient paid.
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![
+            ptb_transfer_command(&sender, coin_a, 1_000_000, 100_000, &recipient1.address),
+            ptb_transfer_command(&sender, coin_b, 1_000_000, 200_000, &recipient2.address),
+        ],
+        gas_payment: Some(ptb_gas_payment(&sender, gas_c, 1_000_000)),
+        gas_limit: 1_200,
+        gas_price: 1,
+    };
+    let txs = vec![ptb_sign(&sender, ptb)];
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (0, 1));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    for recipient in [&recipient1, &recipient2] {
+        assert_eq!(
+            read.resolve_owner_token_balance(
+                AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+                GAS_COIN,
+            )
+            .unwrap(),
+            0
+        );
+    }
+    assert_eq!(
+        transaction_coin_balance(&read.get_object(coin_a).unwrap().unwrap().data),
+        1_000_000
+    );
+    assert_eq!(
+        transaction_coin_balance(&read.get_object(coin_b).unwrap().unwrap().data),
+        1_000_000
+    );
+}
+
+#[test]
+fn programmable_nested_result_out_of_bounds_fails() {
+    use kanari_types::transaction::{PtbArg, PtbCommand};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_g = "0x000000000000000000000000000000000000000000000000000000000000c101";
+    let gas_g = "0x000000000000000000000000000000000000000000000000000000000000c111";
+    fund_sender_with_coin(&engine, &sender.address, coin_g, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_g, 1_000_000);
+
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![
+            PtbCommand::MakeMoveVec {
+                elements: vec![PtbArg::Pure(bcs::to_bytes(&42u64).unwrap())],
+                object_inputs: vec![],
+            },
+            PtbCommand::MoveCall(kanari_types::transaction::PtbMoveCall {
+                package: "0x2".to_string(),
+                module: "pay".to_string(),
+                function: "split_and_transfer".to_string(),
+                type_args: vec![GAS_COIN.to_string()],
+                args: vec![
+                    PtbArg::Pure(AccountAddress::from_hex_literal(coin_g).unwrap().to_vec()),
+                    PtbArg::NestedResult { command: 0, result: 0, index: 5 },
+                    PtbArg::Pure(
+                        AccountAddress::from_hex_literal(&recipient.address).unwrap().to_vec(),
+                    ),
+                ],
+                object_inputs: vec![ptb_coin_input(&sender, coin_g, 1_000_000)],
+            }),
+        ],
+        gas_payment: Some(ptb_gas_payment(&sender, gas_g, 1_000_000)),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let txs = vec![ptb_sign(&sender, ptb)];
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (0, 1));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        read.resolve_owner_token_balance(
+            AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+            GAS_COIN,
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn programmable_future_result_ref_fails() {
+    use kanari_types::transaction::{PtbArg, PtbCommand};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_f = "0x000000000000000000000000000000000000000000000000000000000000c201";
+    let gas_f = "0x000000000000000000000000000000000000000000000000000000000000c211";
+    fund_sender_with_coin(&engine, &sender.address, coin_f, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_f, 1_000_000);
+
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![PtbCommand::MoveCall(kanari_types::transaction::PtbMoveCall {
+            package: "0x2".to_string(),
+            module: "pay".to_string(),
+            function: "split_and_transfer".to_string(),
+            type_args: vec![GAS_COIN.to_string()],
+            args: vec![
+                PtbArg::Pure(AccountAddress::from_hex_literal(coin_f).unwrap().to_vec()),
+                PtbArg::Result { command: 1, index: 0 },
+                PtbArg::Pure(
+                    AccountAddress::from_hex_literal(&recipient.address).unwrap().to_vec(),
+                ),
+            ],
+            object_inputs: vec![ptb_coin_input(&sender, coin_f, 1_000_000)],
+        })],
+        gas_payment: Some(ptb_gas_payment(&sender, gas_f, 1_000_000)),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let txs = vec![ptb_sign(&sender, ptb)];
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (0, 1));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        transaction_coin_balance(&read.get_object(coin_f).unwrap().unwrap().data),
+        1_000_000
+    );
+}
+
+#[test]
+fn programmable_split_empty_amounts_fails() {
+    use kanari_types::transaction::{PtbArg, PtbCommand};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_e = "0x000000000000000000000000000000000000000000000000000000000000c301";
+    let gas_e = "0x000000000000000000000000000000000000000000000000000000000000c311";
+    fund_sender_with_coin(&engine, &sender.address, coin_e, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_e, 1_000_000);
+
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![PtbCommand::SplitCoins {
+            coin: PtbArg::Pure(AccountAddress::from_hex_literal(coin_e).unwrap().to_vec()),
+            amounts: vec![],
+            object_inputs: vec![ptb_coin_input(&sender, coin_e, 1_000_000)],
+        }],
+        gas_payment: Some(ptb_gas_payment(&sender, gas_e, 1_000_000)),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let txs = vec![ptb_sign(&sender, ptb)];
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (0, 1));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        transaction_coin_balance(&read.get_object(coin_e).unwrap().unwrap().data),
+        1_000_000
+    );
+}
+
+#[test]
+fn programmable_builder_end_to_end_split_and_pay() {
+    use kanari_types::transaction::{PtbBuilder, PtbBuilderArg};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_b = "0x000000000000000000000000000000000000000000000000000000000000c501";
+    let gas_b = "0x000000000000000000000000000000000000000000000000000000000000c511";
+    fund_sender_with_coin(&engine, &sender.address, coin_b, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_b, 1_000_000);
+
+    // Sui-style chaining: split, then spend the returned handle directly.
+    let mut builder = PtbBuilder::new(sender.tagged_address());
+    let payment_coin = builder.split_coin(
+        PtbBuilderArg::object(ptb_coin_input(&sender, coin_b, 1_000_000)).unwrap(),
+        300_000,
+    );
+    builder.transfer_objects(
+        vec![payment_coin],
+        PtbBuilderArg::pure_address(&AccountAddress::from_hex_literal(&recipient.address).unwrap()),
+    );
+    builder.gas_payment(ptb_gas_payment(&sender, gas_b, 1_000_000));
+    let txs = vec![ptb_sign(&sender, builder.build())];
+
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (1, 0));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        read.resolve_owner_token_balance(
+            AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+            GAS_COIN,
+        )
+        .unwrap(),
+        300_000
+    );
+    assert_eq!(transaction_coin_balance(&read.get_object(coin_b).unwrap().unwrap().data), 700_000);
+}
+
+#[test]
+fn programmable_success_settles_gas_fee() {
+    use kanari_types::transaction::{PtbBuilder, PtbBuilderArg};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_b = "0x000000000000000000000000000000000000000000000000000000000000c601";
+    let gas_b = "0x000000000000000000000000000000000000000000000000000000000000c611";
+    fund_sender_with_coin(&engine, &sender.address, coin_b, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_b, 1_000_000);
+
+    let mut builder = PtbBuilder::new(sender.tagged_address());
+    let payment_coin = builder.split_coin(
+        PtbBuilderArg::object(ptb_coin_input(&sender, coin_b, 1_000_000)).unwrap(),
+        300_000,
+    );
+    builder.transfer_objects(
+        vec![payment_coin],
+        PtbBuilderArg::pure_address(&AccountAddress::from_hex_literal(&recipient.address).unwrap()),
+    );
+    builder.gas_payment(ptb_gas_payment(&sender, gas_b, 1_000_000));
+    let txs = vec![ptb_sign(&sender, builder.build())];
+
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (1, 0));
+
+    // The block's gas must actually settle: the gas coin is debited and the
+    // DAO collector receives the exact fee (before this fix PTB changesets
+    // recorded gas_used but never created a fee coin or debited the coin).
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    let gas_after = transaction_coin_balance(&read.get_object(gas_b).unwrap().unwrap().data);
+    assert!(gas_after < 1_000_000, "PTB gas coin must be debited, still {gas_after}");
+    let dao_addr =
+        AccountAddress::from_hex_literal(kanari_types::address::Address::DAO_ADDRESS).unwrap();
+    let dao_balance = read.resolve_owner_token_balance(dao_addr, GAS_COIN).unwrap();
+    assert_eq!(dao_balance, 1_000_000 - gas_after);
+}
+
+#[test]
+fn programmable_same_coin_reused_across_move_calls() {
+    // Both commands declare the same coin with the upfront (pre-block)
+    // ref. After command 0 mutates it, command 1's declared ref is stale;
+    // the executor refreshes it from the working state so sequential
+    // commands can spend from one coin without pre-computing digests.
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient1 = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient2 = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_r = "0x000000000000000000000000000000000000000000000000000000000000c701";
+    let gas_r = "0x000000000000000000000000000000000000000000000000000000000000c711";
+    fund_sender_with_coin(&engine, &sender.address, coin_r, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_r, 1_000_000);
+
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![
+            ptb_transfer_command(&sender, coin_r, 1_000_000, 100_000, &recipient1.address),
+            ptb_transfer_command(&sender, coin_r, 1_000_000, 200_000, &recipient2.address),
+        ],
+        gas_payment: Some(ptb_gas_payment(&sender, gas_r, 1_000_000)),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let txs = vec![ptb_sign(&sender, ptb)];
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (1, 0));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        read.resolve_owner_token_balance(
+            AccountAddress::from_hex_literal(&recipient1.address).unwrap(),
+            GAS_COIN,
+        )
+        .unwrap(),
+        100_000
+    );
+    assert_eq!(
+        read.resolve_owner_token_balance(
+            AccountAddress::from_hex_literal(&recipient2.address).unwrap(),
+            GAS_COIN,
+        )
+        .unwrap(),
+        200_000
+    );
+    assert_eq!(transaction_coin_balance(&read.get_object(coin_r).unwrap().unwrap().data), 700_000);
+}
+
+#[test]
+fn programmable_builder_tx_level_input_and_gas_coin_end_to_end() {
+    use kanari_types::transaction::{PtbBuilder, PtbBuilderArg};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_s = "0x000000000000000000000000000000000000000000000000000000000000c801";
+    let gas_s = "0x000000000000000000000000000000000000000000000000000000000000c811";
+    fund_sender_with_coin(&engine, &sender.address, coin_s, 2_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_s, 1_000_000);
+
+    // One tx-level input reused by two commands, plus the gas coin read
+    // via GasCoin: command 0 reads the source balance, command 1 reads
+    // the gas coin balance (1_000_000), command 2 spends that amount
+    // from the source coin via the shared tx-level input.
+    let mut builder = PtbBuilder::new(sender.tagged_address());
+    let coin_arg = builder.object_input(ptb_coin_input(&sender, coin_s, 2_000_000)).unwrap();
+    let _source_value = builder.move_call(
+        "0x2",
+        "coin",
+        "value",
+        vec![GAS_COIN.to_string()],
+        vec![coin_arg.clone()],
+    );
+    let gas_value = builder.move_call(
+        "0x2",
+        "coin",
+        "value",
+        vec![GAS_COIN.to_string()],
+        vec![builder.gas_coin()],
+    );
+    builder.move_call(
+        "0x2",
+        "pay",
+        "split_and_transfer",
+        vec![GAS_COIN.to_string()],
+        vec![
+            coin_arg,
+            gas_value.result(0),
+            PtbBuilderArg::pure_address(
+                &AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+            ),
+        ],
+    );
+    builder.gas_payment(ptb_gas_payment(&sender, gas_s, 1_000_000));
+    let txs = vec![ptb_sign(&sender, builder.build())];
+
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (1, 0));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        read.resolve_owner_token_balance(
+            AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+            GAS_COIN,
+        )
+        .unwrap(),
+        1_000_000
+    );
+    assert_eq!(
+        transaction_coin_balance(&read.get_object(coin_s).unwrap().unwrap().data),
+        1_000_000
+    );
+}
+
+#[test]
+fn programmable_publish_then_call_and_spend_end_to_end() {
+    use kanari_types::transaction::{PtbBuilder, PtbBuilderArg, PublishedModule};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_p = "0x000000000000000000000000000000000000000000000000000000000000c901";
+    let gas_p = "0x000000000000000000000000000000000000000000000000000000000000c911";
+    fund_sender_with_coin(&engine, &sender.address, coin_p, 2_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_p, 1_000_000);
+
+    // Compile a tiny package addressed at the sender so the in-block
+    // publish passes the sender/module-address check.
+    let sender_addr = sender_account(&sender);
+    let dir = tempfile::tempdir().unwrap();
+    let sources = dir.path().join("sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    std::fs::write(
+        dir.path().join("Move.toml"),
+        format!(
+            "[package]\nname = \"ptb_publish_test\"\n\n[addresses]\ntest_module = \"{}\"\n",
+            sender_addr.to_hex_literal()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        sources.join("test_module.move"),
+        format!(
+            "module {}::test_module {{\n    public entry fun answer(): u64 {{ 42 }}\n}}\n",
+            sender_addr.to_hex_literal()
+        ),
+    )
+    .unwrap();
+    let (_module_id, bytes) = compile_test_module(dir.path()).unwrap();
+
+    // Publish in-block, call the freshly published module, and spend its
+    // returned amount (42) from the source coin — all atomic.
+    let mut builder = PtbBuilder::new(sender.tagged_address());
+    builder.publish(
+        vec![PublishedModule { module_name: "test_module".to_string(), module_bytes: bytes }],
+        vec!["0x2".to_string()],
+    );
+    let answer =
+        builder.move_call(sender_addr.to_hex_literal(), "test_module", "answer", vec![], vec![]);
+    builder.move_call(
+        "0x2",
+        "pay",
+        "split_and_transfer",
+        vec![GAS_COIN.to_string()],
+        vec![
+            PtbBuilderArg::object(ptb_coin_input(&sender, coin_p, 2_000_000)).unwrap(),
+            answer.result(0),
+            PtbBuilderArg::pure_address(
+                &AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+            ),
+        ],
+    );
+    builder.gas_payment(ptb_gas_payment(&sender, gas_p, 1_000_000));
+    let txs = vec![ptb_sign(&sender, builder.build())];
+
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (1, 0));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        read.resolve_owner_token_balance(
+            AccountAddress::from_hex_literal(&recipient.address).unwrap(),
+            GAS_COIN,
+        )
+        .unwrap(),
+        42
+    );
+    assert_eq!(
+        transaction_coin_balance(&read.get_object(coin_p).unwrap().unwrap().data),
+        1_999_958
+    );
+}
+
+#[test]
+fn programmable_admission_rejects_empty_publish_modules() {
+    use kanari_types::transaction::PtbCommand;
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![PtbCommand::Publish {
+            modules: vec![],
+            dependencies: vec![],
+            object_inputs: vec![],
+        }],
+        gas_payment: Some(ptb_gas_payment(&sender, "0x1", 1_000_000)),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let error = engine
+        .validate_transaction_admission_shape(&ptb)
+        .expect_err("empty Publish modules must be rejected at admission");
+    assert!(
+        error.to_string().contains("at least one module"),
+        "unexpected admission error: {error:#}"
+    );
+}
+
+#[test]
+fn ptb_publish_counts_as_module_publish_for_refresh_detection() {
+    use kanari_types::transaction::{PtbBuilder, PublishedModule};
+
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let mut publish_builder = PtbBuilder::new(sender.tagged_address());
+    publish_builder.publish(
+        vec![PublishedModule { module_name: "m".to_string(), module_bytes: vec![1] }],
+        vec!["0x2".to_string()],
+    );
+    publish_builder.gas_payment(ptb_gas_payment(&sender, "0x1", 1_000_000));
+    let publish_tx = ptb_sign(&sender, publish_builder.build());
+    assert!(
+        BlockchainEngine::transactions_include_module_publish(std::slice::from_ref(&publish_tx)),
+        "PTB Publish must count as a module publish (refresh/serial gates)"
+    );
+    assert!(BlockchainEngine::requires_runtime_side_effect_persistence(std::slice::from_ref(
+        &publish_tx
+    )));
+
+    let mut call_builder = PtbBuilder::new(sender.tagged_address());
+    call_builder.move_call("0x2", "pay", "split", vec![GAS_COIN.to_string()], vec![]);
+    call_builder.gas_payment(ptb_gas_payment(&sender, "0x1", 1_000_000));
+    let call_tx = ptb_sign(&sender, call_builder.build());
+    assert!(
+        !BlockchainEngine::transactions_include_module_publish(std::slice::from_ref(&call_tx)),
+        "MoveCall-only PTB must not count as a module publish"
+    );
+}
+
+#[test]
+fn programmable_zero_coin_return_materializes() {
+    use kanari_types::transaction::{PtbCommand, PtbMoveCall};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_z = "0x000000000000000000000000000000000000000000000000000000000000c801";
+    let gas_z = "0x000000000000000000000000000000000000000000000000000000000000c811";
+    fund_sender_with_coin(&engine, &sender.address, coin_z, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_z, 1_000_000);
+
+    // coin::zero returns a fresh Coin by value with no source coin mutated
+    // in the same call. The runtime materializes by-value object returns
+    // owned by the sender, so the zero coin lands in state instead of
+    // being silently dropped.
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![PtbCommand::MoveCall(PtbMoveCall {
+            package: "0x2".to_string(),
+            module: "coin".to_string(),
+            function: "zero".to_string(),
+            type_args: vec![GAS_COIN.to_string()],
+            args: vec![],
+            object_inputs: vec![],
+        })],
+        gas_payment: Some(ptb_gas_payment(&sender, gas_z, 1_000_000)),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let txs = vec![ptb_sign(&sender, ptb)];
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (1, 0));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    let sender_coins = read
+        .query_objects(
+            Some(sender_account(&sender)),
+            None,
+            Some(&CoinModule::coin_type(GAS_COIN)),
+            None,
+            None,
+        )
+        .unwrap();
+    let zero_coins: Vec<_> = sender_coins
+        .iter()
+        .filter(|(_, object)| transaction_coin_balance(&object.data) == 0)
+        .collect();
+    assert_eq!(zero_coins.len(), 1, "the returned zero coin must be materialized");
+    assert_eq!(
+        transaction_coin_balance(&read.get_object(coin_z).unwrap().unwrap().data),
+        1_000_000
+    );
+}
+
+#[test]
+fn programmable_variable_size_object_return_transfers_via_nested_result() {
+    use kanari_types::transaction::{PtbBuilder, PtbBuilderArg, PublishedModule};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let gas_p = "0x000000000000000000000000000000000000000000000000000000000000c911";
+    fund_sender_with_coin(&engine, &sender.address, gas_p, 1_000_000);
+
+    // Temp package whose Obj objects have variable-size BCS (data vectors
+    // of different lengths), returned as vector<Obj> by-value.
+    let sender_addr = sender_account(&sender);
+    let dep_path = std::fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("crates")
+            .join("kanari-frameworks")
+            .join("packages")
+            .join("kanari-system"),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let sources = dir.path().join("sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    std::fs::write(
+        dir.path().join("Move.toml"),
+        format!(
+            "[package]\nname = \"ptb_obj_test\"\n\n[dependencies]\nKanariSystem = {{ local = \"{}\" }}\n\n[addresses]\nobjtest = \"{}\"\nkanari_system = \"0x2\"\nstd = \"0x1\"\n",
+            dep_path.to_string_lossy().replace('\\', "/"),
+            sender_addr.to_hex_literal()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        sources.join("objtest.move"),
+        format!(
+            "module {}::objtest {{\n    use kanari_system::object::{{Self, UID}};\n    use kanari_system::tx_context::TxContext;\n\n    struct Obj has key {{ id: UID, data: vector<u8> }}\n\n    public entry fun make_two(ctx: &mut TxContext): vector<Obj> {{\n        vector[\n            Obj {{ id: object::new(ctx), data: vector[1, 2, 3] }},\n            Obj {{ id: object::new(ctx), data: vector[9, 9, 9, 9, 9, 9, 9] }},\n        ]\n    }}\n}}\n",
+            sender_addr.to_hex_literal()
+        ),
+    )
+    .unwrap();
+    let (_module_id, bytes) = compile_test_module(dir.path()).unwrap();
+
+    let mut builder = PtbBuilder::new(sender.tagged_address());
+    builder.publish(
+        vec![PublishedModule { module_name: "objtest".to_string(), module_bytes: bytes }],
+        vec!["0x2".to_string()],
+    );
+    let made =
+        builder.move_call(sender_addr.to_hex_literal(), "objtest", "make_two", vec![], vec![]);
+    builder.transfer_objects(
+        vec![made.nested(0, 1)],
+        PtbBuilderArg::pure_address(&AccountAddress::from_hex_literal(&recipient.address).unwrap()),
+    );
+    builder.gas_payment(ptb_gas_payment(&sender, gas_p, 1_000_000));
+    let txs = vec![ptb_sign(&sender, builder.build())];
+
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (1, 0));
+
+    // The second (variable-size) Obj now belongs to the recipient; the
+    // first stays with the sender. Both were materialized from the
+    // by-value vector return and addressed exactly via NestedResult.
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    let obj_type = format!("{}::objtest::Obj", sender_addr.to_hex_literal());
+    let recipient_objs = read
+        .query_objects(
+            Some(AccountAddress::from_hex_literal(&recipient.address).unwrap()),
+            None,
+            Some(&obj_type),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(recipient_objs.len(), 1, "recipient must own exactly the transferred Obj");
+    let data = &recipient_objs[0].1.data;
+    assert_eq!(
+        &data[data.len() - 7..],
+        &[9u8; 7][..],
+        "transferred Obj must be the second element (7-byte payload)"
+    );
+    let sender_objs =
+        read.query_objects(Some(sender_addr), None, Some(&obj_type), None, None).unwrap();
+    assert_eq!(sender_objs.len(), 1, "first Obj stays with the sender");
+}
+
+#[test]
+fn programmable_publish_with_missing_dependency_fails_atomically() {
+    use kanari_types::transaction::{PtbCommand, PublishedModule};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let coin_p = "0x000000000000000000000000000000000000000000000000000000000000ca01";
+    let gas_p = "0x000000000000000000000000000000000000000000000000000000000000ca11";
+    fund_sender_with_coin(&engine, &sender.address, coin_p, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, gas_p, 1_000_000);
+
+    let package_dir = test_package_dir("test_publish");
+    let (_module_id, bytes) = compile_test_module(&package_dir).unwrap();
+
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![PtbCommand::Publish {
+            modules: vec![PublishedModule {
+                module_name: "test_module".to_string(),
+                module_bytes: bytes,
+            }],
+            dependencies: vec![
+                "0x00000000000000000000000000000000000000000000000000000000000dead".to_string(),
+            ],
+            object_inputs: vec![],
+        }],
+        gas_payment: Some(ptb_gas_payment(&sender, gas_p, 1_000_000)),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let txs = vec![ptb_sign(&sender, ptb)];
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (0, 1));
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        transaction_coin_balance(&read.get_object(coin_p).unwrap().unwrap().data),
+        1_000_000,
+        "failed publish block must leave balances untouched apart from gas"
     );
 }
 

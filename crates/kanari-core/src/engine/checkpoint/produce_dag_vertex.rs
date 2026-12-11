@@ -323,9 +323,12 @@ impl MysticetiBackend {
             // The standard Mysticeti NetworkSyncer runs Core::cleanup every
             // ten seconds. This wrapper drives Core directly, so mirror that
             // maintenance task from the first producer tick.
+            // `checked_sub` can fail on a freshly booted machine whose
+            // monotonic-origin uptime is shorter than the cleanup interval;
+            // fall back to "now" (first cleanup simply happens later).
             last_cleanup: Instant::now()
                 .checked_sub(Duration::from_secs(DAG_CLEANUP_INTERVAL_SECS))
-                .unwrap(),
+                .unwrap_or_else(Instant::now),
         })
     }
 
@@ -461,9 +464,29 @@ impl MysticetiBackend {
                     vertices.push(mysticeti_reference_to_vertex_id(block.reference()));
                 }
                 for transaction in block.transactions() {
-                    let signed: SignedTransaction = bcs::from_bytes(transaction.as_bytes())
-                        .context("Committed Mysticeti transaction is not a SignedTransaction")?;
-                    signed.verified_transaction_hash()?;
+                    // A Byzantine authority can sign a block (valid block
+                    // signature) containing a forged or undecodable
+                    // transaction. Skipping it here is deterministic —
+                    // every authority verifies the same signature — and
+                    // prevents one bad transaction from halting checkpoint
+                    // production over its committed sub-DAG forever.
+                    let signed: SignedTransaction = match bcs::from_bytes(transaction.as_bytes()) {
+                        Ok(signed) => signed,
+                        Err(error) => {
+                            log::warn!(
+                                "[DAG v2] Skipping undecodable committed transaction from block {:?}: {error}",
+                                block.reference(),
+                            );
+                            continue;
+                        }
+                    };
+                    if let Err(error) = signed.verified_transaction_hash() {
+                        log::warn!(
+                            "[DAG v2] Skipping committed transaction with invalid signature from block {:?}: {error}",
+                            block.reference(),
+                        );
+                        continue;
+                    }
                     transactions.push(signed);
                 }
             }
@@ -773,8 +796,21 @@ impl DagEngine {
 
         let mut checkpoint_info = None;
         for batch in committed_batches {
-            if let Some(info) = self.finalize_committed_batch(batch)? {
-                checkpoint_info = Some(info);
+            match self.finalize_committed_batch(batch) {
+                Ok(Some(info)) => checkpoint_info = Some(info),
+                Ok(None) => {}
+                Err(error) => {
+                    // Deterministic preparation failure: every authority
+                    // derives the same failure from the same batch and
+                    // state, so skipping the batch (and acking below) is
+                    // consistent everywhere and preserves liveness instead
+                    // of retrying the poisoned batch forever. Logged at
+                    // error level because silently dropping committed
+                    // transactions can hide real bugs.
+                    log::error!(
+                        "[DAG v2] Skipping committed batch that failed to finalize: {error:#}"
+                    );
+                }
             }
         }
         lock_write(&self.state).mysticeti.ack_committed_batches();

@@ -44,12 +44,14 @@ impl super::BlockchainEngine {
         timestamp: Option<u64>,
         persist_runtime_state: bool,
     ) -> Result<ChangeSet> {
-        let state_overlay = {
+        let state_view = {
             let state = match state_arc.read() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            (!state.overlay.is_empty()).then(|| state.overlay.clone())
+            kanari_move_runtime_v2::overlay_view(
+                (!state.overlay.is_empty()).then(|| state.overlay.clone()),
+            )
         };
         self.execute_transaction_with_runtime_overlay(
             tx,
@@ -59,7 +61,8 @@ impl super::BlockchainEngine {
             _validate_sequence,
             timestamp,
             persist_runtime_state,
-            state_overlay,
+            state_view,
+            0,
         )
     }
 
@@ -73,14 +76,62 @@ impl super::BlockchainEngine {
         _validate_sequence: bool,
         timestamp: Option<u64>,
         persist_runtime_state: bool,
-        state_overlay: Option<kanari_move_runtime_v2::StateOverlay>,
+        state_view: Option<kanari_move_runtime_v2::StateViewRef>,
+        ids_created: u64,
     ) -> Result<ChangeSet> {
+        if let Transaction::Programmable { commands, .. } = tx {
+            let mut changeset = self.execute_programmable_commands(
+                tx,
+                tx_hash,
+                runtime,
+                state_arc,
+                timestamp,
+                persist_runtime_state,
+                state_view,
+                commands,
+            )?;
+            if changeset.success && Self::changeset_deletes_gas_coin(tx, &changeset) {
+                return self.failed_changeset_for_error(
+                    tx,
+                    state_arc,
+                    &anyhow::anyhow!(
+                        "gas coin object deleted by execution; refusing to mint an unbacked fee"
+                    ),
+                );
+            }
+            // Settle the whole block's gas once, exactly like the single-tx
+            // path below: synthetic per-command executions strip their own
+            // settlements, so without this the merged changeset would
+            // execute free (no fee coin minted, gas coin never debited)
+            // despite recording gas_used.
+            let sender_addr = KanariAddress::parse_to_account_address(tx.sender_address())?;
+            let gas_coin = Self::tx_gas_coin_type(tx);
+            let unit_price = Self::gas_unit_price_for_coin(tx.gas_price(), &gas_coin);
+            let charged_gas_units = changeset.gas_used;
+            ensure!(
+                charged_gas_units <= tx.gas_limit(),
+                "Runtime gas usage {charged_gas_units} exceeds transaction gas limit {}",
+                tx.gas_limit()
+            );
+            let charged_gas_cost = charged_gas_units
+                .checked_mul(unit_price)
+                .context("Transaction gas cost overflow")?;
+            Self::apply_gas_and_sequence(
+                &mut changeset,
+                sender_addr,
+                charged_gas_cost,
+                charged_gas_units,
+                &gas_coin,
+                tx_hash,
+            )?;
+            return Ok(changeset);
+        }
         let sender_addr = KanariAddress::parse_to_account_address(tx.sender_address())?;
         let gas_coin = Self::tx_gas_coin_type(tx);
         let unit_price = Self::gas_unit_price_for_coin(tx.gas_price(), &gas_coin);
         let mut gas_meter = GasMeter::new(tx.gas_limit(), unit_price);
         let mut changeset = ChangeSet::new();
-        let mut execution_overlay = state_overlay;
+        let mut execution_view = state_view;
         let mut reserved_gas: Option<(String, u64)> = None;
 
         let native_call = tx.native_call();
@@ -101,6 +152,9 @@ impl super::BlockchainEngine {
                     GasOperation::ExecuteFunction { complexity: 1 }
                 }
             }
+            Transaction::Programmable { commands, .. } => GasOperation::ExecuteFunction {
+                complexity: u32::try_from(commands.len()).unwrap_or(u32::MAX),
+            },
         };
 
         gas_meter.consume(gas_op.gas_units())?;
@@ -130,8 +184,8 @@ impl super::BlockchainEngine {
             && max_gas_cost > 0
             && let Some(canonical_gas_id) = Self::gas_coin_move_input_id(tx, &gas_coin, &state)?
         {
-            execution_overlay = Some(Self::overlay_with_reserved_gas(
-                execution_overlay,
+            execution_view = Some(Self::overlay_with_reserved_gas(
+                execution_view,
                 &state,
                 &gas_coin,
                 &canonical_gas_id,
@@ -345,7 +399,7 @@ impl super::BlockchainEngine {
                         .map(|s| parse_type_tag(s.as_str()).require("Invalid type argument"))
                         .collect::<Result<Vec<_>>>();
                     let type_tags = type_tags?;
-                    match runtime.execute_function_with_object_context_and_persistence(
+                    match runtime.execute_function_with_object_context_returns(
                         &module_id,
                         function,
                         type_tags,
@@ -357,10 +411,17 @@ impl super::BlockchainEngine {
                             timestamp,
                             tx_hash: Some(tx_hash.to_vec()),
                             persist_runtime_state,
-                            state_overlay: execution_overlay,
+                            state_view: execution_view,
+                            ids_created,
                         },
                     ) {
-                        Ok(move_cs) => changeset.merge(move_cs),
+                        Ok((mut move_cs, returns)) => {
+                            // Thread entry-function returns through the
+                            // changeset so PTB Result/NestedResult args and
+                            // other composers can consume them.
+                            move_cs.return_values = returns;
+                            changeset.merge(move_cs);
+                        }
                         Err(e) => {
                             changeset.mark_failed(format!("Execution failed: {e}"));
                             changeset.set_gas_used(tx.gas_limit());
@@ -370,6 +431,26 @@ impl super::BlockchainEngine {
                     anyhow::bail!("Invalid module format. Expected: address::module");
                 }
             }
+            // Unreachable: Programmable transactions are intercepted at the top
+            // of this function and executed command-by-command.
+            Transaction::Programmable { .. } => {
+                anyhow::bail!("Programmable transaction reached single-call dispatch");
+            }
+        }
+
+        if changeset.success && Self::changeset_deletes_gas_coin(tx, &changeset) {
+            // The fee coin minted below would have no debit (the gas coin
+            // no longer exists), breaking strict supply equality at the
+            // checkpoint boundary forever. Convert to a deterministic
+            // failure changeset that debits the still-existing coin.
+            drop(state);
+            return self.failed_changeset_for_error(
+                tx,
+                state_arc,
+                &anyhow::anyhow!(
+                    "gas coin object deleted by execution; refusing to mint an unbacked fee"
+                ),
+            );
         }
 
         if changeset.success

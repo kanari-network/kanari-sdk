@@ -32,12 +32,39 @@ pub struct PreparedCheckpointState {
 }
 
 impl BlockchainEngine {
+    /// Whether any transaction publishes or upgrades modules — standalone
+    /// publish/upgrade variants or PTB blocks carrying Publish/Upgrade
+    /// commands. PTB-hidden publishes need the same serial execution, VM
+    /// cache reload, and post-commit module refresh as standalone ones;
+    /// missing them leaves `list_modules` stale after a PTB publish.
+    pub(crate) fn transactions_include_module_publish(transactions: &[SignedTransaction]) -> bool {
+        transactions.iter().any(|signed_tx| match &signed_tx.transaction {
+            kanari_types::transaction::Transaction::PublishModule { .. }
+            | kanari_types::transaction::Transaction::PublishPackage { .. }
+            | kanari_types::transaction::Transaction::UpgradeModule { .. }
+            | kanari_types::transaction::Transaction::UpgradePackage { .. } => true,
+            kanari_types::transaction::Transaction::Programmable { commands, .. } => {
+                commands.iter().any(|command| {
+                    matches!(
+                        command,
+                        kanari_types::transaction::PtbCommand::Publish { .. }
+                            | kanari_types::transaction::PtbCommand::Upgrade { .. }
+                    )
+                })
+            }
+            _ => false,
+        })
+    }
+
     pub(crate) fn requires_runtime_side_effect_persistence(
         transactions: &[SignedTransaction],
     ) -> bool {
         transactions.iter().any(|signed_tx| {
             if signed_tx.transaction.is_native_balance_call() {
                 return false;
+            }
+            if Self::transactions_include_module_publish(std::slice::from_ref(signed_tx)) {
+                return true;
             }
 
             matches!(
@@ -241,15 +268,8 @@ impl BlockchainEngine {
         let profile = Self::env_flag_enabled("KANARI_CHECKPOINT_FINALIZE_PROFILE");
         let started_at = std::time::Instant::now();
         let inspected_at = std::time::Instant::now();
-        let has_module_publish = checkpoint.transactions.iter().any(|signed_tx| {
-            matches!(
-                signed_tx.transaction,
-                kanari_types::transaction::Transaction::PublishModule { .. }
-                    | kanari_types::transaction::Transaction::PublishPackage { .. }
-                    | kanari_types::transaction::Transaction::UpgradeModule { .. }
-                    | kanari_types::transaction::Transaction::UpgradePackage { .. }
-            )
-        });
+        let has_module_publish =
+            Self::transactions_include_module_publish(&checkpoint.transactions);
         let inline_checkpoint_metadata = self.persistent_store.as_ref().is_some_and(|store| {
             !Self::persist_blockchain_json_snapshot_enabled(store)
                 && Self::history_retention_checkpoints().is_none()

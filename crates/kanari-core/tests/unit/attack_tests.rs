@@ -15,128 +15,19 @@
 use super::BlockchainEngine;
 use super::runtime_guards::strict_guard_required;
 use crate::consensus::Checkpoint;
+use crate::engine::test_support::{
+    fund_sender_with_coin_type_untracked, fund_sender_with_coin_untracked,
+    native_coin_object_ref_legacy, signed_transfer_from_legacy, signed_transfer_with_refs,
+};
 use crate::engine::{MAX_PENDING_PER_PRIMARY_ACCESS_LANE, MAX_PENDING_PER_SENDER};
 // anyhow available via crate root if needed
 use kanari_crypto::keys::{CurveType, generate_keypair};
-use kanari_types::coin::CoinModule;
-use kanari_types::gas_coin::GAS_COIN;
-use kanari_types::transaction::{
-    ObjectOwnerKind, ObjectRef, SignedTransaction, Transaction, object_digest_v1,
-};
-use move_core_types::account_address::AccountAddress;
+
+use kanari_types::transaction::{ObjectRef, SignedTransaction, Transaction};
+
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
-// Helpers (mirrors engine_tests.rs minimal subset)
-// ---------------------------------------------------------------------------
-
-fn native_coin_data(object_id: &str, balance: u64) -> Vec<u8> {
-    let mut data = vec![0u8; 40];
-    if let Ok(addr) = AccountAddress::from_hex_literal(object_id) {
-        data[..32].copy_from_slice(addr.as_ref());
-    }
-    data[32..40].copy_from_slice(&balance.to_le_bytes());
-    data
-}
-
-fn native_coin_object_ref(sender_address: &str, object_id: &str, balance: u64) -> ObjectRef {
-    let coin_data = native_coin_data(object_id, balance);
-    let owner_kind = ObjectOwnerKind::AddressOwner(
-        AccountAddress::from_hex_literal(sender_address).unwrap().to_hex_literal(),
-    );
-    let digest =
-        object_digest_v1(object_id, 1, &owner_kind, &CoinModule::coin_type(GAS_COIN), &coin_data);
-    ObjectRef::new(object_id.to_string(), 1, digest)
-}
-
-/// Legacy helper for tests that don't have a clear sender address.
-/// Uses the object_id as the owner (incorrect but matches old test expectations).
-fn native_coin_object_ref_legacy(object_id: &str, balance: u64) -> ObjectRef {
-    native_coin_object_ref(object_id, object_id, balance)
-}
-
-fn fund_sender_with_coin(
-    engine: &BlockchainEngine,
-    owner: &str,
-    coin_object_id: &str,
-    balance: u64,
-) {
-    fund_sender_with_coin_type(
-        engine,
-        owner,
-        coin_object_id,
-        balance,
-        kanari_types::gas_coin::GAS_COIN,
-    );
-}
-
-fn fund_sender_with_coin_type(
-    engine: &BlockchainEngine,
-    owner: &str,
-    coin_object_id: &str,
-    balance: u64,
-    token_type: &str,
-) {
-    let addr = AccountAddress::from_hex_literal(owner).unwrap();
-    let data = native_coin_data(coin_object_id, balance);
-    let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
-    let mut cs = kanari_move_runtime_v2::changeset::ChangeSet::new();
-    cs.created_objects.push((
-        coin_object_id.to_string(),
-        kanari_move_runtime_v2::changeset::CreatedObject {
-            owner: addr,
-            owner_kind: kanari_types::transaction::ObjectOwnerKind::AddressOwner(
-                addr.to_hex_literal(),
-            ),
-            uid: None,
-            id: None,
-            type_: kanari_types::coin::CoinModule::coin_type(token_type),
-            data,
-            version: 1,
-        },
-    ));
-    state.apply_changeset_without_supply_validation(&cs).unwrap();
-}
-
-fn signed_transfer_from(sender: &kanari_crypto::keys::KeyPair) -> SignedTransaction {
-    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
-    let tx = Transaction::new_transfer_with_object_ref(
-        sender.tagged_address(),
-        native_coin_object_ref_legacy("0xaaaa", 1_000_000),
-        recipient.address,
-        1,
-    );
-    let mut signed_tx = SignedTransaction::new(tx);
-    signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
-    signed_tx
-}
-
-fn signed_transfer_with_refs(
-    sender: &kanari_crypto::keys::KeyPair,
-    recipient: &str,
-    coin_object_id: &str,
-    coin_balance: u64,
-    gas_object_id: &str,
-    gas_balance: u64,
-) -> SignedTransaction {
-    let sender_addr = &sender.address;
-    let mut tx = Transaction::new_transfer_with_object_ref_and_gas(
-        sender.tagged_address(),
-        native_coin_object_ref(sender_addr, coin_object_id, coin_balance),
-        recipient.to_string(),
-        1,
-        100_000,
-        1,
-    );
-    if let Transaction::ExecuteFunction { gas_payment: Some(gas_payment), .. } = &mut tx {
-        gas_payment.payment_objects =
-            vec![native_coin_object_ref(sender_addr, gas_object_id, gas_balance)];
-    }
-    let mut signed_tx = SignedTransaction::new(tx);
-    signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
-    signed_tx
-}
-
 // ===========================================================================
 // A. Mempool replay / dedup attacks (M1, M2)
 // ===========================================================================
@@ -145,8 +36,8 @@ fn signed_transfer_with_refs(
 fn attack_replay_exact_transaction_hash_is_rejected() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 1_000_000);
-    fund_sender_with_coin(&engine, &sender.address, "0x1000", 1_000_000);
+    fund_sender_with_coin_untracked(&engine, &sender.address, "0xaaaa", 1_000_000);
+    fund_sender_with_coin_untracked(&engine, &sender.address, "0x1000", 1_000_000);
 
     let tx = signed_transfer_with_refs(
         &sender,
@@ -165,8 +56,8 @@ fn attack_replay_exact_transaction_hash_is_rejected() {
 fn attack_replay_same_hash_different_batch_is_rejected() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 1_000_000);
-    fund_sender_with_coin(&engine, &sender.address, "0x1000", 1_000_000);
+    fund_sender_with_coin_untracked(&engine, &sender.address, "0xaaaa", 1_000_000);
+    fund_sender_with_coin_untracked(&engine, &sender.address, "0x1000", 1_000_000);
 
     let tx = signed_transfer_with_refs(
         &sender,
@@ -186,7 +77,7 @@ fn attack_replay_same_hash_different_batch_is_rejected() {
 fn attack_replay_within_single_batch_is_rejected() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    let tx = signed_transfer_from(&sender);
+    let tx = signed_transfer_from_legacy(&sender);
     let err = engine.submit_transactions_batch(vec![tx.clone(), tx]).unwrap_err();
     assert!(err.to_string().contains("already in pending pool"));
 }
@@ -210,8 +101,8 @@ fn attack_mempool_sender_cap_enforced() {
     for i in 0..(MAX_PENDING_PER_SENDER + 1) {
         let coin_id = format!("0x{:0>4x}", i + 0x1000);
         let gas_id = format!("0x{:0>4x}", i + 0x5000);
-        fund_sender_with_coin(&engine, &sender.address, &coin_id, 1_000_000);
-        fund_sender_with_coin(&engine, &sender.address, &gas_id, 1_000_000);
+        fund_sender_with_coin_untracked(&engine, &sender.address, &coin_id, 1_000_000);
+        fund_sender_with_coin_untracked(&engine, &sender.address, &gas_id, 1_000_000);
     }
     let mut accepted = Vec::new();
     for index in 0..MAX_PENDING_PER_SENDER {
@@ -245,10 +136,10 @@ fn attack_mempool_primary_lane_cap_enforced() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
     let shared_coin = "0xaaaa";
-    fund_sender_with_coin(&engine, &sender.address, shared_coin, 10_000_000);
+    fund_sender_with_coin_untracked(&engine, &sender.address, shared_coin, 10_000_000);
     for i in 0..(MAX_PENDING_PER_PRIMARY_ACCESS_LANE + 1) {
         let gas_id = format!("0x{:0>4x}", i + 0x1000);
-        fund_sender_with_coin(&engine, &sender.address, &gas_id, 1_000_000);
+        fund_sender_with_coin_untracked(&engine, &sender.address, &gas_id, 1_000_000);
     }
     let mut accepted = Vec::new();
     for index in 0..MAX_PENDING_PER_PRIMARY_ACCESS_LANE {
@@ -281,11 +172,11 @@ fn attack_mempool_primary_lane_cap_enforced() {
 fn attack_mempool_independent_lanes_not_blocked_by_full_lane() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 10_000_000);
-    fund_sender_with_coin(&engine, &sender.address, "0xbbbb", 10_000_000);
+    fund_sender_with_coin_untracked(&engine, &sender.address, "0xaaaa", 10_000_000);
+    fund_sender_with_coin_untracked(&engine, &sender.address, "0xbbbb", 10_000_000);
     for i in 0..(MAX_PENDING_PER_PRIMARY_ACCESS_LANE + 2) {
         let gas_id = format!("0x{:0>4x}", i + 0x2000);
-        fund_sender_with_coin(&engine, &sender.address, &gas_id, 1_000_000);
+        fund_sender_with_coin_untracked(&engine, &sender.address, &gas_id, 1_000_000);
     }
     let mut lane_a = Vec::new();
     for index in 0..MAX_PENDING_PER_PRIMARY_ACCESS_LANE {
@@ -335,10 +226,10 @@ fn attack_remove_pending_by_hashes_cannot_inflate_counts() {
 fn attack_remove_pending_partial_preserves_remaining_counts() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 10_000_000);
+    fund_sender_with_coin_untracked(&engine, &sender.address, "0xaaaa", 10_000_000);
     for i in 0..4 {
         let gas_id = format!("0x{:0>4x}", 0x1000 + i);
-        fund_sender_with_coin(&engine, &sender.address, &gas_id, 1_000_000);
+        fund_sender_with_coin_untracked(&engine, &sender.address, &gas_id, 1_000_000);
     }
     let mut txs = Vec::new();
     for index in 0..4u64 {
@@ -402,7 +293,7 @@ fn attack_checkpoint_rejects_wrong_previous_hash() {
 #[test]
 fn attack_checkpoint_rejects_duplicate_tx_within_checkpoint() {
     let mut chain = crate::blockchain::Blockchain::new();
-    let tx = signed_transfer_from(&generate_keypair(CurveType::Ed25519).unwrap());
+    let tx = signed_transfer_from_legacy(&generate_keypair(CurveType::Ed25519).unwrap());
     let cp = Checkpoint::new(
         1,
         vec![[1u8; 32]],
@@ -419,7 +310,7 @@ fn attack_checkpoint_rejects_duplicate_tx_within_checkpoint() {
 fn attack_checkpoint_rejects_replayed_tx_from_prior_checkpoint() {
     let mut chain = crate::blockchain::Blockchain::new();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    let tx = signed_transfer_from(&sender);
+    let tx = signed_transfer_from_legacy(&sender);
     let cp1 = Checkpoint::new(
         1,
         vec![[1u8; 32]],
@@ -572,7 +463,7 @@ fn attack_non_native_execute_function_requires_full_object_ref() {
     use kanari_types::transaction::{GasPayment, ObjectInput, ObjectOwnerKind};
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 1_000_000);
+    fund_sender_with_coin_untracked(&engine, &sender.address, "0xaaaa", 1_000_000);
     let tx = Transaction::ExecuteFunction {
         sender: sender.tagged_address(),
         module: kanari_types::coin::CoinModule::module_path(),
@@ -607,7 +498,13 @@ fn attack_gas_overlap_with_mutable_input_rejected() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
     let unsupported_coin = "0x2::foo::BAR";
-    fund_sender_with_coin_type(&engine, &sender.address, "0xaaaa", 1_000_000, unsupported_coin);
+    fund_sender_with_coin_type_untracked(
+        &engine,
+        &sender.address,
+        "0xaaaa",
+        1_000_000,
+        unsupported_coin,
+    );
     let tx = Transaction::ExecuteFunction {
         sender: sender.tagged_address(),
         module: kanari_types::coin::CoinModule::module_path(),
@@ -650,7 +547,7 @@ fn attack_republish_existing_module_rejected() {
     use std::path::PathBuf;
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let gas_id = "0x0000000000000000000000000000000000000000000000000000000000000001";
-    fund_sender_with_coin(
+    fund_sender_with_coin_untracked(
         &engine,
         "0x0000000000000000000000000000000000000000000000000000000000000001",
         gas_id,
@@ -738,7 +635,7 @@ fn attack_republish_existing_module_rejected() {
 #[test]
 fn attack_invalid_signature_rejected_at_verification() {
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    let mut tx = signed_transfer_from(&sender);
+    let mut tx = signed_transfer_from_legacy(&sender);
     // Tamper signature bytes.
     if !tx.signature.is_empty() {
         tx.signature[0] ^= 0xff;
@@ -775,7 +672,7 @@ fn attack_sign_cache_cannot_bypass_sender_verification() {
 fn attack_wrong_sender_signature_rejected() {
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
     let attacker = generate_keypair(CurveType::Ed25519).unwrap();
-    let mut tx = signed_transfer_from(&sender);
+    let mut tx = signed_transfer_from_legacy(&sender);
     // Re-sign with attacker key (signature valid but for different signer).
     tx.sign(&attacker.private_key, attacker.curve_type).unwrap();
     // The tx sender field still claims sender; verification should fail
@@ -841,7 +738,7 @@ fn attack_corrupt_recent_transaction_index_rejected() {
             .unwrap();
     store.save(BlockchainEngine::recent_transaction_hashes_key(), &vec![vec![1u8, 2, 3]]).unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    let tx = signed_transfer_from(&sender);
+    let tx = signed_transfer_from_legacy(&sender);
     let cp = Checkpoint::new(1, vec![[7u8; 32]], vec![tx], vec![9u8; 32], 42, vec![0u8; 32]);
     let err = BlockchainEngine::persist_checkpoint_transactions(&store, &cp).unwrap_err();
     assert!(err.to_string().contains("Recent transaction index contains invalid hash length"));
@@ -869,7 +766,7 @@ fn attack_stale_object_version_tx_fails_at_execution() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     // configure single authority not needed for immediate execution check
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 1_000_000);
+    fund_sender_with_coin_untracked(&engine, &sender.address, "0xaaaa", 1_000_000);
     // Bump object version in state to make tx ref stale.
     {
         let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
@@ -889,7 +786,7 @@ fn attack_stale_object_version_tx_fails_at_execution() {
         ));
         state.apply_changeset_without_supply_validation(&updated).unwrap();
     }
-    let stale_tx = signed_transfer_from(&sender);
+    let stale_tx = signed_transfer_from_legacy(&sender);
     engine.submit_transactions_batch(vec![stale_tx.clone()]).unwrap();
     // Drive not possible without consensus; just ensure admission succeeded but
     // execution via immediate path reports failure status when run through engine.
@@ -909,8 +806,8 @@ fn attack_concurrent_submit_does_not_corrupt_counts() {
     for i in 0..4 {
         let coin_id = format!("0x{:0>4x}", 0x1000 + i);
         let gas_id = format!("0x{:0>4x}", 0x2000 + i);
-        fund_sender_with_coin(&engine, &sender.address, &coin_id, 1_000_000);
-        fund_sender_with_coin(&engine, &sender.address, &gas_id, 1_000_000);
+        fund_sender_with_coin_untracked(&engine, &sender.address, &coin_id, 1_000_000);
+        fund_sender_with_coin_untracked(&engine, &sender.address, &gas_id, 1_000_000);
     }
     let mut txs = Vec::new();
     for index in 0..4u64 {
@@ -1089,9 +986,9 @@ fn attack_dag_vertex_chain_id_mismatch_rejected() {
 fn attack_pending_transaction_len_matches_batch_size() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 10_000_000);
-    fund_sender_with_coin(&engine, &sender.address, "0x1000", 1_000_000);
-    fund_sender_with_coin(&engine, &sender.address, "0x1001", 1_000_000);
+    fund_sender_with_coin_untracked(&engine, &sender.address, "0xaaaa", 10_000_000);
+    fund_sender_with_coin_untracked(&engine, &sender.address, "0x1000", 1_000_000);
+    fund_sender_with_coin_untracked(&engine, &sender.address, "0x1001", 1_000_000);
     let tx1 = signed_transfer_with_refs(
         &sender,
         &generate_keypair(CurveType::Ed25519).unwrap().address,

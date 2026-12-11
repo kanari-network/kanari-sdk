@@ -7,12 +7,11 @@
 //! The bootstrap process is designed to be robust and fail-safe, ensuring that the engine can recover from crashes or restarts without losing consistency. It verifies the integrity of the state and blockchain metadata, and it can create a fresh genesis state if necessary, while respecting the requirements for recoverable metadata.
 //!
 use super::{
-    Arc, BLOCKCHAIN_KEY, BTreeMap, Blockchain, BlockchainEngine,
-    CHECKPOINT_METADATA_JSON_KEY_PREFIX, CHECKPOINT_METADATA_KEY_PREFIX,
-    CHECKPOINT_TRANSACTIONS_KEY_PREFIX, Checkpoint, Context, DEFAULT_AUTHORITY_ID,
-    DEFAULT_MAX_RUNTIME_WORKERS, DEFAULT_PROOF_CACHE_CAPACITY, LruCache, MAX_RUNTIME_WORKERS,
-    MempoolState, MoveRuntime, NonZeroUsize, PersistentStore, Result, RwLock, StateManager, ensure,
-    error, info, num_cpus,
+    Arc, BTreeMap, Blockchain, BlockchainEngine, CHECKPOINT_METADATA_JSON_KEY_PREFIX,
+    CHECKPOINT_METADATA_KEY_PREFIX, CHECKPOINT_TRANSACTIONS_KEY_PREFIX, Checkpoint, Context,
+    DEFAULT_AUTHORITY_ID, DEFAULT_MAX_RUNTIME_WORKERS, DEFAULT_PROOF_CACHE_CAPACITY, LruCache,
+    MAX_RUNTIME_WORKERS, MempoolState, MoveRuntime, NonZeroUsize, PersistentStore, Result, RwLock,
+    StateManager, ensure, error, info, num_cpus,
 };
 
 impl BlockchainEngine {
@@ -45,6 +44,11 @@ impl BlockchainEngine {
             return Ok(None);
         }
 
+        // Always seed from the canonical genesis: a database created under
+        // a previous framework genesis (different canonical root) fails
+        // the first checkpoint's prev-hash check below, recovery returns
+        // None, and startup refuses with a reset instruction. There is no
+        // legacy-boot opt-in: framework genesis changes require a rebuild.
         let mut blockchain = Blockchain::new();
         for sequence in checkpoint_sequences {
             if sequence == 0 {
@@ -130,13 +134,19 @@ impl BlockchainEngine {
         reason: &str,
         require_recoverable_metadata: bool,
     ) -> Result<Arc<RwLock<Blockchain>>> {
-        // When strict metadata is required, refuse fresh genesis over an existing
-        // non-genesis store to prevent silently orphaning committed state.
-        if require_recoverable_metadata
-            && !Self::persistent_store_can_use_fresh_genesis_metadata(store)?
-        {
+        // Never create fresh genesis metadata over a populated store whose
+        // root is not the canonical genesis root: the fresh checkpoint
+        // could never match the existing state, and startup would abort
+        // later with a confusing root mismatch after orphaning committed
+        // state. This happens when the database was created under a
+        // different genesis (framework bytecode changed the canonical
+        // root) or metadata is corrupt. Snapshot import is unaffected:
+        // it writes checkpoint metadata into the target store first, so
+        // recovery above succeeds and this fallback is not taken.
+        let can_use_fresh = Self::persistent_store_can_use_fresh_genesis_metadata(store)?;
+        if !can_use_fresh {
             anyhow::bail!(
-                "Refusing to create fresh genesis because persistent store contains state but blockchain metadata could not be recovered: {reason}"
+                "Refusing to create fresh genesis because persistent store contains state that does not match the canonical genesis root (database was created under a different genesis — framework changed — or metadata is corrupt): {reason}. Reset the database to rebuild genesis, or restore the previous binary."
             );
         }
         // Non-strict mode: warn but allow (snapshot import writes entries first,
@@ -268,6 +278,10 @@ impl BlockchainEngine {
             // Checkpoint execution re-checks after apply; repeating the same
             // full inventory scan before every checkpoint only adds latency.
             let mut state_guard = state.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // StateManager::try_new already rebuilt derived indexes from
+            // live objects and committed the rebuild (tombstoning stale
+            // persisted lists), so the overlay is clean here. Rebuilding
+            // again would only stage uncommitted index writes.
             state_guard
                 .validate_no_lost_tokens_and_cache()
                 .context("Startup state violates the no-lost-token invariant")?;
@@ -338,22 +352,22 @@ impl BlockchainEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .try_compute_state_root()
                 .context("Failed to compute canonical state root at startup")?;
+            let canonical_root = crate::canonical_genesis_root();
+            let chain = blockchain.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let genesis = chain.get_checkpoint(0).context("Genesis checkpoint is missing")?;
+            if genesis.state_root != canonical_root {
+                anyhow::bail!(
+                    "Legacy genesis root detected; rebuild the database instead of migrating roots: persisted={} canonical={}",
+                    hex::encode(&genesis.state_root),
+                    hex::encode(&canonical_root)
+                );
+            }
             ensure!(
                 computed_root == expected_root,
                 "Persistent state root mismatch at startup (checkpoint={}): computed={} checkpoint={}",
                 sequence,
                 hex::encode(&computed_root),
                 hex::encode(&expected_root)
-            );
-
-            let canonical_root = crate::canonical_genesis_root();
-            let chain = blockchain.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let genesis = chain.get_checkpoint(0).context("Genesis checkpoint is missing")?;
-            ensure!(
-                genesis.state_root == canonical_root,
-                "Legacy genesis root detected; rebuild the database instead of migrating roots: persisted={} canonical={}",
-                hex::encode(&genesis.state_root),
-                hex::encode(&canonical_root)
             );
             if let Some(first) = chain.get_checkpoint(1) {
                 ensure!(
@@ -375,7 +389,14 @@ impl BlockchainEngine {
         tracing::warn!(
             "SINGLE-AUTHORITY MODE: Only one authority configured. This is suitable for \
              development and testing only. Production deployments MUST use multiple \
-             authorities with DAG consensus to prevent equivocation and ensure safety."
+             authorities with DAG consensus to prevent equivocation and ensure safety. \
+             Trust assumptions in this mode: the KANARI TreasuryCap (mint authority) \
+             is held by dev address {} and all gas fees accrue to DAO collector {}; \
+             whoever controls those keys controls minting and fee custody. Set \
+             KANARI_REQUIRE_MULTI_AUTHORITY=1 to refuse checkpoint production until \
+             multiple authorities are configured.",
+            kanari_types::address::Address::DEV_ADDRESS,
+            kanari_types::address::Address::DAO_ADDRESS
         );
 
         let engine = Self {
@@ -463,80 +484,31 @@ impl BlockchainEngine {
                 }
             }
 
-            match store.load::<Blockchain>(BLOCKCHAIN_KEY) {
-                Ok(Some(mut blockchain)) => {
-                    let genesis_restored = blockchain.ensure_genesis_retained();
-                    Self::hydrate_blockchain_transactions(store, &mut blockchain);
-                    info!(
-                        "Successfully loaded blockchain from persistent store (height: {}, checkpoints: {})",
-                        blockchain.height(),
-                        blockchain.dag_checkpoints.len()
+            // Legacy `BLOCKCHAIN_KEY` BCS blobs are no longer read: no
+            // current writer produces them (per-checkpoint metadata + tx
+            // batches are the authoritative persistence, rebuilt by the
+            // recovery path below). A store holding only a legacy blob has
+            // a pre-pin genesis and is refused by the fresh-genesis root
+            // check with reset guidance.
+            if let Some(blockchain) = Self::recover_blockchain_from_checkpoint_store(store)? {
+                if let Err(error) = Self::persist_blockchain_snapshot_to_store(store, &blockchain) {
+                    tracing::warn!(
+                        "Recovered blockchain but failed to repersist normalized snapshot: {}",
+                        error
                     );
-                    blockchain.rebuild_tx_hash_index();
-                    if genesis_restored {
-                        tracing::warn!(
-                            "Restored deterministic genesis checkpoint missing from persisted retention"
-                        );
-                        if let Err(error) =
-                            Self::persist_blockchain_snapshot_to_store(store, &blockchain)
-                        {
-                            tracing::warn!(
-                                "Failed to persist restored genesis checkpoint: {}",
-                                error
-                            );
-                        }
-                    }
-                    Ok(Arc::new(RwLock::new(blockchain)))
                 }
-                Ok(None) => {
-                    if let Some(blockchain) = Self::recover_blockchain_from_checkpoint_store(store)?
-                    {
-                        if let Err(error) =
-                            Self::persist_blockchain_snapshot_to_store(store, &blockchain)
-                        {
-                            tracing::warn!(
-                                "Recovered blockchain but failed to repersist normalized snapshot: {}",
-                                error
-                            );
-                        }
-                        info!(
-                            "Recovered blockchain from checkpoint metadata (height: {}, checkpoints: {})",
-                            blockchain.height(),
-                            blockchain.dag_checkpoints.len()
-                        );
-                        Ok(Arc::new(RwLock::new(blockchain)))
-                    } else {
-                        Self::fresh_genesis_if_allowed(
-                            store,
-                            "no blockchain metadata or checkpoint recovery records were present",
-                            require_recoverable_metadata,
-                        )
-                    }
-                }
-                Err(e) => {
-                    error!("FATAL ERROR loading blockchain: {e}");
-                    if let Some(blockchain) = Self::recover_blockchain_from_checkpoint_store(store)?
-                    {
-                        if let Err(error) =
-                            Self::persist_blockchain_snapshot_to_store(store, &blockchain)
-                        {
-                            tracing::warn!(
-                                "Recovered blockchain after load failure but failed to repersist normalized snapshot: {}",
-                                error
-                            );
-                        }
-                        info!(
-                            "Recovered blockchain from checkpoint metadata after primary load failure (height: {}, checkpoints: {})",
-                            blockchain.height(),
-                            blockchain.dag_checkpoints.len()
-                        );
-                        Ok(Arc::new(RwLock::new(blockchain)))
-                    } else {
-                        anyhow::bail!(
-                            "Failed to load blockchain metadata and checkpoint recovery failed: {e}"
-                        );
-                    }
-                }
+                info!(
+                    "Recovered blockchain from checkpoint metadata (height: {}, checkpoints: {})",
+                    blockchain.height(),
+                    blockchain.dag_checkpoints.len()
+                );
+                Ok(Arc::new(RwLock::new(blockchain)))
+            } else {
+                Self::fresh_genesis_if_allowed(
+                    store,
+                    "no blockchain metadata or checkpoint recovery records were present",
+                    require_recoverable_metadata,
+                )
             }
         } else {
             info!("Running in-memory mode: No persistent store provided for blockchain.");

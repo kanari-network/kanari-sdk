@@ -37,6 +37,9 @@ impl super::BlockchainEngine {
                     GasOperation::ExecuteFunction { complexity: 1 }
                 }
             }
+            Transaction::Programmable { commands, .. } => GasOperation::ExecuteFunction {
+                complexity: u32::try_from(commands.len()).unwrap_or(u32::MAX),
+            },
         };
         let base_units = gas_op.gas_units().min(tx.gas_limit());
         let gas_coin = Self::tx_gas_coin_type(tx);
@@ -84,5 +87,32 @@ impl super::BlockchainEngine {
         });
         Self::annotate_changeset_object_effects(&state, &mut changeset)?;
         Ok(changeset)
+    }
+
+    /// True when execution deleted one of the transaction's declared gas
+    /// payment objects (e.g. a gas coin consumed by `coin::join`). The fee
+    /// coin the engine mints for such a changeset would have no
+    /// corresponding debit — the apply-side gas debit skips missing
+    /// objects — so the resulting state breaks strict supply equality at
+    /// the checkpoint boundary and would halt checkpoint production
+    /// forever on the same committed transactions. Callers convert such
+    /// successful changesets to deterministic failures (fee debited from
+    /// the still-existing coin in live state) before they can be applied.
+    pub(super) fn changeset_deletes_gas_coin(tx: &Transaction, changeset: &ChangeSet) -> bool {
+        let Some(payment) = tx.gas_payment() else {
+            return false;
+        };
+        if changeset.deleted_objects.is_empty() {
+            return false;
+        }
+        let deleted: std::collections::HashSet<String> = changeset
+            .deleted_objects
+            .iter()
+            .filter_map(|id| kanari_types::object::canonical_object_id(id))
+            .collect();
+        payment.payment_objects.iter().any(|object_ref| {
+            kanari_types::object::canonical_object_id(&object_ref.object_id)
+                .is_some_and(|id| deleted.contains(&id))
+        })
     }
 }

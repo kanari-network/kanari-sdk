@@ -151,32 +151,49 @@ impl super::BlockchainEngine {
         store.apply_raw_changes(&updates, &[])?;
         drop(store);
 
-        let imported =
-            Self::new_dir(target_dir.to_str().context("Invalid target data directory")?)?;
-        let chain = imported.blockchain.read().unwrap_or_else(|poisoned| {
-            error!("Blockchain lock poisoned while importing chain state; recovering...");
-            poisoned.into_inner()
-        });
-        let checkpoint = chain.latest_checkpoint();
-        ensure!(
-            checkpoint.sequence == snapshot.checkpoint_height,
-            "Imported snapshot height mismatch"
-        );
-        ensure!(
-            hex::encode(checkpoint.hash()?) == snapshot.checkpoint_hash,
-            "Imported snapshot checkpoint hash mismatch"
-        );
-        ensure!(
-            checkpoint.state_root == checkpoint_state_root,
-            "Imported snapshot checkpoint state root mismatch"
-        );
-        let imported_state_root = hex::encode(imported.state_read().try_compute_state_root()?);
-        ensure!(
-            imported_state_root == snapshot.state_root,
-            "Imported snapshot state root mismatch: snapshot={}, imported={}",
-            snapshot.state_root,
-            imported_state_root
-        );
+        let verify_import = || -> Result<()> {
+            let imported =
+                Self::new_dir(target_dir.to_str().context("Invalid target data directory")?)?;
+            let chain = imported.blockchain.read().unwrap_or_else(|poisoned| {
+                error!("Blockchain lock poisoned while importing chain state; recovering...");
+                poisoned.into_inner()
+            });
+            let checkpoint = chain.latest_checkpoint();
+            ensure!(
+                checkpoint.sequence == snapshot.checkpoint_height,
+                "Imported snapshot height mismatch"
+            );
+            ensure!(
+                hex::encode(checkpoint.hash()?) == snapshot.checkpoint_hash,
+                "Imported snapshot checkpoint hash mismatch"
+            );
+            ensure!(
+                checkpoint.state_root == checkpoint_state_root,
+                "Imported snapshot checkpoint state root mismatch"
+            );
+            let imported_state_root = hex::encode(imported.state_read().try_compute_state_root()?);
+            ensure!(
+                imported_state_root == snapshot.state_root,
+                "Imported snapshot state root mismatch: snapshot={}, imported={}",
+                snapshot.state_root,
+                imported_state_root
+            );
+            Ok(())
+        };
+        if let Err(error) = verify_import() {
+            // Roll the target back to its verified-empty precondition so a
+            // failed import can be retried without manually wiping the
+            // directory. The directory was proven empty before any writes
+            // above, so everything present was written by this attempt.
+            if let Ok(store) = PersistentStore::open_with_path(Some(target_dir.to_path_buf()))
+                && let Ok(entries) = store.logical_entries() {
+                    for (key, _) in entries {
+                        let _ = store.delete(&key);
+                    }
+                    let _ = store.flush();
+                }
+            return Err(error);
+        }
         Ok(snapshot)
     }
 
@@ -505,12 +522,12 @@ impl super::BlockchainEngine {
     /// maximum gas charge already withheld. The overlay is never committed;
     /// the engine refunds the reservation in the changeset after execution.
     pub(super) fn overlay_with_reserved_gas(
-        base: Option<kanari_move_runtime_v2::StateOverlay>,
+        base: Option<kanari_move_runtime_v2::StateViewRef>,
         state: &StateManager,
         gas_coin: &str,
         canonical_gas_id: &str,
         reserve: u64,
-    ) -> Result<kanari_move_runtime_v2::StateOverlay> {
+    ) -> Result<kanari_move_runtime_v2::StateViewRef> {
         let stored = state
             .get_object(canonical_gas_id)?
             .ok_or_else(|| anyhow::anyhow!("Gas coin input {canonical_gas_id} does not exist"))?;
@@ -529,7 +546,7 @@ impl super::BlockchainEngine {
             "Failed to reserve gas on coin {canonical_gas_id}"
         );
 
-        let mut overlay = base.as_deref().cloned().unwrap_or_default();
+        let mut top = std::collections::BTreeMap::new();
         let object = StoredObject {
             id: canonical_gas_id.to_string(),
             owner: stored.owner,
@@ -538,7 +555,7 @@ impl super::BlockchainEngine {
             data: reserved_data.clone(),
             version: stored.version,
         };
-        overlay.insert(
+        top.insert(
             format!("object:{canonical_gas_id}").into_bytes(),
             Some(bcs::to_bytes(&object)?),
         );
@@ -547,8 +564,10 @@ impl super::BlockchainEngine {
         let address = AccountAddress::from_hex_literal(canonical_gas_id)?;
         let coin_type = StructTag::from_str(&CoinModule::coin_type(gas_coin))?;
         let resource_key = format!("resource:{}:{}", address.to_hex_literal(), coin_type);
-        overlay.insert(resource_key.into_bytes(), Some(bcs::to_bytes(&reserved_data)?));
-        Ok(Arc::new(overlay))
+        top.insert(resource_key.into_bytes(), Some(bcs::to_bytes(&reserved_data)?));
+        // Chain only the two reserved-gas entries over the base view instead
+        // of cloning the whole base overlay map for every such transaction.
+        Ok(Arc::new(kanari_move_runtime_v2::ChainedStateView::new(base, top)))
     }
 
     /// Return the previously reserved budget to the post-Move gas coin object.

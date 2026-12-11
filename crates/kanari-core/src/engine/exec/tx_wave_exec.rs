@@ -8,7 +8,7 @@
 //! The wave-based execution model allows for efficient parallel processing of transactions while maintaining the correctness and integrity of the blockchain state.  
 use super::{
     Arc, ChangeSet, Context, IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator,
-    Result, RwLock, SignedTransaction, StateManager, Transaction, TransactionEffects, error,
+    Result, RwLock, SignedTransaction, StateManager, TransactionEffects, error,
 };
 
 impl super::BlockchainEngine {
@@ -26,15 +26,7 @@ impl super::BlockchainEngine {
         let mut executed_count = 0;
         let mut failed_count = 0;
         let mut transaction_effects = Vec::with_capacity(transactions.len());
-        let has_module_publish = transactions.iter().any(|tx| {
-            matches!(
-                tx.transaction,
-                Transaction::PublishModule { .. }
-                    | Transaction::PublishPackage { .. }
-                    | Transaction::UpgradeModule { .. }
-                    | Transaction::UpgradePackage { .. }
-            )
-        });
+        let has_module_publish = Self::transactions_include_module_publish(&transactions);
         if serial_execution
             || has_module_publish
             || kanari_move_runtime_v2::TransactionScheduler::requires_serial_execution()
@@ -160,10 +152,25 @@ impl super::BlockchainEngine {
                     )
                 }
             };
-            let results: Vec<Result<ChangeSet>> = if has_module_publish {
+            // Multi-version store for this wave (full Block-STM): first
+            // incarnations execute in parallel through reader-pinned,
+            // read-tracking views and publish their speculative delta into
+            // the store as soon as they finish, so a successor that starts
+            // after its predecessor observes the predecessor's writes in
+            // the same pass. The Block-STM validator later replaces each
+            // slot with the exact post-apply delta at commit and
+            // invalidates incarnations whose recorded read versions went
+            // stale (see blockstm.rs).
+            let mv_state = kanari_move_runtime_v2::MultiVersionState::new(wave_overlay);
+            let first_pass: Vec<(
+                Result<ChangeSet>,
+                Option<kanari_move_runtime_v2::ReadVersionLog>,
+            )> = if has_module_publish {
                 wave.iter()
-                    .map(|signed_tx| {
-                        self.execute_transaction_with_runtime_overlay(
+                    .enumerate()
+                    .map(|(i, signed_tx)| {
+                        let read_log = kanari_move_runtime_v2::MultiVersionState::new_read_log();
+                        let result = self.execute_transaction_with_runtime_overlay(
                             &signed_tx.transaction,
                             signed_tx.transaction_hash(),
                             &self.runtime_pool[0],
@@ -171,8 +178,14 @@ impl super::BlockchainEngine {
                             false,
                             timestamp,
                             false,
-                            wave_overlay.clone(),
-                        )
+                            Some(mv_state.view_at_tracked(i as u64, read_log.clone())),
+                            0,
+                        );
+                        // Module publishes keep the historical
+                        // no-speculative-publish behavior: module-cache
+                        // state is runtime-local and remains serialized
+                        // on runtime_pool[0].
+                        (result, Some(read_log))
                     })
                     .collect()
             } else {
@@ -180,7 +193,8 @@ impl super::BlockchainEngine {
                     .enumerate()
                     .map(|(i, signed_tx)| {
                         let runtime = &self.runtime_pool[i % self.runtime_pool.len()];
-                        self.execute_transaction_with_runtime_overlay(
+                        let read_log = kanari_move_runtime_v2::MultiVersionState::new_read_log();
+                        let result = self.execute_transaction_with_runtime_overlay(
                             &signed_tx.transaction,
                             signed_tx.transaction_hash(),
                             runtime,
@@ -188,11 +202,17 @@ impl super::BlockchainEngine {
                             false,
                             timestamp,
                             false,
-                            wave_overlay.clone(),
-                        )
+                            Some(mv_state.view_at_tracked(i as u64, read_log.clone())),
+                            0,
+                        );
+                        if let Ok(cs) = &result {
+                            mv_state.install(i as u64, cs.speculative_version_delta());
+                        }
+                        (result, Some(read_log))
                     })
                     .collect()
             };
+            let (results, first_read_logs): (Vec<_>, Vec<_>) = first_pass.into_iter().unzip();
             let results_at = std::time::Instant::now();
             result_secs += results_at.duration_since(wave_started_at).as_secs_f64();
 
@@ -298,214 +318,36 @@ impl super::BlockchainEngine {
                 continue;
             }
 
-            // Block-STM-lite ordered commit: keep speculative results that are still
-            // conflict-free against already committed txs in this wave, and only
-            // re-execute conflicting/failed txs serially against updated state.
-            let reason = retry_reason.unwrap_or("unknown");
-            match reason {
-                "execution_error" => retry_execution_error_txs += 1,
-                "intra_wave_conflict" => retry_conflict_txs += 1,
-                "epoch_changed" => retry_epoch_txs += 1,
-                "apply_rejected" => retry_apply_txs += 1,
-                "supply_rejected" => retry_supply_txs += 1,
+            // Ordered commit with iterative multi-version re-execution,
+            // owned by `blockstm.rs`: incarnations are validated against
+            // the committed prefix, committed versions are installed into
+            // the wave's multi-version store, and invalidated suffixes are
+            // re-executed through reader-pinned MV views.
+            match retry_reason {
+                Some("execution_error") => retry_execution_error_txs += 1,
+                Some("intra_wave_conflict") => retry_conflict_txs += 1,
+                Some("epoch_changed") => retry_epoch_txs += 1,
+                Some("apply_rejected") => retry_apply_txs += 1,
+                Some("supply_rejected") => retry_supply_txs += 1,
                 _ => {}
             }
-
-            let mut committed_accesses: Vec<kanari_move_runtime_v2::changeset::StateAccessSet> =
-                Vec::new();
-            // MVCC-lite re-execution cache: changesets produced by parallel
-            // re-execution of a disjoint group against the snapshot overlay at
-            // group start. Entries are consumed (and revalidated) in wave
-            // order at the top of the loop; conflicts fall back to serial.
-            let mut preexecuted: ahash::AHashMap<usize, ChangeSet> = ahash::AHashMap::new();
-            for (index, signed_tx) in wave.iter().enumerate() {
-                let mut can_use_speculative = false;
-                if reason != "epoch_changed" {
-                    let speculative_cs = preexecuted
-                        .remove(&index)
-                        .or_else(|| results[index].as_ref().ok().cloned());
-                    if let Some(cs) = speculative_cs.as_ref() {
-                        let access = kanari_move_runtime_v2::changeset::deterministic_access_sets(
-                            std::slice::from_ref(cs),
-                        )
-                        .into_iter()
-                        .next();
-                        if let Some(access) = access {
-                            let conflict =
-                                committed_accesses.iter().any(|prev| access.conflicts_with(prev));
-                            if !conflict {
-                                // Try to apply speculative result in order on current state.
-                                let mut state_write = state_arc.write().unwrap_or_else(|poisoned| {
-                                    error!("State lock poisoned during ordered speculative commit; recovering...");
-                                    poisoned.into_inner()
-                                });
-                                if state_write.access_epoch() == access_epoch {
-                                    let mut candidate = state_write.clone();
-                                    let mut one = vec![cs.clone()];
-                                    let apply_ok = Self::apply_dependency_aware_changesets_without_supply_validation(
-                                        &mut candidate,
-                                        &mut one,
-                                        None,
-                                    )
-                                    .is_ok();
-                                    if apply_ok && candidate.validate_supply_invariants().is_ok() {
-                                        *state_write = candidate;
-                                        let enriched =
-                                            one.into_iter().next().unwrap_or_else(|| cs.clone());
-                                        transaction_effects.push(
-                                            enriched.effects(signed_tx.transaction.gas_payment()),
-                                        );
-                                        executed_count += 1;
-                                        committed_accesses.push(access);
-                                        speculative_committed_txs += 1;
-                                        can_use_speculative = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if can_use_speculative {
-                    continue;
-                }
-
-                // MVCC-lite: form a contiguous group starting at this tx whose
-                // declared conflict keys are pairwise disjoint, then execute the
-                // group in parallel against a snapshot of the current overlay.
-                // Acceptance still happens in wave order at the top of the loop
-                // (access-set validation against everything committed before),
-                // so an intra-group dependency simply falls back to serial.
-                if reason != "epoch_changed" && !preexecuted.contains_key(&index) {
-                    let mut group: Vec<usize> = vec![index];
-                    let mut reserved_keys: ahash::AHashSet<String> = ahash::AHashSet::new();
-                    reserved_keys.extend(signed_tx.transaction.get_conflict_keys());
-                    for (next, next_tx) in wave.iter().enumerate().skip(index + 1).take(15) {
-                        let keys = next_tx.transaction.get_conflict_keys();
-                        if keys.iter().any(|key| reserved_keys.contains(key)) {
-                            break;
-                        }
-                        reserved_keys.extend(keys);
-                        group.push(next);
-                    }
-                    if group.len() > 1 {
-                        let (epoch_ok, snapshot_overlay) = {
-                            let state = state_arc.read().unwrap_or_else(|poisoned| {
-                                error!("State lock poisoned while snapshotting re-execution overlay; recovering...");
-                                poisoned.into_inner()
-                            });
-                            (
-                                state.access_epoch() == access_epoch,
-                                (!state.overlay.is_empty()).then(|| state.overlay.clone()),
-                            )
-                        };
-                        if epoch_ok {
-                            let group_results = group
-                                .par_iter()
-                                .map(|&group_index| {
-                                    let group_tx = &wave[group_index];
-                                    let runtime =
-                                        &self.runtime_pool[group_index % self.runtime_pool.len()];
-                                    self.execute_transaction_with_runtime_overlay(
-                                        &group_tx.transaction,
-                                        group_tx.transaction_hash(),
-                                        runtime,
-                                        state_arc,
-                                        false,
-                                        timestamp,
-                                        persist_objects,
-                                        snapshot_overlay.clone(),
-                                    )
-                                })
-                                .collect::<Vec<_>>();
-                            for (group_index, group_result) in group.into_iter().zip(group_results)
-                            {
-                                if let Ok(cs) = group_result {
-                                    preexecuted.insert(group_index, cs);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let result = if let Some(cs) = preexecuted.remove(&index) {
-                    Ok(cs)
-                } else {
-                    serial_retry_txs += 1;
-                    self.execute_transaction_with_runtime_internal(
-                        &signed_tx.transaction,
-                        signed_tx.transaction_hash(),
-                        &self.runtime_pool[0],
-                        state_arc,
-                        false,
-                        timestamp,
-                        persist_objects,
-                    )
-                };
-                let cs = match result {
-                    Ok(cs) => cs,
-                    Err(error) if fail_hard => {
-                        return Err(error).with_context(|| {
-                            format!(
-                                "Serial retry failed for tx {}",
-                                hex::encode(signed_tx.transaction_hash())
-                            )
-                        });
-                    }
-                    Err(error) => {
-                        let failed = self.failed_changeset_for_error(
-                            &signed_tx.transaction,
-                            state_arc,
-                            &error,
-                        )?;
-                        let mut state_write = state_arc.write().unwrap_or_else(|poisoned| {
-                            error!("State lock poisoned while applying deterministic failure changeset; recovering...");
-                            poisoned.into_inner()
-                        });
-                        if let Err(apply_error) = state_write.apply_changeset(&failed) {
-                            return Err(apply_error)
-                                .context("Failed to apply deterministic failure gas changeset");
-                        }
-                        transaction_effects
-                            .push(failed.effects(signed_tx.transaction.gas_payment()));
-                        failed_count += 1;
-                        // failed changeset affects state; conservatively clear committed access tracking
-                        committed_accesses.clear();
-                        continue;
-                    }
-                };
-                let mut state_write = match state_arc.write() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                match state_write.apply_changeset(&cs) {
-                    Ok(()) => {
-                        let access = kanari_move_runtime_v2::changeset::deterministic_access_sets(
-                            std::slice::from_ref(&cs),
-                        )
-                        .into_iter()
-                        .next();
-                        if let Some(access) = access {
-                            committed_accesses.push(access);
-                        } else {
-                            committed_accesses.clear();
-                        }
-                        transaction_effects.push(cs.effects(signed_tx.transaction.gas_payment()));
-                        executed_count += 1;
-                    }
-                    Err(error) if fail_hard => {
-                        return Err(error).with_context(|| {
-                            format!(
-                                "Serial retry apply failed for tx {}",
-                                hex::encode(signed_tx.transaction_hash())
-                            )
-                        });
-                    }
-                    Err(error) => {
-                        return Err(error).context("Failed to apply serial retry changeset");
-                    }
-                }
-            }
+            let outcome = self.execute_wave_blockstm(
+                &wave,
+                results,
+                first_read_logs,
+                retry_reason,
+                access_epoch,
+                &mv_state,
+                state_arc,
+                timestamp,
+                persist_objects,
+                fail_hard,
+                &mut transaction_effects,
+            )?;
+            executed_count += outcome.executed;
+            failed_count += outcome.failed;
+            speculative_committed_txs += outcome.speculative_committed;
+            serial_retry_txs += outcome.serial_retry;
         }
 
         if wave_count > 0 {

@@ -13,6 +13,10 @@
 
 use super::*;
 use crate::CheckpointSyncData;
+use crate::engine::test_support::{
+    fund_sender_with_native_coin, signed_transfer_with_dummy_digest,
+    signed_transfer_with_refs_zero_uid,
+};
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use std::collections::BTreeMap;
 
@@ -77,11 +81,12 @@ fn byzantine_committed_transaction_hash_replay_is_rejected() {
     for (object_id, balance) in
         [("0xaaaa", 1_000_000), ("0x1000", 1_000_000), ("0x1001", 1_000_000)]
     {
-        fund_sender_with_coin(&engine, &sender.address, object_id, balance);
+        fund_sender_with_native_coin(&engine, &sender.address, object_id, balance);
     }
 
-    let committed =
-        signed_transfer_with_refs(&sender, &recipient, "0xaaaa", 1_000_000, "0x1000", 1_000_000);
+    let committed = signed_transfer_with_refs_zero_uid(
+        &sender, &recipient, "0xaaaa", 1_000_000, "0x1000", 1_000_000,
+    );
     let checkpoint = Checkpoint::new(
         1,
         vec![[2u8; 32]],
@@ -98,8 +103,9 @@ fn byzantine_committed_transaction_hash_replay_is_rejected() {
     assert_eq!(engine.pending_transaction_len(), 0);
 
     // A different gas object produces a different hash and is admitted.
-    let fresh =
-        signed_transfer_with_refs(&sender, &recipient, "0xaaaa", 1_000_000, "0x1001", 1_000_000);
+    let fresh = signed_transfer_with_refs_zero_uid(
+        &sender, &recipient, "0xaaaa", 1_000_000, "0x1001", 1_000_000,
+    );
     engine.submit_transactions_batch(vec![fresh]).unwrap();
     assert_eq!(engine.pending_transaction_len(), 1);
 }
@@ -112,8 +118,8 @@ fn byzantine_duplicate_committed_index_entries_cannot_inflate_counts() {
     let store = Arc::new(PersistentStore::open_in_memory().unwrap());
     engine.persistent_store = Some(store.clone());
 
-    let tx_a = signed_transfer();
-    let tx_b = signed_transfer();
+    let tx_a = signed_transfer_with_dummy_digest();
+    let tx_b = signed_transfer_with_dummy_digest();
     let hash_a = tx_a.transaction_hash().to_vec();
     let hash_b = tx_b.transaction_hash().to_vec();
 

@@ -2,98 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::engine::test_support::{fund_account_with_coin, signed_zero_uid_transfer};
 use crate::{CheckpointSyncData, consensus::Checkpoint};
-use kanari_crypto::keys::{CurveType, generate_keypair};
-use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::GAS_COIN;
 use kanari_types::protocol::STATE_SCHEMA_VERSION;
 use kanari_types::transaction::{
-    ObjectChange, ObjectChangeKind, ObjectGraphEdge, ObjectGraphEdgeKind, ObjectOwnerKind,
-    ObjectRef, SignedTransaction, Transaction, object_digest_v1,
+    ObjectChange, ObjectChangeKind, ObjectGraphEdge, ObjectGraphEdgeKind, ObjectRef,
 };
 use std::path::PathBuf;
-
-fn signed_transfer() -> SignedTransaction {
-    let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
-    let mut coin_data = vec![0u8; 40];
-    coin_data[32..40].copy_from_slice(&1_000_000u64.to_le_bytes());
-    let owner_kind = ObjectOwnerKind::AddressOwner(sender.address.clone());
-    let tx = Transaction::new_transfer_with_object_ref(
-        sender.tagged_address(),
-        ObjectRef::new(
-            "0xaaaa",
-            1,
-            object_digest_v1(
-                "0xaaaa",
-                1,
-                &owner_kind,
-                &CoinModule::coin_type(GAS_COIN),
-                &coin_data,
-            ),
-        ),
-        recipient.address,
-        1,
-    );
-    let mut signed_tx = SignedTransaction::new(tx);
-    signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
-    signed_tx
-}
-
-fn fund_sender_with_coin(
-    engine: &BlockchainEngine,
-    owner: move_core_types::account_address::AccountAddress,
-    coin_object_id: &str,
-    balance: u64,
-) {
-    let mut coin_data = vec![0u8; 40];
-    coin_data[32..40].copy_from_slice(&balance.to_le_bytes());
-    let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
-    let cap_type = CoinModule::treasury_cap_type(GAS_COIN);
-    let (cap_id, cap) = state
-        .get_objects_by_type(&cap_type)
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("fresh engine must have a native TreasuryCap object");
-
-    let mut create_coin = ChangeSet::new();
-    create_coin.created_objects.push((
-        coin_object_id.to_string(),
-        CreatedObject {
-            owner,
-            owner_kind: kanari_types::transaction::ObjectOwnerKind::AddressOwner(
-                owner.to_hex_literal(),
-            ),
-            uid: None,
-            id: None,
-            type_: format!("0x2::coin::Coin<{}>", GAS_COIN),
-            data: coin_data,
-            version: 1,
-        },
-    ));
-    state.apply_changeset_without_supply_validation(&create_coin).unwrap();
-
-    let issued = state.issued_supply_for_token(GAS_COIN).unwrap();
-    let mut cap_data = cap.data.clone();
-    cap_data[32..40].copy_from_slice(&issued.saturating_add(balance).to_le_bytes());
-    let mut update_cap = ChangeSet::new();
-    update_cap.created_objects.push((
-        cap_id,
-        CreatedObject {
-            owner: cap.owner,
-            owner_kind: cap.owner_kind,
-            uid: cap.uid,
-            id: cap.id,
-            type_: cap.type_,
-            data: cap_data,
-            version: cap.version,
-        },
-    ));
-    state.apply_changeset_without_supply_validation(&update_cap).unwrap();
-}
 
 #[test]
 fn fresh_engine_owner_query_exposes_separate_genesis_native_gas_coin() {
@@ -259,6 +177,38 @@ fn state_snapshot_rejects_tampered_entries_before_import() {
     assert!(error.to_string().contains("entries hash mismatch"));
 }
 
+#[test]
+fn state_snapshot_failed_post_write_verification_cleans_target_dir() {
+    let source = BlockchainEngine::new_in_memory().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot_path = directory.path().join("snapshot.json");
+    let bad_snapshot_path = directory.path().join("snapshot-bad-hash.json");
+    let target_dir = directory.path().join("node5");
+    let exported = source.export_state_snapshot(&snapshot_path, "devnet").unwrap();
+
+    // Tamper only the checkpoint hash metadata: entries and roots stay
+    // self-consistent, so the mismatch is caught by post-write verification.
+    let mut snapshot = BlockchainEngine::read_state_snapshot(&snapshot_path).unwrap();
+    snapshot.checkpoint_hash = "0xdeadbeef".to_string();
+    std::fs::write(&bad_snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+
+    let error =
+        BlockchainEngine::import_trusted_state_snapshot(&bad_snapshot_path, &target_dir, "devnet")
+            .unwrap_err();
+    assert!(error.to_string().contains("Imported snapshot checkpoint hash mismatch"));
+
+    // The failed import rolled the target back to empty: retrying with the
+    // untampered snapshot into the same directory succeeds.
+    let imported = BlockchainEngine::import_state_snapshot(
+        &snapshot_path,
+        &target_dir,
+        "devnet",
+        &exported.checkpoint_hash,
+    )
+    .unwrap();
+    assert_eq!(imported.checkpoint_hash, exported.checkpoint_hash);
+}
+
 fn assert_fresh_engine_exposes_separate_genesis_native_gas_coin(engine: &BlockchainEngine) {
     let owner = KanariAddress::DEV_ADDRESS;
     let native_coin_type = CoinModule::coin_type(GAS_COIN);
@@ -320,10 +270,10 @@ fn sync_checkpoint_from_data_rejects_root_mismatch() {
         let chain = engine.blockchain.read().unwrap_or_else(|e| e.into_inner());
         chain.latest_checkpoint().hash().unwrap()
     };
-    let signed_tx = signed_transfer();
+    let signed_tx = signed_zero_uid_transfer();
     let sender =
         KanariAddress::parse_to_account_address(signed_tx.transaction.sender_address()).unwrap();
-    fund_sender_with_coin(&engine, sender, "0xaaaa", 1_000_000);
+    fund_account_with_coin(&engine, sender, "0xaaaa", 1_000_000);
     let checkpoint = Checkpoint::new(1, vec![], vec![signed_tx], vec![9u8; 32], 42, prev_hash);
     let sync_data = CheckpointSyncData { checkpoint, dag_vertices: Vec::new() };
 
@@ -345,10 +295,10 @@ fn sync_checkpoint_root_mismatch_does_not_mutate_local_state() {
     // This models a peer built with a different genesis/state schema. The
     // payload is otherwise structurally valid, but its advertised root is
     // intentionally not the root produced by this node.
-    let signed_tx = signed_transfer();
+    let signed_tx = signed_zero_uid_transfer();
     let sender =
         KanariAddress::parse_to_account_address(signed_tx.transaction.sender_address()).unwrap();
-    fund_sender_with_coin(&engine, sender, "0xaaaa", 1_000_000);
+    fund_account_with_coin(&engine, sender, "0xaaaa", 1_000_000);
     let checkpoint = Checkpoint::new(1, vec![], vec![signed_tx], vec![0xabu8; 32], 42, prev_hash);
 
     let error = engine

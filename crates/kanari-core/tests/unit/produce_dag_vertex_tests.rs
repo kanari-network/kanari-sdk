@@ -2,13 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use kanari_crypto::keys::{CurveType, generate_keypair};
-use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
-use kanari_types::coin::CoinModule;
-use kanari_types::gas_coin::GAS_COIN;
-use kanari_types::transaction::{
-    ObjectOwnerKind, ObjectRef, SignedTransaction, Transaction, object_digest_v1,
+use crate::engine::test_support::{
+    fund_sender_with_native_coin, signed_transfer_with_dummy_digest,
+    signed_transfer_with_refs_zero_uid,
 };
+use kanari_crypto::keys::{CurveType, generate_keypair};
 use move_core_types::account_address::AccountAddress;
 use proptest::prelude::*;
 
@@ -35,133 +33,13 @@ fn authority_key(seed: u8) -> ed25519_dalek::SigningKey {
     ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
 }
 
-fn signed_transfer() -> SignedTransaction {
-    let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    let recipient = generate_keypair(CurveType::Ed25519).unwrap();
-    let tx = Transaction::new_transfer_with_object_ref(
-        sender.tagged_address(),
-        ObjectRef::new("0xaaaa", 1, "0xtestdigest".to_string()),
-        recipient.address,
-        1,
-    );
-    let mut signed_tx = SignedTransaction::new(tx);
-    signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
-    signed_tx
-}
-
-fn fund_sender_with_coin(
-    engine: &BlockchainEngine,
-    address: &str,
-    coin_object_id: &str,
-    balance: u64,
-) {
-    let owner = AccountAddress::from_hex_literal(address).unwrap();
-    let mut coin_data = vec![0u8; 40];
-    coin_data[32..40].copy_from_slice(&balance.to_le_bytes());
-    let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
-    let cap_type = CoinModule::treasury_cap_type(GAS_COIN);
-    let (cap_id, cap) = state
-        .get_objects_by_type(&cap_type)
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("fresh engine must have a native TreasuryCap object");
-
-    let mut create_coin = ChangeSet::new();
-    create_coin.created_objects.push((
-        coin_object_id.to_string(),
-        CreatedObject {
-            owner,
-            owner_kind: kanari_types::transaction::ObjectOwnerKind::AddressOwner(
-                owner.to_hex_literal(),
-            ),
-            uid: None,
-            id: None,
-            type_: CoinModule::coin_type(GAS_COIN),
-            data: coin_data,
-            version: 1,
-        },
-    ));
-    state.apply_changeset_without_supply_validation(&create_coin).unwrap();
-
-    let issued = state.issued_supply_for_token(GAS_COIN).unwrap();
-    let mut cap_data = cap.data.clone();
-    cap_data[32..40].copy_from_slice(&issued.saturating_add(balance).to_le_bytes());
-    let mut update_cap = ChangeSet::new();
-    update_cap.created_objects.push((
-        cap_id,
-        CreatedObject {
-            owner: cap.owner,
-            owner_kind: cap.owner_kind,
-            uid: cap.uid,
-            id: cap.id,
-            type_: cap.type_,
-            data: cap_data,
-            version: cap.version,
-        },
-    ));
-    state.apply_changeset_without_supply_validation(&update_cap).unwrap();
-}
-
-fn signed_transfer_with_refs(
-    sender: &kanari_crypto::keys::KeyPair,
-    recipient: &str,
-    coin_object_id: &str,
-    coin_balance: u64,
-    gas_object_id: &str,
-    gas_balance: u64,
-) -> SignedTransaction {
-    let mut coin_data = vec![0u8; 40];
-    coin_data[32..40].copy_from_slice(&coin_balance.to_le_bytes());
-    let mut gas_data = vec![0u8; 40];
-    gas_data[32..40].copy_from_slice(&gas_balance.to_le_bytes());
-
-    let coin_owner_kind = ObjectOwnerKind::AddressOwner(sender.address.clone());
-    let gas_owner_kind = ObjectOwnerKind::AddressOwner(sender.address.clone());
-
-    let mut tx = Transaction::new_transfer_with_object_ref_and_gas(
-        sender.tagged_address(),
-        ObjectRef::new(
-            coin_object_id,
-            1,
-            object_digest_v1(
-                coin_object_id,
-                1,
-                &coin_owner_kind,
-                &CoinModule::coin_type(GAS_COIN),
-                &coin_data,
-            ),
-        ),
-        recipient.to_string(),
-        1,
-        100_000,
-        1,
-    );
-    if let Transaction::ExecuteFunction { gas_payment: Some(gas_payment), .. } = &mut tx {
-        gas_payment.payment_objects = vec![ObjectRef::new(
-            gas_object_id,
-            1,
-            object_digest_v1(
-                gas_object_id,
-                1,
-                &gas_owner_kind,
-                &CoinModule::coin_type(GAS_COIN),
-                &gas_data,
-            ),
-        )];
-    }
-    let mut signed_tx = SignedTransaction::new(tx);
-    signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
-    signed_tx
-}
-
 fn signed_network_vertex(
     author: &str,
     signing_key: &ed25519_dalek::SigningKey,
     round: u64,
     parents: Vec<(String, u64, [u8; 32])>,
 ) -> DagVertex {
-    let tx = signed_transfer();
+    let tx = signed_transfer_with_dummy_digest();
     let author_index = author.trim_start_matches("auth").parse::<u64>().unwrap() - 1;
     let includes = if round == 1 {
         vec![
@@ -338,8 +216,8 @@ fn test_distinct_authorities_exchange_native_blocks_and_commit_same_dag() {
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
     let recipient = generate_keypair(CurveType::Ed25519).unwrap();
     for engine in &engines {
-        fund_sender_with_coin(engine, &sender.address, "0xaaaa", 2_000_000);
-        fund_sender_with_coin(engine, &sender.address, "0x1001", 1_000_000);
+        fund_sender_with_native_coin(engine, &sender.address, "0xaaaa", 2_000_000);
+        fund_sender_with_native_coin(engine, &sender.address, "0x1001", 1_000_000);
     }
 
     // Empty Mysticeti waves must keep consensus live without inflating the
@@ -359,7 +237,7 @@ fn test_distinct_authorities_exchange_native_blocks_and_commit_same_dag() {
     }
     assert!(engines.iter().all(|engine| engine.get_stats().height == 0));
 
-    let transaction = signed_transfer_with_refs(
+    let transaction = signed_transfer_with_refs_zero_uid(
         &sender,
         &recipient.address,
         "0xaaaa",
@@ -498,7 +376,7 @@ fn test_add_network_vertex_rejects_equivocation_same_author_round() {
     // Tamper the id of a copy to simulate a conflicting proposal.
     let mut v2 = v1.clone();
     v2.id[0] ^= 0xff;
-    // Must reject (invalid block digest mismatch) — not panic, not accept.
+    // Must reject (invalid block digest mismatch) â€” not panic, not accept.
     let res = dag_engine.add_network_vertex(v2);
     assert!(res.is_err(), "equivocating vertex must be rejected");
 }
@@ -659,6 +537,52 @@ fn test_add_network_vertex_rejects_invalid_parent_clock() {
     assert_eq!(engine.get_stats().height, 0);
 }
 
+#[test]
+fn committed_batch_with_forged_transaction_is_skipped_without_halting() {
+    // Regression: a Byzantine authority can sign a valid block containing
+    // a transaction with a forged signature. The block enters a committed
+    // sub-DAG, signature verification of the inner transaction fails
+    // during batch extraction, and previously that error propagated
+    // before the batch was acked â€” so every retry hit the same poisoned
+    // batch and checkpoint production halted forever.
+    let (engine, dag_engine, remote_key) =
+        build_test_dag_engine(vec!["auth1".to_string(), "auth2".to_string()], "auth1");
+
+    let mut forged = signed_transfer_with_dummy_digest();
+    forged.signature[0] ^= 0xFF;
+    let native_tx = signed_tx_to_mysticeti_transaction(&forged).unwrap();
+    let crypto = MysticetiCryptoEngine::enabled(MysticetiSigner::from_bytes(remote_key.to_bytes()));
+    let includes = vec![
+        *Block::genesis(MysticetiAuthority::new(0)).reference(),
+        *Block::genesis(MysticetiAuthority::new(1)).reference(),
+    ];
+    let block = MysticetiBlockData::new(Block::new(
+        MysticetiAuthority::new(1),
+        1,
+        includes,
+        vec![native_tx],
+        123_000_000,
+        &crypto,
+    ));
+    let subdag = MysticetiCommittedSubDag::new(*block.reference(), vec![block]);
+    {
+        let mut state = lock_write(&dag_engine.state);
+        state.mysticeti.pending_committed_subdags.push(subdag);
+    }
+
+    // Must not error, must consume the poisoned batch, and must not
+    // advance the checkpoint (the forged tx is skipped, none remain).
+    let info = dag_engine.finalize_ready_commits().unwrap();
+    assert!(info.is_none());
+    assert_eq!(engine.get_stats().height, 0);
+    {
+        let state = lock_read(&dag_engine.state);
+        assert!(state.mysticeti.pending_committed_subdags.is_empty());
+    }
+    // Liveness: a second finalize is a clean no-op, not a repeated error.
+    assert!(dag_engine.finalize_ready_commits().unwrap().is_none());
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
@@ -718,13 +642,13 @@ fn test_produce_vertex_only_includes_conflict_free_subset() {
     let recipient_b = generate_keypair(CurveType::Ed25519).unwrap();
     let recipient_c = generate_keypair(CurveType::Ed25519).unwrap();
 
-    fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 2_000_000);
-    fund_sender_with_coin(&engine, &sender.address, "0x1001", 1_000_000);
-    fund_sender_with_coin(&engine, &sender.address, "0x1002", 1_000_000);
-    fund_sender_with_coin(&engine, &sender.address, "0xbbbb", 1_000_000);
-    fund_sender_with_coin(&engine, &sender.address, "0x2001", 1_000_000);
+    fund_sender_with_native_coin(&engine, &sender.address, "0xaaaa", 2_000_000);
+    fund_sender_with_native_coin(&engine, &sender.address, "0x1001", 1_000_000);
+    fund_sender_with_native_coin(&engine, &sender.address, "0x1002", 1_000_000);
+    fund_sender_with_native_coin(&engine, &sender.address, "0xbbbb", 1_000_000);
+    fund_sender_with_native_coin(&engine, &sender.address, "0x2001", 1_000_000);
 
-    let tx_a = signed_transfer_with_refs(
+    let tx_a = signed_transfer_with_refs_zero_uid(
         &sender,
         &recipient_a.address,
         "0xaaaa",
@@ -732,7 +656,7 @@ fn test_produce_vertex_only_includes_conflict_free_subset() {
         "0x1001",
         1_000_000,
     );
-    let tx_b = signed_transfer_with_refs(
+    let tx_b = signed_transfer_with_refs_zero_uid(
         &sender,
         &recipient_b.address,
         "0xaaaa",
@@ -740,7 +664,7 @@ fn test_produce_vertex_only_includes_conflict_free_subset() {
         "0x1002",
         1_000_000,
     );
-    let tx_c = signed_transfer_with_refs(
+    let tx_c = signed_transfer_with_refs_zero_uid(
         &sender,
         &recipient_c.address,
         "0xbbbb",
@@ -776,11 +700,11 @@ fn test_produce_vertex_drains_conflicting_transactions_across_rounds() {
     let recipient_a = generate_keypair(CurveType::Ed25519).unwrap();
     let recipient_b = generate_keypair(CurveType::Ed25519).unwrap();
 
-    fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 2_000_000);
-    fund_sender_with_coin(&engine, &sender.address, "0x1001", 1_000_000);
-    fund_sender_with_coin(&engine, &sender.address, "0x1002", 1_000_000);
+    fund_sender_with_native_coin(&engine, &sender.address, "0xaaaa", 2_000_000);
+    fund_sender_with_native_coin(&engine, &sender.address, "0x1001", 1_000_000);
+    fund_sender_with_native_coin(&engine, &sender.address, "0x1002", 1_000_000);
 
-    let tx_a = signed_transfer_with_refs(
+    let tx_a = signed_transfer_with_refs_zero_uid(
         &sender,
         &recipient_a.address,
         "0xaaaa",
@@ -788,7 +712,7 @@ fn test_produce_vertex_drains_conflicting_transactions_across_rounds() {
         "0x1001",
         1_000_000,
     );
-    let tx_b = signed_transfer_with_refs(
+    let tx_b = signed_transfer_with_refs_zero_uid(
         &sender,
         &recipient_b.address,
         "0xaaaa",
@@ -820,15 +744,15 @@ fn test_produce_vertex_committed_set_is_stable_across_submit_order() {
         engine.set_authorities("0x1".to_string(), authorities.clone());
         let (local_key, public_keys) = secure_consensus_keys(&authorities, "0x1");
         engine.set_consensus_signing_key(local_key, public_keys).unwrap();
-        fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 2_000_000);
-        fund_sender_with_coin(&engine, &sender.address, "0x1001", 1_000_000);
-        fund_sender_with_coin(&engine, &sender.address, "0x1002", 1_000_000);
-        fund_sender_with_coin(&engine, &sender.address, "0xbbbb", 1_000_000);
-        fund_sender_with_coin(&engine, &sender.address, "0x2001", 1_000_000);
+        fund_sender_with_native_coin(&engine, &sender.address, "0xaaaa", 2_000_000);
+        fund_sender_with_native_coin(&engine, &sender.address, "0x1001", 1_000_000);
+        fund_sender_with_native_coin(&engine, &sender.address, "0x1002", 1_000_000);
+        fund_sender_with_native_coin(&engine, &sender.address, "0xbbbb", 1_000_000);
+        fund_sender_with_native_coin(&engine, &sender.address, "0x2001", 1_000_000);
         engine
     };
 
-    let tx_a = signed_transfer_with_refs(
+    let tx_a = signed_transfer_with_refs_zero_uid(
         &sender,
         &recipient_a.address,
         "0xaaaa",
@@ -836,7 +760,7 @@ fn test_produce_vertex_committed_set_is_stable_across_submit_order() {
         "0x1001",
         1_000_000,
     );
-    let tx_b = signed_transfer_with_refs(
+    let tx_b = signed_transfer_with_refs_zero_uid(
         &sender,
         &recipient_b.address,
         "0xaaaa",
@@ -844,7 +768,7 @@ fn test_produce_vertex_committed_set_is_stable_across_submit_order() {
         "0x1002",
         1_000_000,
     );
-    let tx_c = signed_transfer_with_refs(
+    let tx_c = signed_transfer_with_refs_zero_uid(
         &sender,
         &recipient_c.address,
         "0xbbbb",
@@ -1009,19 +933,24 @@ fn test_produce_vertex_burst_drains_conflicts_while_preserving_independent_throu
     let independent_recipients =
         (0..3).map(|_| generate_keypair(CurveType::Ed25519).unwrap()).collect::<Vec<_>>();
 
-    fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 4_000_000);
+    fund_sender_with_native_coin(&engine, &sender.address, "0xaaaa", 4_000_000);
     for gas_idx in 0..4 {
-        fund_sender_with_coin(&engine, &sender.address, &format!("0x10{:02}", gas_idx), 1_000_000);
+        fund_sender_with_native_coin(
+            &engine,
+            &sender.address,
+            &format!("0x10{:02}", gas_idx),
+            1_000_000,
+        );
     }
 
     for independent_idx in 0..3 {
-        fund_sender_with_coin(
+        fund_sender_with_native_coin(
             &engine,
             &sender.address,
             &format!("0xbb{:02}", independent_idx),
             1_000_000,
         );
-        fund_sender_with_coin(
+        fund_sender_with_native_coin(
             &engine,
             &sender.address,
             &format!("0x20{:02}", independent_idx),
@@ -1031,7 +960,7 @@ fn test_produce_vertex_burst_drains_conflicts_while_preserving_independent_throu
 
     let mut submitted = Vec::new();
     for (idx, recipient) in conflict_recipients.iter().enumerate() {
-        submitted.push(signed_transfer_with_refs(
+        submitted.push(signed_transfer_with_refs_zero_uid(
             &sender,
             &recipient.address,
             "0xaaaa",
@@ -1041,7 +970,7 @@ fn test_produce_vertex_burst_drains_conflicts_while_preserving_independent_throu
         ));
     }
     for (idx, recipient) in independent_recipients.iter().enumerate() {
-        submitted.push(signed_transfer_with_refs(
+        submitted.push(signed_transfer_with_refs_zero_uid(
             &sender,
             &recipient.address,
             &format!("0xbb{:02}", idx),
@@ -1075,9 +1004,9 @@ fn test_multi_node_same_root_and_committed_set_across_conflict_burst() {
         let (local_key, public_keys) = secure_consensus_keys(&authorities, "0x1");
         engine.set_consensus_signing_key(local_key, public_keys).unwrap();
 
-        fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 4_000_000);
+        fund_sender_with_native_coin(&engine, &sender.address, "0xaaaa", 4_000_000);
         for gas_idx in 0..4 {
-            fund_sender_with_coin(
+            fund_sender_with_native_coin(
                 &engine,
                 &sender.address,
                 &format!("0x10{:02}", gas_idx),
@@ -1085,13 +1014,13 @@ fn test_multi_node_same_root_and_committed_set_across_conflict_burst() {
             );
         }
         for independent_idx in 0..3 {
-            fund_sender_with_coin(
+            fund_sender_with_native_coin(
                 &engine,
                 &sender.address,
                 &format!("0xbb{:02}", independent_idx),
                 1_000_000,
             );
-            fund_sender_with_coin(
+            fund_sender_with_native_coin(
                 &engine,
                 &sender.address,
                 &format!("0x20{:02}", independent_idx),
@@ -1104,7 +1033,7 @@ fn test_multi_node_same_root_and_committed_set_across_conflict_burst() {
 
     let mut submitted = Vec::new();
     for (idx, recipient) in conflict_recipients.iter().enumerate() {
-        submitted.push(signed_transfer_with_refs(
+        submitted.push(signed_transfer_with_refs_zero_uid(
             &sender,
             &recipient.address,
             "0xaaaa",
@@ -1114,7 +1043,7 @@ fn test_multi_node_same_root_and_committed_set_across_conflict_burst() {
         ));
     }
     for (idx, recipient) in independent_recipients.iter().enumerate() {
-        submitted.push(signed_transfer_with_refs(
+        submitted.push(signed_transfer_with_refs_zero_uid(
             &sender,
             &recipient.address,
             &format!("0xbb{:02}", idx),
@@ -1187,14 +1116,14 @@ fn test_multi_node_ignores_noncanonical_index_and_cache_drift() {
         engine.set_authorities("0x1".to_string(), authorities.clone());
         let (local_key, public_keys) = secure_consensus_keys(&authorities, "0x1");
         engine.set_consensus_signing_key(local_key, public_keys).unwrap();
-        fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 2_000_000);
-        fund_sender_with_coin(&engine, &sender.address, "0x1001", 1_000_000);
-        fund_sender_with_coin(&engine, &sender.address, "0xbbbb", 1_000_000);
-        fund_sender_with_coin(&engine, &sender.address, "0x2001", 1_000_000);
+        fund_sender_with_native_coin(&engine, &sender.address, "0xaaaa", 2_000_000);
+        fund_sender_with_native_coin(&engine, &sender.address, "0x1001", 1_000_000);
+        fund_sender_with_native_coin(&engine, &sender.address, "0xbbbb", 1_000_000);
+        fund_sender_with_native_coin(&engine, &sender.address, "0x2001", 1_000_000);
         engine
     };
 
-    let tx_a = signed_transfer_with_refs(
+    let tx_a = signed_transfer_with_refs_zero_uid(
         &sender,
         &recipient_a.address,
         "0xaaaa",
@@ -1202,7 +1131,7 @@ fn test_multi_node_ignores_noncanonical_index_and_cache_drift() {
         "0x1001",
         1_000_000,
     );
-    let tx_b = signed_transfer_with_refs(
+    let tx_b = signed_transfer_with_refs_zero_uid(
         &sender,
         &recipient_b.address,
         "0xbbbb",
@@ -1267,16 +1196,16 @@ fn test_multi_node_same_committed_set_implies_same_canonical_snapshot() {
         engine.set_authorities("0x1".to_string(), authorities.clone());
         let (local_key, public_keys) = secure_consensus_keys(&authorities, "0x1");
         engine.set_consensus_signing_key(local_key, public_keys).unwrap();
-        fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 3_000_000);
-        fund_sender_with_coin(&engine, &sender.address, "0x1001", 1_000_000);
-        fund_sender_with_coin(&engine, &sender.address, "0xbbbb", 2_000_000);
-        fund_sender_with_coin(&engine, &sender.address, "0x2001", 1_000_000);
-        fund_sender_with_coin(&engine, &sender.address, "0xcccc", 1_000_000);
-        fund_sender_with_coin(&engine, &sender.address, "0x3001", 1_000_000);
+        fund_sender_with_native_coin(&engine, &sender.address, "0xaaaa", 3_000_000);
+        fund_sender_with_native_coin(&engine, &sender.address, "0x1001", 1_000_000);
+        fund_sender_with_native_coin(&engine, &sender.address, "0xbbbb", 2_000_000);
+        fund_sender_with_native_coin(&engine, &sender.address, "0x2001", 1_000_000);
+        fund_sender_with_native_coin(&engine, &sender.address, "0xcccc", 1_000_000);
+        fund_sender_with_native_coin(&engine, &sender.address, "0x3001", 1_000_000);
         engine
     };
 
-    let tx_a = signed_transfer_with_refs(
+    let tx_a = signed_transfer_with_refs_zero_uid(
         &sender,
         &recipient_a.address,
         "0xaaaa",
@@ -1284,7 +1213,7 @@ fn test_multi_node_same_committed_set_implies_same_canonical_snapshot() {
         "0x1001",
         1_000_000,
     );
-    let tx_b = signed_transfer_with_refs(
+    let tx_b = signed_transfer_with_refs_zero_uid(
         &sender,
         &recipient_b.address,
         "0xbbbb",
@@ -1292,7 +1221,7 @@ fn test_multi_node_same_committed_set_implies_same_canonical_snapshot() {
         "0x2001",
         1_000_000,
     );
-    let tx_c = signed_transfer_with_refs(
+    let tx_c = signed_transfer_with_refs_zero_uid(
         &sender,
         &recipient_c.address,
         "0xcccc",
