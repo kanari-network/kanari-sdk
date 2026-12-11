@@ -19,6 +19,19 @@ use kanari_crypto::signatures::zk_authenticator::record_zklogin_admission;
 use kanari_crypto::{BatchVerificationItem, verify_batch_with_curve};
 use kanari_types::env::env_flag;
 
+/// Durable pending-transaction keys in the chain store. Accepted mempool
+/// entries are persisted under this prefix and removed on commit/eviction,
+/// so a restart before checkpoint commit no longer loses them; boot
+/// re-admits them through the normal admission path. These keys are
+/// node-local bookkeeping and never enter the canonical state root.
+const PENDING_TX_KEY_PREFIX: &[u8] = b"pending_tx:";
+
+fn pending_tx_key(tx_hash: &[u8]) -> Vec<u8> {
+    let mut key = PENDING_TX_KEY_PREFIX.to_vec();
+    key.extend_from_slice(hex::encode(tx_hash).as_bytes());
+    key
+}
+
 /// Trait for normalizing address strings used across the engine.
 pub trait NormalizeAddr {
     fn normalize_addr(addr: &str) -> String;
@@ -438,6 +451,17 @@ impl BlockchainEngine {
 
         let accepted_at = std::time::Instant::now();
 
+        // Persist accepted transactions before they become visible in the
+        // in-memory pool, so admission is atomic with durability: a crash
+        // after this point reloads exactly what was accepted here.
+        if let Some(store) = &self.persistent_store {
+            for item in &verified_txs {
+                store
+                    .save(&pending_tx_key(&item.tx_hash), &(&item.signed_tx, &metadata))
+                    .context("Failed to persist pending transaction")?;
+            }
+        }
+
         // Commit admission and all derived indexes under the same lock used for checks.
         mempool.pending_txs.extend(
             verified_txs.into_iter().map(|item| item.into_pending_record(metadata.clone())),
@@ -632,6 +656,16 @@ impl BlockchainEngine {
             .fold(0usize, |total, record| total.saturating_add(record.size_bytes));
         mempool.pending_bytes = mempool.pending_bytes.saturating_sub(removed_bytes);
         mempool.pending_tx_hashes.retain(|hash| !target_hashes.contains(hash));
+        if let Some(store) = &self.persistent_store {
+            for record in &removed_transactions {
+                if let Err(error) = store.delete(&pending_tx_key(&record.tx_hash)) {
+                    log::warn!(
+                        "[MEMPOOL] Failed to delete persisted pending tx {}: {error}",
+                        hex::encode(&record.tx_hash)
+                    );
+                }
+            }
+        }
         Self::remove_pending_sender_counts(
             &mut mempool.pending_sender_counts,
             &removed_transactions,
@@ -650,6 +684,53 @@ impl BlockchainEngine {
         );
         self.record_invalid_pending_drop(removed_transactions.len());
         removed_transactions
+    }
+
+    /// Reload persisted pending transactions into the mempool at boot.
+    ///
+    /// Corrupt entries are dropped (and their keys deleted); entries whose
+    /// transactions already committed while this node was down are consumed
+    /// by the chain and dropped. Any other admission failure (e.g. node
+    /// catching up) keeps the persisted copy for the next boot instead of
+    /// losing the transaction. Returns how many were re-admitted.
+    pub(crate) fn reload_persisted_pending_transactions(&self) -> Result<usize> {
+        let Some(store) = &self.persistent_store else {
+            return Ok(0);
+        };
+        let entries = store.logical_entries_filtered(|k| k.starts_with(PENDING_TX_KEY_PREFIX))?;
+        let mut loaded = 0usize;
+        for (key, value) in entries {
+            let (signed_tx, metadata): (SignedTransaction, PendingTransactionMetadata) =
+                match bcs::from_bytes(&value) {
+                    Ok(decoded) => decoded,
+                    Err(error) => {
+                        log::error!(
+                            "[MEMPOOL] Dropping corrupt persisted pending tx {}: {error:#}",
+                            String::from_utf8_lossy(&key)
+                        );
+                        let _ = store.delete(&key);
+                        continue;
+                    }
+                };
+            let tx_hash: Vec<u8> = signed_tx.transaction_hash().to_vec();
+            match self.submit_transactions_batch_with_metadata(vec![signed_tx], metadata) {
+                Ok(_) => loaded += 1,
+                Err(error) => {
+                    let committed = self
+                        .try_are_transactions_committed(std::slice::from_ref(&tx_hash))
+                        .map(|mut v| v.pop().unwrap_or(false))
+                        .unwrap_or(false);
+                    if committed {
+                        let _ = store.delete(&key);
+                    } else {
+                        log::warn!(
+                            "[MEMPOOL] Persisted pending tx kept for next boot after reload failure: {error:#}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(loaded)
     }
 }
 

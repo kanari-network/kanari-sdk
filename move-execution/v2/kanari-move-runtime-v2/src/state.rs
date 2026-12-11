@@ -167,17 +167,16 @@ pub struct StateManager {
 
 impl StateManager {
     fn ensure_runtime_state_schema(&mut self) -> Result<()> {
+        // Legacy persisted schema keys are still honored (a mismatched
+        // version refuses boot), but current code never writes the key:
+        // fresh stores carry no runtime-local schema marker at all.
         let stored = self.store.load::<u32>(RUNTIME_STATE_SCHEMA_KEY)?;
         match stored {
             Some(v) if v == RUNTIME_STATE_SCHEMA_VERSION => Ok(()),
             Some(v) => anyhow::bail!(
                 "Unsupported runtime state schema version: found {v}, expected {RUNTIME_STATE_SCHEMA_VERSION}"
             ),
-            None => {
-                self.save_internal(RUNTIME_STATE_SCHEMA_KEY, &RUNTIME_STATE_SCHEMA_VERSION)?;
-                self.commit()?;
-                Ok(())
-            }
+            None => Ok(()),
         }
     }
 

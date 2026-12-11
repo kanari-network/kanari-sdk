@@ -206,7 +206,7 @@ struct PersistedTransactionLocation {
 }
 
 /// Optional metadata attached to a pending transaction at admission time.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct PendingTransactionMetadata {
     pub previewed: bool,
     pub preview_gas_used: Option<u64>,
