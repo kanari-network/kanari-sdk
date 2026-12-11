@@ -17,6 +17,7 @@ use super::{
     object_owned_objects_key, owned_index_key, owned_objects_key,
 };
 use kanari_system_natives::types::CLAIMED_WITNESSES_KEY;
+#[cfg(test)]
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::clock::ClockModule;
 use kanari_types::coin::CoinModule;
@@ -1015,7 +1016,7 @@ impl StateManager {
             .collect::<Result<Vec<_>>>()?;
         let existing_read_at = std::time::Instant::now();
 
-        let dao_owner = AccountAddress::from_hex_literal(KanariAddress::DAO_ADDRESS)?;
+        let dao_owner = self.genesis_addresses.dao();
         let dao_hex = dao_owner.to_hex_literal();
         let prepared = changesets
             .par_iter()
