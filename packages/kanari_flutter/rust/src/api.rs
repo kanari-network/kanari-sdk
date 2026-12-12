@@ -267,7 +267,7 @@ pub fn zklogin_deterministic_salt(
         .map_err(|e| format!("salt derivation failed: {e:?}"))
 }
 
-/// Build the opaque `ZkLogin:` transaction signature bundle (v1 JSON).
+/// Build the opaque `ZkLogin:` transaction signature bundle (v2 JSON).
 /// Returns the exact bytes `encode_zklogin_tx_signature` produces.
 pub fn zklogin_build_bundle(
     jwt: String,
@@ -289,13 +289,10 @@ pub fn zklogin_build_bundle(
     let salt_arr: [u8; 32] = salt.try_into().map_err(|_| "salt must be 32 bytes".to_string())?;
     let rand_arr: [u8; 32] =
         randomness.try_into().map_err(|_| "randomness must be 32 bytes".to_string())?;
-    let pub_arr: [u8; 32] =
-        ephemeral_pubkey.try_into().map_err(|_| "ephemeral pubkey must be 32 bytes".to_string())?;
-    let sig_arr: [u8; 64] =
-        ephemeral_sig.try_into().map_err(|_| "ephemeral sig must be 64 bytes".to_string())?;
+
     let auth = ZkLoginAuthenticator {
-        ephemeral_pubkey: pub_arr,
-        ephemeral_sig: sig_arr,
+        ephemeral_pubkey,
+        ephemeral_sig,
         max_epoch,
         kind: ZkAuthKind::Jwt(JwtAuth {
             jwt,
@@ -309,16 +306,14 @@ pub fn zklogin_build_bundle(
     encode_zklogin_tx_signature(&auth).map_err(|e| format!("bundle encode failed: {e:?}"))
 }
 
-/// Sign bytes with an ephemeral secret (32 raw bytes from prepare).
+/// Sign bytes with an ephemeral secret (raw hybrid secret from prepare).
 pub fn zklogin_sign_ephemeral(secret: Vec<u8>, message: Vec<u8>) -> Result<Vec<u8>, String> {
     use kanari_crypto::signatures::zklogin::EphemeralKeypair;
-    let raw: [u8; 32] =
-        secret.try_into().map_err(|_| "ephemeral secret must be 32 bytes".to_string())?;
-    let kp = EphemeralKeypair::from_secret(raw).map_err(|e| format!("bad secret: {e:?}"))?;
-    Ok(kp.sign(&message))
+    let kp = EphemeralKeypair::from_secret(&secret).map_err(|e| format!("bad secret: {e:?}"))?;
+    kp.sign(&message).map_err(|e| format!("ephemeral sign failed: {e:?}"))
 }
 
-/// Verify an ephemeral Ed25519 signature.
+/// Verify an ephemeral hybrid signature.
 pub fn zklogin_verify_ephemeral(
     pubkey: Vec<u8>,
     message: Vec<u8>,

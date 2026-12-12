@@ -175,7 +175,7 @@ Future<Uint8List> zkloginBuildBundle({
   maxEpoch: maxEpoch,
 );
 
-/// Sign bytes with an ephemeral secret (32 raw bytes from prepare).
+/// Sign bytes with an ephemeral secret (raw hybrid secret from prepare).
 Future<Uint8List> zkloginSignEphemeral({
   required List<int> secret,
   required List<int> message,
@@ -184,7 +184,7 @@ Future<Uint8List> zkloginSignEphemeral({
   message: message,
 );
 
-/// Verify an ephemeral Ed25519 signature.
+/// Verify an ephemeral hybrid signature.
 Future<bool> zkloginVerifyEphemeral({
   required List<int> pubkey,
   required List<int> message,

@@ -3,13 +3,14 @@
 
 //! zkLogin native functions (Phase 3b + 3c).
 //!
-//! Two verification paths share the ephemeral Ed25519 session key:
+//! Two verification paths share the ephemeral Ed25519+ML-DSA-65 session key:
 //! - Phase 3b (linkable): JWT RS256 verification against an approved JWK +
 //!   claim binding (iss/aud/exp/nonce). `sub` and `salt` are visible inputs.
 //! - Phase 3c (private): BN254 Groth16 proof against a caller-supplied
 //!   verifying key + public inputs. Private witnesses (`sub`/`salt`) never
 //!   reach the chain when the circuit keeps them private.
 
+use kanari_crypto::signatures::dilithium3::verify_signature_dilithium3;
 use kanari_crypto::signatures::ed25519::verify_signature_ed25519;
 use kanari_crypto::signatures::groth16::{MAX_PROOF_BYTES, MAX_VK_BYTES, verify_groth16_proof};
 use kanari_crypto::signatures::zklogin::{
@@ -104,7 +105,10 @@ fn make_verify_native(gas_cost: InternalGas) -> NativeFunction {
 }
 
 /// `zklogin::verify_ephemeral(ephemeral_pubkey, msg, sig) -> bool`
-/// Ed25519 check for the session key (non-aborting: false on bad input).
+/// Ed25519+ML-DSA-65 hybrid check for the session key (non-aborting:
+/// false on bad input). Wire format matches the wallet hybrid scheme:
+/// pubkey = Ed25519 pub (32B) || ML-DSA-65 pub (1,952B); signature =
+/// `[u16 BE=64][Ed25519 sig 64B][ML-DSA-65 sig 3,309B]`.
 fn make_verify_ephemeral_native(gas_cost: InternalGas) -> NativeFunction {
     make_native(move |context, ty_args, mut arguments| -> PartialVMResult<NativeResult> {
         use move_vm_types::natives::function::NativeResult as NR;
@@ -121,7 +125,18 @@ fn make_verify_ephemeral_native(gas_cost: InternalGas) -> NativeFunction {
             return Ok(NR::ok(context.gas_used(), smallvec![Value::bool(false)]));
         }
         let ok = std::panic::catch_unwind(|| {
-            verify_signature_ed25519(&hex::encode(&pk), &msg, &sig).unwrap_or(false)
+            if pk.len() != 1_984 || sig.len() != 3_375 {
+                return false;
+            }
+            let classical_len = u16::from_be_bytes([sig[0], sig[1]]) as usize;
+            if classical_len != 64 {
+                return false;
+            }
+            let ed_ok = verify_signature_ed25519(&hex::encode(&pk[..32]), &msg, &sig[2..66])
+                .unwrap_or(false);
+            let pq_ok = verify_signature_dilithium3(&hex::encode(&pk[32..]), &msg, &sig[66..])
+                .unwrap_or(false);
+            ed_ok && pq_ok
         })
         .unwrap_or_default();
         Ok(NR::ok(context.gas_used(), smallvec![Value::bool(ok)]))

@@ -11,7 +11,7 @@
 //! offline tooling (CLI) and the Move natives, which enforce pinning and
 //! expiry in their own layer (`kanari_system::zklogin`).
 //!
-//! Bundle: ephemeral pubkey (32B) + ephemeral sig (64B, over the tx hash)
+//! Bundle: ephemeral Ed25519+ML-DSA-65 pubkey (1984B) + ephemeral sig (3375B, over the tx hash)
 //! + max_epoch (u64) + one of:
 //! - JWT mode: jwt, jwks, iss, aud, randomness[32], salt[32] (linkable).
 //! - Proof mode: vk, inputs (64x32B BE), public randomness[32], proof,
@@ -118,15 +118,31 @@ pub enum ZkAuthKind {
     Proof(ProofAuth),
 }
 
+/// Hex serde for variable-length byte vectors with an exact expected
+/// length (ephemeral hybrid key/signature). Wrong sizes fail closed
+/// at decode, never pad or truncate.
+mod hex_vec {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        hex::encode(bytes).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let s = String::deserialize(d)?;
+        hex::decode(s.trim_start_matches("0x")).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Full transaction authenticator for a zkLogin sender.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ZkLoginAuthenticator {
-    /// Ephemeral session public key (32 bytes).
-    #[serde(with = "hex_fixed")]
-    pub ephemeral_pubkey: [u8; 32],
-    /// Ed25519 signature over the transaction hash (64 bytes).
-    #[serde(with = "hex_fixed")]
-    pub ephemeral_sig: [u8; 64],
+    /// Ephemeral Ed25519+ML-DSA-65 session public key (1984 bytes, hex).
+    #[serde(with = "hex_vec")]
+    pub ephemeral_pubkey: Vec<u8>,
+    /// Hybrid signature over the transaction hash (hex).
+    #[serde(with = "hex_vec")]
+    pub ephemeral_sig: Vec<u8>,
     /// Validity bound from the login nonce.
     pub max_epoch: u64,
     /// Mode-specific payload.
@@ -368,7 +384,7 @@ pub fn zklogin_admission_policy_from_map(
 /// Verify a transaction authenticator against a transaction hash.
 ///
 /// Order matters (cheap checks first, fail-closed throughout):
-/// 1.Ephemeral Ed25519 signature over `tx_hash`.
+/// 1. Ephemeral hybrid signature over `tx_hash`.
 /// 2a.JWT mode: signature/kid/iss/aud/exp, nonce binding, address derivation.
 /// 2b.Proof mode: Groth16 verify, address extraction + expected match.
 ///
@@ -476,8 +492,8 @@ pub fn verify_zklogin_authenticator_admitted(
 /// offline tooling only; NEVER admission) and the admitted verifier above
 /// plus [`admit_zklogin_tx`] (pinned — REQUIRED).
 fn verify_proof_kind(
-    ephemeral_pubkey: &[u8; 32],
-    ephemeral_sig: &[u8; 64],
+    ephemeral_pubkey: &[u8],
+    ephemeral_sig: &[u8],
     tx_hash: &[u8],
     max_epoch: u64,
     proof: &ProofAuth,
@@ -550,19 +566,21 @@ fn addresses_equal(a: &str, b: &str) -> bool {
 ///
 /// JSON object with a version tag so future bundle formats fail closed on
 /// old verifiers instead of mis-parsing:
-/// `{"v":1,"auth":{...ZkLoginAuthenticator...}}`.
-/// Sizes stay small (JWT mode ~2KB, proof mode ~5KB with VK) and under the
-/// 64KiB signature cap enforced by `validate_signature_bytes`.
+/// `{"v":2,"auth":{...ZkLoginAuthenticator...}}`.
+/// v2 carries the hybrid Ed25519+ML-DSA-65 ephemeral key (1984B pubkey,
+/// 3375B signature, hex-encoded) instead of v1's Ed25519 pair; v1 bundles
+/// are rejected. Sizes stay well under the 64KiB signature cap enforced
+/// by `validate_signature_bytes`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ZkLoginTxSignature {
-    /// Bundle format version. Only `1` is accepted.
+    /// Bundle format version. Only `2` is accepted (post-quantum ephemeral).
     pub v: u32,
     /// The authenticator itself.
     pub auth: ZkLoginAuthenticator,
 }
 
 pub fn encode_zklogin_tx_signature(auth: &ZkLoginAuthenticator) -> Result<Vec<u8>, SignatureError> {
-    serde_json::to_vec(&ZkLoginTxSignature { v: 1, auth: auth.clone() })
+    serde_json::to_vec(&ZkLoginTxSignature { v: 2, auth: auth.clone() })
         .map_err(|e| SignatureError::InvalidFormat(format!("cannot encode zkLogin bundle: {e}")))
 }
 
@@ -606,7 +624,7 @@ pub fn verify_zklogin_tx_signature(
     let bundle: ZkLoginTxSignature = serde_json::from_slice(signature).map_err(|_| {
         SignatureError::InvalidFormat("zkLogin bundle is not valid JSON".to_string())
     })?;
-    if bundle.v != 1 {
+    if bundle.v != 2 {
         return Err(SignatureError::InvalidFormat(format!(
             "unsupported zkLogin bundle version {}",
             bundle.v
@@ -772,7 +790,7 @@ pub fn admit_zklogin_tx(
     let bundle: ZkLoginTxSignature = serde_json::from_slice(bundle_bytes).map_err(|_| {
         SignatureError::InvalidFormat("zkLogin bundle is not valid JSON".to_string())
     })?;
-    if bundle.v != 1 {
+    if bundle.v != 2 {
         return Err(SignatureError::InvalidFormat(format!(
             "unsupported zkLogin bundle version {}",
             bundle.v
@@ -792,15 +810,17 @@ pub fn admit_zklogin_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signatures::zklogin::{ISS_GOOGLE, decode_jwt_claims, derive_zklogin_address_v2};
+    use crate::signatures::zklogin::{
+        ISS_GOOGLE, decode_jwt_claims, derive_zklogin_address_v2, ephemeral_pubkey_hash,
+    };
 
     const TEST_AUD: &str = "kanari-test-client";
 
-    fn fixture_ephemeral() -> ([u8; 32], Vec<u8>) {
-        // Same deterministic fixture as the Move tests: secret [42u8; 32].
-        let kp = EphemeralKeypair::from_secret([42u8; 32]).unwrap();
+    fn fixture_ephemeral() -> (Vec<u8>, Vec<u8>) {
+        // Same deterministic fixture as the Move tests: seed [42u8; 48].
+        let kp = EphemeralKeypair::from_seed(&[42u8; 64]).unwrap();
         let msg = b"kanari ephemeral fixture";
-        let sig = kp.sign(msg);
+        let sig = kp.sign(msg).unwrap();
         (kp.public_bytes(), sig)
     }
 
@@ -927,8 +947,8 @@ mod tests {
         let (eph_pub, _) = fixture_ephemeral();
         let tx_hash = b"kanari-tx-hash-fixture-000000000001";
         // Sign the tx hash with the fixture ephemeral secret.
-        let kp = EphemeralKeypair::from_secret([42u8; 32]).unwrap();
-        let sig: [u8; 64] = kp.sign(tx_hash).try_into().unwrap();
+        let kp = EphemeralKeypair::from_seed(&[42u8; 64]).unwrap();
+        let sig = kp.sign(tx_hash).unwrap();
         let auth = ZkLoginAuthenticator {
             ephemeral_pubkey: eph_pub,
             ephemeral_sig: sig,
@@ -947,9 +967,9 @@ mod tests {
     #[test]
     fn jwt_authenticator_rejects_wrong_tx_sig() {
         let (eph_pub, _) = fixture_ephemeral();
-        let kp = EphemeralKeypair::from_secret([42u8; 32]).unwrap();
+        let kp = EphemeralKeypair::from_seed(&[42u8; 64]).unwrap();
         // Signature over a DIFFERENT hash than the one being verified.
-        let sig: [u8; 64] = kp.sign(b"something else entirely........").try_into().unwrap();
+        let sig = kp.sign(b"something else entirely........").unwrap();
         let auth = ZkLoginAuthenticator {
             ephemeral_pubkey: eph_pub,
             ephemeral_sig: sig,
@@ -978,9 +998,9 @@ mod tests {
         let mut rng = ark_std::rand::rngs::StdRng::seed_from_u64(0xB10C5EED);
         let salt = [9u8; 32];
         let (eph_pub, _) = fixture_ephemeral();
-        let kp = EphemeralKeypair::from_secret([42u8; 32]).unwrap();
+        let kp = EphemeralKeypair::from_seed(&[42u8; 64]).unwrap();
         let tx_hash = b"kanari-proof-tx-000000000000000001";
-        let sig: [u8; 64] = kp.sign(tx_hash).try_into().unwrap();
+        let sig = kp.sign(tx_hash).unwrap();
         let addr_hex = derive_zklogin_address_v2(ISS_GOOGLE, TEST_AUD, "1234", &salt).unwrap();
         let address: [u8; 32] = hex::decode(&addr_hex[2..]).unwrap().try_into().unwrap();
         let nonce_hex = compute_nonce(&eph_pub, 1000, &[7u8; 32]);
@@ -995,7 +1015,7 @@ mod tests {
             salt,
             b"1234",
             [7u8; 32],
-            eph_pub,
+            ephemeral_pubkey_hash(&eph_pub),
             1000,
             address,
             nonce,
@@ -1041,10 +1061,10 @@ mod tests {
         }
         assert!(verify_zklogin_authenticator(tx_hash, &missing_randomness, 1_700_000_000).is_err());
 
-        let other_key = EphemeralKeypair::from_secret([43u8; 32]).unwrap();
+        let other_key = EphemeralKeypair::from_seed(&[43u8; 64]).unwrap();
         let mut bad_key = auth;
         bad_key.ephemeral_pubkey = other_key.public_bytes();
-        bad_key.ephemeral_sig = other_key.sign(tx_hash).try_into().unwrap();
+        bad_key.ephemeral_sig = other_key.sign(tx_hash).unwrap();
         assert!(verify_zklogin_authenticator(tx_hash, &bad_key, 1_700_000_000).is_err());
     }
 
@@ -1095,7 +1115,7 @@ mod tests {
         );
         // Future bundle version must fail closed.
         let mut v2 = serde_json::from_slice::<serde_json::Value>(&bundle).unwrap();
-        v2["v"] = serde_json::json!(2);
+        v2["v"] = serde_json::json!(3);
         assert!(
             verify_signature(
                 &tagged,
@@ -1193,7 +1213,7 @@ mod tests {
         .unwrap();
 
         // Attacker's session key; victim's sub + salt (public on-chain).
-        let attacker_kp = EphemeralKeypair::from_secret([43u8; 32]).unwrap();
+        let attacker_kp = EphemeralKeypair::from_seed(&[43u8; 64]).unwrap();
         let attacker_pub = attacker_kp.public_bytes();
         let attacker_rand = [11u8; 32];
         let victim_salt = [9u8; 32];
@@ -1219,7 +1239,7 @@ mod tests {
         let tx_hash = b"kanari-rogue-jwks-attack-000000000001";
         let auth = ZkLoginAuthenticator {
             ephemeral_pubkey: attacker_pub,
-            ephemeral_sig: attacker_kp.sign(tx_hash).as_slice().try_into().unwrap(),
+            ephemeral_sig: attacker_kp.sign(tx_hash).unwrap(),
             max_epoch: 1000,
             kind: ZkAuthKind::Jwt(JwtAuth {
                 jwt: attacker_jwt,
@@ -1357,7 +1377,7 @@ mod tests {
         );
         // Attacker proves VICTIM address + attacker-session nonce under the
         // attacker VK with the matching attacker proving key.
-        let attacker_eph = EphemeralKeypair::from_secret([43u8; 32]).unwrap();
+        let attacker_eph = EphemeralKeypair::from_seed(&[43u8; 64]).unwrap();
         let attacker_pub = attacker_eph.public_bytes();
         let nonce_hex = compute_nonce(&attacker_pub, 1000, &[7u8; 32]);
         let nonce: [u8; 32] = hex::decode(&nonce_hex).unwrap().try_into().unwrap();
@@ -1368,7 +1388,7 @@ mod tests {
             salt,
             b"1234",
             [7u8; 32],
-            attacker_pub,
+            ephemeral_pubkey_hash(&attacker_pub),
             1000,
             address,
             nonce,
@@ -1385,8 +1405,8 @@ mod tests {
 
         let tx_hash = b"kanari-attacker-ceremony-000000000001";
         let auth = ZkLoginAuthenticator {
-            ephemeral_pubkey: attacker_pub,
-            ephemeral_sig: attacker_eph.sign(tx_hash).as_slice().try_into().unwrap(),
+            ephemeral_pubkey: attacker_pub.clone(),
+            ephemeral_sig: attacker_eph.sign(tx_hash).unwrap(),
             max_epoch: 1000,
             kind: ZkAuthKind::Proof(ProofAuth {
                 vk: attacker_vk_bytes,
@@ -1423,8 +1443,6 @@ mod tests {
                     ephemeral_pubkey: attacker_pub,
                     ephemeral_sig: attacker_eph
                         .sign(b"kanari-attacker-ceremony-000000000002")
-                        .as_slice()
-                        .try_into()
                         .unwrap(),
                     max_epoch: 1000,
                     kind: auth.kind.clone(),
@@ -1585,8 +1603,8 @@ mod tests {
 
     fn admit_jwt_case(tx_hash: &[u8]) -> (Vec<u8>, String) {
         let (eph_pub, _) = fixture_ephemeral();
-        let kp = EphemeralKeypair::from_secret([42u8; 32]).unwrap();
-        let sig: [u8; 64] = kp.sign(tx_hash).try_into().unwrap();
+        let kp = EphemeralKeypair::from_seed(&[42u8; 64]).unwrap();
+        let sig = kp.sign(tx_hash).unwrap();
         let auth = ZkLoginAuthenticator {
             ephemeral_pubkey: eph_pub,
             ephemeral_sig: sig,
@@ -1605,8 +1623,8 @@ mod tests {
         use crate::signatures::zklogin_circuit::public_inputs_to_be_bytes;
 
         let (eph_pub, _) = fixture_ephemeral();
-        let kp = EphemeralKeypair::from_secret([42u8; 32]).unwrap();
-        let sig: [u8; 64] = kp.sign(tx_hash).try_into().unwrap();
+        let kp = EphemeralKeypair::from_seed(&[42u8; 64]).unwrap();
+        let sig = kp.sign(tx_hash).unwrap();
         let randomness = [7u8; 32];
         let nonce: [u8; 32] =
             hex::decode(compute_nonce(&eph_pub, 1000, &randomness)).unwrap().try_into().unwrap();

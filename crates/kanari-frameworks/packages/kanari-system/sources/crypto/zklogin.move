@@ -4,7 +4,9 @@
 /// zkLogin (Sui-style) — Phase 3b (linkable JWT path) + Phase 3c (private
 /// Groth16 path).
 ///
-/// - `verify_pinned` / `verify_pinned_session`: ephemeral Ed25519 signature
+/// - `verify_pinned` / `verify_pinned_session`: ephemeral Ed25519+ML-DSA-65
+///   hybrid signature (both halves must verify; nonce binds SHA-256 of
+///   the ephemeral public key)
 ///   + JWT RS256 against a PINNED JWK-set hash + claim binding
 ///   (iss/aud/exp/nonce) + `max_epoch` vs the chain epoch. `sub` and `salt`
 ///   are visible inputs — simple Google-login UX, but linkable. Unpinned
@@ -49,8 +51,8 @@ module kanari_system::zklogin {
 
     /// Pinned verifying-key hash mismatch.
     const E_VK_MISMATCH: u64 = 7;
-    const EPHEMERAL_PUBKEY_LENGTH: u64 = 32;
-    const EPHEMERAL_SIG_LENGTH: u64 = 64;
+    const EPHEMERAL_PUBKEY_LENGTH: u64 = 1984;
+    const EPHEMERAL_SIG_LENGTH: u64 = 3375;
     const SALT_LENGTH: u64 = 32;
 
     /// Returns the ephemeral public key length for zkLogin.
@@ -112,7 +114,7 @@ module kanari_system::zklogin {
         verify(jwt, jwks_json, iss, aud, now_secs)
     }
 
-    /// Ed25519 check for the ephemeral session key (non-aborting).
+    /// Ed25519+ML-DSA-65 hybrid check for the ephemeral session key (non-aborting).
     /// Argument order is (sig, pk, msg): the native pops `msg`, then `pk`,
     /// then `sig` off the call stack, so the first declared parameter binds
     /// to the signature. Verified by `test_verify_ephemeral_accepts_fixture`
@@ -293,8 +295,8 @@ module kanari_system::zklogin {
 
     #[test]
     fun test_constants() {
-        assert!(ephemeral_pubkey_length() == 32, 0);
-        assert!(ephemeral_sig_length() == 64, 1);
+        assert!(ephemeral_pubkey_length() == 1984, 0);
+        assert!(ephemeral_sig_length() == 3375, 1);
         assert!(salt_length() == 32, 2);
     }
 

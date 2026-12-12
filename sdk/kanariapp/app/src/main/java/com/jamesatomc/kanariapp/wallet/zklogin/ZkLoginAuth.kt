@@ -64,7 +64,7 @@ object ZkLoginAuth {
         val address: String,
         val saltHex: String,
         val ephemeralPubkeyHex: String,
-        // 32-byte ephemeral Ed25519 SECRET. Needed only to sign transaction
+        // 64-byte ephemeral Ed25519+ML-DSA-65 SECRET. Needed only to sign transaction
         // hashes; never leaves this session file (app-private storage).
         val ephemeralSecretHex: String = "",
         val maxEpoch: Long,

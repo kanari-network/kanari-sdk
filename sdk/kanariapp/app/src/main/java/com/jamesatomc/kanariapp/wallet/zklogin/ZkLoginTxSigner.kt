@@ -16,9 +16,9 @@ import kotlinx.serialization.json.jsonObject
  * `ZkLoginTxSignature` in `kanari-crypto/src/signatures/zk_authenticator.rs`:
  *
  * ```json
- * {"v":1,"auth":{
- *    "ephemeral_pubkey":"<64 hex, lowercase, no 0x>",
- *    "ephemeral_sig":"<128 hex>",
+ * {"v":2,"auth":{
+ *    "ephemeral_pubkey":"<3968 hex, lowercase, no 0x>",
+ *    "ephemeral_sig":"<6750 hex>",
  *    "max_epoch":0,
  *    "kind":{"Jwt":{
  *       "jwt":"<raw id_token>",
@@ -86,8 +86,8 @@ object ZkLoginTxSigner {
     )
 
     /**
-     * Pure assembler (JVM-testable). [ephemeralSigHex] is the 64-byte
-     * Ed25519 signature over the transaction hash as lowercase hex.
+     * Pure assembler (JVM-testable). [ephemeralSigHex] is the
+     * Ed25519+ML-DSA-65 hybrid signature over the transaction hash as lowercase hex.
      */
     fun bundleJson(session: ZkLoginAuth.Session, ephemeralSigHex: String): String {
         val keySet = try {

@@ -57,12 +57,13 @@ fn probe_zklogin_admission_without_policy_rejects_everything() {
     // No admission policy is installed in this test process: every bundle
     // must be rejected before trust-root checks even run.
     let zero32 = "00".repeat(32);
-    let zero64 = "00".repeat(64);
+    let zero897 = "00".repeat(1984);
+    let zero666 = "00".repeat(3375);
     let mut jwt_bundle: Vec<u8> = Vec::new();
-    jwt_bundle.extend_from_slice(br#"{"v":1,"auth":{"ephemeral_pubkey":""#);
-    jwt_bundle.extend_from_slice(zero32.as_bytes());
+    jwt_bundle.extend_from_slice(br#"{"v":2,"auth":{"ephemeral_pubkey":""#);
+    jwt_bundle.extend_from_slice(zero897.as_bytes());
     jwt_bundle.extend_from_slice(br#"","ephemeral_sig":""#);
-    jwt_bundle.extend_from_slice(zero64.as_bytes());
+    jwt_bundle.extend_from_slice(zero666.as_bytes());
     jwt_bundle.extend_from_slice(
         br#"","max_epoch":18446744073709551615,"kind":{"Jwt":{"jwt":"a.b.c","jwks":{"keys":[]},"iss":"https://accounts.google.com","aud":"x","randomness":""#,
     );

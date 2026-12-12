@@ -41,18 +41,15 @@ impl Sign {
             None => session::latest_session()?
                 .context("no zkLogin session found (run `kanari zklogin login` first)")?,
         };
-        let secret: [u8; 32] = hex::decode(&session.ephemeral_secret_hex)
-            .context("session secret is corrupt")?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("session secret is not 32 bytes"))?;
-        let keypair =
-            EphemeralKeypair::from_secret(secret).context("session secret is degenerate")?;
-        // Sanity: the stored pubkey must match the restored secret.
-        anyhow::ensure!(
-            hex::encode(keypair.public_bytes()) == session.ephemeral_pubkey_hex,
-            "session pubkey does not match its secret (corrupt session file?)"
-        );
-        let sig = keypair.sign(&msg);
+        let secret =
+            hex::decode(&session.ephemeral_secret_hex).context("session secret is corrupt")?;
+        let public =
+            hex::decode(&session.ephemeral_pubkey_hex).context("session pubkey is corrupt")?;
+        // Restoring validates the pair (probe sign/verify), so a corrupt
+        // or swapped session file fails here instead of at the chain.
+        let keypair = EphemeralKeypair::from_secret_and_public(&secret, &public)
+            .context("session keypair does not match (corrupt session file?)")?;
+        let sig = keypair.sign(&msg).context("ephemeral signing failed")?;
         // Local self-check before printing.
         EphemeralKeypair::verify(&keypair.public_bytes(), &msg, &sig)
             .map_err(|e| anyhow::anyhow!("self-verification failed: {e:?}"))?;
@@ -70,9 +67,9 @@ mod tests {
 
     #[test]
     fn ephemeral_sign_roundtrip() {
-        let kp = EphemeralKeypair::from_secret([5u8; 32]).unwrap();
+        let kp = EphemeralKeypair::from_seed(&[5u8; 64]).unwrap();
         let msg = b"kanari tx payload";
-        let sig = kp.sign(msg);
+        let sig = kp.sign(msg).unwrap();
         assert!(EphemeralKeypair::verify(&kp.public_bytes(), msg, &sig).is_ok());
         assert!(EphemeralKeypair::verify(&kp.public_bytes(), b"tampered", &sig).is_err());
     }

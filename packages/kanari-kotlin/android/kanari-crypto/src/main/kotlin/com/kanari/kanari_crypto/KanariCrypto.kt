@@ -160,16 +160,16 @@ object KanariCrypto {
         uniffi.kanari_kotlin.zkloginDeriveAddress(iss, aud, sub, salt.toUByteList())
     }
 
-    /** Sign bytes with a 32-byte ephemeral secret from `zkLoginPrepareNonce`. */
+    /** Sign bytes with a 64-byte ephemeral secret from `zkLoginPrepareNonce`. */
     suspend fun zkLoginSignEphemeral(secret: ByteArray, message: ByteArray): ByteArray =
         calculateWithLargeStack {
-            require(secret.size == 32) { "ephemeral secret must be 32 bytes" }
+            require(secret.size == 64) { "ephemeral secret must be 64 bytes" }
             uniffi.kanari_kotlin.zkloginSignEphemeral(
                 secret.toUByteList(), message.toUByteList()
             ).toByteArray()
         }
 
-    /** Verify an ephemeral Ed25519 signature (false = wrong, throw = malformed). */
+    /** Verify an ephemeral Ed25519+ML-DSA-65 hybrid signature (false = wrong, throw = malformed). */
     suspend fun zkLoginVerifyEphemeral(
         pubkey: ByteArray,
         message: ByteArray,
@@ -194,8 +194,8 @@ object KanariCrypto {
     ): ByteArray = calculateWithLargeStack {
         require(salt.size == 32) { "salt must be 32 bytes" }
         require(randomness.size == 32) { "randomness must be 32 bytes" }
-        require(ephemeralPubkey.size == 32) { "ephemeral pubkey must be 32 bytes" }
-        require(ephemeralSig.size == 64) { "ephemeral sig must be 64 bytes" }
+        require(ephemeralPubkey.size == 1984) { "ephemeral pubkey must be 1984 bytes" }
+        require(ephemeralSig.size == 3375) { "ephemeral sig must be 3375 bytes" }
         uniffi.kanari_kotlin.zkloginBuildBundle(
             jwt, jwksJson, iss, aud,
             salt.toUByteList(), randomness.toUByteList(),

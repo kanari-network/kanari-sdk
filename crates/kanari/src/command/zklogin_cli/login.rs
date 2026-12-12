@@ -5,7 +5,7 @@
 //!
 //! Flow (no client secret needed for Desktop clients; Web clients are asked
 //! for it only if Google rejects the PKCE exchange):
-//! 1. Generate ephemeral Ed25519 key + `randomness` (the address-salt is
+//! 1. Generate ephemeral Ed25519+ML-DSA-65 hybrid key + `randomness` (the address-salt is
 //!    the kanari-crypto standard, derived in step 7 — nothing is stored).
 //! 2. `nonce = compute_nonce(ephemeral_pubkey, max_epoch, randomness)`.
 //! 3. Open the Google login URL (loopback redirect + PKCE S256).
@@ -102,7 +102,7 @@ impl Login {
 
         let redirect_uri = format!("http://127.0.0.1:{}/callback", self.port);
         let auth_url = build_auth_url(&client_id, &redirect_uri, &nonce, &challenge, &state);
-        eprintln!("Ephemeral pubkey: {}", hex::encode(pubkey));
+        eprintln!("Ephemeral pubkey: {}", hex::encode(&pubkey));
         eprintln!("Nonce:            {nonce}");
         eprintln!("\nOpen this URL to log in with Google:\n{auth_url}\n");
         if !self.no_browser {

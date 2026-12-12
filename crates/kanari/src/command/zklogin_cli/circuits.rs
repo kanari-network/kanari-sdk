@@ -17,7 +17,9 @@ use clap::Parser;
 use kanari_crypto::signatures::groth16::{
     proof_to_bytes, proving_key_from_bytes, proving_key_to_bytes, vk_fingerprint, vk_to_bytes,
 };
-use kanari_crypto::signatures::zklogin::{compute_nonce, derive_zklogin_address_v2};
+use kanari_crypto::signatures::zklogin::{
+    compute_nonce, derive_zklogin_address_v2, ephemeral_pubkey_hash,
+};
 use kanari_crypto::signatures::zklogin_circuit::{
     prove_binding, public_inputs_to_be_bytes, setup_binding_circuit,
 };
@@ -113,10 +115,12 @@ impl Prove {
             .context("session randomness corrupt")?
             .try_into()
             .map_err(|_| anyhow::anyhow!("session randomness is not 32 bytes"))?;
-        let eph_pub: [u8; 32] = hex::decode(&session.ephemeral_pubkey_hex)
-            .context("session pubkey corrupt")?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("session pubkey is not 32 bytes"))?;
+        let eph_pub_bytes =
+            hex::decode(&session.ephemeral_pubkey_hex).context("session pubkey corrupt")?;
+        anyhow::ensure!(
+            eph_pub_bytes.len() == 1984,
+            "session pubkey is not 1984 bytes (stale Ed25519/FN-DSA session?)"
+        );
         let sub = session.sub.as_bytes();
         // Re-derive and cross-check: a stale/edited session must fail here,
         // not produce a proof for the wrong statement.
@@ -130,7 +134,7 @@ impl Prove {
             .context("derived address not hex")?
             .try_into()
             .map_err(|_| anyhow::anyhow!("derived address is not 32 bytes"))?;
-        let nonce_hex = compute_nonce(&eph_pub, session.max_epoch, &randomness);
+        let nonce_hex = compute_nonce(&eph_pub_bytes, session.max_epoch, &randomness);
         let nonce: [u8; 32] = hex::decode(&nonce_hex)
             .context("nonce not hex")?
             .try_into()
@@ -149,7 +153,7 @@ impl Prove {
             salt,
             sub,
             randomness,
-            eph_pub,
+            ephemeral_pubkey_hash(&eph_pub_bytes),
             session.max_epoch,
             address,
             nonce,

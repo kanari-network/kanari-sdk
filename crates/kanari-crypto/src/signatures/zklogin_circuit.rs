@@ -6,14 +6,15 @@
 //! Statement proved (all byte arrays fixed-width):
 //! ```text
 //! address == SHA256("zkLogin-v2" || iss[64] || aud[96] || sub[64] || salt[32])
-//! nonce   == SHA256("zkLogin-nonce" || eph_pub[32] || max_epoch:u64LE || randomness[32])
+//! nonce   == SHA256("zkLogin-nonce-v2" || SHA256(ephemeral_pubkey) || max_epoch:u64LE || randomness[32])
 //! ```
 //! - Public inputs: 64 field elements, **one per byte** — `inputs[0..32]`
 //!   is the address, `inputs[32..64]` the nonce. Byte-wise inputs keep every
 //!   value `< 256`, so nothing is ever reduced modulo the field order, and
 //!   the count fits the existing `MAX_PUBLIC_INPUTS = 64` cap exactly.
 //! - Private witnesses: `salt`, `sub` (prover pads to caps off-circuit; the
-//!   CLI rejects over-long inputs), `randomness`, `eph_pub`, `max_epoch`.
+//!   CLI rejects over-long inputs), `randomness`, `eph_pub_hash`
+//!   (SHA-256 of the ephemeral public key), `max_epoch`.
 //! - `iss`/`aud` are circuit constants: one setup per (provider, client)
 //!   deployment, which doubles as domain separation.
 //!
@@ -57,11 +58,11 @@ use crate::signatures::zklogin::{MAX_AUD_BYTES, MAX_ISS_BYTES, MAX_SUB_BYTES};
 
 /// Domain separators must match the off-circuit derivation byte-for-byte.
 pub const CIRCUIT_ADDR_SEED: &[u8] = b"zkLogin-v2";
-pub const CIRCUIT_NONCE_SEED: &[u8] = b"zkLogin-nonce";
+pub const CIRCUIT_NONCE_SEED: &[u8] = b"zkLogin-nonce-v2";
 
 /// Fixed preimage sizes (bytes).
 pub const ADDR_PREIMAGE_LEN: usize = 10 + MAX_ISS_BYTES + MAX_AUD_BYTES + MAX_SUB_BYTES + 32;
-pub const NONCE_PREIMAGE_LEN: usize = 13 + 32 + 8 + 32;
+pub const NONCE_PREIMAGE_LEN: usize = 16 + 32 + 8 + 32;
 
 /// Public inputs: 32 address bytes + 32 nonce bytes, one Fr per byte.
 pub const PUBLIC_INPUT_LEN: usize = 64;
@@ -94,7 +95,7 @@ pub struct BindingCircuit {
     /// Private witnesses (`None` only for the blank setup instance).
     randomness: Option<[u8; 32]>,
     /// Private witnesses (`None` only for the blank setup instance).
-    eph_pub: Option<[u8; 32]>,
+    eph_pub_hash: Option<[u8; 32]>,
     /// Private witnesses (`None` only for the blank setup instance).
     max_epoch: Option<u64>,
     /// Public inputs as raw bytes (address[32] ++ nonce[32]).
@@ -113,7 +114,7 @@ impl BindingCircuit {
             salt: None,
             sub_padded: None,
             randomness: None,
-            eph_pub: None,
+            eph_pub_hash: None,
             max_epoch: None,
             address: None,
             nonce: None,
@@ -128,7 +129,7 @@ impl BindingCircuit {
         salt: [u8; 32],
         sub: &[u8],
         randomness: [u8; 32],
-        eph_pub: [u8; 32],
+        eph_pub_hash: [u8; 32],
         max_epoch: u64,
         address: [u8; 32],
         nonce: [u8; 32],
@@ -139,7 +140,7 @@ impl BindingCircuit {
             salt: Some(salt),
             sub_padded: Some(pad_to(sub, MAX_SUB_BYTES, "sub")?),
             randomness: Some(randomness),
-            eph_pub: Some(eph_pub),
+            eph_pub_hash: Some(eph_pub_hash),
             max_epoch: Some(max_epoch),
             address: Some(address),
             nonce: Some(nonce),
@@ -174,10 +175,10 @@ impl ConstraintSynthesizer<Fr> for BindingCircuit {
         debug_assert_eq!(addr_preimage.len(), ADDR_PREIMAGE_LEN);
         let addr_digest = Sha256Gadget::<Fr>::digest(&addr_preimage)?;
 
-        // --- Nonce preimage: seed || eph_pub || epoch_le || randomness ---
+        // --- Nonce preimage: seed || SHA256(eph_pubkey) || epoch_le || randomness ---
         let mut nonce_preimage = Vec::with_capacity(NONCE_PREIMAGE_LEN);
         nonce_preimage.extend(const_bytes(cs.clone(), CIRCUIT_NONCE_SEED)?);
-        nonce_preimage.extend(opt_bytes(cs.clone(), self.eph_pub)?);
+        nonce_preimage.extend(opt_bytes(cs.clone(), self.eph_pub_hash)?);
         let epoch = self.max_epoch.unwrap_or(0).to_le_bytes();
         for b in epoch {
             nonce_preimage.push(UInt8::new_witness(cs.clone(), || Ok(b))?);
@@ -259,14 +260,22 @@ pub fn prove_binding(
     salt: [u8; 32],
     sub: &[u8],
     randomness: [u8; 32],
-    eph_pub: [u8; 32],
+    eph_pub_hash: [u8; 32],
     max_epoch: u64,
     address: [u8; 32],
     nonce: [u8; 32],
     rng: &mut ark_std::rand::rngs::StdRng,
 ) -> Result<Proof<Bn254>, SignatureError> {
     let circuit = BindingCircuit::prove_instance(
-        iss, aud, salt, sub, randomness, eph_pub, max_epoch, address, nonce,
+        iss,
+        aud,
+        salt,
+        sub,
+        randomness,
+        eph_pub_hash,
+        max_epoch,
+        address,
+        nonce,
     )?;
     Groth16::<Bn254>::prove(pk, circuit, rng).map_err(|_| SignatureError::VerificationFailed)
 }
@@ -304,7 +313,7 @@ mod tests {
     struct PublicWitnesses {
         salt: [u8; 32],
         randomness: [u8; 32],
-        eph_pub: [u8; 32],
+        eph_pub_hash: [u8; 32],
         max_epoch: u64,
     }
 
@@ -317,10 +326,12 @@ mod tests {
     /// Fixed witnesses matching the off-circuit derivation (address/nonce
     /// digest of seed || iss || aud || sub || salt and seed || eph || epoch || rand).
     fn matching_witnesses() -> BindingCase {
-        use crate::signatures::zklogin::{compute_nonce, derive_zklogin_address_v2};
+        use crate::signatures::zklogin::{
+            compute_nonce, derive_zklogin_address_v2, ephemeral_pubkey_hash,
+        };
         let salt = [9u8; 32];
         let randomness = [7u8; 32];
-        let eph_pub = [42u8; 32];
+        let eph_pub_raw = [42u8; 32];
         let max_epoch = 1000u64;
         let addr_hex = derive_zklogin_address_v2(
             std::str::from_utf8(TEST_ISS).unwrap(),
@@ -330,12 +341,17 @@ mod tests {
         )
         .unwrap();
         let address: [u8; 32] = hex::decode(&addr_hex[2..]).unwrap().try_into().unwrap();
-        let nonce_hex = compute_nonce(&eph_pub, max_epoch, &randomness);
+        let nonce_hex = compute_nonce(&eph_pub_raw, max_epoch, &randomness);
         let nonce: [u8; 32] = hex::decode(&nonce_hex).unwrap().try_into().unwrap();
         BindingCase {
             address,
             nonce,
-            witnesses: PublicWitnesses { salt, randomness, eph_pub, max_epoch },
+            witnesses: PublicWitnesses {
+                salt,
+                randomness,
+                eph_pub_hash: ephemeral_pubkey_hash(&eph_pub_raw),
+                max_epoch,
+            },
         }
     }
 
@@ -359,7 +375,7 @@ mod tests {
         let nonce = case.nonce;
         let salt = case.witnesses.salt;
         let randomness = case.witnesses.randomness;
-        let eph_pub = case.witnesses.eph_pub;
+        let eph_pub = case.witnesses.eph_pub_hash;
         let max_epoch = case.witnesses.max_epoch;
 
         let sat = |salt, sub, randomness, eph_pub, max_epoch, address, nonce| {
@@ -397,12 +413,15 @@ mod tests {
         use crate::signatures::groth16::{
             proof_to_bytes, verify_groth16_proof, vk_fingerprint, vk_to_bytes,
         };
-        use crate::signatures::zklogin::{compute_nonce, derive_zklogin_address_v2};
+        use crate::signatures::zklogin::{
+            compute_nonce, derive_zklogin_address_v2, ephemeral_pubkey_hash,
+        };
 
         let mut rng = test_rng();
         let salt = [9u8; 32];
         let randomness = [7u8; 32];
-        let eph_pub = [42u8; 32];
+        let eph_pub_raw = [42u8; 32];
+        let eph_pub = ephemeral_pubkey_hash(&eph_pub_raw);
         let max_epoch = 1000u64;
         // Cross-check against the real off-circuit derivation (no drift).
         let addr_hex = derive_zklogin_address_v2(
@@ -413,7 +432,7 @@ mod tests {
         )
         .unwrap();
         let address: [u8; 32] = hex::decode(&addr_hex[2..]).unwrap().try_into().unwrap();
-        let nonce_hex = compute_nonce(&eph_pub, max_epoch, &randomness);
+        let nonce_hex = compute_nonce(&eph_pub_raw, max_epoch, &randomness);
         let nonce: [u8; 32] = hex::decode(&nonce_hex).unwrap().try_into().unwrap();
 
         let (pk, vk) = setup_binding_circuit(TEST_ISS, TEST_AUD, &mut rng).unwrap();

@@ -11,7 +11,7 @@ import java.security.spec.RSAPublicKeySpec
  * Pure zero-knowledge sign-in cryptography — no Android dependencies (unit-testable on JVM).
  *
  * Mirrors `kanari-crypto/src/signatures/zklogin.rs` exactly:
- * - nonce = hex(SHA256("zkLogin-nonce" || pubkey || max_epoch_le64 || randomness))
+ * - nonce = hex(SHA256("zkLogin-nonce-v2" || SHA256(pubkey) || max_epoch_le64 || randomness))
  *
  * NOTE: there is deliberately NO address-derivation helper here. The only
  * accepted address-salt is the kanari-crypto standard (`deterministic_salt`,
@@ -96,10 +96,12 @@ object ZkLoginCrypto {
         b64UrlEncodeNoPad(sha256(verifierB64.toByteArray(Charsets.US_ASCII)))
 
     fun computeNonce(ephemeralPubkey: ByteArray, maxEpoch: Long, randomness: ByteArray): String {
-        require(ephemeralPubkey.size == 32) { "pubkey must be 32 bytes" }
+        // v2 post-quantum binding: Ed25519+ML-DSA-65 pubkey (1984B) enters
+        // via its SHA-256 digest, matching kanari-crypto `compute_nonce`.
+        require(ephemeralPubkey.size == 1984) { "pubkey must be 1984 bytes" }
         require(randomness.size == 32) { "randomness must be 32 bytes" }
-        val preimage = "zkLogin-nonce".toByteArray(Charsets.US_ASCII) +
-                ephemeralPubkey +
+        val preimage = "zkLogin-nonce-v2".toByteArray(Charsets.US_ASCII) +
+                sha256(ephemeralPubkey) +
                 maxEpoch.toLeBytes() +
                 randomness
         return hex(sha256(preimage))

@@ -16,8 +16,7 @@
 //!    against the provider JWK + `authenticator_state`.
 //!
 //! This module implements steps 1–2 fully (JWT parsing, address derivation,
-//! ephemeral Ed25519 keys, Sui-style nonce binding) with only dependencies
-//! already in the tree (`sha2`/`base64`/`ed25519-dalek`/`rand`).
+//! ephemeral Ed25519+ML-DSA-65 hybrid keys, Sui-style nonce binding).
 //! Groth16 proof verification (steps 3–4, on-chain) is Phase 3 and needs a
 //! BN254 + circuit dependency that does not exist in the workspace yet.
 
@@ -194,105 +193,251 @@ pub fn verify_claims_timing(claims: &JwtClaims, now_unix_secs: u64) -> Result<()
 // Phase 2: ephemeral keys + nonce binding (Sui `zklogin` protocol)
 // ---------------------------------------------------------------------------
 
-/// Ephemeral Ed25519 keypair bound to one login session.
-/// The secret is zeroized on drop; only the 32-byte public key leaves the
-/// client (inside the OIDC nonce and later the ZK proof).
+/// Ephemeral public key size: Ed25519 pubkey (32B) || ML-DSA-65 pubkey (1,952B).
+pub const EPHEMERAL_PUBKEY_BYTES: usize = 32 + 1_952;
+/// Ephemeral secret size: Ed25519 seed (32B) || ML-DSA-65 seed (32B).
+pub const EPHEMERAL_SECRET_BYTES: usize = 64;
+/// Ephemeral signature size: `[u16 BE classical len][Ed25519 sig 64B][ML-DSA-65 sig 3,309B]`
+/// (the wallet hybrid signature format from `signatures::hybrid`).
+pub const EPHEMERAL_SIG_BYTES: usize = 2 + 64 + 3_309;
+
+/// Ephemeral Ed25519+ML-DSA-65 hybrid keypair bound to one login session
+/// (the production-default hybrid curve, both halves must verify).
+/// Derivation reuses the wallet hybrid derivation byte-for-byte via
+/// [`crate::keys::keypair_from_seed`]; the secret is zeroized on drop and
+/// only the 1,984-byte public key leaves the client (its SHA-256 goes
+/// into the OIDC nonce and later the ZK proof).
 pub struct EphemeralKeypair {
-    secret: zeroize::Zeroizing<[u8; 32]>,
-    public: [u8; 32],
+    secret: zeroize::Zeroizing<Vec<u8>>,
+    public: Vec<u8>,
+}
+
+fn split_ephemeral_secret(secret: &[u8]) -> Result<(&[u8], &[u8]), SignatureError> {
+    if secret.len() != EPHEMERAL_SECRET_BYTES {
+        return Err(SignatureError::InvalidPrivateKey(format!(
+            "ephemeral secret must be {EPHEMERAL_SECRET_BYTES} bytes"
+        )));
+    }
+    Ok((&secret[..32], &secret[32..]))
+}
+
+fn ephemeral_from_wallet_keypair(
+    kp: crate::keys::KeyPair,
+) -> Result<EphemeralKeypair, SignatureError> {
+    use crate::keys::extract_raw_key;
+    let raw = extract_raw_key(&kp.private_key);
+    let mut parts = raw.split(':');
+    let ed_seed_hex = parts.next().unwrap_or_default();
+    // The PQC half is itself a formatted PQC private key
+    // (`kanamldsa<seed_hex>:<pub_hex>`), so strip its prefix too.
+    let mldsa_seed_hex_raw = parts.next().unwrap_or_default();
+    let mldsa_seed_hex = extract_raw_key(mldsa_seed_hex_raw);
+    let ed_pub_hex = kp.public_key.split(':').next().unwrap_or_default();
+    let mldsa_pub_hex = kp.get_pqc_public_key().unwrap_or_default();
+    let decode = |s: &str| {
+        hex::decode(s).map_err(|_| SignatureError::InvalidPrivateKey("bad hybrid component".into()))
+    };
+    let mut secret = decode(ed_seed_hex)?;
+    secret.extend_from_slice(&decode(mldsa_seed_hex)?);
+    let mut public = decode(ed_pub_hex)?;
+    public.extend_from_slice(&decode(&mldsa_pub_hex)?);
+    if secret.len() != EPHEMERAL_SECRET_BYTES || public.len() != EPHEMERAL_PUBKEY_BYTES {
+        return Err(SignatureError::InvalidPrivateKey("hybrid component length mismatch".into()));
+    }
+    Ok(EphemeralKeypair { secret: zeroize::Zeroizing::new(secret), public })
 }
 
 impl EphemeralKeypair {
     /// Generate a fresh ephemeral keypair from OS randomness.
     pub fn generate() -> Result<Self, SignatureError> {
         use rand::{TryRng, rngs::SysRng};
-        let mut secret = [0u8; 32];
+        let mut seed = [0u8; 64];
         SysRng
-            .try_fill_bytes(&mut secret)
+            .try_fill_bytes(&mut seed)
             .map_err(|_| SignatureError::InvalidPrivateKey("OS randomness failed".to_string()))?;
-        // Clamp-independent: ed25519-dalek handles the scalar internally.
-        // Reject degenerate all-zero secrets (vanishing probability, but free).
-        if secret == [0u8; 32] {
-            return Err(SignatureError::InvalidPrivateKey(
-                "degenerate ephemeral secret".to_string(),
-            ));
-        }
-        let signing = ed25519_dalek::SigningKey::from_bytes(&secret);
-        let public = signing.verifying_key().to_bytes();
-        // ed25519-dalek 3.x `from_bytes` cannot fail for 32 bytes; the
-        // small-order check happens at verify time.
-        let _ = signing;
-        Ok(Self { secret: zeroize::Zeroizing::new(secret), public })
+        Self::from_seed(&seed)
     }
 
-    /// Deterministic construction from a 32-byte secret (tests / KDF flows).
-    pub fn from_secret(secret: [u8; 32]) -> Result<Self, SignatureError> {
-        if secret == [0u8; 32] {
+    /// Deterministic construction from seed material (at least 64 bytes;
+    /// tests / KDF flows). Derivation is exactly the wallet
+    /// Ed25519Dilithium3 derivation, so a seed restores the same pair
+    /// everywhere.
+    pub fn from_seed(seed: &[u8]) -> Result<Self, SignatureError> {
+        if seed.len() < 64 {
             return Err(SignatureError::InvalidPrivateKey(
-                "degenerate ephemeral secret".to_string(),
+                "ephemeral seed must be at least 64 bytes".to_string(),
             ));
         }
-        let signing = ed25519_dalek::SigningKey::from_bytes(&secret);
-        let public = signing.verifying_key().to_bytes();
-        Ok(Self { secret: zeroize::Zeroizing::new(secret), public })
+        let owned = seed.to_vec();
+        on_large_stack(move || {
+            let kp =
+                crate::keys::keypair_from_seed(&owned, crate::keys::CurveType::Ed25519Dilithium3)
+                    .map_err(|e| SignatureError::InvalidPrivateKey(e.to_string()))?;
+            ephemeral_from_wallet_keypair(kp)
+        })
     }
 
-    /// 32-byte ephemeral public key (goes into the nonce).
+    /// Signing-only construction from raw ephemeral secret bytes
+    /// (Ed25519 seed || ML-DSA-65 seed, 64 bytes), for FFI helpers that
+    /// only sign. The public key is unknown in this form (`public_bytes`
+    /// is empty); use [`Self::from_secret_and_public`] when the pair
+    /// must match.
+    pub fn from_secret(secret: &[u8]) -> Result<Self, SignatureError> {
+        split_ephemeral_secret(secret)?;
+        Ok(Self { secret: zeroize::Zeroizing::new(secret.to_vec()), public: Vec::new() })
+    }
+
+    /// Restore a session pair (secret + public key), verifying both
+    /// halves derive exactly the stored public key.
+    pub fn from_secret_and_public(secret: &[u8], public: &[u8]) -> Result<Self, SignatureError> {
+        let (ed_seed, mldsa_seed) = split_ephemeral_secret(secret)?;
+        if public.len() != EPHEMERAL_PUBKEY_BYTES {
+            return Err(SignatureError::InvalidPublicKey(format!(
+                "ephemeral public key must be {EPHEMERAL_PUBKEY_BYTES} bytes"
+            )));
+        }
+        let ed_seed = ed_seed.to_vec();
+        let mldsa_seed = mldsa_seed.to_vec();
+        let public_owned = public.to_vec();
+        on_large_stack(move || {
+            use crate::signatures::ml_dsa_provider::derive_mldsa65_public_key;
+            let signing =
+                ed25519_dalek::SigningKey::from_bytes(ed_seed.as_slice().try_into().map_err(
+                    |_| SignatureError::InvalidPrivateKey("bad Ed25519 seed".to_string()),
+                )?);
+            if signing.verifying_key().to_bytes().as_slice() != &public_owned[..32] {
+                return Err(SignatureError::InvalidPrivateKey(
+                    "ephemeral secret/public mismatch (Ed25519)".to_string(),
+                ));
+            }
+            if derive_mldsa65_public_key(&mldsa_seed)? != public_owned[32..] {
+                return Err(SignatureError::InvalidPrivateKey(
+                    "ephemeral secret/public mismatch (ML-DSA-65)".to_string(),
+                ));
+            }
+            Ok(())
+        })?;
+        Ok(Self { secret: zeroize::Zeroizing::new(secret.to_vec()), public: public.to_vec() })
+    }
+
+    /// Ephemeral public key (1,984 bytes: Ed25519 || ML-DSA-65; empty for
+    /// signing-only instances built with [`Self::from_secret`]).
     #[must_use]
-    pub fn public_bytes(&self) -> [u8; 32] {
-        self.public
+    pub fn public_bytes(&self) -> Vec<u8> {
+        self.public.clone()
     }
 
-    /// Export the raw 32-byte secret for session persistence (CLI login
-    /// sessions, future transaction signing).
+    /// Export the raw ephemeral secret (Ed25519 seed || ML-DSA-65 seed)
+    /// for session persistence (CLI login sessions, transaction signing).
     ///
     /// Handle with care: anyone holding these bytes can sign as the
     /// ephemeral key until `max_epoch`. The CLI stores them with
     /// owner-only file permissions and warns on every save.
     #[must_use]
-    pub fn secret_bytes(&self) -> [u8; 32] {
-        *self.secret
+    pub fn secret_bytes(&self) -> Vec<u8> {
+        self.secret.to_vec()
     }
 
-    /// Sign a transaction payload with the ephemeral secret.
-    pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
-        use ed25519_dalek::Signer as _;
-        let signing = ed25519_dalek::SigningKey::from_bytes(&self.secret);
-        signing.sign(msg).to_bytes().to_vec()
+    /// Sign a transaction payload with the ephemeral secret, producing
+    /// the wallet hybrid signature format (both halves sign).
+    pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, SignatureError> {
+        use crate::signatures::hybrid::sign_message_hybrid_ed25519;
+        let (ed_seed, mldsa_seed) = split_ephemeral_secret(&self.secret)?;
+        let formatted = zeroize::Zeroizing::new(format!(
+            "{}:{}",
+            hex::encode(ed_seed),
+            hex::encode(mldsa_seed)
+        ));
+        let msg = msg.to_vec();
+        on_large_stack(move || sign_message_hybrid_ed25519(&formatted, &msg))
     }
 
-    /// Verify an ephemeral signature (used by tests / offline checks; the
-    /// chain path re-verifies in the native).
+    /// Verify an ephemeral hybrid signature (both halves must verify;
+    /// used by tests / offline checks, the chain path re-verifies in
+    /// the native).
     pub fn verify(public: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), SignatureError> {
+        use crate::signatures::ml_dsa_provider::verify_mldsa65;
         use ed25519_dalek::Verifier as _;
-        let pk: &[u8; 32] = public.try_into().map_err(|_| {
-            SignatureError::InvalidPublicKey("ephemeral public key must be 32 bytes".to_string())
-        })?;
-        let verifying = ed25519_dalek::VerifyingKey::from_bytes(pk).map_err(|_| {
-            SignatureError::InvalidPublicKey("bad ephemeral public key".to_string())
-        })?;
-        let sig: &[u8; 64] = sig.try_into().map_err(|_| {
-            SignatureError::InvalidFormat("ephemeral signature must be 64 bytes".to_string())
-        })?;
-        verifying
-            .verify(msg, &ed25519_dalek::Signature::from_bytes(sig))
-            .map_err(|_| SignatureError::VerificationFailed)
+        if public.len() != EPHEMERAL_PUBKEY_BYTES {
+            return Err(SignatureError::InvalidPublicKey(format!(
+                "ephemeral public key must be {EPHEMERAL_PUBKEY_BYTES} bytes"
+            )));
+        }
+        if sig.len() != EPHEMERAL_SIG_BYTES {
+            return Err(SignatureError::InvalidFormat(format!(
+                "ephemeral signature must be {EPHEMERAL_SIG_BYTES} bytes"
+            )));
+        }
+        // The hybrid length prefix must say exactly 64 (Ed25519 half);
+        // anything else is a different encoding than the natives accept.
+        if u16::from_be_bytes([sig[0], sig[1]]) != 64 {
+            return Err(SignatureError::VerificationFailed);
+        }
+        let public = public.to_vec();
+        let msg = msg.to_vec();
+        let sig = sig.to_vec();
+        on_large_stack(move || {
+            let ed_pk: &[u8; 32] = public[..32].try_into().map_err(|_| {
+                SignatureError::InvalidPublicKey("bad ephemeral public key".to_string())
+            })?;
+            let verifying = ed25519_dalek::VerifyingKey::from_bytes(ed_pk).map_err(|_| {
+                SignatureError::InvalidPublicKey("bad ephemeral public key".to_string())
+            })?;
+            let ed_sig: &[u8; 64] = sig[2..66].try_into().map_err(|_| {
+                SignatureError::InvalidFormat("bad ephemeral signature".to_string())
+            })?;
+            let ed_ok =
+                verifying.verify(&msg, &ed25519_dalek::Signature::from_bytes(ed_sig)).is_ok();
+            let pq_ok = verify_mldsa65(&public[32..], &msg, &sig[66..])?;
+            if ed_ok && pq_ok { Ok(()) } else { Err(SignatureError::VerificationFailed) }
+        })
     }
 }
 
-/// Sui-style nonce: `nonce = poseidon_bn254(ephemeral_pubkey || max_epoch || randomness)`
-/// Poseidon needs a BN254 field implementation (not in the tree yet), so this
-/// phase binds with `SHA256("zkLogin-nonce" || pubkey || max_epoch_le64 || randomness)`
-/// in the same field order. The hash function swaps 1:1 for Poseidon in
-/// Phase 3 without changing the wire format (`nonce` stays a hex string).
+/// Run ephemeral sign/verify/derive work on a thread with a large stack.
+///
+/// The PQC signing/verification internals use deep call chains with
+/// large stack frames; on stacks with small defaults (the 1 MiB Windows
+/// main-thread stack hit by the CLI) they overflow the stack and abort
+/// the process instead of returning an error. Ephemeral signing happens
+/// once per login/transaction submission, so the scoped-thread cost is
+/// irrelevant next to the signing itself.
+fn on_large_stack<T, F>(work: F) -> Result<T, SignatureError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, SignatureError> + Send + 'static,
+{
+    let handle = std::thread::Builder::new()
+        .name("zklogin-ephemeral".to_string())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(work)
+        .map_err(|_| SignatureError::InvalidPrivateKey("worker thread spawn failed".to_string()))?;
+    handle.join().map_err(|_| SignatureError::VerificationFailed)?
+}
+
+/// Nonce binding (v2, post-quantum ephemeral keys):
+/// `nonce = SHA256("zkLogin-nonce-v2" || SHA256(ephemeral_pubkey) || max_epoch_le64 || randomness)`.
+///
+/// The ephemeral public key enters only through its SHA-256 digest, so
+/// bundle/circuit preimages stay 32-byte fixed-width no matter which
+/// signature scheme the ephemeral key uses (Ed25519Dilithium3 today). Verifiers
+/// recompute identically from the bundle's public key.
 pub fn compute_nonce(ephemeral_pubkey: &[u8], max_epoch: u64, randomness: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(b"zkLogin-nonce");
-    h.update(ephemeral_pubkey);
+    h.update(b"zkLogin-nonce-v2");
+    h.update(Sha256::digest(ephemeral_pubkey));
     h.update(max_epoch.to_le_bytes());
     h.update(randomness);
     hex::encode(h.finalize())
+}
+
+/// SHA-256 of an ephemeral public key: the fixed-width value bound into
+/// the nonce and witnessed by the session-binding circuit.
+#[must_use]
+pub fn ephemeral_pubkey_hash(ephemeral_pubkey: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(ephemeral_pubkey).into()
 }
 
 /// Random 32-byte `randomness` for nonce binding (single-use per login).
@@ -581,9 +726,9 @@ mod tests {
 
     #[test]
     fn ephemeral_sign_verify_roundtrip() {
-        let kp = EphemeralKeypair::from_secret([9u8; 32]).unwrap();
+        let kp = EphemeralKeypair::from_seed(&[9u8; 64]).unwrap();
         let msg = b"kanari zklogin ephemeral test";
-        let sig = kp.sign(msg);
+        let sig = kp.sign(msg).unwrap();
         assert!(EphemeralKeypair::verify(&kp.public_bytes(), msg, &sig).is_ok());
         assert!(EphemeralKeypair::verify(&kp.public_bytes(), b"other", &sig).is_err());
     }
@@ -606,7 +751,7 @@ mod tests {
         // call login, the app, and the chain all use) — no separate helper.
         let (n, e, der) = rsa_test_key();
         let jwks = jwks_fixture(n, e);
-        let kp = EphemeralKeypair::from_secret([3u8; 32]).unwrap();
+        let kp = EphemeralKeypair::from_seed(&[3u8; 64]).unwrap();
         let randomness = [5u8; 32];
         let good_nonce = compute_nonce(&kp.public_bytes(), 42, &randomness);
         let mint = |nonce_json: &str| {
@@ -805,7 +950,7 @@ mod tests {
         let salt = deterministic_salt(&claims.iss, "client123", &claims.sub).unwrap();
         let addr = derive_zklogin_address_v2(&claims.iss, "client123", &claims.sub, &salt).unwrap();
         assert!(addr.starts_with("0x"));
-        let kp = EphemeralKeypair::from_secret([13u8; 32]).unwrap();
+        let kp = EphemeralKeypair::from_seed(&[13u8; 64]).unwrap();
         let randomness = [17u8; 32];
         let nonce = compute_nonce(&kp.public_bytes(), 100, &randomness);
         let mut with_nonce = claims.clone();
