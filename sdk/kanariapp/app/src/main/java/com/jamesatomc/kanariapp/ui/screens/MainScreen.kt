@@ -27,6 +27,8 @@ import com.jamesatomc.kanariapp.ui.components.SendSuccessOverlay
 import com.jamesatomc.kanariapp.ui.components.formatAmountExactOrUnknown
 import com.jamesatomc.kanariapp.ui.components.parseAmountToMist
 import com.jamesatomc.kanariapp.ui.components.validateAddress
+import com.jamesatomc.kanariapp.network.KANARI_COIN_TYPE
+import com.jamesatomc.kanariapp.network.USD_COIN_TYPE
 import com.jamesatomc.kanariapp.network.models.AccountInfo
 import com.jamesatomc.kanariapp.network.models.TokenBalance
 import com.jamesatomc.kanariapp.network.DEFAULT_GAS_RESERVE_MIST
@@ -337,7 +339,7 @@ fun SendScreenContent(viewModel: WalletViewModel, onBack: () -> Unit) {
                 if (decimals == null) {
                     error = "Decimals unknown — refresh balance and try again"; return@LoadingButton
                 }
-                val tokenType = selectedToken?.tokenType ?: "0x2::kanari::KANARI"
+                val tokenType = selectedToken?.tokenType ?: KANARI_COIN_TYPE
                 val amt = parseAmountToMist(amount, decimals)
                 if (amt == null || amt == 0uL) {
                     error = "Invalid amount"; return@LoadingButton
@@ -421,11 +423,11 @@ internal fun maxSpendableAmount(token: TokenBalance, account: AccountInfo?): Lon
                 total
             }
         }
-        val nativeGasAvailable = sendCoinBalances(account, "0x2::kanari::KANARI")
+        val nativeGasAvailable = sendCoinBalances(account, KANARI_COIN_TYPE)
             .any { it >= DEFAULT_GAS_RESERVE_MIST }
         if (nativeGasAvailable) return total
 
-        val usdGasCoin = sendCoinBalances(account, "0x2::usd::USD")
+        val usdGasCoin = sendCoinBalances(account, USD_COIN_TYPE)
             .firstOrNull { it >= DEFAULT_GAS_RESERVE_USD }
         if (isUsd) {
             if (usdGasCoin == null) return 0L

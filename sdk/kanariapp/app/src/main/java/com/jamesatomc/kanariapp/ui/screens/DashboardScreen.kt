@@ -1,5 +1,8 @@
 package com.jamesatomc.kanariapp.ui.screens
 
+import com.jamesatomc.kanariapp.network.KANARI_COIN_TYPE
+import com.jamesatomc.kanariapp.network.KANARI_DECIMALS
+
 import android.app.Application
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -369,7 +372,7 @@ fun WalletCard(
                 CurveBadge(curveInfo)
 
                 Spacer(Modifier.height(20.dp))
-                val t = tokenBalances.find { it.tokenType == "0x2::kanari::KANARI" }
+                val t = tokenBalances.find { it.tokenType == KANARI_COIN_TYPE }
                 Text(
                     "Balance",
                     style = MaterialTheme.typography.labelLarge.copy(
@@ -488,11 +491,11 @@ fun AssetItem(token: TokenBalance) {
                 )
             },
             trailingContent = {
-                val decimals = token.decimals ?: if (token.tokenType == "0x2::kanari::KANARI" || token.symbol.equals(
+                val decimals = token.decimals ?: if (token.tokenType == KANARI_COIN_TYPE || token.symbol.equals(
                         "KANARI",
                         true
                     )
-                ) 9 else null
+                ) KANARI_DECIMALS else null
                 Text(
                     formatAmountExactOrUnknown(token.getEffectiveAmount(), decimals),
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
