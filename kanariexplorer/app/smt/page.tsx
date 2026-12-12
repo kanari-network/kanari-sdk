@@ -141,7 +141,9 @@ export default function SmtStatusPage() {
   const membershipState = status?.canonical_membership_changed ? "warn" : "ok";
   const schemaMatches =
     status !== null &&
-    status.runtime_schema_version === status.expected_runtime_schema_version &&
+    // Fresh stores carry no runtime schema marker (null = implicit current version).
+    (status.runtime_schema_version === null ||
+      status.runtime_schema_version === status.expected_runtime_schema_version) &&
     status.wallet_supply_index_version === status.expected_wallet_supply_index_version;
 
   return (
