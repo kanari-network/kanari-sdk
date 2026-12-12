@@ -2,9 +2,18 @@
 
 import { asArray } from "../components/ExplorerUI";
 
-// ตั้งค่า URL ให้ชี้ไปที่ RPC Server ของ Kanari (ค่าเริ่มต้น 127.0.0.1 พอร์ต 19001)
+// ตั้งค่า URL ให้ชี้ไปที่ RPC Server ของ Kanari (ค่าเริ่มต้นคือ devnet RPC;
+// override ได้ด้วย NEXT_PUBLIC_RPC_URL)
 const DEFAULT_RPC_URL = "http://192.168.1.100:19001";
 const RPC_URL = process.env.NEXT_PUBLIC_RPC_URL || DEFAULT_RPC_URL;
+const DEFAULT_RPC_PORT = (() => {
+  try {
+    const parsed = new URL(DEFAULT_RPC_URL);
+    return Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+  } catch {
+    return 80;
+  }
+})();
 export const ACTIVE_RPC_STORAGE_KEY = "kanari-explorer-rpc-url";
 
 /**
@@ -210,7 +219,7 @@ export const RPC_ENDPOINTS = parseRpcEndpoints();
  * included too, so an operator-provided NEXT_PUBLIC_RPC_URL remains available. */
 export const RPC_PRESETS: RpcEndpoint[] = [
   { name: "Local", url: "http://127.0.0.1:6767" },
-  { name: "devnet", url: "http://192.168.1.100:19001" },
+  { name: "devnet", url: DEFAULT_RPC_URL },
   ...RPC_ENDPOINTS,
 ].filter(
   (endpoint, index, endpoints) =>
@@ -237,7 +246,7 @@ export function deriveAuthorityRpcEndpoints(
       const parsed = new URL(baseUrl);
       return Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
     } catch {
-      return 19001;
+      return DEFAULT_RPC_PORT;
     }
   })();
 
