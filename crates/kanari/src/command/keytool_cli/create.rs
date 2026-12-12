@@ -20,7 +20,7 @@ pub struct CreateWallet {
     #[arg(short, long)]
     pub password: String,
     /// Curve type (ed25519, k256, p256, ed25519+dilithium3, k256+dilithium3,
-    /// dilithium2, dilithium3, dilithium5, falcon512, falcon1024,
+    /// dilithium2, dilithium3, dilithium5, fndsa512, fndsa1024,
     /// sphincs-plus-sha256-robust)
     #[arg(short, long, default_value = "ed25519")]
     pub curve: String,
@@ -43,8 +43,8 @@ impl CreateWallet {
             "dilithium2" => CurveType::Dilithium2,
             "dilithium3" => CurveType::Dilithium3,
             "dilithium5" => CurveType::Dilithium5,
-            "falcon512" => CurveType::Falcon512,
-            "falcon1024" => CurveType::Falcon1024,
+            "falcon512" | "fndsa512" | "fn-dsa-512" => CurveType::FnDsa512,
+            "falcon1024" | "fndsa1024" | "fn-dsa-1024" => CurveType::FnDsa1024,
             "sphincs-plus-sha256-robust" => CurveType::SphincsPlusSha256Robust,
             other => {
                 eprintln!("Unknown curve '{}', falling back to Ed25519", other);

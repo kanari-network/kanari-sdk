@@ -5,7 +5,7 @@
 //!
 //! This module handles key generation for multiple curve types (K256/secp256k1,
 //! P256/secp256r1, Ed25519) and Post-Quantum Cryptography (Dilithium, SLH-DSA,
-//! FN-DSA/Falcon).
+//! FN-DSA/FnDsa).
 //!
 //! **Quantum-Safe**: Includes NIST-standardized post-quantum algorithms.
 //!
@@ -71,7 +71,7 @@ mod pqc;
 
 pub use classical::generate_ed25519_keypair;
 pub use format::{
-    KANAFALCON_PREFIX, KANAHYBRID_PREFIX, KANAMLDSA_PREFIX, KANAPQC_PREFIX, KANARI_KEY_PREFIX,
+    KANAFN_DSA_PREFIX, KANAHYBRID_PREFIX, KANAMLDSA_PREFIX, KANAPQC_PREFIX, KANARI_KEY_PREFIX,
     KANASLHDSA_PREFIX, extract_raw_key, format_private_key,
 };
 pub(super) use format::{
@@ -112,11 +112,11 @@ pub enum CurveType {
     /// SPHINCS+ SHA256-256f-robust - Hash-based, ~50KB signatures, ultra-secure
     SphincsPlusSha256Robust,
 
-    /// FN-DSA-512 / Falcon-512 - compact lattice signatures, NIST Level 1
-    Falcon512,
+    /// FN-DSA-512 / FnDsa-512 - compact lattice signatures, NIST Level 1
+    FnDsa512,
 
-    /// FN-DSA-1024 / Falcon-1024 - compact lattice signatures, NIST Level 5
-    Falcon1024,
+    /// FN-DSA-1024 / FnDsa-1024 - compact lattice signatures, NIST Level 5
+    FnDsa1024,
 
     // Hybrid Schemes (Classical + PQC for transition period)
     /// Ed25519 + Dilithium3 hybrid (Best of both worlds)
@@ -143,8 +143,11 @@ impl fmt::Display for CurveType {
             CurveType::Dilithium3 => write!(f, "Dilithium3"),
             CurveType::Dilithium5 => write!(f, "Dilithium5"),
             CurveType::SphincsPlusSha256Robust => write!(f, "SphincsPlusSha256Robust"),
-            CurveType::Falcon512 => write!(f, "Falcon512"),
-            CurveType::Falcon1024 => write!(f, "Falcon1024"),
+            // Serialized curve names stay "Falcon512"/"Falcon1024" for
+            // wallet/tagged-address compatibility; parsers also accept
+            // the FnDsa spellings below.
+            CurveType::FnDsa512 => write!(f, "Falcon512"),
+            CurveType::FnDsa1024 => write!(f, "Falcon1024"),
             CurveType::Ed25519Dilithium3 => write!(f, "Ed25519Dilithium3"),
             CurveType::K256Dilithium3 => write!(f, "K256Dilithium3"),
             CurveType::ZkLogin => write!(f, "ZkLogin"),
@@ -164,8 +167,8 @@ impl std::str::FromStr for CurveType {
             "Dilithium3" => Ok(CurveType::Dilithium3),
             "Dilithium5" => Ok(CurveType::Dilithium5),
             "SphincsPlusSha256Robust" => Ok(CurveType::SphincsPlusSha256Robust),
-            "Falcon512" | "FnDsa512" | "FN-DSA-512" => Ok(CurveType::Falcon512),
-            "Falcon1024" | "FnDsa1024" | "FN-DSA-1024" => Ok(CurveType::Falcon1024),
+            "Falcon512" | "FnDsa512" | "FN-DSA-512" => Ok(CurveType::FnDsa512),
+            "Falcon1024" | "FnDsa1024" | "FN-DSA-1024" => Ok(CurveType::FnDsa1024),
             "Ed25519Dilithium3" => Ok(CurveType::Ed25519Dilithium3),
             "K256Dilithium3" => Ok(CurveType::K256Dilithium3),
             "ZkLogin" => Ok(CurveType::ZkLogin),
@@ -183,8 +186,8 @@ impl CurveType {
                 | CurveType::Dilithium3
                 | CurveType::Dilithium5
                 | CurveType::SphincsPlusSha256Robust
-                | CurveType::Falcon512
-                | CurveType::Falcon1024
+                | CurveType::FnDsa512
+                | CurveType::FnDsa1024
                 | CurveType::Ed25519Dilithium3
                 | CurveType::K256Dilithium3
         )
@@ -204,8 +207,8 @@ impl CurveType {
             CurveType::Dilithium3 => 5,
             CurveType::Dilithium5 => 5,
             CurveType::SphincsPlusSha256Robust => 5,
-            CurveType::Falcon512 => 1,
-            CurveType::Falcon1024 => 5,
+            CurveType::FnDsa512 => 1,
+            CurveType::FnDsa1024 => 5,
             CurveType::Ed25519Dilithium3 => 5,
             CurveType::K256Dilithium3 => 5,
             // Session identity, not a hardness level; rank with the top tier
@@ -331,8 +334,8 @@ pub fn generate_keypair(curve_type: CurveType) -> Result<KeyPair, KeyError> {
         CurveType::Dilithium3 => pqc::generate_dilithium3_keypair(),
         CurveType::Dilithium5 => pqc::generate_dilithium5_keypair(),
         CurveType::SphincsPlusSha256Robust => pqc::generate_sphincs_keypair(),
-        CurveType::Falcon512 => pqc::generate_falcon512_keypair(),
-        CurveType::Falcon1024 => pqc::generate_falcon1024_keypair(),
+        CurveType::FnDsa512 => pqc::generate_fndsa512_keypair(),
+        CurveType::FnDsa1024 => pqc::generate_fndsa1024_keypair(),
         CurveType::Ed25519Dilithium3 => hybrid::generate_hybrid_ed25519_dilithium3_keypair(),
         CurveType::K256Dilithium3 => hybrid::generate_hybrid_k256_dilithium3_keypair(),
         // No key material exists for session identities: log in to create one.
@@ -392,18 +395,18 @@ pub fn keypair_from_seed(seed: &[u8], curve_type: CurveType) -> Result<KeyPair, 
             );
             pqc::sphincs_keypair_from_seed(&s)
         }
-        CurveType::Falcon512 => {
+        CurveType::FnDsa512 => {
             let s =
-                mnemonic::derive_mnemonic_seed(seed, "FN-DSA-512", pqc::FALCON_MNEMONIC_SEED_BYTES);
-            pqc::falcon512_keypair_from_seed(&s)
+                mnemonic::derive_mnemonic_seed(seed, "FN-DSA-512", pqc::FN_DSA_MNEMONIC_SEED_BYTES);
+            pqc::fndsa512_keypair_from_seed(&s)
         }
-        CurveType::Falcon1024 => {
+        CurveType::FnDsa1024 => {
             let s = mnemonic::derive_mnemonic_seed(
                 seed,
                 "FN-DSA-1024",
-                pqc::FALCON_MNEMONIC_SEED_BYTES,
+                pqc::FN_DSA_MNEMONIC_SEED_BYTES,
             );
-            pqc::falcon1024_keypair_from_seed(&s)
+            pqc::fndsa1024_keypair_from_seed(&s)
         }
         CurveType::Ed25519Dilithium3 => hybrid::hybrid_ed25519_dilithium3_from_seed(seed),
         CurveType::K256Dilithium3 => hybrid::hybrid_k256_dilithium3_from_seed(seed),
@@ -436,8 +439,8 @@ pub fn keypair_from_private_key(
         | CurveType::Dilithium3
         | CurveType::Dilithium5
         | CurveType::SphincsPlusSha256Robust
-        | CurveType::Falcon512
-        | CurveType::Falcon1024 => {
+        | CurveType::FnDsa512
+        | CurveType::FnDsa1024 => {
             pqc::keypair_from_pqc_private_key(private_key, raw_private_key, curve_type)
         }
         CurveType::Ed25519Dilithium3 | CurveType::K256Dilithium3 => {

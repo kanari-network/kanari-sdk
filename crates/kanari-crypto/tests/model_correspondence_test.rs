@@ -16,8 +16,8 @@ fn curve_classification_matches_model() {
         CurveType::Dilithium3,
         CurveType::Dilithium5,
         CurveType::SphincsPlusSha256Robust,
-        CurveType::Falcon512,
-        CurveType::Falcon1024,
+        CurveType::FnDsa512,
+        CurveType::FnDsa1024,
     ] {
         assert!(c.is_post_quantum());
         assert!(!c.is_hybrid());
@@ -45,8 +45,8 @@ fn curve_tag_parse_roundtrip_matches_model() {
         ("Dilithium3", CurveType::Dilithium3),
         ("Dilithium5", CurveType::Dilithium5),
         ("SphincsPlusSha256Robust", CurveType::SphincsPlusSha256Robust),
-        ("Falcon512", CurveType::Falcon512),
-        ("Falcon1024", CurveType::Falcon1024),
+        ("FnDsa512", CurveType::FnDsa512),
+        ("FnDsa1024", CurveType::FnDsa1024),
         ("Ed25519Dilithium3", CurveType::Ed25519Dilithium3),
         ("K256Dilithium3", CurveType::K256Dilithium3),
         ("ZkLogin", CurveType::ZkLogin),
@@ -57,10 +57,10 @@ fn curve_tag_parse_roundtrip_matches_model() {
     }
 
     // Aliases mirrored by Lean model
-    assert_eq!(CurveType::from_str("FnDsa512").unwrap(), CurveType::Falcon512);
-    assert_eq!(CurveType::from_str("FN-DSA-512").unwrap(), CurveType::Falcon512);
-    assert_eq!(CurveType::from_str("FnDsa1024").unwrap(), CurveType::Falcon1024);
-    assert_eq!(CurveType::from_str("FN-DSA-1024").unwrap(), CurveType::Falcon1024);
+    assert_eq!(CurveType::from_str("FnDsa512").unwrap(), CurveType::FnDsa512);
+    assert_eq!(CurveType::from_str("FN-DSA-512").unwrap(), CurveType::FnDsa512);
+    assert_eq!(CurveType::from_str("FnDsa1024").unwrap(), CurveType::FnDsa1024);
+    assert_eq!(CurveType::from_str("FN-DSA-1024").unwrap(), CurveType::FnDsa1024);
 }
 
 #[test]
@@ -71,8 +71,8 @@ fn quantum_resistant_policy_model_decisions() {
         CurveType::Dilithium3,
         CurveType::Dilithium5,
         CurveType::SphincsPlusSha256Robust,
-        CurveType::Falcon512,
-        CurveType::Falcon1024,
+        CurveType::FnDsa512,
+        CurveType::FnDsa1024,
     ];
     for c in pq_only_accept {
         assert!(c.is_post_quantum());

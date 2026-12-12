@@ -252,8 +252,8 @@ mod tests {
             CurveType::Dilithium3,
             CurveType::Dilithium5,
             CurveType::SphincsPlusSha256Robust,
-            CurveType::Falcon512,
-            CurveType::Falcon1024,
+            CurveType::FnDsa512,
+            CurveType::FnDsa1024,
             CurveType::Ed25519Dilithium3,
             CurveType::K256Dilithium3,
         ];

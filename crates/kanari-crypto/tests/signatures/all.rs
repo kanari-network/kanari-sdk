@@ -190,61 +190,61 @@ mod tests {
         assert!(verified, "Ed25519 signature should verify");
     }
 
-    #[cfg(feature = "falcon")]
+    #[cfg(feature = "fn-dsa")]
     #[test]
-    fn test_sign_and_verify_falcon512() {
-        let keypair = generate_keypair(CurveType::Falcon512).unwrap();
+    fn test_sign_and_verify_fndsa512() {
+        let keypair = generate_keypair(CurveType::FnDsa512).unwrap();
         let message = b"Hello, FN-DSA-512!";
 
         assert!(keypair.private_key.starts_with("kanafalcon"));
-        let signature = sign_message(&keypair.private_key, message, CurveType::Falcon512).unwrap();
+        let signature = sign_message(&keypair.private_key, message, CurveType::FnDsa512).unwrap();
         let verified = verify_signature_with_curve(
             &keypair.public_key,
             message,
             &signature,
-            CurveType::Falcon512,
+            CurveType::FnDsa512,
         )
         .unwrap();
 
-        assert!(verified, "Falcon512 signature should verify");
+        assert!(verified, "FnDsa512 signature should verify");
     }
 
-    #[cfg(feature = "falcon")]
+    #[cfg(feature = "fn-dsa")]
     #[test]
-    fn test_sign_and_verify_falcon1024() {
-        let keypair = generate_keypair(CurveType::Falcon1024).unwrap();
+    fn test_sign_and_verify_fndsa1024() {
+        let keypair = generate_keypair(CurveType::FnDsa1024).unwrap();
         let message = b"Hello, FN-DSA-1024!";
 
         assert!(keypair.private_key.starts_with("kanafalcon"));
-        let signature = sign_message(&keypair.private_key, message, CurveType::Falcon1024).unwrap();
+        let signature = sign_message(&keypair.private_key, message, CurveType::FnDsa1024).unwrap();
         let verified = verify_signature_with_curve(
             &keypair.public_key,
             message,
             &signature,
-            CurveType::Falcon1024,
+            CurveType::FnDsa1024,
         )
         .unwrap();
 
-        assert!(verified, "Falcon1024 signature should verify");
+        assert!(verified, "FnDsa1024 signature should verify");
     }
 
-    #[cfg(feature = "falcon")]
+    #[cfg(feature = "fn-dsa")]
     #[test]
-    fn test_falcon_aliases_parse_and_sign() {
+    fn test_fn_dsa_aliases_parse_and_sign() {
         let aliases = [
-            ("Falcon512", CurveType::Falcon512),
-            ("FnDsa512", CurveType::Falcon512),
-            ("FN-DSA-512", CurveType::Falcon512),
-            ("Falcon1024", CurveType::Falcon1024),
-            ("FnDsa1024", CurveType::Falcon1024),
-            ("FN-DSA-1024", CurveType::Falcon1024),
+            ("FnDsa512", CurveType::FnDsa512),
+            ("FnDsa512", CurveType::FnDsa512),
+            ("FN-DSA-512", CurveType::FnDsa512),
+            ("FnDsa1024", CurveType::FnDsa1024),
+            ("FnDsa1024", CurveType::FnDsa1024),
+            ("FN-DSA-1024", CurveType::FnDsa1024),
         ];
         let message = b"falcon alias compatibility";
 
         for (alias, expected_curve) in aliases {
             let parsed_curve: CurveType = alias
                 .parse()
-                .unwrap_or_else(|err| panic!("failed to parse Falcon alias {alias}: {err}"));
+                .unwrap_or_else(|err| panic!("failed to parse FnDsa alias {alias}: {err}"));
             assert_eq!(parsed_curve, expected_curve);
 
             let keypair = generate_keypair(parsed_curve).unwrap();
@@ -416,10 +416,10 @@ mod tests {
             CurveType::Dilithium2,
             CurveType::Dilithium3,
             CurveType::Dilithium5,
-            #[cfg(feature = "falcon")]
-            CurveType::Falcon512,
-            #[cfg(feature = "falcon")]
-            CurveType::Falcon1024,
+            #[cfg(feature = "fn-dsa")]
+            CurveType::FnDsa512,
+            #[cfg(feature = "fn-dsa")]
+            CurveType::FnDsa1024,
             #[cfg(feature = "slh-dsa")]
             CurveType::SphincsPlusSha256Robust,
         ];
@@ -440,18 +440,18 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "falcon")]
+    #[cfg(feature = "fn-dsa")]
     #[test]
-    fn test_falcon_signature_fails_with_wrong_falcon_curve() {
-        let keypair = generate_keypair(CurveType::Falcon512).unwrap();
-        let message = b"wrong Falcon parameter set must not verify";
-        let signature = sign_message(&keypair.private_key, message, CurveType::Falcon512).unwrap();
+    fn test_fn_dsa_signature_fails_with_wrong_fn_dsa_curve() {
+        let keypair = generate_keypair(CurveType::FnDsa512).unwrap();
+        let message = b"wrong FnDsa parameter set must not verify";
+        let signature = sign_message(&keypair.private_key, message, CurveType::FnDsa512).unwrap();
 
         let verified = verify_signature_with_curve(
             &keypair.public_key,
             message,
             &signature,
-            CurveType::Falcon1024,
+            CurveType::FnDsa1024,
         )
         .unwrap_or(false);
 
@@ -466,10 +466,10 @@ mod tests {
             CurveType::Dilithium5,
             CurveType::Ed25519Dilithium3,
             CurveType::K256Dilithium3,
-            #[cfg(feature = "falcon")]
-            CurveType::Falcon512,
-            #[cfg(feature = "falcon")]
-            CurveType::Falcon1024,
+            #[cfg(feature = "fn-dsa")]
+            CurveType::FnDsa512,
+            #[cfg(feature = "fn-dsa")]
+            CurveType::FnDsa1024,
             #[cfg(feature = "slh-dsa")]
             CurveType::SphincsPlusSha256Robust,
         ];

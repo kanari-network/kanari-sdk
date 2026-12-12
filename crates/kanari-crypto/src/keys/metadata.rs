@@ -59,8 +59,8 @@ impl CurveType {
         CurveType::Dilithium3,
         CurveType::Dilithium5,
         CurveType::SphincsPlusSha256Robust,
-        CurveType::Falcon512,
-        CurveType::Falcon1024,
+        CurveType::FnDsa512,
+        CurveType::FnDsa1024,
         CurveType::Ed25519Dilithium3,
         CurveType::K256Dilithium3,
     ];
@@ -109,8 +109,8 @@ impl CurveType {
             CurveType::Dilithium3 => Some(3_309),
             CurveType::Dilithium5 => Some(4_627),
             CurveType::SphincsPlusSha256Robust => Some(49_856),
-            CurveType::Falcon512 => Some(666),
-            CurveType::Falcon1024 => Some(1_280),
+            CurveType::FnDsa512 => Some(666),
+            CurveType::FnDsa1024 => Some(1_280),
             CurveType::Ed25519Dilithium3 | CurveType::K256Dilithium3 => Some(2 + 64 + 3_309),
             // Session identity: no fixed signature (ephemeral 64B + JWT/proof bundle).
             CurveType::ZkLogin => None,
@@ -126,8 +126,8 @@ impl CurveType {
             CurveType::Dilithium3 => Some(1_952),
             CurveType::Dilithium5 => Some(2_592),
             CurveType::SphincsPlusSha256Robust => Some(64),
-            CurveType::Falcon512 => Some(897),
-            CurveType::Falcon1024 => Some(1_793),
+            CurveType::FnDsa512 => Some(897),
+            CurveType::FnDsa1024 => Some(1_793),
             CurveType::Ed25519Dilithium3 => Some(32 + 1_952),
             CurveType::K256Dilithium3 => Some(65 + 1_952),
             // Session identity: address is derived, not a key (32 bytes).
@@ -138,7 +138,7 @@ impl CurveType {
     /// NIST security level where the mapping is defined.
     pub fn nist_level(&self) -> Option<u8> {
         match self {
-            CurveType::Falcon512 => Some(1),
+            CurveType::FnDsa512 => Some(1),
             CurveType::Dilithium2 => Some(2),
             CurveType::K256
             | CurveType::P256
@@ -146,7 +146,7 @@ impl CurveType {
             | CurveType::Dilithium3
             | CurveType::Ed25519Dilithium3
             | CurveType::K256Dilithium3 => Some(3),
-            CurveType::Dilithium5 | CurveType::SphincsPlusSha256Robust | CurveType::Falcon1024 => {
+            CurveType::Dilithium5 | CurveType::SphincsPlusSha256Robust | CurveType::FnDsa1024 => {
                 Some(5)
             }
             // Session identity: no NIST level; unknown rather than misleading.
@@ -160,11 +160,11 @@ impl CurveType {
             CurveType::K256 | CurveType::P256 => UsageProfile::Interoperability,
             CurveType::Ed25519 => UsageProfile::HotWallet,
             CurveType::Dilithium3
-            | CurveType::Falcon1024
+            | CurveType::FnDsa1024
             | CurveType::Ed25519Dilithium3
             | CurveType::K256Dilithium3 => UsageProfile::GeneralPurpose,
             CurveType::Dilithium5 | CurveType::SphincsPlusSha256Robust => UsageProfile::ColdStorage,
-            CurveType::Dilithium2 | CurveType::Falcon512 => UsageProfile::Specialized,
+            CurveType::Dilithium2 | CurveType::FnDsa512 => UsageProfile::Specialized,
             // Session identity: not a key-storage choice; specialized path.
             CurveType::ZkLogin => UsageProfile::Specialized,
         }
@@ -176,7 +176,7 @@ impl CurveType {
             self,
             CurveType::Ed25519
                 | CurveType::Dilithium3
-                | CurveType::Falcon1024
+                | CurveType::FnDsa1024
                 | CurveType::Ed25519Dilithium3
                 | CurveType::SphincsPlusSha256Robust
         )

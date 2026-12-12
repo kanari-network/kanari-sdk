@@ -189,13 +189,13 @@ impl RateLimiter {
 /// Version information for the crypto library.
 #[must_use]
 pub const fn version() -> &'static str {
-    "3.1.0-pqc-audited"
+    "3.2.0-pqc-audited"
 }
 
 /// Returns security information about the library.
 #[must_use]
 pub const fn security_info() -> &'static str {
-    "Kanari Crypto v3.1 - Post-Quantum Ready / Audited
+    "Kanari Crypto v3.2 - Post-Quantum Ready / Audited
     
     Classical Algorithms:
     - AES-256-GCM encryption
@@ -205,7 +205,7 @@ pub const fn security_info() -> &'static str {
     
     Post-Quantum Algorithms:
     - ML-DSA / Dilithium2/3/5-compatible signatures
-    - Falcon512/1024 compact lattice signatures
+    - FnDsa512/1024 compact lattice signatures
     - SPHINCS+ / SLH-DSA hash-based signatures
     
     Hybrid Schemes:

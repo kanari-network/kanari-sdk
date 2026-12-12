@@ -54,8 +54,8 @@ pub struct GasParameters {
     pub dilithium3_verify: InternalGas,
     pub dilithium5_verify: InternalGas,
     pub sphincs_plus_sha256_robust_verify: InternalGas,
-    pub falcon512_verify: InternalGas,
-    pub falcon1024_verify: InternalGas,
+    pub fn_dsa512_verify: InternalGas,
+    pub fn_dsa1024_verify: InternalGas,
     pub ed25519_dilithium3_verify: InternalGas,
     pub k256_dilithium3_verify: InternalGas,
     pub rs256_verify: InternalGas,
@@ -75,8 +75,8 @@ impl GasParameters {
             dilithium3_verify: 0.into(),
             dilithium5_verify: 0.into(),
             sphincs_plus_sha256_robust_verify: 0.into(),
-            falcon512_verify: 0.into(),
-            falcon1024_verify: 0.into(),
+            fn_dsa512_verify: 0.into(),
+            fn_dsa1024_verify: 0.into(),
             ed25519_dilithium3_verify: 0.into(),
             k256_dilithium3_verify: 0.into(),
             rs256_verify: 0.into(),
@@ -147,8 +147,8 @@ impl GasParameters {
             dilithium3_verify: 7_600.into(),
             dilithium5_verify: 12_000.into(),
             sphincs_plus_sha256_robust_verify: 30_000.into(),
-            falcon512_verify: 2_000.into(),
-            falcon1024_verify: 3_700.into(),
+            fn_dsa512_verify: 2_000.into(),
+            fn_dsa1024_verify: 3_700.into(),
             ed25519_dilithium3_verify: 9_000.into(),
             k256_dilithium3_verify: 10_000.into(),
             rs256_verify: 7_500.into(),
@@ -207,14 +207,14 @@ pub fn make_sphincs_plus_sha256_robust(
     pqc::make_sphincs_plus_sha256_robust(gas_params.sphincs_plus_sha256_robust_verify)
 }
 
-pub fn make_falcon512(gas_params: GasParameters) -> impl Iterator<Item = (String, NativeFunction)> {
-    pqc::make_falcon512(gas_params.falcon512_verify)
+pub fn make_fn_dsa512(gas_params: GasParameters) -> impl Iterator<Item = (String, NativeFunction)> {
+    pqc::make_fn_dsa512(gas_params.fn_dsa512_verify)
 }
 
-pub fn make_falcon1024(
+pub fn make_fn_dsa1024(
     gas_params: GasParameters,
 ) -> impl Iterator<Item = (String, NativeFunction)> {
-    pqc::make_falcon1024(gas_params.falcon1024_verify)
+    pqc::make_fn_dsa1024(gas_params.fn_dsa1024_verify)
 }
 
 pub fn make_ed25519_dilithium3(
