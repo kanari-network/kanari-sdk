@@ -9,7 +9,6 @@ use crate::storage::object_storage::StoredObject;
 use crate::storage::state_view::VersionDelta;
 use kanari_system_natives::dynamic_field::dynamic_field_object_id;
 use kanari_types::coin::CoinModule;
-use kanari_types::object::{INITIAL_OBJECT_VERSION, NEW_OBJECT_VERSION_PLACEHOLDER};
 use kanari_types::transaction::ObjectOwnerKind;
 use move_core_types::account_address::AccountAddress;
 
@@ -133,11 +132,7 @@ impl ChangeSet {
             let Some(canonical) = canonical_object_id(object_id) else {
                 continue;
             };
-            let version = if created.version == NEW_OBJECT_VERSION_PLACEHOLDER {
-                INITIAL_OBJECT_VERSION
-            } else {
-                created.version
-            };
+            let version = created.initial_version();
             let stored = created.to_stored_object(&canonical, version);
             if let Ok(bytes) = bcs::to_bytes(&stored) {
                 delta.insert(crate::common::keys::object_key(&canonical), Some(Some(bytes)));

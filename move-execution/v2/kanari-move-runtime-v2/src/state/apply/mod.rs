@@ -24,6 +24,7 @@ use kanari_types::coin::CoinModule;
 use kanari_types::collection::CollectionModule;
 use kanari_types::env::env_flag;
 use kanari_types::layout::MOVE_UID_BYTES;
+#[cfg(test)]
 use kanari_types::object::{INITIAL_OBJECT_VERSION, NEW_OBJECT_VERSION_PLACEHOLDER};
 use kanari_types::transaction::{ObjectOwnerKind, ObjectRef};
 
@@ -543,9 +544,7 @@ impl StateManager {
             } else {
                 // A placeholder version means the producer did not assign one;
                 // canonical new objects always start at the initial version.
-                if new_obj.version == NEW_OBJECT_VERSION_PLACEHOLDER {
-                    new_obj.version = INITIAL_OBJECT_VERSION;
-                }
+                new_obj.version = new_obj.initial_version();
             }
             let stored_obj = new_obj.to_stored_object(&canonical_obj_id, new_obj.version);
             self.save_internal(&obj_key, &stored_obj)?;
@@ -1191,13 +1190,6 @@ impl StateManager {
                 gas_data[MOVE_UID_BYTES..]
                     .copy_from_slice(&(gas_existing_balance - fee_balance).to_le_bytes());
 
-                let initial_version = |version: u64| {
-                    if version == NEW_OBJECT_VERSION_PLACEHOLDER {
-                        INITIAL_OBJECT_VERSION
-                    } else {
-                        version
-                    }
-                };
                 let mut gas_object = gas_existing.clone();
                 gas_object.id = gas_id.clone();
                 gas_object.data = gas_data;
@@ -1209,11 +1201,11 @@ impl StateManager {
                     ))?,
                     bcs::to_bytes(&recipient_created.to_stored_object(
                         &recipient_id,
-                        initial_version(recipient_created.version),
+                        recipient_created.initial_version(),
                     ))?,
                     bcs::to_bytes(&fee_created.to_stored_object(
                         &fee_id,
-                        initial_version(fee_created.version),
+                        fee_created.initial_version(),
                     ))?,
                     bcs::to_bytes(&gas_object)?,
                 ];
@@ -1310,15 +1302,85 @@ impl StateManager {
             let to_load: Vec<Vec<u8>> =
                 index_keys.into_iter().filter(|key| !self.index_cache.contains_key(key)).collect();
             if !to_load.is_empty() {
-                let expected = self.expected_object_indexes()?;
-                let cache = std::sync::Arc::make_mut(&mut self.index_cache);
-                for (key, set) in expected {
-                    if to_load.contains(&key) {
-                        cache.entry(key).or_insert_with(|| set.into_iter().collect());
+                // Owners absent from the cached OWNER_INDEX provably own
+                // nothing yet — once both global indexes are populated
+                // every apply path maintains them, so an absent owner has
+                // an empty pre-batch set without a full live-object scan.
+                // Any other missing key (global indexes themselves, or an
+                // owner the index knows but whose list was never cached)
+                // still takes the full expected-indexes scan below.
+                let owner_index = self.index_cache.get(OWNER_INDEX_KEY);
+                let index_complete =
+                    owner_index.is_some() && self.index_cache.contains_key(OBJECT_INDEX_KEY);
+                let mut provably_empty: Vec<Vec<u8>> = Vec::new();
+                let mut needs_scan = !index_complete;
+                if index_complete {
+                    let known_owners = owner_index.expect("checked above");
+                    for key in &to_load {
+                        let owner = key
+                            .strip_prefix(crate::common::keys::OWNED_OBJECTS_PREFIX)
+                            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                            .map(AccountAddress::new);
+                        match owner {
+                            Some(owner) if !known_owners.contains(&owner.to_hex_literal()) => {
+                                provably_empty.push(key.clone());
+                            }
+                            _ => {
+                                needs_scan = true;
+                                break;
+                            }
+                        }
                     }
                 }
-                for key in to_load {
-                    cache.entry(key).or_default();
+                if needs_scan {
+                    let expected = self.expected_object_indexes()?;
+                    let cache = std::sync::Arc::make_mut(&mut self.index_cache);
+                    for (key, set) in expected {
+                        if to_load.contains(&key) {
+                            cache.entry(key).or_insert_with(|| set.into_iter().collect());
+                        }
+                    }
+                    for key in to_load {
+                        cache.entry(key).or_default();
+                    }
+                } else {
+                    #[cfg(debug_assertions)]
+                    {
+                        // Verify the shortcut invariant against the
+                        // pre-batch persistent view (store only, without
+                        // this batch's overlay writes): owners absent from
+                        // the cached OWNER_INDEX must own no address-owned
+                        // store objects. Firing here means an apply path
+                        // stopped maintaining OWNER_INDEX — fix that path,
+                        // do not relax this assertion. Release builds keep
+                        // the shortcut at zero verification cost.
+                        let store_objects =
+                            crate::storage::state_view::live_objects(&self.store, None)?;
+                        let store_owners: std::collections::HashSet<AccountAddress> = store_objects
+                            .values()
+                            .filter(|object| {
+                                matches!(object.owner_kind, ObjectOwnerKind::AddressOwner(_))
+                            })
+                            .map(|object| object.owner)
+                            .collect();
+                        for key in &provably_empty {
+                            let owner = key
+                                .strip_prefix(crate::common::keys::OWNED_OBJECTS_PREFIX)
+                                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                                .map(AccountAddress::new)
+                                .expect("provably-empty key came from owned_objects_key");
+                            debug_assert!(
+                                !store_owners.contains(&owner),
+                                "preload shortcut invariant broken: {owner:?} assumed to own \
+                                 nothing but has address-owned store objects; an apply path \
+                                 stopped maintaining OWNER_INDEX"
+                            );
+                        }
+                    }
+                    let cache = std::sync::Arc::make_mut(&mut self.index_cache);
+                    for key in provably_empty {
+                        cache.entry(key).or_default();
+                    }
                 }
             }
         }

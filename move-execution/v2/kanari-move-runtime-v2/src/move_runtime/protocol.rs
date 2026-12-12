@@ -17,6 +17,11 @@ use std::collections::BTreeSet;
 
 /// Gas budget for one framework deny-policy read inside a consensus gate.
 pub const DENY_POLICY_GAS_BUDGET: u64 = 1_000_000;
+/// Gas limit for internal executions whose caller supplied none
+/// (publish/init/view paths).
+pub const DEFAULT_EXECUTION_GAS_LIMIT: u64 = 1_000_000;
+/// Maximum serialized Move module size accepted by the runtime.
+pub const MAX_MODULE_BYTES: usize = 1_000_000;
 
 impl MoveRuntime {
     // Create a new Move session with the given resolver and a set of extensions

@@ -17,6 +17,7 @@ use kanari_types::gas_coin::{GAS_COIN, GasModule};
 use kanari_types::gas_market::{GasMarketModule, GasPriceTable};
 use kanari_types::genesis::GenesisModule;
 use kanari_types::hash::blake3;
+use kanari_types::layout::MOVE_UID_BYTES;
 use kanari_types::transaction::ObjectOwnerKind;
 use move_core_types::account_address::AccountAddress;
 use serde::{Deserialize, Serialize};
@@ -316,6 +317,13 @@ fn execute_framework_init(
 /// (the module address, because no wallet is baked into the bytecode) to
 /// this deployment's genesis dev wallet. Only objects owned by the
 /// placeholder with those exact types are touched.
+/// Point a just-created genesis object at its real owner (address field
+/// plus the matching address-owner kind, kept in lockstep).
+fn set_created_owner(obj: &mut crate::changeset::CreatedObject, owner: AccountAddress) {
+    obj.owner = owner;
+    obj.owner_kind = ObjectOwnerKind::address_owner(&owner);
+}
+
 fn retarget_genesis_dev_ownership(
     cs: &mut ChangeSet,
     placeholder_owner: AccountAddress,
@@ -330,8 +338,7 @@ fn retarget_genesis_dev_ownership(
     for (_, obj) in &mut cs.created_objects {
         if obj.owner == placeholder_owner && (obj.type_ == coin_type || obj.type_ == treasury_type)
         {
-            obj.owner = dev;
-            obj.owner_kind = ObjectOwnerKind::address_owner(&dev);
+            set_created_owner(obj, dev);
         }
     }
 }
@@ -354,13 +361,9 @@ fn seed_gas_market_from_protocol(
     let mut seeded_table = false;
     for (_, obj) in &mut cs.created_objects {
         if obj.owner == placeholder_owner && obj.type_ == admin_type {
-            let dao = genesis_addresses.dao();
-            obj.owner = dao;
-            obj.owner_kind = ObjectOwnerKind::address_owner(&dao);
+            set_created_owner(obj, genesis_addresses.dao());
         } else if obj.owner == placeholder_owner && obj.type_ == feeder_type {
-            let dev = genesis_addresses.dev();
-            obj.owner = dev;
-            obj.owner_kind = ObjectOwnerKind::address_owner(&dev);
+            set_created_owner(obj, genesis_addresses.dev());
         } else if obj.type_ == price_table_type {
             obj.data = encode_price_table_data(&obj.data, table)?;
             seeded_table = true;
@@ -401,9 +404,9 @@ struct PriceTickData {
 /// 32-byte Move `object::ID` address (no length prefix). Fails closed if
 /// the placeholder is not exactly the empty table `init` creates.
 fn encode_price_table_data(existing: &[u8], table: &GasPriceTable) -> Result<Vec<u8>> {
-    ensure!(existing.len() >= 32, "truncated PriceTable UID");
-    let placeholder: PriceTableData =
-        bcs::from_bytes(&existing[32..]).context("invalid placeholder PriceTable layout")?;
+    ensure!(existing.len() >= MOVE_UID_BYTES, "truncated PriceTable UID");
+    let placeholder: PriceTableData = bcs::from_bytes(&existing[MOVE_UID_BYTES..])
+        .context("invalid placeholder PriceTable layout")?;
     ensure!(
         placeholder.configs.is_empty() && placeholder.prices.is_empty(),
         "expected empty placeholder PriceTable from gas_market::init"
@@ -431,7 +434,7 @@ fn encode_price_table_data(existing: &[u8], table: &GasPriceTable) -> Result<Vec
             .collect(),
         max_staleness_checkpoints: table.max_staleness_versions,
     };
-    let mut data = existing[..32].to_vec();
+    let mut data = existing[..MOVE_UID_BYTES].to_vec();
     data.extend(bcs::to_bytes(&seeded)?);
     Ok(data)
 }

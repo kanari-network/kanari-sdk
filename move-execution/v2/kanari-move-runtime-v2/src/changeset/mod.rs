@@ -9,8 +9,9 @@
 
 use crate::storage::object_storage::StoredObject;
 use kanari_types::event::Event;
-use kanari_types::object::IDRecord;
-use kanari_types::object::UIDRecord;
+use kanari_types::object::{
+    IDRecord, INITIAL_OBJECT_VERSION, NEW_OBJECT_VERSION_PLACEHOLDER, UIDRecord,
+};
 use kanari_types::transaction::{
     GasPayment, ObjectChange, ObjectInput, ObjectOwnerKind, ObjectRef, object_digest_v1,
 };
@@ -48,6 +49,18 @@ impl CreatedObject {
     #[must_use]
     pub fn owner_kind(&self) -> ObjectOwnerKind {
         self.owner_kind.clone()
+    }
+
+    /// Canonical version for this newly created object. Producers that did
+    /// not assign a version leave `NEW_OBJECT_VERSION_PLACEHOLDER`, which
+    /// materializes as `INITIAL_OBJECT_VERSION` everywhere.
+    #[must_use]
+    pub fn initial_version(&self) -> u64 {
+        if self.version == NEW_OBJECT_VERSION_PLACEHOLDER {
+            INITIAL_OBJECT_VERSION
+        } else {
+            self.version
+        }
     }
 
     /// Canonical object digest over the full mutable object state.

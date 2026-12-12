@@ -59,7 +59,7 @@ impl MoveRuntime {
         // 3. Check module doesn't exceed size limits (use serialized bytecode size)
         let mut module_bytes: Vec<u8> = vec![];
         move_binary_format::file_format::CompiledModule::serialize(module, &mut module_bytes)?;
-        if module_bytes.len() > 1_000_000 {
+        if module_bytes.len() > super::protocol::MAX_MODULE_BYTES {
             anyhow::bail!("Module too large: {} bytes", module_bytes.len());
         }
 

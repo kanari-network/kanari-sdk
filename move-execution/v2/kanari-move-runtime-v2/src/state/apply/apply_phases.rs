@@ -225,7 +225,9 @@ impl StateManager {
                 let expected_uid = AccountAddress::from_hex_literal(&field_id)
                     .context("Derived dynamic-field object id is invalid")?;
                 ensure!(
-                    existing.type_name.starts_with("0x2::dynamic_field::Field<")
+                    existing
+                        .type_name
+                        .starts_with(&crate::dynamic_object::dynamic_field_type_prefix())
                         && existing.data.get(..AccountAddress::LENGTH)
                             == Some(expected_uid.as_ref())
                         && existing.data.get(
