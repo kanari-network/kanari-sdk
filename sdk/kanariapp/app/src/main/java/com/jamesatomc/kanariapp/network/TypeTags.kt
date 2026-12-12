@@ -3,6 +3,12 @@
 
 package com.jamesatomc.kanariapp.network
 
+/** Canonical protocol token types (single source; the node renders the `0x2` short form). */
+internal const val KANARI_COIN_TYPE = "0x2::kanari::KANARI"
+internal const val USD_COIN_TYPE = "0x2::usd::USD"
+internal const val KANARI_DECIMALS = 9
+internal const val USD_DECIMALS = 6
+
 /**
  * Helpers for comparing Move type tags.
  *

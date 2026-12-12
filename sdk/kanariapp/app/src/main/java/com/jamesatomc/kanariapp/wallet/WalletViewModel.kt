@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.jamesatomc.kanariapp.network.KANARI_COIN_TYPE
 import com.jamesatomc.kanariapp.network.KanariClient
 import com.jamesatomc.kanariapp.network.models.AccountInfo
 import com.jamesatomc.kanariapp.network.models.TransactionResult
@@ -401,8 +402,8 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    suspend fun transfer(recipient: String, amount: ULong, tokenType: String = "0x2::kanari::KANARI"): Boolean {
-        val isKanari = tokenType == "0x2::kanari::KANARI" ||
+    suspend fun transfer(recipient: String, amount: ULong, tokenType: String = KANARI_COIN_TYPE): Boolean {
+        val isKanari = tokenType == KANARI_COIN_TYPE ||
             tokenType.lowercase(java.util.Locale.US) == "0x2::kanari::kanari" ||
             tokenType.endsWith("::kanari::KANARI", ignoreCase = true)
 

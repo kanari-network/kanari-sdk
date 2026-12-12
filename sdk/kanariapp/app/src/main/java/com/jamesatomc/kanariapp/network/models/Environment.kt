@@ -1,13 +1,20 @@
 package com.jamesatomc.kanariapp.network.models
 
+import com.jamesatomc.kanariapp.network.KANARI_COIN_TYPE
+import com.jamesatomc.kanariapp.network.KANARI_DECIMALS
+import com.jamesatomc.kanariapp.network.USD_COIN_TYPE
+import com.jamesatomc.kanariapp.network.USD_DECIMALS
+
+// Deployment endpoints and package/registry IDs are pinned in source by
+// deployment decision (see the dev entry below).
 private val defaultDeepbookDeployment = DeepbookDeployment(
     packageId = "0x3ba63b92aac5f2bff87e580e820b61faf1c5fe9ae12f0bc8addd931a340b3146",
     registryId = "0x967fb8557a5ca65cd1ee4d9057ded6a5e1f1bb7ce363608ec1c2e86146d10d0e",
-    nativeTokenType = "0x2::kanari::KANARI",
+    nativeTokenType = KANARI_COIN_TYPE,
     // Must match the place_bid/place_ask parameter order in deepbook.move.
     tradeArgumentOrder = DeepbookTradeArgumentOrder.PRICE_THEN_QUANTITY,
     pairs = listOf(
-        DeepbookPairConfig("0x2::kanari::KANARI", "0x2::usd::USD", 9, 6),
+        DeepbookPairConfig(KANARI_COIN_TYPE, USD_COIN_TYPE, KANARI_DECIMALS, USD_DECIMALS),
     )
 )
 

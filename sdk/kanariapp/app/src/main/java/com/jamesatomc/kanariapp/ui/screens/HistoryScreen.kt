@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.jamesatomc.kanariapp.network.KANARI_COIN_TYPE
 import com.jamesatomc.kanariapp.network.models.TransactionDetails
 import com.jamesatomc.kanariapp.ui.components.DetailRowShared
 import com.jamesatomc.kanariapp.ui.components.LoadingEmptyState
@@ -44,7 +45,7 @@ private fun settlementDecimalsOrNull(coinType: String?): Int? {
 }
 
 private fun formatGasFee(tx: TransactionDetails, amount: Long): String {
-    val coinType = tx.gasPayment?.coinType ?: "0x2::kanari::KANARI"
+    val coinType = tx.gasPayment?.coinType ?: KANARI_COIN_TYPE
     val decimals = settlementDecimalsOrNull(coinType)
     val symbol = coinType.substringAfterLast("::").ifBlank { "KANARI" }
     val formattedAmount = decimals?.let { formatAmountExact(amount, it) }
@@ -162,7 +163,7 @@ fun HistoryItem(
             val displayAmount =
                 transferAmt?.toLong() ?: (tx.gasFee ?: tx.effects?.gasUsed ?: tx.gasUsed ?: 0L)
             val displayToken =
-                if (showingGasFee) tx.gasPayment?.coinType ?: "0x2::kanari::KANARI"
+                if (showingGasFee) tx.gasPayment?.coinType ?: KANARI_COIN_TYPE
                 else firstTransfer.transferTokenType
             // Decimals source order: transfer entry (on-chain CoinMetadata),
             // then the wallet's balance metadata for the same token, then
@@ -256,7 +257,7 @@ fun TransactionDetailSheet(
         tx.gasFee?.let { DetailRowShared(label = "Gas Fee", value = formatGasFee(tx, it)) }
         tx.gasUsed?.let { DetailRowShared(label = "Gas Used", value = it.toString()) }
         tx.gasPayment?.let { gp ->
-            DetailRowShared(label = "Gas Coin Type", value = gp.coinType ?: "0x2::kanari::KANARI")
+            DetailRowShared(label = "Gas Coin Type", value = gp.coinType ?: KANARI_COIN_TYPE)
             DetailRowShared(label = "Gas Budget", value = gp.budget.toString())
             DetailRowShared(label = "Gas Payment Price", value = gp.price.toString())
             gp.priceVersion?.let { DetailRowShared(label = "Gas Price Version", value = it.toString()) }
