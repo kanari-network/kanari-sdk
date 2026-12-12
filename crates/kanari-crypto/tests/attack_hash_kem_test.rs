@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use kanari_crypto::hashs::*;
-use kanari_crypto::kem;
+use kanari_crypto::keys::{decapsulate, encapsulate, generate_mlkem_keypair};
 
 #[test]
 fn attack_hash_tampering_detected() {
@@ -37,51 +37,56 @@ fn attack_hash_length_extension_resistance() {
 
 #[test]
 fn attack_kem_tampered_ciphertext_fails() {
-    let kp = kem::generate_keypair().unwrap();
-    let enc = kem::encapsulate(&kp.public_key).unwrap();
+    let kp = generate_mlkem_keypair().unwrap();
+    let enc = encapsulate(&kp.public_key).unwrap();
 
     // Tamper with ciphertext
     let mut bad_ct = enc.ciphertext.clone();
     bad_ct[0] ^= 0xFF;
-    let result = kem::decapsulate(&kp.private_key, &bad_ct);
+    let result = decapsulate(&kp.private_key, &bad_ct);
     // Either fails or produces different secret
     match result {
         Err(_) => {}
         Ok(secret) => {
-            assert_ne!(secret, enc.shared_secret, "tampered ciphertext must not yield same secret")
+            assert_ne!(
+                *secret, *enc.shared_secret,
+                "tampered ciphertext must not yield same secret"
+            )
         }
     }
 }
 
 #[test]
 fn attack_kem_wrong_private_key_fails() {
-    let kp1 = kem::generate_keypair().unwrap();
-    let kp2 = kem::generate_keypair().unwrap();
-    let enc = kem::encapsulate(&kp1.public_key).unwrap();
+    let kp1 = generate_mlkem_keypair().unwrap();
+    let kp2 = generate_mlkem_keypair().unwrap();
+    let enc = encapsulate(&kp1.public_key).unwrap();
 
     // Decapsulate with wrong private key
-    let result = kem::decapsulate(&kp2.private_key, &enc.ciphertext);
+    let result = decapsulate(&kp2.private_key, &enc.ciphertext);
     match result {
         Err(_) => {}
-        Ok(secret) => assert_ne!(secret, enc.shared_secret, "wrong key must not yield same secret"),
+        Ok(secret) => {
+            assert_ne!(*secret, *enc.shared_secret, "wrong key must not yield same secret")
+        }
     }
 }
 
 #[test]
 fn attack_kem_truncated_ciphertext_fails() {
-    let kp = kem::generate_keypair().unwrap();
-    let enc = kem::encapsulate(&kp.public_key).unwrap();
+    let kp = generate_mlkem_keypair().unwrap();
+    let enc = encapsulate(&kp.public_key).unwrap();
 
     // Truncated ciphertext
     let truncated = &enc.ciphertext[..16];
-    let result = kem::decapsulate(&kp.private_key, truncated);
+    let result = decapsulate(&kp.private_key, truncated);
     assert!(result.is_err(), "truncated ciphertext must fail");
 }
 
 #[test]
 fn attack_kem_empty_ciphertext_fails() {
-    let kp = kem::generate_keypair().unwrap();
-    let result = kem::decapsulate(&kp.private_key, &[]);
+    let kp = generate_mlkem_keypair().unwrap();
+    let result = decapsulate(&kp.private_key, &[]);
     assert!(result.is_err(), "empty ciphertext must fail");
 }
 
@@ -90,7 +95,7 @@ fn attack_kem_invalid_public_key_fails() {
     let bad_pk = vec![0u8; 32];
     // Encapsulating to an all-zero public key may or may not fail;
     // if it succeeds, decapsulation with a real key must not match.
-    let result = kem::encapsulate(&bad_pk);
+    let result = encapsulate(&bad_pk);
     // Either way, no panic
     let _ = result;
 }

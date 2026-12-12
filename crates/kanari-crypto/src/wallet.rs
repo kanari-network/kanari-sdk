@@ -7,8 +7,8 @@
 //! storage, and loading of cryptocurrency wallets.
 
 use crate::keys::{
-    CurveType, KANAFN_DSA_PREFIX, KANAHYBRID_PREFIX, KANAMLDSA_PREFIX, KANAPQC_PREFIX,
-    KANARI_KEY_PREFIX, KANASLHDSA_PREFIX, keypair_from_private_key,
+    CurveType, KANAFN_DSA_PREFIX, KANAHYBRID_PREFIX, KANAMLDSA_PREFIX, KANAMLKEM_PREFIX,
+    KANAPQC_PREFIX, KANARI_KEY_PREFIX, KANASLHDSA_PREFIX, keypair_from_private_key,
 };
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -253,6 +253,10 @@ fn candidate_curves_for_private_key(private_key: &str) -> Vec<CurveType> {
 
     if private_key.starts_with(KANAFN_DSA_PREFIX) {
         return vec![CurveType::FnDsa512, CurveType::FnDsa1024];
+    }
+
+    if private_key.starts_with(KANAMLKEM_PREFIX) {
+        return vec![CurveType::MlKem512, CurveType::MlKem768, CurveType::MlKem1024];
     }
 
     if private_key.starts_with(KANARI_KEY_PREFIX) || !private_key.contains(':') {

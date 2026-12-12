@@ -65,14 +65,15 @@ use zeroize::Zeroizing;
 mod classical;
 mod format;
 mod hybrid;
+mod kem;
 mod metadata;
 mod mnemonic;
 mod pqc;
 
 pub use classical::generate_ed25519_keypair;
 pub use format::{
-    KANAFN_DSA_PREFIX, KANAHYBRID_PREFIX, KANAMLDSA_PREFIX, KANAPQC_PREFIX, KANARI_KEY_PREFIX,
-    KANASLHDSA_PREFIX, extract_raw_key, format_private_key,
+    KANAFN_DSA_PREFIX, KANAHYBRID_PREFIX, KANAMLDSA_PREFIX, KANAMLKEM_PREFIX, KANAPQC_PREFIX,
+    KANARI_KEY_PREFIX, KANASLHDSA_PREFIX, extract_raw_key, format_private_key,
 };
 pub(super) use format::{
     MAX_FORMATTED_PRIVATE_KEY_LEN, constant_time_starts_with, secure_hex_encode,
@@ -81,9 +82,20 @@ pub(super) use format::{
 pub use hybrid::{
     generate_hybrid_ed25519_dilithium3_keypair, generate_hybrid_k256_dilithium3_keypair,
 };
+pub use kem::{
+    EncapsulationResult, KemKeyPair, MLKEM_PRIVATE_KEY_BYTES, MLKEM_SHARED_SECRET_BYTES,
+    MLKEM512_CIPHERTEXT_BYTES, MLKEM512_PUBLIC_KEY_BYTES, MLKEM768_CIPHERTEXT_BYTES,
+    MLKEM768_PRIVATE_KEY_BYTES, MLKEM768_PUBLIC_KEY_BYTES, MLKEM768_SHARED_SECRET_BYTES,
+    MLKEM1024_CIPHERTEXT_BYTES, MLKEM1024_PUBLIC_KEY_BYTES, MlKemLevel, decapsulate,
+    decapsulate_with_level, encapsulate, encapsulate_signed, encapsulate_with_level,
+    generate_keypair as generate_mlkem_keypair, generate_keypair_with_level,
+    keypair_from_seed as mlkem_keypair_from_seed, keypair_from_seed_with_level,
+    verify_encapsulation,
+};
 pub use metadata::{AlgorithmFamily, AlgorithmMetadata, UsageProfile};
 
 use crate::signatures::ml_dsa_provider::ML_DSA_SEED_BYTES;
+use crate::signatures::ml_kem_provider::ML_KEM_SEED_BYTES;
 
 /// Supported cryptographic algorithms (Classical + Post-Quantum)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
@@ -118,6 +130,23 @@ pub enum CurveType {
     /// FN-DSA-1024 / FnDsa-1024 - compact lattice signatures, NIST Level 5
     FnDsa1024,
 
+    /// ML-KEM-512 - FIPS 203 key encapsulation, NIST Level 1. KEM key,
+    /// NOT a signing key (see `MlKem768`).
+    MlKem512,
+
+    /// ML-KEM-768 - FIPS 203 key encapsulation, NIST Level 3. This is a
+    /// KEM key, NOT a signing key: it establishes shared secrets
+    /// (`crate::keys::kem`) but cannot sign, so `sign_message` always rejects
+    /// it. Use it via `generate_keypair`/`keypair_from_private_key` like
+    /// the other PQC keys (same `kanamlkem` seed:pubkey format), and pair
+    /// it with an ML-DSA signature key (`crate::keys::kem::encapsulate_signed`)
+    /// when authentication is needed.
+    MlKem768,
+
+    /// ML-KEM-1024 - FIPS 203 key encapsulation, NIST Level 5. KEM key,
+    /// NOT a signing key (see `MlKem768`).
+    MlKem1024,
+
     // Hybrid Schemes (Classical + PQC for transition period)
     /// Ed25519 + Dilithium3 hybrid (Best of both worlds)
     Ed25519Dilithium3,
@@ -148,6 +177,9 @@ impl fmt::Display for CurveType {
             // the FnDsa spellings below.
             CurveType::FnDsa512 => write!(f, "Falcon512"),
             CurveType::FnDsa1024 => write!(f, "Falcon1024"),
+            CurveType::MlKem512 => write!(f, "MlKem512"),
+            CurveType::MlKem768 => write!(f, "MlKem768"),
+            CurveType::MlKem1024 => write!(f, "MlKem1024"),
             CurveType::Ed25519Dilithium3 => write!(f, "Ed25519Dilithium3"),
             CurveType::K256Dilithium3 => write!(f, "K256Dilithium3"),
             CurveType::ZkLogin => write!(f, "ZkLogin"),
@@ -169,6 +201,9 @@ impl std::str::FromStr for CurveType {
             "SphincsPlusSha256Robust" => Ok(CurveType::SphincsPlusSha256Robust),
             "Falcon512" | "FnDsa512" | "FN-DSA-512" => Ok(CurveType::FnDsa512),
             "Falcon1024" | "FnDsa1024" | "FN-DSA-1024" => Ok(CurveType::FnDsa1024),
+            "MlKem512" | "ML-KEM-512" => Ok(CurveType::MlKem512),
+            "MlKem768" | "ML-KEM-768" => Ok(CurveType::MlKem768),
+            "MlKem1024" | "ML-KEM-1024" => Ok(CurveType::MlKem1024),
             "Ed25519Dilithium3" => Ok(CurveType::Ed25519Dilithium3),
             "K256Dilithium3" => Ok(CurveType::K256Dilithium3),
             "ZkLogin" => Ok(CurveType::ZkLogin),
@@ -188,6 +223,9 @@ impl CurveType {
                 | CurveType::SphincsPlusSha256Robust
                 | CurveType::FnDsa512
                 | CurveType::FnDsa1024
+                | CurveType::MlKem512
+                | CurveType::MlKem768
+                | CurveType::MlKem1024
                 | CurveType::Ed25519Dilithium3
                 | CurveType::K256Dilithium3
         )
@@ -209,6 +247,10 @@ impl CurveType {
             CurveType::SphincsPlusSha256Robust => 5,
             CurveType::FnDsa512 => 1,
             CurveType::FnDsa1024 => 5,
+            // FIPS 203 ML-KEM parameter sets are NIST categories 1/3/5.
+            CurveType::MlKem512 => 1,
+            CurveType::MlKem768 => 3,
+            CurveType::MlKem1024 => 5,
             CurveType::Ed25519Dilithium3 => 5,
             CurveType::K256Dilithium3 => 5,
             // Session identity, not a hardness level; rank with the top tier
@@ -336,6 +378,9 @@ pub fn generate_keypair(curve_type: CurveType) -> Result<KeyPair, KeyError> {
         CurveType::SphincsPlusSha256Robust => pqc::generate_sphincs_keypair(),
         CurveType::FnDsa512 => pqc::generate_fndsa512_keypair(),
         CurveType::FnDsa1024 => pqc::generate_fndsa1024_keypair(),
+        CurveType::MlKem512 => pqc::generate_mlkem512_keypair(),
+        CurveType::MlKem768 => pqc::generate_mlkem768_keypair(),
+        CurveType::MlKem1024 => pqc::generate_mlkem1024_keypair(),
         CurveType::Ed25519Dilithium3 => hybrid::generate_hybrid_ed25519_dilithium3_keypair(),
         CurveType::K256Dilithium3 => hybrid::generate_hybrid_k256_dilithium3_keypair(),
         // No key material exists for session identities: log in to create one.
@@ -408,6 +453,18 @@ pub fn keypair_from_seed(seed: &[u8], curve_type: CurveType) -> Result<KeyPair, 
             );
             pqc::fndsa1024_keypair_from_seed(&s)
         }
+        CurveType::MlKem512 => {
+            let s = mnemonic::derive_mnemonic_seed(seed, "ML-KEM-512", ML_KEM_SEED_BYTES);
+            pqc::mlkem512_keypair_from_seed(&s)
+        }
+        CurveType::MlKem768 => {
+            let s = mnemonic::derive_mnemonic_seed(seed, "ML-KEM-768", ML_KEM_SEED_BYTES);
+            pqc::mlkem768_keypair_from_seed(&s)
+        }
+        CurveType::MlKem1024 => {
+            let s = mnemonic::derive_mnemonic_seed(seed, "ML-KEM-1024", ML_KEM_SEED_BYTES);
+            pqc::mlkem1024_keypair_from_seed(&s)
+        }
         CurveType::Ed25519Dilithium3 => hybrid::hybrid_ed25519_dilithium3_from_seed(seed),
         CurveType::K256Dilithium3 => hybrid::hybrid_k256_dilithium3_from_seed(seed),
         CurveType::ZkLogin => Err(KeyError::GenerationFailed(
@@ -440,7 +497,10 @@ pub fn keypair_from_private_key(
         | CurveType::Dilithium5
         | CurveType::SphincsPlusSha256Robust
         | CurveType::FnDsa512
-        | CurveType::FnDsa1024 => {
+        | CurveType::FnDsa1024
+        | CurveType::MlKem512
+        | CurveType::MlKem768
+        | CurveType::MlKem1024 => {
             pqc::keypair_from_pqc_private_key(private_key, raw_private_key, curve_type)
         }
         CurveType::Ed25519Dilithium3 | CurveType::K256Dilithium3 => {

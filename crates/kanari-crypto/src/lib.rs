@@ -135,7 +135,6 @@ pub mod compression;
 pub mod encryption;
 pub mod hashs;
 pub mod hd_wallet;
-pub mod kem;
 pub mod key_rotation;
 pub mod keys;
 pub mod keystore;
@@ -172,9 +171,12 @@ pub use compression::{compress_data, decompress_data};
 
 // Re-export key generation functions
 pub use keys::{
-    AlgorithmFamily, AlgorithmMetadata, CurveType, KeyError, KeyPair, UsageProfile,
-    generate_hybrid_ed25519_dilithium3_keypair, generate_hybrid_k256_dilithium3_keypair,
-    generate_keypair, keypair_from_mnemonic, keypair_from_private_key, keypair_from_seed,
+    AlgorithmFamily, AlgorithmMetadata, CurveType, EncapsulationResult, KemKeyPair, KeyError,
+    KeyPair, MlKemLevel, UsageProfile, decapsulate, decapsulate_with_level, encapsulate,
+    encapsulate_signed, encapsulate_with_level, generate_hybrid_ed25519_dilithium3_keypair,
+    generate_hybrid_k256_dilithium3_keypair, generate_keypair, generate_keypair_with_level,
+    generate_mlkem_keypair, keypair_from_mnemonic, keypair_from_private_key, keypair_from_seed,
+    keypair_from_seed_with_level, mlkem_keypair_from_seed, verify_encapsulation,
 };
 
 // Re-export primitive trait layer

@@ -1,18 +1,18 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Argon2 password hashing (memory-hard, quantum-resistant).
+//!
+//! This module is the single home for Argon2 usage in the crate: wallet
+//! encryption (`encryption.rs`) and backup HMAC derivation (`backup.rs`)
+//! derive raw keys through [`derive_key_argon2id`] with these profiles,
+//! and PHC password hashing below uses the same production profile.
+
 use argon2::{
     Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version,
     password_hash::phc::PasswordHash,
 };
 use zeroize::Zeroizing;
-
-/// Argon2 password hashing (memory-hard, quantum-resistant).
-///
-/// This module is the single home for Argon2 usage in the crate: wallet
-/// encryption (`encryption.rs`) and backup HMAC derivation (`backup.rs`)
-/// derive raw keys through [`derive_key_argon2id`] with these profiles,
-/// and PHC password hashing below uses the same production profile.
 
 /// Production Argon2id profile shared by wallet encryption, backup HMAC
 /// derivation, and password hashing (46 MiB, t=3, p=4, 32-byte output).

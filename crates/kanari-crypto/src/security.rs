@@ -15,8 +15,7 @@ pub const MAX_PASSWORD_LEN: usize = 1024;
 pub const MIN_RECOMMENDED_PASSWORD_LENGTH: usize = 16;
 
 /// Security level used by this library.
-pub const SECURITY_LEVEL: &str =
-    "Post-Quantum Ready - hybrid-first, fail-closed, benchmarked verification";
+pub const SECURITY_LEVEL: &str = "Post-Quantum Ready - hybrid-first, fail-closed";
 
 /// Common weak passwords to reject.
 const COMMON_WEAK_PASSWORDS: &[&str] = &[
@@ -59,9 +58,11 @@ pub fn get_current_timestamp() -> u64 {
 /// - At least one special character from safe set
 /// - Not in common weak passwords list
 /// - No control characters or null bytes
+/// - At most [`MAX_PASSWORD_LEN`] bytes (same cap the encryption entry
+///   points enforce, so policy and enforcement agree)
 #[must_use]
 pub fn is_password_strong(password: &str) -> bool {
-    if password.len() < MIN_RECOMMENDED_PASSWORD_LENGTH {
+    if password.len() < MIN_RECOMMENDED_PASSWORD_LENGTH || password.len() > MAX_PASSWORD_LEN {
         return false;
     }
 
@@ -122,10 +123,13 @@ fn has_repetitive_pattern(password: &str) -> bool {
 
 /// Rate limiter for security-sensitive operations.
 ///
-/// Tracks failed attempts and enforces exponential backoff.
+/// Tracks consecutive failed attempts per identifier and enforces
+/// exponential backoff once `max_attempts` consecutive failures are
+/// reached: the first lockout lasts 2s, doubling per further failure,
+/// capped at `lockout_duration_secs`. Below the threshold attempts are
+/// counted but do not lock. A success resets the counter.
 pub struct RateLimiter {
     attempts: HashMap<String, (u32, u64)>,
-    #[allow(dead_code)]
     max_attempts: u32,
     lockout_duration_secs: u64,
 }
@@ -159,11 +163,22 @@ impl RateLimiter {
     /// Record a failed attempt.
     pub fn record_failure(&mut self, identifier: &str) {
         let now = get_current_timestamp();
-        let (count, _) = self.attempts.get(identifier).unwrap_or(&(0, 0));
-        let new_count = count + 1;
-        let lockout = std::cmp::min(2u64.pow(new_count), self.lockout_duration_secs);
 
-        self.attempts.insert(identifier.to_string(), (new_count, now + lockout));
+        if self.attempts.len() > MAX_RATE_LIMITER_ENTRIES {
+            self.attempts.retain(|_, (_, locked_until)| now < *locked_until);
+        }
+
+        let threshold = self.max_attempts.max(1);
+        let new_count = self.attempts.get(identifier).map(|(count, _)| count + 1).unwrap_or(1);
+        let locked_until = if new_count >= threshold {
+            let excess = new_count - threshold + 1;
+            let backoff = if excess >= 63 { u64::MAX } else { 1u64 << excess };
+            now.saturating_add(backoff.min(self.lockout_duration_secs))
+        } else {
+            now
+        };
+
+        self.attempts.insert(identifier.to_string(), (new_count, locked_until));
     }
 
     /// Record a successful attempt (resets the counter).
@@ -186,28 +201,38 @@ impl RateLimiter {
     }
 }
 
-/// Version information for the crypto library.
+/// Version information for the crypto library. This is the crate
+/// version from `Cargo.toml` (via `CARGO_PKG_VERSION`), so it can never
+/// drift from the published crate the way a hand-written string did.
 #[must_use]
 pub const fn version() -> &'static str {
-    "3.2.0-pqc-audited"
+    env!("CARGO_PKG_VERSION")
 }
 
 /// Returns security information about the library.
+///
+/// This text makes no audit claim: the implementations follow published
+/// standards (see the per-algorithm notes), but no external audit or
+/// FIPS 140 certification covers this crate.
 #[must_use]
 pub const fn security_info() -> &'static str {
-    "Kanari Crypto v3.2 - Post-Quantum Ready / Audited
-    
+    concat!(
+        "Kanari Crypto v",
+        env!("CARGO_PKG_VERSION"),
+        " - Post-Quantum Ready / Fail-Closed
+
     Classical Algorithms:
     - AES-256-GCM encryption
     - Ed25519, K256, P256 signatures
     - Argon2id password hashing
     - SHA2-256/512, SHA3-256/512, BLAKE3, SHAKE256 hashing
-    
+
     Post-Quantum Algorithms:
-    - ML-DSA / Dilithium2/3/5-compatible signatures
+    - ML-DSA / Dilithium2/3/5-compatible signatures (FIPS 204)
+    - ML-KEM512/768/1024 key encapsulation (FIPS 203)
     - FnDsa512/1024 compact lattice signatures
-    - SPHINCS+ / SLH-DSA hash-based signatures
-    
+    - SPHINCS+ / SLH-DSA hash-based signatures (FIPS 205)
+
     Hybrid Schemes:
     - Ed25519+Dilithium3 signatures
     - K256+Dilithium3 signatures
@@ -218,10 +243,13 @@ pub const fn security_info() -> &'static str {
     - K256/P256 parallel batch verification without unsafe ECDSA aggregation
     - Oversized message/signature/key/batch inputs are rejected before heavy parsing
     - Wallet, keystore, backup, compatibility, attack-simulation, and fuzz-style tests
-    
+
     Guidance:
     - Use Ed25519 for hot-path speed when long-term quantum resistance is not required
     - Use Ed25519+Dilithium3 for general long-term account security
     - Use SPHINCS+/SLH-DSA or stronger PQC profiles for cold storage
+    - ML-KEM keys establish shared secrets only; they cannot sign
+      (pair with ML-DSA for authenticated encapsulation)
     - RS256 is compatibility-only public verification and is not used for wallet signing"
+    )
 }

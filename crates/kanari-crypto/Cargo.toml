@@ -36,17 +36,13 @@ rayon.workspace = true
 # Post-Quantum Cryptography (PQC) - NIST Standards
 ml-dsa = { workspace = true, optional = true }  # Pure Rust FIPS 204 ML-DSA provider
 slh-dsa = { workspace = true, optional = true } # Pure Rust FIPS 205 SLH-DSA provider
+ml-kem = { workspace = true, optional = true }  # Pure Rust FIPS 203 ML-KEM provider
 fn-dsa = { workspace = true, optional = true }  # Reference FN-DSA (FIPS 206) provider
 getrandom = { workspace = true, optional = true }
 
 # Blake3 is a required core hash primitive for this crate (like sha2/sha3
 # above); it is not feature-optional.
 blake3.workspace = true
-
-# Classical crypto via AWS-LC (already a transitive dependency; promoted to direct
-# for KEM / key-agreement support). Uses prebuilt NASM to avoid requiring a
-# local assembler on Windows.
-aws-lc-rs.workspace = true
 
 rand.workspace = true
 hex.workspace = true
@@ -86,6 +82,7 @@ move-core-types = { workspace = true }
 
 [dev-dependencies]
 bip39.workspace = true
+hex.workspace = true
 proptest.workspace = true
 tempfile = { workspace = true }
 
@@ -97,7 +94,8 @@ harness = false
 default = ["pqc"]
 # Enable maintained PQC providers when `pqc` feature is activated
 fn-dsa = ["dep:fn-dsa", "dep:getrandom"]
-pqc = ["ml-dsa", "fn-dsa", "slh-dsa"]
+ml-kem = ["dep:ml-kem"]
+pqc = ["ml-dsa", "fn-dsa", "slh-dsa", "ml-kem"]
 experimental-slh-dsa = ["slh-dsa"]
 experimental-fn-dsa = ["fn-dsa"]
 hybrid = ["pqc"]                      # Hybrid classical + PQC schemes

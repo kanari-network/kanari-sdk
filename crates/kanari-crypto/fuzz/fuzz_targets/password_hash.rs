@@ -18,10 +18,7 @@ fuzz_target!(|data: &[u8]| {
         if password.len() < 16 {
             assert!(!is_strong, "Passwords shorter than 16 chars should be weak");
         } else if password.chars().any(|c| c.is_control()) {
-            assert!(
-                !is_strong,
-                "Passwords with control characters should be weak"
-            );
+            assert!(!is_strong, "Passwords with control characters should be weak");
         } else {
             // For longer passwords, check complexity requirements
             let has_upper = password.chars().any(|c| c.is_uppercase());
@@ -43,10 +40,7 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(hash1.len(), 32, "SHA3-256 should produce 32-byte hash");
 
     let hash2 = hash_data_with_algorithm(data, HashAlgorithm::Sha3_256);
-    assert_eq!(
-        hash1, hash2,
-        "hash_data and hash_data_with_algorithm should match"
-    );
+    assert_eq!(hash1, hash2, "hash_data and hash_data_with_algorithm should match");
 
     let hash3 = hash_data_with_algorithm(data, HashAlgorithm::Sha3_512);
     assert_eq!(hash3.len(), 64, "SHA3-512 should produce 64-byte hash");
@@ -55,25 +49,15 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(hash4.len(), 32, "Blake3 should produce 32-byte hash");
 
     let hash5 = hash_data_with_algorithm(data, HashAlgorithm::Shake256);
-    assert_eq!(
-        hash5.len(),
-        32,
-        "SHAKE256 default should produce 32-byte hash"
-    );
+    assert_eq!(hash5.len(), 32, "SHAKE256 default should produce 32-byte hash");
 
     // Test deterministic hashing
     let hash_again = hash_data(data);
-    assert_eq!(
-        hash1, hash_again,
-        "Hashing same data should produce same result"
-    );
+    assert_eq!(hash1, hash_again, "Hashing same data should produce same result");
 
     // Test that different algorithms produce different hashes (for non-empty input)
     if !data.is_empty() {
-        assert_ne!(
-            hash1, hash3,
-            "Different hash algorithms should produce different results"
-        );
+        assert_ne!(hash1, hash3, "Different hash algorithms should produce different results");
     }
 
     // Test secure_clear
@@ -83,14 +67,7 @@ fuzz_target!(|data: &[u8]| {
 
         secure_clear(&mut test_vec);
 
-        assert!(
-            test_vec.iter().all(|&b| b == 0),
-            "All bytes should be zeroed"
-        );
-        assert_eq!(
-            test_vec.len(),
-            original_len,
-            "Length should remain unchanged"
-        );
+        assert!(test_vec.iter().all(|&b| b == 0), "All bytes should be zeroed");
+        assert_eq!(test_vec.len(), original_len, "Length should remain unchanged");
     }
 });
