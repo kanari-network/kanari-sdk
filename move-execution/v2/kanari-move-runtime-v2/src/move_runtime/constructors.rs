@@ -134,14 +134,118 @@ impl MoveRuntime {
         Ok(runtime)
     }
 
+    /// Production gas schedule for the vendored Move stdlib natives,
+    /// mirroring the magnitudes in `kanari_system_natives::production()`
+    /// (trivial ops ~100 units, hashing/serialization bases ~2,000 with
+    /// per-byte rates). Legacy minimum-size fields stay 0 so charging is
+    /// purely base + per-byte over actual input/output sizes. Test/dev
+    /// constructors (`production == false`) keep `zeros()` so genesis
+    /// execution and gas assertions stay stable.
+    fn stdlib_gas_parameters(production: bool) -> move_stdlib_natives::GasParameters {
+        if !production {
+            return move_stdlib_natives::GasParameters::zeros();
+        }
+        // Start from `zeros()` and overwrite the priced subgroups so
+        // feature unification (e.g. `testing` enabled by another workspace
+        // member) can never break this literal: optional subgroups such as
+        // `unit_test` keep their zero values by construction.
+        let mut params = move_stdlib_natives::GasParameters::zeros();
+        params.bcs = move_stdlib_natives::bcs::GasParameters {
+            to_bytes: move_stdlib_natives::bcs::ToBytesGasParameters {
+                per_byte_serialized: 20.into(),
+                legacy_min_output_size: 0.into(),
+                failure: 2_000.into(),
+            },
+        };
+        params.hash = move_stdlib_natives::hash::GasParameters {
+            sha2_256: move_stdlib_natives::hash::Sha2_256GasParameters {
+                base: 2_000.into(),
+                per_byte: 50.into(),
+                legacy_min_input_len: 0.into(),
+            },
+            sha3_256: move_stdlib_natives::hash::Sha3_256GasParameters {
+                base: 2_000.into(),
+                per_byte: 50.into(),
+                legacy_min_input_len: 0.into(),
+            },
+            keccak256: move_stdlib_natives::hash::KeccakLikeGasParameters {
+                base: 2_000.into(),
+                per_byte: 50.into(),
+                legacy_min_input_len: 0.into(),
+            },
+            blake2b256: move_stdlib_natives::hash::KeccakLikeGasParameters {
+                base: 2_000.into(),
+                per_byte: 50.into(),
+                legacy_min_input_len: 0.into(),
+            },
+            blake3_256: move_stdlib_natives::hash::KeccakLikeGasParameters {
+                base: 2_000.into(),
+                per_byte: 50.into(),
+                legacy_min_input_len: 0.into(),
+            },
+            ripemd160: move_stdlib_natives::hash::Ripemd160GasParameters {
+                base: 2_000.into(),
+                per_byte: 50.into(),
+                legacy_min_input_len: 0.into(),
+            },
+        };
+        params.type_name = move_stdlib_natives::type_name::GasParameters {
+            get: move_stdlib_natives::type_name::GetGasParameters {
+                base: 2_000.into(),
+                per_byte: 20.into(),
+            },
+        };
+        params.signer = move_stdlib_natives::signer::GasParameters {
+            borrow_address: move_stdlib_natives::signer::BorrowAddressGasParameters {
+                base: 100.into(),
+            },
+            address_to_bytes: move_stdlib_natives::signer::AddressToBytesGasParameters {
+                base: 100.into(),
+            },
+            address_to_u64: move_stdlib_natives::signer::AddressToU64GasParameters {
+                base: 100.into(),
+            },
+        };
+        params.string = move_stdlib_natives::string::GasParameters {
+            check_utf8: move_stdlib_natives::string::CheckUtf8GasParameters {
+                base: 500.into(),
+                per_byte: 10.into(),
+            },
+            is_char_boundary: move_stdlib_natives::string::IsCharBoundaryGasParameters {
+                base: 100.into(),
+            },
+            sub_string: move_stdlib_natives::string::SubStringGasParameters {
+                base: 500.into(),
+                per_byte: 10.into(),
+            },
+            index_of: move_stdlib_natives::string::IndexOfGasParameters {
+                base: 500.into(),
+                per_byte_pattern: 20.into(),
+                per_byte_searched: 5.into(),
+            },
+        };
+        params.vector = move_stdlib_natives::vector::GasParameters {
+            empty: move_stdlib_natives::vector::EmptyGasParameters { base: 100.into() },
+            length: move_stdlib_natives::vector::LengthGasParameters { base: 100.into() },
+            push_back: move_stdlib_natives::vector::PushBackGasParameters {
+                base: 100.into(),
+                legacy_per_abstract_memory_unit: 0.into(),
+            },
+            borrow: move_stdlib_natives::vector::BorrowGasParameters { base: 100.into() },
+            pop_back: move_stdlib_natives::vector::PopBackGasParameters { base: 100.into() },
+            destroy_empty: move_stdlib_natives::vector::DestroyEmptyGasParameters {
+                base: 100.into(),
+            },
+            swap: move_stdlib_natives::vector::SwapGasParameters { base: 100.into() },
+        };
+        params
+    }
     fn get_kanari_natives_list(production: bool) -> Vec<NativeFunctionTable> {
         let sys_addr = KanariAddress::kanari_system_account_address();
-        // Node execution must price system natives with the production
-        // schedule (heavy crypto natives are otherwise free compute and a
-        // trivial validator-CPU DoS). Test/dev constructors pass `false`
-        // and keep `zeros()` so assertions stay gas-agnostic. The stdlib
-        // native set has no production schedule in the vendored crate and
-        // stays at zeros either way.
+        // Node execution must price natives with the production schedule
+        // (heavy crypto natives are otherwise free compute and a trivial
+        // validator-CPU DoS). Test/dev constructors pass `false` and keep
+        // `zeros()` so assertions stay gas-agnostic.
         let system_params = if production {
             kanari_system_natives::GasParameters::production()
         } else {
@@ -150,7 +254,7 @@ impl MoveRuntime {
         vec![
             move_stdlib_natives::all_natives(
                 KanariAddress::std_account_address(),
-                move_stdlib_natives::GasParameters::zeros(),
+                Self::stdlib_gas_parameters(production),
             ),
             kanari_system_natives::all_natives(sys_addr, system_params),
         ]

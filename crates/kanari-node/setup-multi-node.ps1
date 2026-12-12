@@ -86,8 +86,8 @@ if ($NodeCount -lt 1) {
 
 $failFastEnabled = -not $DisableFailFast
 $env:KANARI_FAIL_FAST_ON_SUPPLY_MISMATCH = if ($failFastEnabled) { "true" } else { "false" }
-# kanari-node start refuses single-authority DAG startup without this opt-in.
-if ($NodeCount -eq 1) { $env:KANARI_ALLOW_SINGLE_AUTHORITY = "1" }
+# kanari-node start refuses single-authority DAG startup outright; use >= 2
+# nodes here, or the Local command for single-node local mode.
 
 Write-Host "Node count: $NodeCount" -ForegroundColor Cyan
 Write-Host "Network: $Network" -ForegroundColor Cyan

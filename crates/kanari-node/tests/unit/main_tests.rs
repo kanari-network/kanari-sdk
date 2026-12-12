@@ -33,25 +33,11 @@ fn start_accepts_complete_authority_config() {
 }
 
 #[test]
-fn start_single_authority_requires_explicit_opt_in() {
-    let _guard = crate::app::TEST_ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    unsafe {
-        std::env::remove_var("KANARI_ALLOW_SINGLE_AUTHORITY");
-    }
+fn start_single_authority_is_refused() {
     assert!(
         validate_start_authority_config(&Some("0x1".to_string()), &Some(vec!["0x1".to_string()]),)
             .is_err()
     );
-
-    unsafe {
-        std::env::set_var("KANARI_ALLOW_SINGLE_AUTHORITY", "1");
-    }
-    let accepted =
-        validate_start_authority_config(&Some("0x1".to_string()), &Some(vec!["0x1".to_string()]));
-    unsafe {
-        std::env::remove_var("KANARI_ALLOW_SINGLE_AUTHORITY");
-    }
-    assert!(accepted.is_ok());
 }
 
 #[test]
