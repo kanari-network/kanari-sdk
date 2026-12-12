@@ -27,6 +27,10 @@ use app::{
 };
 use validator_backup::{export_validator_backup, import_validator_backup};
 
+/// Loopback endpoint for the single-node `Local` command.
+const LOCAL_RPC_HOST: &str = "127.0.0.1";
+const LOCAL_RPC_PORT: u16 = 6767;
+
 fn write_cli_line(args: std::fmt::Arguments<'_>) -> Result<()> {
     use std::io::Write;
 
@@ -583,7 +587,9 @@ fn main() -> Result<()> {
             ))
         }
         Commands::Local => {
-            tracing::info!("Starting local node: RPC on 127.0.0.1:6767 (P2P disabled)");
+            tracing::info!(
+                "Starting local node: RPC on {LOCAL_RPC_HOST}:{LOCAL_RPC_PORT} (P2P disabled)"
+            );
             let data_dir_path = std::path::PathBuf::from("./.kanari-local");
             // Ensure data directory exists
             std::fs::create_dir_all(&data_dir_path)?;
@@ -592,8 +598,8 @@ fn main() -> Result<()> {
                 "Kanari Local Node",
                 &NetworkMode::Devnet,
                 0,
-                6767,
-                "127.0.0.1",
+                LOCAL_RPC_PORT,
+                LOCAL_RPC_HOST,
                 &data_dir_path,
             );
             let mut engine = create_engine(&data_dir, &NetworkMode::Devnet)?;
@@ -614,15 +620,18 @@ fn main() -> Result<()> {
                     consensus_dir.display()
                 ),
             }
-            engine.set_authorities("0x1".to_string(), vec!["0x1".to_string()]);
+            engine.set_authorities(
+                kanari_types::address::Address::STD_ADDRESS.to_string(),
+                vec![kanari_types::address::Address::STD_ADDRESS.to_string()],
+            );
             configure_consensus_signing_key(&mut engine, &private_key_path, &public_keys_path)?;
             info!("Engine initialized. Local consensus key configured; starting RPC node");
             runtime()?.block_on(run_node(
                 std::sync::Arc::new(engine),
                 NetworkMode::Devnet.as_str().to_string(),
                 0,
-                6767,
-                "127.0.0.1".to_string(),
+                LOCAL_RPC_PORT,
+                LOCAL_RPC_HOST.to_string(),
                 data_dir_path,
                 false,
                 None,
