@@ -71,8 +71,5 @@ fuzz_target!(|data: &[u8]| {
 
     // Test with untagged address (should return error)
     let untagged_result = verify_signature(&keypair.address, message, &signature);
-    assert!(
-        untagged_result.is_err(),
-        "Verification should require tagged address"
-    );
+    assert!(untagged_result.is_err(), "Verification should require tagged address");
 });

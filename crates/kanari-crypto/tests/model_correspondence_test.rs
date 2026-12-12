@@ -18,10 +18,16 @@ fn curve_classification_matches_model() {
         CurveType::SphincsPlusSha256Robust,
         CurveType::FnDsa512,
         CurveType::FnDsa1024,
+        CurveType::MlKem512,
+        CurveType::MlKem768,
+        CurveType::MlKem1024,
     ] {
         assert!(c.is_post_quantum());
         assert!(!c.is_hybrid());
     }
+    assert_eq!(CurveType::MlKem512.security_level(), 1);
+    assert_eq!(CurveType::MlKem768.security_level(), 3);
+    assert_eq!(CurveType::MlKem1024.security_level(), 5);
 
     // Hybrid (also PQ)
     for c in [CurveType::Ed25519Dilithium3, CurveType::K256Dilithium3] {
@@ -45,8 +51,12 @@ fn curve_tag_parse_roundtrip_matches_model() {
         ("Dilithium3", CurveType::Dilithium3),
         ("Dilithium5", CurveType::Dilithium5),
         ("SphincsPlusSha256Robust", CurveType::SphincsPlusSha256Robust),
-        ("FnDsa512", CurveType::FnDsa512),
-        ("FnDsa1024", CurveType::FnDsa1024),
+        // Canonical Display spellings (serialized names predate the rename).
+        ("Falcon512", CurveType::FnDsa512),
+        ("Falcon1024", CurveType::FnDsa1024),
+        ("MlKem512", CurveType::MlKem512),
+        ("MlKem768", CurveType::MlKem768),
+        ("MlKem1024", CurveType::MlKem1024),
         ("Ed25519Dilithium3", CurveType::Ed25519Dilithium3),
         ("K256Dilithium3", CurveType::K256Dilithium3),
         ("ZkLogin", CurveType::ZkLogin),
@@ -61,6 +71,9 @@ fn curve_tag_parse_roundtrip_matches_model() {
     assert_eq!(CurveType::from_str("FN-DSA-512").unwrap(), CurveType::FnDsa512);
     assert_eq!(CurveType::from_str("FnDsa1024").unwrap(), CurveType::FnDsa1024);
     assert_eq!(CurveType::from_str("FN-DSA-1024").unwrap(), CurveType::FnDsa1024);
+    assert_eq!(CurveType::from_str("ML-KEM-512").unwrap(), CurveType::MlKem512);
+    assert_eq!(CurveType::from_str("ML-KEM-768").unwrap(), CurveType::MlKem768);
+    assert_eq!(CurveType::from_str("ML-KEM-1024").unwrap(), CurveType::MlKem1024);
 }
 
 #[test]
@@ -73,6 +86,9 @@ fn quantum_resistant_policy_model_decisions() {
         CurveType::SphincsPlusSha256Robust,
         CurveType::FnDsa512,
         CurveType::FnDsa1024,
+        CurveType::MlKem512,
+        CurveType::MlKem768,
+        CurveType::MlKem1024,
     ];
     for c in pq_only_accept {
         assert!(c.is_post_quantum());

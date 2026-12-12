@@ -14,6 +14,7 @@ pub const KANAPQC_PREFIX: &str = "kanapqc";
 pub const KANAMLDSA_PREFIX: &str = "kanamldsa";
 pub const KANASLHDSA_PREFIX: &str = "kanaslh";
 pub const KANAFN_DSA_PREFIX: &str = "kanafalcon";
+pub const KANAMLKEM_PREFIX: &str = "kanamlkem";
 pub const KANAHYBRID_PREFIX: &str = "kanahybrid";
 
 pub(crate) const MAX_FORMATTED_PRIVATE_KEY_LEN: usize = 128 * 1024;
@@ -98,6 +99,16 @@ pub fn extract_raw_key(formatted_key: &str) -> &str {
     offset = ConditionallySelectable::conditional_select(
         &offset,
         &(KANAFN_DSA_PREFIX.len() as u32),
+        select,
+    );
+    found |= c;
+
+    let c = Choice::from(constant_time_starts_with(formatted_key, KANAMLKEM_PREFIX) as u8);
+    let not_found = !found;
+    let select = c & not_found;
+    offset = ConditionallySelectable::conditional_select(
+        &offset,
+        &(KANAMLKEM_PREFIX.len() as u32),
         select,
     );
     found |= c;

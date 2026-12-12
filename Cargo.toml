@@ -157,9 +157,8 @@ ethnum = { version = "1.5.3", default-features = true }                         
 # ============================================================================
 ml-dsa = { version = "0.1.3", features = ["zeroize"] }                              # Pure Rust FIPS 204 ML-DSA signatures
 slh-dsa = { version = "0.2.0", features = ["zeroize"] }                        # Pure Rust FIPS 205 SLH-DSA signatures
-## Classical crypto via AWS-LC (KEM / key-agreement support). Uses prebuilt NASM.
+ml-kem = { version = "0.3.7", features = ["zeroize", "getrandom"] }            # Pure Rust FIPS 203 ML-KEM key encapsulation
 fn-dsa = { version = "0.4.0" }                                                       # Reference FN-DSA implementation (Thomas Pornin)
-aws-lc-rs = { version = "1.20.0", features = ["prebuilt-nasm"] }
 
 # ============================================================================
 # Memory Security & Timing Attack Prevention

@@ -38,6 +38,7 @@ pub mod groth16;
 pub mod hybrid;
 pub mod k256;
 pub(crate) mod ml_dsa_provider;
+pub(crate) mod ml_kem_provider;
 pub mod p256;
 pub mod rs256;
 pub mod secp256k1_helpers;
@@ -125,6 +126,13 @@ pub fn sign_message(
         CurveType::ZkLogin => Err(SignatureError::InvalidPrivateKey(
             "ZkLogin has no signing key (use a login session)".to_string(),
         )),
+        // ML-KEM keys encapsulate shared secrets; they cannot sign.
+        // Pair with an ML-DSA key (`crate::kem::encapsulate_signed`).
+        CurveType::MlKem512 | CurveType::MlKem768 | CurveType::MlKem1024 => {
+            Err(SignatureError::InvalidPrivateKey(
+                "ML-KEM keys are KEM keys (encapsulation only, cannot sign)".to_string(),
+            ))
+        }
     }
 }
 
@@ -189,6 +197,11 @@ pub fn verify_signature_with_curve(
             message,
             signature,
         ),
+        CurveType::MlKem512 | CurveType::MlKem768 | CurveType::MlKem1024 => {
+            Err(SignatureError::InvalidPublicKey(
+                "ML-KEM keys are KEM keys and have no signature verification".to_string(),
+            ))
+        }
     }
 }
 
@@ -287,5 +300,10 @@ pub fn verify_signature_with_keypair(
         CurveType::ZkLogin => Err(SignatureError::InvalidPublicKey(
             "ZkLogin has no KeyPair form (use a login session)".to_string(),
         )),
+        CurveType::MlKem512 | CurveType::MlKem768 | CurveType::MlKem1024 => {
+            Err(SignatureError::InvalidPublicKey(
+                "ML-KEM keys are KEM keys and have no signature verification".to_string(),
+            ))
+        }
     }
 }

@@ -29,11 +29,8 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    let curve = if data[0] & 1 == 0 {
-        CurveType::K256Dilithium3
-    } else {
-        CurveType::Ed25519Dilithium3
-    };
+    let curve =
+        if data[0] & 1 == 0 { CurveType::K256Dilithium3 } else { CurveType::Ed25519Dilithium3 };
     let mutation = data[1] % 8;
     let flip_index = data[2];
     let flip_mask = data[3];
@@ -86,10 +83,7 @@ fuzz_target!(|data: &[u8]| {
             ));
         }
         5 => {
-            let untagged = tagged
-                .split_once(':')
-                .map(|(_, rest)| rest)
-                .unwrap_or(tagged.as_str());
+            let untagged = tagged.split_once(':').map(|(_, rest)| rest).unwrap_or(tagged.as_str());
             assert!(
                 verify_signature(untagged, message, &signature).is_err(),
                 "hybrid verifier must reject untagged address"
@@ -101,10 +95,7 @@ fuzz_target!(|data: &[u8]| {
             } else {
                 CurveType::K256Dilithium3
             };
-            let untagged = tagged
-                .split_once(':')
-                .map(|(_, rest)| rest)
-                .unwrap_or(tagged.as_str());
+            let untagged = tagged.split_once(':').map(|(_, rest)| rest).unwrap_or(tagged.as_str());
             assert_does_not_verify(verify_signature_with_curve(
                 untagged,
                 message,

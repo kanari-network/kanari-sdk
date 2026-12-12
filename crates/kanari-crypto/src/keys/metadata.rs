@@ -114,6 +114,8 @@ impl CurveType {
             CurveType::Ed25519Dilithium3 | CurveType::K256Dilithium3 => Some(2 + 64 + 3_309),
             // Session identity: no fixed signature (ephemeral 64B + JWT/proof bundle).
             CurveType::ZkLogin => None,
+            // KEM keys: encapsulation ciphertexts are not signatures.
+            CurveType::MlKem512 | CurveType::MlKem768 | CurveType::MlKem1024 => None,
         }
     }
 
@@ -130,6 +132,9 @@ impl CurveType {
             CurveType::FnDsa1024 => Some(1_793),
             CurveType::Ed25519Dilithium3 => Some(32 + 1_952),
             CurveType::K256Dilithium3 => Some(65 + 1_952),
+            CurveType::MlKem512 => Some(800),
+            CurveType::MlKem768 => Some(1_184),
+            CurveType::MlKem1024 => Some(1_568),
             // Session identity: address is derived, not a key (32 bytes).
             CurveType::ZkLogin => Some(32),
         }
@@ -138,17 +143,19 @@ impl CurveType {
     /// NIST security level where the mapping is defined.
     pub fn nist_level(&self) -> Option<u8> {
         match self {
-            CurveType::FnDsa512 => Some(1),
+            CurveType::FnDsa512 | CurveType::MlKem512 => Some(1),
             CurveType::Dilithium2 => Some(2),
             CurveType::K256
             | CurveType::P256
             | CurveType::Ed25519
             | CurveType::Dilithium3
+            | CurveType::MlKem768
             | CurveType::Ed25519Dilithium3
             | CurveType::K256Dilithium3 => Some(3),
-            CurveType::Dilithium5 | CurveType::SphincsPlusSha256Robust | CurveType::FnDsa1024 => {
-                Some(5)
-            }
+            CurveType::Dilithium5
+            | CurveType::SphincsPlusSha256Robust
+            | CurveType::FnDsa1024
+            | CurveType::MlKem1024 => Some(5),
             // Session identity: no NIST level; unknown rather than misleading.
             CurveType::ZkLogin => None,
         }
@@ -167,6 +174,10 @@ impl CurveType {
             CurveType::Dilithium2 | CurveType::FnDsa512 => UsageProfile::Specialized,
             // Session identity: not a key-storage choice; specialized path.
             CurveType::ZkLogin => UsageProfile::Specialized,
+            // KEM keys: key establishment only, no signing usage.
+            CurveType::MlKem512 | CurveType::MlKem768 | CurveType::MlKem1024 => {
+                UsageProfile::Specialized
+            }
         }
     }
 

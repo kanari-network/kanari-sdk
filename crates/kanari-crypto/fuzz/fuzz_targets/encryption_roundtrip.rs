@@ -54,25 +54,14 @@ fuzz_target!(|data: &[u8]| {
 
         // Secure erase should zero out the buffer
         secure_erase(&mut test_buffer);
-        assert!(
-            test_buffer.iter().all(|&b| b == 0),
-            "secure_erase should zero all bytes"
-        );
-        assert_eq!(
-            test_buffer.len(),
-            original_len,
-            "Length should not change after secure_erase"
-        );
+        assert!(test_buffer.iter().all(|&b| b == 0), "secure_erase should zero all bytes");
+        assert_eq!(test_buffer.len(), original_len, "Length should not change after secure_erase");
     }
 
     // Test with empty data
     if let Ok(encrypted_empty) = encrypt_data(&[], password) {
         if let Ok(decrypted_empty) = decrypt_data(&encrypted_empty, password) {
-            assert_eq!(
-                decrypted_empty.len(),
-                0,
-                "Empty data should decrypt to empty"
-            );
+            assert_eq!(decrypted_empty.len(), 0, "Empty data should decrypt to empty");
         }
     }
 });

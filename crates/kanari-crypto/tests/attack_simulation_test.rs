@@ -435,13 +435,21 @@ fn attack_simulation_password_policy_and_lockout_behave_defensively() {
     }
     assert!(is_password_strong("Kanari!Strong#Password2026"));
 
+    // Over the documented cap the password policy itself must reject,
+    // matching the encryption entry points' MAX_PASSWORD_LEN check.
+    let alphabet = b"abcdefghijABCDEFGHIJ0123456789!@#";
+    let oversized: String = (0..1500).map(|i| alphabet[i % alphabet.len()] as char).collect();
+    assert!(!is_password_strong(&oversized));
+
     let mut limiter = RateLimiter::new(3, 60);
     let actor = "attacker-ip:203.0.113.7";
     assert!(limiter.check_allowed(actor));
     limiter.record_failure(actor);
+    assert!(limiter.check_allowed(actor), "below max_attempts must not lock");
     limiter.record_failure(actor);
+    assert!(limiter.check_allowed(actor), "below max_attempts must not lock");
     limiter.record_failure(actor);
-    assert!(!limiter.check_allowed(actor));
+    assert!(!limiter.check_allowed(actor), "reaching max_attempts must lock");
     assert!(limiter.get_lockout_remaining(actor).is_some());
     limiter.record_success(actor);
     assert!(limiter.check_allowed(actor));

@@ -18,8 +18,8 @@ fuzz_target!(|data: &[u8]| {
     let curve_indicator = data[0];
     let key_data = &data[1..];
 
-    // Test key generation for different curves (all 11 supported types)
-    let curve_type = match curve_indicator % 11 {
+    // Test key generation for different curves (all 14 supported types)
+    let curve_type = match curve_indicator % 14 {
         0 => CurveType::K256,
         1 => CurveType::P256,
         2 => CurveType::Ed25519,
@@ -31,39 +31,30 @@ fuzz_target!(|data: &[u8]| {
         8 => CurveType::FnDsa1024,
         9 => CurveType::Ed25519Dilithium3,
         10 => CurveType::K256Dilithium3,
+        11 => CurveType::MlKem512,
+        12 => CurveType::MlKem768,
+        13 => CurveType::MlKem1024,
         _ => return,
     };
 
     // Generate keypair - should not panic
     if let Ok(keypair) = generate_keypair(curve_type) {
         // Verify address format
-        assert!(
-            keypair.address.starts_with("0x"),
-            "Address should start with 0x"
-        );
+        assert!(keypair.address.starts_with("0x"), "Address should start with 0x");
 
         // Verify public key is not empty
-        assert!(
-            !keypair.public_key.is_empty(),
-            "Public key should not be empty"
-        );
+        assert!(!keypair.public_key.is_empty(), "Public key should not be empty");
 
         // Verify tagged address format
         let tagged = keypair.tagged_address();
-        assert!(
-            tagged.contains(':'),
-            "Tagged address should contain ':' separator"
-        );
+        assert!(tagged.contains(':'), "Tagged address should contain ':' separator");
 
         // Parse tagged address back
         if let Some((parsed_curve, parsed_addr)) =
             kanari_crypto::keys::KeyPair::parse_tagged_address(&tagged)
         {
             assert_eq!(parsed_curve, curve_type, "Parsed curve should match");
-            assert!(
-                !parsed_addr.is_empty(),
-                "Parsed address should not be empty"
-            );
+            assert!(!parsed_addr.is_empty(), "Parsed address should not be empty");
         } else {
             panic!("Tagged address should be parseable");
         }
@@ -88,10 +79,7 @@ fuzz_target!(|data: &[u8]| {
 
             // If mnemonic is valid, should succeed
             if let Ok(kp) = result {
-                assert!(
-                    kp.address.starts_with("0x"),
-                    "Mnemonic-derived address should be valid"
-                );
+                assert!(kp.address.starts_with("0x"), "Mnemonic-derived address should be valid");
                 // Determinism: same mnemonic must reproduce the same keypair
                 let kp2 = keypair_from_mnemonic(mnemonic_str, curve_type)
                     .expect("repeat mnemonic derivation must succeed");
@@ -105,16 +93,10 @@ fuzz_target!(|data: &[u8]| {
     // Test raw seed derivation (new API; requires >= 64 bytes of material)
     if key_data.len() >= 64 {
         if let Ok(kp) = keypair_from_seed(key_data, curve_type) {
-            assert!(
-                kp.address.starts_with("0x"),
-                "Seed-derived address should be valid"
-            );
+            assert!(kp.address.starts_with("0x"), "Seed-derived address should be valid");
             let kp2 = keypair_from_seed(key_data, curve_type)
                 .expect("repeat seed derivation must succeed");
-            assert_eq!(
-                kp.address, kp2.address,
-                "Seed derivation must be deterministic"
-            );
+            assert_eq!(kp.address, kp2.address, "Seed derivation must be deterministic");
         }
         // Short/invalid seeds may fail - that's acceptable, must not panic
     }
@@ -128,10 +110,7 @@ fuzz_target!(|data: &[u8]| {
             // May fail for invalid keys - that's acceptable
             if result.is_ok() {
                 let kp = result.unwrap();
-                assert!(
-                    kp.address.starts_with("0x"),
-                    "Imported key address should be valid"
-                );
+                assert!(kp.address.starts_with("0x"), "Imported key address should be valid");
             }
         }
     }

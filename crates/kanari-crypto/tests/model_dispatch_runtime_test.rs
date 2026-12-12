@@ -10,6 +10,18 @@ fn zklogin_sign_route_rejected_matches_model() {
 }
 
 #[test]
+fn mlkem_sign_route_rejected_matches_model() {
+    // ML-KEM is a KEM: wallet keys exist, but signing must fail closed
+    // at every parameter set.
+    for curve in [CurveType::MlKem512, CurveType::MlKem768, CurveType::MlKem1024] {
+        let err = sign_message("00", b"hello", curve).unwrap_err();
+        let msg = err.to_string().to_lowercase();
+        assert!(msg.contains("ml-kem"), "{curve}: {msg}");
+        assert!(msg.contains("cannot sign"), "{curve}: {msg}");
+    }
+}
+
+#[test]
 fn verify_requires_tagged_address_matches_model() {
     // Model: verificationRequiresTaggedAddress = true
     let err = verify_signature("0xabc", b"hello", &[1, 2, 3]).unwrap_err();
@@ -27,8 +39,12 @@ fn parse_tagged_address_roundtrip_for_canonical_tags() {
         "Dilithium3:0xabc",
         "Dilithium5:0xabc",
         "SphincsPlusSha256Robust:0xabc",
-        "FnDsa512:0xabc",
-        "FnDsa1024:0xabc",
+        // Canonical Display spellings for the FN-DSA curves.
+        "Falcon512:0xabc",
+        "Falcon1024:0xabc",
+        "MlKem512:0xabc",
+        "MlKem768:0xabc",
+        "MlKem1024:0xabc",
         "Ed25519Dilithium3:0xabc",
         "K256Dilithium3:0xabc",
         "ZkLogin:0xabc",
@@ -59,8 +75,12 @@ fn malformed_inputs_not_accepted_on_any_verify_route() {
         "Dilithium3:0xabc",
         "Dilithium5:0xabc",
         "SphincsPlusSha256Robust:0xabc",
-        "FnDsa512:0xabc",
-        "FnDsa1024:0xabc",
+        // Canonical Display spellings for the FN-DSA curves.
+        "Falcon512:0xabc",
+        "Falcon1024:0xabc",
+        "MlKem512:0xabc",
+        "MlKem768:0xabc",
+        "MlKem1024:0xabc",
         "Ed25519Dilithium3:0xabc:0xdef",
         "K256Dilithium3:0xabc:0xdef",
         "ZkLogin:0xabc",

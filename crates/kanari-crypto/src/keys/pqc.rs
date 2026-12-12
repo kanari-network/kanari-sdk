@@ -15,14 +15,22 @@ use crate::signatures::ml_dsa_provider::{
     derive_mldsa87_public_key, generate_mldsa44_keypair_bytes, generate_mldsa65_keypair_bytes,
     generate_mldsa87_keypair_bytes,
 };
+use crate::signatures::ml_kem_provider::{
+    ML_KEM_512_PUBLIC_KEY_BYTES, ML_KEM_768_PUBLIC_KEY_BYTES, ML_KEM_1024_PUBLIC_KEY_BYTES,
+    ML_KEM_SEED_BYTES, derive_mlkem512_public_key, derive_mlkem768_public_key,
+    derive_mlkem1024_public_key, generate_mlkem512_keypair_bytes, generate_mlkem768_keypair_bytes,
+    generate_mlkem1024_keypair_bytes, mlkem512_keypair_from_seed as mlkem512_bytes_from_seed,
+    mlkem768_keypair_from_seed as mlkem768_keypair_bytes_from_seed,
+    mlkem1024_keypair_from_seed as mlkem1024_bytes_from_seed,
+};
 #[cfg(feature = "slh-dsa")]
 use crate::signatures::slh_dsa_provider::{
     generate_slh_dsa_sha2_256f_keypair_bytes, validate_slh_dsa_sha2_256f_secret_public,
 };
 
 use super::{
-    CurveType, KANAFN_DSA_PREFIX, KANAMLDSA_PREFIX, KANAPQC_PREFIX, KANASLHDSA_PREFIX, KeyError,
-    KeyPair, secure_hex_encode,
+    CurveType, KANAFN_DSA_PREFIX, KANAMLDSA_PREFIX, KANAMLKEM_PREFIX, KANAPQC_PREFIX,
+    KANASLHDSA_PREFIX, KeyError, KeyPair, secure_hex_encode,
 };
 
 pub(super) fn generate_dilithium2_keypair() -> Result<KeyPair, KeyError> {
@@ -75,6 +83,59 @@ pub(super) fn generate_fndsa1024_keypair() -> Result<KeyPair, KeyError> {
     let (public_key, secret_key) = generate_fndsa1024_keypair_bytes()
         .map_err(|e| KeyError::GenerationFailed(e.to_string()))?;
     pqc_keypair_from_parts(&public_key, &secret_key, CurveType::FnDsa1024, true, KANAFN_DSA_PREFIX)
+}
+
+pub(super) fn generate_mlkem512_keypair() -> Result<KeyPair, KeyError> {
+    let (public_key, secret_key) =
+        generate_mlkem512_keypair_bytes().map_err(|e| KeyError::GenerationFailed(e.to_string()))?;
+    pqc_keypair_from_parts(&public_key, &secret_key, CurveType::MlKem512, true, KANAMLKEM_PREFIX)
+}
+
+pub(super) fn generate_mlkem768_keypair() -> Result<KeyPair, KeyError> {
+    let (public_key, secret_key) =
+        generate_mlkem768_keypair_bytes().map_err(|e| KeyError::GenerationFailed(e.to_string()))?;
+    pqc_keypair_from_parts(&public_key, &secret_key, CurveType::MlKem768, true, KANAMLKEM_PREFIX)
+}
+
+pub(super) fn generate_mlkem1024_keypair() -> Result<KeyPair, KeyError> {
+    let (public_key, secret_key) = generate_mlkem1024_keypair_bytes()
+        .map_err(|e| KeyError::GenerationFailed(e.to_string()))?;
+    pqc_keypair_from_parts(&public_key, &secret_key, CurveType::MlKem1024, true, KANAMLKEM_PREFIX)
+}
+
+/// Provider derivation used by the ML-KEM seed helpers below: 64-byte
+/// seed in, `(public key, secret seed)` out.
+type MlkemDeriveFn = fn(&[u8]) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), crate::SignatureError>;
+
+fn mlkem_keypair_from_seed_with(
+    seed: &[u8],
+    curve_type: CurveType,
+    derive: MlkemDeriveFn,
+) -> Result<KeyPair, KeyError> {
+    if seed.len() != ML_KEM_SEED_BYTES {
+        return Err(KeyError::InvalidPrivateKey);
+    }
+    let (public_key, secret_key) =
+        derive(seed).map_err(|e| KeyError::GenerationFailed(e.to_string()))?;
+    pqc_keypair_from_parts(&public_key, &secret_key, curve_type, true, KANAMLKEM_PREFIX)
+}
+
+/// Deterministically build an ML-KEM-512 keypair from a 64-byte FIPS 203 seed.
+///
+/// The stored secret is the seed itself, identical in format to randomly
+/// generated keys, so import/validation paths work unchanged.
+pub(super) fn mlkem512_keypair_from_seed(seed: &[u8]) -> Result<KeyPair, KeyError> {
+    mlkem_keypair_from_seed_with(seed, CurveType::MlKem512, mlkem512_bytes_from_seed)
+}
+
+/// Deterministically build an ML-KEM-768 keypair from a 64-byte FIPS 203 seed.
+pub(super) fn mlkem768_keypair_from_seed(seed: &[u8]) -> Result<KeyPair, KeyError> {
+    mlkem_keypair_from_seed_with(seed, CurveType::MlKem768, mlkem768_keypair_bytes_from_seed)
+}
+
+/// Deterministically build an ML-KEM-1024 keypair from a 64-byte FIPS 203 seed.
+pub(super) fn mlkem1024_keypair_from_seed(seed: &[u8]) -> Result<KeyPair, KeyError> {
+    mlkem_keypair_from_seed_with(seed, CurveType::MlKem1024, mlkem1024_bytes_from_seed)
 }
 
 /// Seed length required by [`sphincs_keypair_from_seed`]: three 32-byte
@@ -179,6 +240,7 @@ pub(super) fn keypair_from_pqc_private_key(
     let raw_for_pqc = raw_private_key.strip_prefix(KANAMLDSA_PREFIX).unwrap_or(raw_private_key);
     let raw_for_pqc = raw_for_pqc.strip_prefix(KANASLHDSA_PREFIX).unwrap_or(raw_for_pqc);
     let raw_for_pqc = raw_for_pqc.strip_prefix(KANAFN_DSA_PREFIX).unwrap_or(raw_for_pqc);
+    let raw_for_pqc = raw_for_pqc.strip_prefix(KANAMLKEM_PREFIX).unwrap_or(raw_for_pqc);
     let raw_for_pqc = raw_for_pqc.strip_prefix(KANAPQC_PREFIX).unwrap_or(raw_for_pqc);
     let Some((secret_hex, public_key_hex)) = raw_for_pqc.split_once(':') else {
         return Err(KeyError::InvalidPrivateKey);
@@ -192,14 +254,17 @@ pub(super) fn keypair_from_pqc_private_key(
             address_from_pqc_public_key_bytes(&public_key_bytes)
         }
         CurveType::SphincsPlusSha256Robust => address_from_pqc_public_key_hex(public_key_hex),
-        CurveType::FnDsa512 | CurveType::FnDsa1024 => {
-            address_from_pqc_public_key_bytes(&public_key_bytes)
-        }
+        CurveType::FnDsa512
+        | CurveType::FnDsa1024
+        | CurveType::MlKem512
+        | CurveType::MlKem768
+        | CurveType::MlKem1024 => address_from_pqc_public_key_bytes(&public_key_bytes),
         _ => return Err(KeyError::InvalidPrivateKey),
     };
     let formatted_private_key = if private_key.starts_with(KANAMLDSA_PREFIX)
         || private_key.starts_with(KANASLHDSA_PREFIX)
         || private_key.starts_with(KANAFN_DSA_PREFIX)
+        || private_key.starts_with(KANAMLKEM_PREFIX)
         || private_key.starts_with(KANAPQC_PREFIX)
     {
         private_key.to_string()
@@ -236,6 +301,9 @@ pub(super) fn validate_pqc_secret_and_public(
             return validate_fndsa1024_secret_public(secret_bytes, public_key_bytes)
                 .map_err(|_| KeyError::InvalidPrivateKey);
         }
+        CurveType::MlKem512 => ML_KEM_512_PUBLIC_KEY_BYTES,
+        CurveType::MlKem768 => ML_KEM_768_PUBLIC_KEY_BYTES,
+        CurveType::MlKem1024 => ML_KEM_1024_PUBLIC_KEY_BYTES,
         _ => return Err(KeyError::InvalidPrivateKey),
     };
 
@@ -244,12 +312,26 @@ pub(super) fn validate_pqc_secret_and_public(
     }
 
     let derived_public_key = match curve_type {
-        CurveType::Dilithium2 => derive_mldsa44_public_key(secret_bytes),
-        CurveType::Dilithium3 => derive_mldsa65_public_key(secret_bytes),
-        CurveType::Dilithium5 => derive_mldsa87_public_key(secret_bytes),
+        CurveType::Dilithium2 => {
+            derive_mldsa44_public_key(secret_bytes).map_err(|_| KeyError::InvalidPrivateKey)
+        }
+        CurveType::Dilithium3 => {
+            derive_mldsa65_public_key(secret_bytes).map_err(|_| KeyError::InvalidPrivateKey)
+        }
+        CurveType::Dilithium5 => {
+            derive_mldsa87_public_key(secret_bytes).map_err(|_| KeyError::InvalidPrivateKey)
+        }
+        CurveType::MlKem512 => {
+            derive_mlkem512_public_key(secret_bytes).map_err(|_| KeyError::InvalidPrivateKey)
+        }
+        CurveType::MlKem768 => {
+            derive_mlkem768_public_key(secret_bytes).map_err(|_| KeyError::InvalidPrivateKey)
+        }
+        CurveType::MlKem1024 => {
+            derive_mlkem1024_public_key(secret_bytes).map_err(|_| KeyError::InvalidPrivateKey)
+        }
         _ => return Err(KeyError::InvalidPrivateKey),
-    }
-    .map_err(|_| KeyError::InvalidPrivateKey)?;
+    }?;
 
     if derived_public_key.as_slice() != public_key_bytes {
         return Err(KeyError::InvalidPrivateKey);
