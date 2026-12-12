@@ -355,7 +355,11 @@ async fn rpc_runtime_backed_endpoints_smoke() {
     assert_eq!(smt_status["audit_requested"], false);
     assert_eq!(smt_status["audit_performed"], false);
     assert!(smt_status["effective_root"].as_str().is_some());
-    assert!(smt_status["runtime_schema_version"].as_u64().is_some());
+    // Fresh stores carry no runtime schema marker (legacy-only key that
+    // current code reads to refuse mismatched stores but never writes),
+    // so diagnostics report null while the expected version is present.
+    assert!(smt_status["runtime_schema_version"].is_null());
+    assert!(smt_status["expected_runtime_schema_version"].as_u64().is_some());
 
     let smt_audit = rpc_call_response(
         app.clone(),
