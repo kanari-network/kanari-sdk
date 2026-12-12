@@ -1,6 +1,7 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(feature = "ml-dsa")]
 use ml_dsa::{
     EncodedVerifyingKey, Generate, Keypair as _, MlDsa44, MlDsa65, MlDsa87, Signature, Signer,
     SigningKey, Verifier, VerifyingKey,
@@ -17,39 +18,76 @@ pub const ML_DSA_44_SIGNATURE_BYTES: usize = 2_420;
 pub const ML_DSA_65_SIGNATURE_BYTES: usize = 3_309;
 pub const ML_DSA_87_SIGNATURE_BYTES: usize = 4_627;
 
-pub fn generate_mldsa44_keypair_bytes() -> (Vec<u8>, Zeroizing<Vec<u8>>) {
+#[cfg(feature = "ml-dsa")]
+pub fn generate_mldsa44_keypair_bytes() -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), SignatureError> {
     let signing_key = SigningKey::<MlDsa44>::generate();
     let public_key = signing_key.verifying_key().encode().as_slice().to_vec();
     let seed = Zeroizing::new(signing_key.to_seed().as_slice().to_vec());
-    (public_key, seed)
+    Ok((public_key, seed))
 }
 
-pub fn generate_mldsa65_keypair_bytes() -> (Vec<u8>, Zeroizing<Vec<u8>>) {
+#[cfg(not(feature = "ml-dsa"))]
+pub fn generate_mldsa44_keypair_bytes() -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), SignatureError> {
+    Err(SignatureError::InvalidPrivateKey("ML-DSA-44 requires ml-dsa or pqc feature".to_string()))
+}
+
+#[cfg(feature = "ml-dsa")]
+pub fn generate_mldsa65_keypair_bytes() -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), SignatureError> {
     let signing_key = SigningKey::<MlDsa65>::generate();
     let public_key = signing_key.verifying_key().encode().as_slice().to_vec();
     let seed = Zeroizing::new(signing_key.to_seed().as_slice().to_vec());
-    (public_key, seed)
+    Ok((public_key, seed))
 }
 
-pub fn generate_mldsa87_keypair_bytes() -> (Vec<u8>, Zeroizing<Vec<u8>>) {
+#[cfg(not(feature = "ml-dsa"))]
+pub fn generate_mldsa65_keypair_bytes() -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), SignatureError> {
+    Err(SignatureError::InvalidPrivateKey("ML-DSA-65 requires ml-dsa or pqc feature".to_string()))
+}
+
+#[cfg(feature = "ml-dsa")]
+pub fn generate_mldsa87_keypair_bytes() -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), SignatureError> {
     let signing_key = SigningKey::<MlDsa87>::generate();
     let public_key = signing_key.verifying_key().encode().as_slice().to_vec();
     let seed = Zeroizing::new(signing_key.to_seed().as_slice().to_vec());
-    (public_key, seed)
+    Ok((public_key, seed))
 }
 
+#[cfg(not(feature = "ml-dsa"))]
+pub fn generate_mldsa87_keypair_bytes() -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), SignatureError> {
+    Err(SignatureError::InvalidPrivateKey("ML-DSA-87 requires ml-dsa or pqc feature".to_string()))
+}
+
+#[cfg(feature = "ml-dsa")]
 pub fn sign_mldsa44(seed_bytes: &[u8], message: &[u8]) -> Result<Vec<u8>, SignatureError> {
     sign::<MlDsa44>(seed_bytes, message, "ML-DSA-44")
 }
 
+#[cfg(not(feature = "ml-dsa"))]
+pub fn sign_mldsa44(_seed_bytes: &[u8], _message: &[u8]) -> Result<Vec<u8>, SignatureError> {
+    Err(SignatureError::InvalidPrivateKey("ML-DSA-44 requires ml-dsa or pqc feature".to_string()))
+}
+
+#[cfg(feature = "ml-dsa")]
 pub fn sign_mldsa65(seed_bytes: &[u8], message: &[u8]) -> Result<Vec<u8>, SignatureError> {
     sign::<MlDsa65>(seed_bytes, message, "ML-DSA-65")
 }
 
+#[cfg(not(feature = "ml-dsa"))]
+pub fn sign_mldsa65(_seed_bytes: &[u8], _message: &[u8]) -> Result<Vec<u8>, SignatureError> {
+    Err(SignatureError::InvalidPrivateKey("ML-DSA-65 requires ml-dsa or pqc feature".to_string()))
+}
+
+#[cfg(feature = "ml-dsa")]
 pub fn sign_mldsa87(seed_bytes: &[u8], message: &[u8]) -> Result<Vec<u8>, SignatureError> {
     sign::<MlDsa87>(seed_bytes, message, "ML-DSA-87")
 }
 
+#[cfg(not(feature = "ml-dsa"))]
+pub fn sign_mldsa87(_seed_bytes: &[u8], _message: &[u8]) -> Result<Vec<u8>, SignatureError> {
+    Err(SignatureError::InvalidPrivateKey("ML-DSA-87 requires ml-dsa or pqc feature".to_string()))
+}
+
+#[cfg(feature = "ml-dsa")]
 pub fn verify_mldsa44(
     public_key_bytes: &[u8],
     message: &[u8],
@@ -58,6 +96,16 @@ pub fn verify_mldsa44(
     verify::<MlDsa44>(public_key_bytes, message, signature, "ML-DSA-44")
 }
 
+#[cfg(not(feature = "ml-dsa"))]
+pub fn verify_mldsa44(
+    _public_key_bytes: &[u8],
+    _message: &[u8],
+    _signature: &[u8],
+) -> Result<bool, SignatureError> {
+    Err(SignatureError::InvalidPublicKey("ML-DSA-44 requires ml-dsa or pqc feature".to_string()))
+}
+
+#[cfg(feature = "ml-dsa")]
 pub fn verify_mldsa65(
     public_key_bytes: &[u8],
     message: &[u8],
@@ -66,6 +114,16 @@ pub fn verify_mldsa65(
     verify::<MlDsa65>(public_key_bytes, message, signature, "ML-DSA-65")
 }
 
+#[cfg(not(feature = "ml-dsa"))]
+pub fn verify_mldsa65(
+    _public_key_bytes: &[u8],
+    _message: &[u8],
+    _signature: &[u8],
+) -> Result<bool, SignatureError> {
+    Err(SignatureError::InvalidPublicKey("ML-DSA-65 requires ml-dsa or pqc feature".to_string()))
+}
+
+#[cfg(feature = "ml-dsa")]
 pub fn verify_mldsa87(
     public_key_bytes: &[u8],
     message: &[u8],
@@ -74,18 +132,46 @@ pub fn verify_mldsa87(
     verify::<MlDsa87>(public_key_bytes, message, signature, "ML-DSA-87")
 }
 
+#[cfg(not(feature = "ml-dsa"))]
+pub fn verify_mldsa87(
+    _public_key_bytes: &[u8],
+    _message: &[u8],
+    _signature: &[u8],
+) -> Result<bool, SignatureError> {
+    Err(SignatureError::InvalidPublicKey("ML-DSA-87 requires ml-dsa or pqc feature".to_string()))
+}
+
+#[cfg(feature = "ml-dsa")]
 pub fn derive_mldsa44_public_key(seed_bytes: &[u8]) -> Result<Vec<u8>, SignatureError> {
     derive_public_key::<MlDsa44>(seed_bytes, "ML-DSA-44")
 }
 
+#[cfg(not(feature = "ml-dsa"))]
+pub fn derive_mldsa44_public_key(_seed_bytes: &[u8]) -> Result<Vec<u8>, SignatureError> {
+    Err(SignatureError::InvalidPrivateKey("ML-DSA-44 requires ml-dsa or pqc feature".to_string()))
+}
+
+#[cfg(feature = "ml-dsa")]
 pub fn derive_mldsa65_public_key(seed_bytes: &[u8]) -> Result<Vec<u8>, SignatureError> {
     derive_public_key::<MlDsa65>(seed_bytes, "ML-DSA-65")
 }
 
+#[cfg(not(feature = "ml-dsa"))]
+pub fn derive_mldsa65_public_key(_seed_bytes: &[u8]) -> Result<Vec<u8>, SignatureError> {
+    Err(SignatureError::InvalidPrivateKey("ML-DSA-65 requires ml-dsa or pqc feature".to_string()))
+}
+
+#[cfg(feature = "ml-dsa")]
 pub fn derive_mldsa87_public_key(seed_bytes: &[u8]) -> Result<Vec<u8>, SignatureError> {
     derive_public_key::<MlDsa87>(seed_bytes, "ML-DSA-87")
 }
 
+#[cfg(not(feature = "ml-dsa"))]
+pub fn derive_mldsa87_public_key(_seed_bytes: &[u8]) -> Result<Vec<u8>, SignatureError> {
+    Err(SignatureError::InvalidPrivateKey("ML-DSA-87 requires ml-dsa or pqc feature".to_string()))
+}
+
+#[cfg(feature = "ml-dsa")]
 fn sign<P: ml_dsa::MlDsaParams>(
     seed_bytes: &[u8],
     message: &[u8],
@@ -101,6 +187,7 @@ fn sign<P: ml_dsa::MlDsaParams>(
     Ok(signature.encode().as_slice().to_vec())
 }
 
+#[cfg(feature = "ml-dsa")]
 fn derive_public_key<P: ml_dsa::MlDsaParams>(
     seed_bytes: &[u8],
     label: &str,
@@ -113,6 +200,7 @@ fn derive_public_key<P: ml_dsa::MlDsaParams>(
     Ok(SigningKey::<P>::from_seed(&seed).verifying_key().encode().as_slice().to_vec())
 }
 
+#[cfg(feature = "ml-dsa")]
 fn verify<P: ml_dsa::MlDsaParams>(
     public_key_bytes: &[u8],
     message: &[u8],

@@ -7,7 +7,7 @@
 //! storage, and loading of cryptocurrency wallets.
 
 use crate::keys::{
-    CurveType, KANAFALCON_PREFIX, KANAHYBRID_PREFIX, KANAMLDSA_PREFIX, KANAPQC_PREFIX,
+    CurveType, KANAFN_DSA_PREFIX, KANAHYBRID_PREFIX, KANAMLDSA_PREFIX, KANAPQC_PREFIX,
     KANARI_KEY_PREFIX, KANASLHDSA_PREFIX, keypair_from_private_key,
 };
 use serde::{Deserialize, Serialize};
@@ -91,7 +91,7 @@ pub enum WalletError {
 /// Private key and seed phrase are sensitive and should be handled carefully
 /// Clone is intentionally not derived to avoid duplicating Zeroizing secrets in memory.
 /// Use `Wallet::new` with explicit field copies where duplication is required.
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize)]
 pub struct Wallet {
     pub address: AccountAddress,
     /// Private key wrapped in Zeroizing to clear memory on drop
@@ -112,6 +112,20 @@ pub struct Wallet {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub derivation_path: Option<String>,
     pub curve_type: CurveType,
+}
+
+// Manual Debug: the derived impl would print the private key and seed
+// phrase in plaintext if a Wallet is ever logged with `{:?}`.
+impl std::fmt::Debug for Wallet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Wallet")
+            .field("address", &self.address)
+            .field("private_key", &"**REDACTED**")
+            .field("seed_phrase", &"**REDACTED**")
+            .field("derivation_path", &self.derivation_path)
+            .field("curve_type", &self.curve_type)
+            .finish()
+    }
 }
 
 impl Wallet {
@@ -237,8 +251,8 @@ fn candidate_curves_for_private_key(private_key: &str) -> Vec<CurveType> {
         return vec![CurveType::SphincsPlusSha256Robust];
     }
 
-    if private_key.starts_with(KANAFALCON_PREFIX) {
-        return vec![CurveType::Falcon512, CurveType::Falcon1024];
+    if private_key.starts_with(KANAFN_DSA_PREFIX) {
+        return vec![CurveType::FnDsa512, CurveType::FnDsa1024];
     }
 
     if private_key.starts_with(KANARI_KEY_PREFIX) || !private_key.contains(':') {

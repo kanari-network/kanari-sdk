@@ -11,7 +11,6 @@ use aes_gcm::{
     Aes256Gcm, Key, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
-use argon2::{Algorithm, Argon2, Version};
 use base64::{Engine as _, engine::general_purpose};
 use rand::TryRng;
 use rand::rngs::SysRng;
@@ -311,13 +310,11 @@ pub(super) fn derive_key_for_version(
     version: u32,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>, EncryptionError> {
     let password_zero = zeroize::Zeroizing::new(password.as_bytes().to_vec());
-    let params = argon2_params_for_version(version)?;
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut output = vec![0u8; 32];
-    argon2
-        .hash_password_into(&password_zero, salt, &mut output)
-        .map_err(|e| EncryptionError::KeyDerivationError(e.to_string()))?;
-    Ok(zeroize::Zeroizing::new(output))
+    let params = crate::hashs::argon2::argon2_params_for_version(version).map_err(|e| {
+        EncryptionError::KeyDerivationError(format!("Invalid Argon2 parameters: {e}"))
+    })?;
+    crate::hashs::argon2::derive_key_argon2id(&password_zero, salt, params)
+        .map_err(|e| EncryptionError::KeyDerivationError(e.to_string()))
 }
 
 fn encryption_aad(salt_b64: &str, version: u32) -> Vec<u8> {
@@ -346,22 +343,6 @@ fn encryption_error_to_io(error: EncryptionError) -> io::Error {
         _ => ErrorKind::Other,
     };
     io::Error::new(kind, error)
-}
-
-// Helper function to get consistent argon2 parameters (legacy v1)
-#[allow(dead_code)]
-fn argon2_params() -> Result<argon2::Params, EncryptionError> {
-    argon2_params_for_version(1)
-}
-
-fn argon2_params_for_version(version: u32) -> Result<argon2::Params, EncryptionError> {
-    let (m_cost, t_cost, p_cost) = match version {
-        1 => (47104, 3, 1), // legacy: 46MiB, p=1 (kept for decrypt of old wallets)
-        _ => (47104, 3, 4), // v2: 46MiB, p=4 - harden GPU/ASIC, still interactive (~0.4s)
-    };
-    argon2::Params::new(m_cost, t_cost, p_cost, Some(32)).map_err(|e| {
-        EncryptionError::KeyDerivationError(format!("Invalid Argon2 parameters: {}", e))
-    })
 }
 
 /// Upgrade legacy encrypted data to new base64 format (explicit migration only, no implicit fallback in decrypt)

@@ -337,3 +337,18 @@ fn test_legacy_wallet_toml_parse_without_compression() {
     let parsed: Wallet = toml::from_str(std::str::from_utf8(&decrypted).unwrap()).unwrap();
     assert_eq!(parsed.curve_type, CurveType::K256);
 }
+
+#[test]
+fn wallet_debug_output_redacts_secrets() {
+    let (wallet, _password) = create_test_wallet();
+    let debug = format!("{wallet:?}");
+    assert!(debug.contains("**REDACTED**"), "debug output should redact secrets: {debug}");
+    assert!(
+        !debug.contains(wallet.private_key.as_str()),
+        "debug output must never contain the private key"
+    );
+    assert!(
+        !debug.contains(wallet.seed_phrase.as_str()),
+        "debug output must never contain the seed phrase"
+    );
+}

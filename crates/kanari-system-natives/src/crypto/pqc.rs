@@ -9,7 +9,7 @@ use kanari_crypto::signatures::{
     dilithium2::verify_signature_dilithium2,
     dilithium3::verify_signature_dilithium3,
     dilithium5::verify_signature_dilithium5,
-    falcon::{verify_signature_falcon512, verify_signature_falcon1024},
+    fn_dsa::{verify_signature_fndsa512, verify_signature_fndsa1024},
     hybrid::{verify_ed25519dilithium3, verify_k256dilithium3},
     sphincs::verify_signature_sphincs,
 };
@@ -100,17 +100,17 @@ pub fn make_sphincs_plus_sha256_robust(
     )])
 }
 
-pub fn make_falcon512(gas_cost: InternalGas) -> impl Iterator<Item = (String, NativeFunction)> {
+pub fn make_fn_dsa512(gas_cost: InternalGas) -> impl Iterator<Item = (String, NativeFunction)> {
     crate::helpers::make_module_natives(vec![(
         "verify".to_string(),
-        make_pqc_verify(gas_cost, verify_signature_falcon512),
+        make_pqc_verify(gas_cost, verify_signature_fndsa512),
     )])
 }
 
-pub fn make_falcon1024(gas_cost: InternalGas) -> impl Iterator<Item = (String, NativeFunction)> {
+pub fn make_fn_dsa1024(gas_cost: InternalGas) -> impl Iterator<Item = (String, NativeFunction)> {
     crate::helpers::make_module_natives(vec![(
         "verify".to_string(),
-        make_pqc_verify(gas_cost, verify_signature_falcon1024),
+        make_pqc_verify(gas_cost, verify_signature_fndsa1024),
     )])
 }
 

@@ -14,9 +14,9 @@ use crate::{
         dilithium3::{sign_message_dilithium3, verify_signature_dilithium3},
         dilithium5::{sign_message_dilithium5, verify_signature_dilithium5},
         ed25519::{sign_message_ed25519, verify_batch_ed25519, verify_signature_ed25519},
-        falcon::{
-            sign_message_falcon512, sign_message_falcon1024, verify_signature_falcon512,
-            verify_signature_falcon1024,
+        fn_dsa::{
+            sign_message_fndsa512, sign_message_fndsa1024, verify_signature_fndsa512,
+            verify_signature_fndsa1024,
         },
         hybrid::{
             sign_message_hybrid_ed25519, sign_message_hybrid_k256, verify_ed25519dilithium3,
@@ -32,8 +32,8 @@ pub mod dilithium2;
 pub mod dilithium3;
 pub mod dilithium5;
 pub mod ed25519;
-pub mod falcon;
-pub(crate) mod falcon_provider;
+pub mod fn_dsa;
+pub(crate) mod fn_dsa_provider;
 pub mod groth16;
 pub mod hybrid;
 pub mod k256;
@@ -118,8 +118,8 @@ pub fn sign_message(
         CurveType::Dilithium3 => sign_message_dilithium3(private_key_hex, message),
         CurveType::Dilithium5 => sign_message_dilithium5(private_key_hex, message),
         CurveType::SphincsPlusSha256Robust => sign_message_sphincs(private_key_hex, message),
-        CurveType::Falcon512 => sign_message_falcon512(private_key_hex, message),
-        CurveType::Falcon1024 => sign_message_falcon1024(private_key_hex, message),
+        CurveType::FnDsa512 => sign_message_fndsa512(private_key_hex, message),
+        CurveType::FnDsa1024 => sign_message_fndsa1024(private_key_hex, message),
         // No private key exists for session identities: sign with the
         // session's ephemeral key (`EphemeralKeypair`), never here.
         CurveType::ZkLogin => Err(SignatureError::InvalidPrivateKey(
@@ -179,8 +179,8 @@ pub fn verify_signature_with_curve(
         CurveType::SphincsPlusSha256Robust => {
             verify_signature_sphincs(address_hex, message, signature)
         }
-        CurveType::Falcon512 => verify_signature_falcon512(address_hex, message, signature),
-        CurveType::Falcon1024 => verify_signature_falcon1024(address_hex, message, signature),
+        CurveType::FnDsa512 => verify_signature_fndsa512(address_hex, message, signature),
+        CurveType::FnDsa1024 => verify_signature_fndsa1024(address_hex, message, signature),
         // zkLogin senders (`ZkLogin:0x...`): `signature` is a JSON
         // `ZkLoginTxSignature` bundle, verified against `message` (the tx
         // hash) with the current wall-clock time. See `zk_authenticator`.
@@ -274,13 +274,13 @@ pub fn verify_signature_with_keypair(
             let pqc_pub = keypair.get_pqc_public_key_ref().unwrap_or(&keypair.public_key);
             verify_signature_sphincs(pqc_pub, message, signature)
         }
-        CurveType::Falcon512 => {
+        CurveType::FnDsa512 => {
             let pqc_pub = keypair.get_pqc_public_key_ref().unwrap_or(&keypair.public_key);
-            verify_signature_falcon512(pqc_pub, message, signature)
+            verify_signature_fndsa512(pqc_pub, message, signature)
         }
-        CurveType::Falcon1024 => {
+        CurveType::FnDsa1024 => {
             let pqc_pub = keypair.get_pqc_public_key_ref().unwrap_or(&keypair.public_key);
-            verify_signature_falcon1024(pqc_pub, message, signature)
+            verify_signature_fndsa1024(pqc_pub, message, signature)
         }
         // A KeyPair must never claim this curve (no key material exists);
         // fail closed rather than mis-verifying.

@@ -4,10 +4,10 @@
 use sha3::{Digest, Sha3_256};
 use zeroize::Zeroizing;
 
-use crate::signatures::falcon_provider::{
-    generate_falcon512_keypair_bytes, generate_falcon512_keypair_bytes_from_seed,
-    generate_falcon1024_keypair_bytes, generate_falcon1024_keypair_bytes_from_seed,
-    validate_falcon512_secret_public, validate_falcon1024_secret_public,
+use crate::signatures::fn_dsa_provider::{
+    generate_fndsa512_keypair_bytes, generate_fndsa512_keypair_bytes_from_seed,
+    generate_fndsa1024_keypair_bytes, generate_fndsa1024_keypair_bytes_from_seed,
+    validate_fndsa512_secret_public, validate_fndsa1024_secret_public,
 };
 use crate::signatures::ml_dsa_provider::{
     ML_DSA_44_PUBLIC_KEY_BYTES, ML_DSA_65_PUBLIC_KEY_BYTES, ML_DSA_87_PUBLIC_KEY_BYTES,
@@ -21,29 +21,33 @@ use crate::signatures::slh_dsa_provider::{
 };
 
 use super::{
-    CurveType, KANAFALCON_PREFIX, KANAMLDSA_PREFIX, KANAPQC_PREFIX, KANASLHDSA_PREFIX, KeyError,
+    CurveType, KANAFN_DSA_PREFIX, KANAMLDSA_PREFIX, KANAPQC_PREFIX, KANASLHDSA_PREFIX, KeyError,
     KeyPair, secure_hex_encode,
 };
 
 pub(super) fn generate_dilithium2_keypair() -> Result<KeyPair, KeyError> {
-    let (public_key, secret_key) = generate_mldsa44_keypair_bytes();
+    let (public_key, secret_key) =
+        generate_mldsa44_keypair_bytes().map_err(|e| KeyError::GenerationFailed(e.to_string()))?;
     pqc_keypair_from_parts(&public_key, &secret_key, CurveType::Dilithium2, true, KANAMLDSA_PREFIX)
 }
 
 pub(super) fn generate_dilithium3_keypair() -> Result<KeyPair, KeyError> {
-    let (public_key, secret_key) = generate_mldsa65_keypair_bytes();
+    let (public_key, secret_key) =
+        generate_mldsa65_keypair_bytes().map_err(|e| KeyError::GenerationFailed(e.to_string()))?;
     pqc_keypair_from_parts(&public_key, &secret_key, CurveType::Dilithium3, true, KANAMLDSA_PREFIX)
 }
 
 pub(super) fn generate_dilithium5_keypair() -> Result<KeyPair, KeyError> {
-    let (public_key, secret_key) = generate_mldsa87_keypair_bytes();
+    let (public_key, secret_key) =
+        generate_mldsa87_keypair_bytes().map_err(|e| KeyError::GenerationFailed(e.to_string()))?;
     pqc_keypair_from_parts(&public_key, &secret_key, CurveType::Dilithium5, true, KANAMLDSA_PREFIX)
 }
 
 pub(super) fn generate_sphincs_keypair() -> Result<KeyPair, KeyError> {
     #[cfg(feature = "slh-dsa")]
     {
-        let (public_key, secret_key) = generate_slh_dsa_sha2_256f_keypair_bytes();
+        let (public_key, secret_key) = generate_slh_dsa_sha2_256f_keypair_bytes()
+            .map_err(|e| KeyError::GenerationFailed(e.to_string()))?;
         pqc_keypair_from_parts(
             &public_key,
             &secret_key,
@@ -61,25 +65,25 @@ pub(super) fn generate_sphincs_keypair() -> Result<KeyPair, KeyError> {
     }
 }
 
-pub(super) fn generate_falcon512_keypair() -> Result<KeyPair, KeyError> {
-    let (public_key, secret_key) = generate_falcon512_keypair_bytes()
-        .map_err(|e| KeyError::GenerationFailed(e.to_string()))?;
-    pqc_keypair_from_parts(&public_key, &secret_key, CurveType::Falcon512, true, KANAFALCON_PREFIX)
+pub(super) fn generate_fndsa512_keypair() -> Result<KeyPair, KeyError> {
+    let (public_key, secret_key) =
+        generate_fndsa512_keypair_bytes().map_err(|e| KeyError::GenerationFailed(e.to_string()))?;
+    pqc_keypair_from_parts(&public_key, &secret_key, CurveType::FnDsa512, true, KANAFN_DSA_PREFIX)
 }
 
-pub(super) fn generate_falcon1024_keypair() -> Result<KeyPair, KeyError> {
-    let (public_key, secret_key) = generate_falcon1024_keypair_bytes()
+pub(super) fn generate_fndsa1024_keypair() -> Result<KeyPair, KeyError> {
+    let (public_key, secret_key) = generate_fndsa1024_keypair_bytes()
         .map_err(|e| KeyError::GenerationFailed(e.to_string()))?;
-    pqc_keypair_from_parts(&public_key, &secret_key, CurveType::Falcon1024, true, KANAFALCON_PREFIX)
+    pqc_keypair_from_parts(&public_key, &secret_key, CurveType::FnDsa1024, true, KANAFN_DSA_PREFIX)
 }
 
 /// Seed length required by [`sphincs_keypair_from_seed`]: three 32-byte
 /// components (sk_seed || sk_prf || pk_seed) for SLH-DSA-SHA2-256f.
 pub(super) const SLH_DSA_MNEMONIC_SEED_BYTES: usize = 96;
 
-/// Seed length fed to the Falcon deterministic key generator (absorbed into
+/// Seed length fed to the FnDsa deterministic key generator (absorbed into
 /// SHAKE256 internally; matches the 48-byte seed used by random generation).
-pub(super) const FALCON_MNEMONIC_SEED_BYTES: usize = 48;
+pub(super) const FN_DSA_MNEMONIC_SEED_BYTES: usize = 48;
 
 /// Deterministically build a Dilithium2 (ML-DSA-44) keypair from a 32-byte seed.
 ///
@@ -146,25 +150,25 @@ pub(super) fn sphincs_keypair_from_seed(_seed: &[u8]) -> Result<KeyPair, KeyErro
 /// Deterministically build an FN-DSA-512 keypair from caller-supplied seed bytes.
 ///
 /// The seed is absorbed into SHAKE256 by the provider; pass at least 32 bytes
-/// of domain-separated entropy. The stored secret is the full Falcon private
+/// of domain-separated entropy. The stored secret is the full FnDsa private
 /// key, identical in format to randomly generated keys.
-pub(super) fn falcon512_keypair_from_seed(seed: &[u8]) -> Result<KeyPair, KeyError> {
+pub(super) fn fndsa512_keypair_from_seed(seed: &[u8]) -> Result<KeyPair, KeyError> {
     if seed.is_empty() {
         return Err(KeyError::InvalidPrivateKey);
     }
-    let (public_key, secret_key) = generate_falcon512_keypair_bytes_from_seed(seed)
+    let (public_key, secret_key) = generate_fndsa512_keypair_bytes_from_seed(seed)
         .map_err(|e| KeyError::GenerationFailed(e.to_string()))?;
-    pqc_keypair_from_parts(&public_key, &secret_key, CurveType::Falcon512, true, KANAFALCON_PREFIX)
+    pqc_keypair_from_parts(&public_key, &secret_key, CurveType::FnDsa512, true, KANAFN_DSA_PREFIX)
 }
 
 /// Deterministically build an FN-DSA-1024 keypair from caller-supplied seed bytes.
-pub(super) fn falcon1024_keypair_from_seed(seed: &[u8]) -> Result<KeyPair, KeyError> {
+pub(super) fn fndsa1024_keypair_from_seed(seed: &[u8]) -> Result<KeyPair, KeyError> {
     if seed.is_empty() {
         return Err(KeyError::InvalidPrivateKey);
     }
-    let (public_key, secret_key) = generate_falcon1024_keypair_bytes_from_seed(seed)
+    let (public_key, secret_key) = generate_fndsa1024_keypair_bytes_from_seed(seed)
         .map_err(|e| KeyError::GenerationFailed(e.to_string()))?;
-    pqc_keypair_from_parts(&public_key, &secret_key, CurveType::Falcon1024, true, KANAFALCON_PREFIX)
+    pqc_keypair_from_parts(&public_key, &secret_key, CurveType::FnDsa1024, true, KANAFN_DSA_PREFIX)
 }
 
 pub(super) fn keypair_from_pqc_private_key(
@@ -174,7 +178,7 @@ pub(super) fn keypair_from_pqc_private_key(
 ) -> Result<KeyPair, KeyError> {
     let raw_for_pqc = raw_private_key.strip_prefix(KANAMLDSA_PREFIX).unwrap_or(raw_private_key);
     let raw_for_pqc = raw_for_pqc.strip_prefix(KANASLHDSA_PREFIX).unwrap_or(raw_for_pqc);
-    let raw_for_pqc = raw_for_pqc.strip_prefix(KANAFALCON_PREFIX).unwrap_or(raw_for_pqc);
+    let raw_for_pqc = raw_for_pqc.strip_prefix(KANAFN_DSA_PREFIX).unwrap_or(raw_for_pqc);
     let raw_for_pqc = raw_for_pqc.strip_prefix(KANAPQC_PREFIX).unwrap_or(raw_for_pqc);
     let Some((secret_hex, public_key_hex)) = raw_for_pqc.split_once(':') else {
         return Err(KeyError::InvalidPrivateKey);
@@ -188,14 +192,14 @@ pub(super) fn keypair_from_pqc_private_key(
             address_from_pqc_public_key_bytes(&public_key_bytes)
         }
         CurveType::SphincsPlusSha256Robust => address_from_pqc_public_key_hex(public_key_hex),
-        CurveType::Falcon512 | CurveType::Falcon1024 => {
+        CurveType::FnDsa512 | CurveType::FnDsa1024 => {
             address_from_pqc_public_key_bytes(&public_key_bytes)
         }
         _ => return Err(KeyError::InvalidPrivateKey),
     };
     let formatted_private_key = if private_key.starts_with(KANAMLDSA_PREFIX)
         || private_key.starts_with(KANASLHDSA_PREFIX)
-        || private_key.starts_with(KANAFALCON_PREFIX)
+        || private_key.starts_with(KANAFN_DSA_PREFIX)
         || private_key.starts_with(KANAPQC_PREFIX)
     {
         private_key.to_string()
@@ -224,12 +228,12 @@ pub(super) fn validate_pqc_secret_and_public(
         CurveType::SphincsPlusSha256Robust => {
             return validate_slh_dsa_secret_public(secret_bytes, public_key_bytes);
         }
-        CurveType::Falcon512 => {
-            return validate_falcon512_secret_public(secret_bytes, public_key_bytes)
+        CurveType::FnDsa512 => {
+            return validate_fndsa512_secret_public(secret_bytes, public_key_bytes)
                 .map_err(|_| KeyError::InvalidPrivateKey);
         }
-        CurveType::Falcon1024 => {
-            return validate_falcon1024_secret_public(secret_bytes, public_key_bytes)
+        CurveType::FnDsa1024 => {
+            return validate_fndsa1024_secret_public(secret_bytes, public_key_bytes)
                 .map_err(|_| KeyError::InvalidPrivateKey);
         }
         _ => return Err(KeyError::InvalidPrivateKey),

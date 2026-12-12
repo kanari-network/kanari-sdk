@@ -3,46 +3,46 @@
 
 use zeroize::Zeroizing;
 
-use crate::{SignatureError, signatures::falcon_provider};
+use crate::{SignatureError, signatures::fn_dsa_provider};
 
-pub fn verify_signature_falcon512(
+pub fn verify_signature_fndsa512(
     address_hex: &str,
     message: &[u8],
     signature: &[u8],
 ) -> Result<bool, SignatureError> {
     let public_key_bytes = decode_public_key(address_hex)?;
-    if public_key_bytes.len() != falcon_provider::FALCON512_PUBLIC_KEY_BYTES {
+    if public_key_bytes.len() != fn_dsa_provider::FN_DSA512_PUBLIC_KEY_BYTES {
         return Err(SignatureError::InvalidPublicKey("Invalid FN-DSA-512 public key".to_string()));
     }
-    falcon_provider::verify_falcon512(&public_key_bytes, message, signature)
+    fn_dsa_provider::verify_fndsa512(&public_key_bytes, message, signature)
 }
 
-pub fn verify_signature_falcon1024(
+pub fn verify_signature_fndsa1024(
     address_hex: &str,
     message: &[u8],
     signature: &[u8],
 ) -> Result<bool, SignatureError> {
     let public_key_bytes = decode_public_key(address_hex)?;
-    if public_key_bytes.len() != falcon_provider::FALCON1024_PUBLIC_KEY_BYTES {
+    if public_key_bytes.len() != fn_dsa_provider::FN_DSA1024_PUBLIC_KEY_BYTES {
         return Err(SignatureError::InvalidPublicKey("Invalid FN-DSA-1024 public key".to_string()));
     }
-    falcon_provider::verify_falcon1024(&public_key_bytes, message, signature)
+    fn_dsa_provider::verify_fndsa1024(&public_key_bytes, message, signature)
 }
 
-pub fn sign_message_falcon512(
+pub fn sign_message_fndsa512(
     private_key_hex: &str,
     message: &[u8],
 ) -> Result<Vec<u8>, SignatureError> {
     let secret_key = decode_secret_key(private_key_hex)?;
-    falcon_provider::sign_falcon512(&secret_key, message)
+    fn_dsa_provider::sign_fndsa512(&secret_key, message)
 }
 
-pub fn sign_message_falcon1024(
+pub fn sign_message_fndsa1024(
     private_key_hex: &str,
     message: &[u8],
 ) -> Result<Vec<u8>, SignatureError> {
     let secret_key = decode_secret_key(private_key_hex)?;
-    falcon_provider::sign_falcon1024(&secret_key, message)
+    fn_dsa_provider::sign_fndsa1024(&secret_key, message)
 }
 
 fn decode_public_key(public_key_hex: &str) -> Result<Vec<u8>, SignatureError> {

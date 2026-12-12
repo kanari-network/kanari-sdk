@@ -1,6 +1,7 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(feature = "slh-dsa")]
 use slh_dsa::{
     Sha2_256f, Signature, SigningKey, VerifyingKey,
     signature::{Keypair, Signer, Verifier},
@@ -13,14 +14,25 @@ pub const SLH_DSA_SHA2_256F_PUBLIC_KEY_BYTES: usize = 64;
 pub const SLH_DSA_SHA2_256F_PRIVATE_KEY_BYTES: usize = 128;
 pub const SLH_DSA_SHA2_256F_SIGNATURE_BYTES: usize = 49_856;
 
-pub fn generate_slh_dsa_sha2_256f_keypair_bytes() -> (Vec<u8>, Zeroizing<Vec<u8>>) {
+#[cfg(feature = "slh-dsa")]
+pub fn generate_slh_dsa_sha2_256f_keypair_bytes()
+-> Result<(Vec<u8>, Zeroizing<Vec<u8>>), SignatureError> {
     let mut rng = rand::rng();
     let signing_key = SigningKey::<Sha2_256f>::new(&mut rng);
     let public_key = signing_key.verifying_key().to_bytes().as_slice().to_vec();
     let private_key = Zeroizing::new(signing_key.to_bytes().as_slice().to_vec());
-    (public_key, private_key)
+    Ok((public_key, private_key))
 }
 
+#[cfg(not(feature = "slh-dsa"))]
+pub fn generate_slh_dsa_sha2_256f_keypair_bytes()
+-> Result<(Vec<u8>, Zeroizing<Vec<u8>>), SignatureError> {
+    Err(SignatureError::InvalidPrivateKey(
+        "SLH-DSA-SHA2-256f requires slh-dsa or pqc feature".to_string(),
+    ))
+}
+
+#[cfg(feature = "slh-dsa")]
 pub fn sign_slh_dsa_sha2_256f(
     private_key_bytes: &[u8],
     message: &[u8],
@@ -38,6 +50,17 @@ pub fn sign_slh_dsa_sha2_256f(
     Ok(signature.to_bytes().as_slice().to_vec())
 }
 
+#[cfg(not(feature = "slh-dsa"))]
+pub fn sign_slh_dsa_sha2_256f(
+    _private_key_bytes: &[u8],
+    _message: &[u8],
+) -> Result<Vec<u8>, SignatureError> {
+    Err(SignatureError::InvalidPrivateKey(
+        "SLH-DSA-SHA2-256f requires slh-dsa or pqc feature".to_string(),
+    ))
+}
+
+#[cfg(feature = "slh-dsa")]
 pub fn verify_slh_dsa_sha2_256f(
     public_key_bytes: &[u8],
     message: &[u8],
@@ -62,6 +85,18 @@ pub fn verify_slh_dsa_sha2_256f(
     Ok(verifying_key.verify(message, &signature).is_ok())
 }
 
+#[cfg(not(feature = "slh-dsa"))]
+pub fn verify_slh_dsa_sha2_256f(
+    _public_key_bytes: &[u8],
+    _message: &[u8],
+    _signature: &[u8],
+) -> Result<bool, SignatureError> {
+    Err(SignatureError::InvalidPublicKey(
+        "SLH-DSA-SHA2-256f requires slh-dsa or pqc feature".to_string(),
+    ))
+}
+
+#[cfg(feature = "slh-dsa")]
 pub fn validate_slh_dsa_sha2_256f_secret_public(
     private_key_bytes: &[u8],
     public_key_bytes: &[u8],
@@ -88,4 +123,14 @@ pub fn validate_slh_dsa_sha2_256f_secret_public(
     }
 
     Ok(())
+}
+
+#[cfg(not(feature = "slh-dsa"))]
+pub fn validate_slh_dsa_sha2_256f_secret_public(
+    _private_key_bytes: &[u8],
+    _public_key_bytes: &[u8],
+) -> Result<(), SignatureError> {
+    Err(SignatureError::InvalidPrivateKey(
+        "SLH-DSA-SHA2-256f requires slh-dsa or pqc feature".to_string(),
+    ))
 }

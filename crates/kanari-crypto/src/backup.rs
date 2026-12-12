@@ -13,7 +13,6 @@ use thiserror::Error;
 
 use crate::Keystore;
 use crate::encryption::{decrypt_data, encrypt_data};
-use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hmac::{KeyInit, Mac, SimpleHmac};
 use rand::{TryRng, rngs::SysRng};
@@ -371,14 +370,10 @@ fn derive_backup_hmac_key_argon2(
     salt: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, BackupError> {
     let pwd_zero = Zeroizing::new(password.to_vec());
-    let params = Params::new(47104, 3, 4, Some(32))
+    let params = crate::hashs::argon2::production_params()
         .map_err(|e| BackupError::EncryptionError(format!("Invalid Argon2 params: {}", e)))?;
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut out = vec![0u8; 32];
-    argon2
-        .hash_password_into(&pwd_zero, salt, &mut out)
-        .map_err(|e| BackupError::EncryptionError(format!("Argon2 HMAC KDF failed: {}", e)))?;
-    Ok(Zeroizing::new(out))
+    crate::hashs::argon2::derive_key_argon2id(&pwd_zero, salt, params)
+        .map_err(|e| BackupError::EncryptionError(format!("Argon2 HMAC KDF failed: {}", e)))
 }
 
 #[cfg(test)]

@@ -154,8 +154,8 @@ pub async fn register(
             "sphincsplus" | "sphincs" | "sphincs_sha256_robust" | "SphincsPlusSha256Robust" => {
                 Some(CurveType::SphincsPlusSha256Robust)
             }
-            "falcon512" => Some(CurveType::Falcon512),
-            "falcon1024" => Some(CurveType::Falcon1024),
+            "falcon512" | "fndsa512" | "fn-dsa-512" => Some(CurveType::FnDsa512),
+            "falcon1024" | "fndsa1024" | "fn-dsa-1024" => Some(CurveType::FnDsa1024),
 
             // Hybrid Schemes
             "ed25519dilithium3" => Some(CurveType::Ed25519Dilithium3),

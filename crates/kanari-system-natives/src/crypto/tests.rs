@@ -41,8 +41,8 @@ mod tests {
         assert_eq!(params.dilithium3_verify, 0.into());
         assert_eq!(params.dilithium5_verify, 0.into());
         assert_eq!(params.sphincs_plus_sha256_robust_verify, 0.into());
-        assert_eq!(params.falcon512_verify, 0.into());
-        assert_eq!(params.falcon1024_verify, 0.into());
+        assert_eq!(params.fn_dsa512_verify, 0.into());
+        assert_eq!(params.fn_dsa1024_verify, 0.into());
         assert_eq!(params.ed25519_dilithium3_verify, 0.into());
         assert_eq!(params.k256_dilithium3_verify, 0.into());
         assert_eq!(params.rs256_verify, 0.into());
@@ -67,8 +67,8 @@ mod tests {
             ("dilithium3_verify", p.dilithium3_verify),
             ("dilithium5_verify", p.dilithium5_verify),
             ("sphincs_verify", p.sphincs_plus_sha256_robust_verify),
-            ("falcon512_verify", p.falcon512_verify),
-            ("falcon1024_verify", p.falcon1024_verify),
+            ("fn_dsa512_verify", p.fn_dsa512_verify),
+            ("fn_dsa1024_verify", p.fn_dsa1024_verify),
             ("ed25519_dilithium3_verify", p.ed25519_dilithium3_verify),
             ("k256_dilithium3_verify", p.k256_dilithium3_verify),
             ("rs256_verify", p.rs256_verify),

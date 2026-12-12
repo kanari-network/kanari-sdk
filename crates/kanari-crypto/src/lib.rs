@@ -5,7 +5,7 @@
 //!
 //! This crate provides comprehensive cryptographic operations supporting:
 //! - **Classical Elliptic Curve Cryptography (ECC)**: K256, P256, Ed25519
-//! - **Post-Quantum Cryptography (PQC)**: ML-DSA/Dilithium-compatible, Falcon/FN-DSA, SPHINCS+/SLH-DSA
+//! - **Post-Quantum Cryptography (PQC)**: ML-DSA/Dilithium-compatible, FnDsa/FN-DSA, SPHINCS+/SLH-DSA
 //! - **Hybrid Cryptography**: Combined classical + PQC schemes for quantum-safe transition
 //! - Key generation and management
 //! - Digital signatures (RFC-8032 compliant Ed25519, ECC, PQC)
@@ -26,7 +26,7 @@
 //! - **Dilithium2**: Fast lattice-based signatures (~2.5KB), NIST Level 2 security
 //! - **Dilithium3**: Balanced lattice-based signatures (~4KB), NIST Level 3 security (Recommended)
 //! - **Dilithium5**: Maximum security lattice-based signatures (~5KB), NIST Level 5 security
-//! - **Falcon512/1024**: Compact lattice-based signatures for PQC verification paths
+//! - **FnDsa512/1024**: Compact lattice-based signatures for PQC verification paths
 //! - **SPHINCS+/SLH-DSA**: Hash-based signatures (~50KB), conservative long-term storage option
 //!
 //! ## Hybrid Schemes (Classical + PQC)

@@ -36,10 +36,12 @@ rayon.workspace = true
 # Post-Quantum Cryptography (PQC) - NIST Standards
 ml-dsa = { workspace = true, optional = true }  # Pure Rust FIPS 204 ML-DSA provider
 slh-dsa = { workspace = true, optional = true } # Pure Rust FIPS 205 SLH-DSA provider
-falcon = { workspace = true, optional = true }  # Pure Rust FIPS 206 FN-DSA/Falcon provider
+fn-dsa = { workspace = true, optional = true }  # Reference FN-DSA (FIPS 206) provider
+getrandom = { workspace = true, optional = true }
 
-# Make blake3 optional and enabled via the blake3 feature
-blake3 = { workspace = true, optional = true }
+# Blake3 is a required core hash primitive for this crate (like sha2/sha3
+# above); it is not feature-optional.
+blake3.workspace = true
 
 # Classical crypto via AWS-LC (already a transitive dependency; promoted to direct
 # for KEM / key-agreement support). Uses prebuilt NASM to avoid requiring a
@@ -92,10 +94,10 @@ name = "signature_schemes"
 harness = false
 
 [features]
-# keep blake3 optional in Cargo.toml but enable it in the crate default features
-default = ["blake3", "pqc"]
+default = ["pqc"]
 # Enable maintained PQC providers when `pqc` feature is activated
-pqc = ["ml-dsa", "falcon", "slh-dsa"]
+fn-dsa = ["dep:fn-dsa", "dep:getrandom"]
+pqc = ["ml-dsa", "fn-dsa", "slh-dsa"]
 experimental-slh-dsa = ["slh-dsa"]
-experimental-falcon = ["falcon"]
+experimental-fn-dsa = ["fn-dsa"]
 hybrid = ["pqc"]                      # Hybrid classical + PQC schemes
