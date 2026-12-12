@@ -26,6 +26,7 @@
 //! the reserved-gas coin balance) over any base view.
 
 use anyhow::{Context, Result};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
@@ -75,32 +76,57 @@ pub fn live_objects(
     store: &PersistentStore,
     view: Option<&StateViewRef>,
 ) -> Result<BTreeMap<String, StoredObject>> {
+    // Record decoding is independent per entry and sits on the apply/root
+    // critical path at large states, so decode in parallel; error
+    // semantics are unchanged (any malformed record fails closed,
+    // non-canonical ids are skipped).
+    let store_entries = store.logical_entries_filtered(|k| k.starts_with(b"object:"))?;
+    let decoded: Vec<Option<(String, StoredObject)>> = store_entries
+        .par_iter()
+        .map(|(key, value)| -> Result<Option<(String, StoredObject)>> {
+            let raw_id = std::str::from_utf8(&key[b"object:".len()..])
+                .context("Canonical object key contains a non-UTF-8 id")?;
+            let Some(id) = kanari_types::object::canonical_object_id(raw_id) else {
+                return Ok(None);
+            };
+            let object: StoredObject =
+                bcs::from_bytes(value).with_context(|| format!("Malformed object record {id}"))?;
+            Ok(Some((id, object)))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut objects: BTreeMap<String, StoredObject> = BTreeMap::new();
-    for (key, value) in store.logical_entries_filtered(|k| k.starts_with(b"object:"))? {
-        let raw_id = std::str::from_utf8(&key[b"object:".len()..])
-            .context("Canonical object key contains a non-UTF-8 id")?;
-        let Some(id) = kanari_types::object::canonical_object_id(raw_id) else {
-            continue;
-        };
-        let object: StoredObject =
-            bcs::from_bytes(&value).with_context(|| format!("Malformed object record {id}"))?;
+    for (id, object) in decoded.into_iter().flatten() {
         objects.insert(id, object);
     }
     if let Some(view) = view {
-        for (key, value) in view.materialize() {
-            let Some(raw_id) = key.strip_prefix(b"object:") else {
-                continue;
-            };
-            let Ok(raw_id) = std::str::from_utf8(raw_id) else {
-                continue;
-            };
-            let Some(id) = kanari_types::object::canonical_object_id(raw_id) else {
-                continue;
-            };
-            match value {
-                Some(bytes) => {
-                    let object: StoredObject = bcs::from_bytes(&bytes)
-                        .with_context(|| format!("Malformed object record {id}"))?;
+        let materialized = view.materialize();
+        let decoded: Vec<Option<(String, Option<StoredObject>)>> = materialized
+            .par_iter()
+            .map(|(key, value)| -> Result<Option<(String, Option<StoredObject>)>> {
+                let Some(raw_id) = key.strip_prefix(b"object:") else {
+                    return Ok(None);
+                };
+                let Ok(raw_id) = std::str::from_utf8(raw_id) else {
+                    return Ok(None);
+                };
+                let Some(id) = kanari_types::object::canonical_object_id(raw_id) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    id.clone(),
+                    match value {
+                        Some(bytes) => Some(
+                            bcs::from_bytes(bytes)
+                                .with_context(|| format!("Malformed object record {id}"))?,
+                        ),
+                        None => None,
+                    },
+                )))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (id, object) in decoded.into_iter().flatten() {
+            match object {
+                Some(object) => {
                     objects.insert(id, object);
                 }
                 None => {
