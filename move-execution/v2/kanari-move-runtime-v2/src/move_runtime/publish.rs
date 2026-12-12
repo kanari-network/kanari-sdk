@@ -143,7 +143,8 @@ impl MoveRuntime {
             let vm_guard = self.read_vm();
             let mut session = self.create_session_with_storage_ext(&vm_guard);
 
-            let provided_gas_limit = gas_info.map_or(1_000_000, |(limit, _)| limit);
+            let provided_gas_limit =
+                gas_info.map_or(super::protocol::DEFAULT_EXECUTION_GAS_LIMIT, |(limit, _)| limit);
             let mut metered_gas = crate::kanari_gas_meter::KanariGasMeter::new(provided_gas_limit);
 
             session
@@ -286,7 +287,8 @@ impl MoveRuntime {
         let (move_changeset, events, vm_gas_used) = {
             let vm_guard = self.read_vm();
             let mut session = self.create_session_with_storage_ext(&vm_guard);
-            let provided_gas_limit = gas_info.map_or(1_000_000, |(limit, _)| limit);
+            let provided_gas_limit =
+                gas_info.map_or(super::protocol::DEFAULT_EXECUTION_GAS_LIMIT, |(limit, _)| limit);
             let mut metered_gas = crate::kanari_gas_meter::KanariGasMeter::new(provided_gas_limit);
 
             // One bundle publish: the package is all-or-nothing, and the VM

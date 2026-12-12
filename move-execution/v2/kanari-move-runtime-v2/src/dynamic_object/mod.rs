@@ -1,7 +1,10 @@
 use anyhow::{Result, anyhow};
+use kanari_types::address::Address;
 use kanari_types::object::{INITIAL_OBJECT_VERSION, UIDRecord, canonical_object_id};
 use kanari_types::transaction::ObjectOwnerKind;
 use move_core_types::account_address::AccountAddress;
+use move_core_types::language_storage::StructTag;
+use std::str::FromStr;
 
 use crate::changeset::CreatedObject;
 
@@ -9,6 +12,30 @@ use crate::changeset::CreatedObject;
 /// `0x2::dynamic_object_field::Wrapper<Name>`.
 pub fn is_dynamic_object_field_name_type(name_type: &str) -> bool {
     name_type.contains("::dynamic_object_field::Wrapper<")
+}
+
+pub const DYNAMIC_FIELD_MODULE: &str = "dynamic_field";
+pub const DYNAMIC_FIELD_STRUCT: &str = "Field";
+
+/// Canonical `0x2::dynamic_field::Field<K, V>` type predicate
+/// (address-strict, exactly two type parameters).
+pub fn is_dynamic_field_type(type_name: &str) -> bool {
+    StructTag::from_str(type_name).is_ok_and(|tag| {
+        tag.address == Address::kanari_system_account_address()
+            && tag.module.as_str() == DYNAMIC_FIELD_MODULE
+            && tag.name.as_str() == DYNAMIC_FIELD_STRUCT
+            && tag.type_params.len() == 2
+    })
+}
+
+/// Canonical prefix of a dynamic-field object type (`0x2::dynamic_field::Field<`).
+pub fn dynamic_field_type_prefix() -> String {
+    format!(
+        "{}::{}::{}<",
+        Address::KANARI_SYSTEM_ADDRESS,
+        DYNAMIC_FIELD_MODULE,
+        DYNAMIC_FIELD_STRUCT
+    )
 }
 
 /// Extract child object id (UID) from a DOF field value bytes.

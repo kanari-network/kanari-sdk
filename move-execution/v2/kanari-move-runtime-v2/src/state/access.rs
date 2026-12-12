@@ -117,8 +117,12 @@ impl StateManager {
         if batch_keys.is_empty() {
             return Ok(());
         }
-        // Deterministic application order for the counters below.
-        batch_keys.sort_unstable_by(|a, b| kanari_types::bcs_codec::serialized_key_cmp(a, b));
+        // Deterministic application order for the counters below. The
+        // comparator is a total order over keys, so parallel sorting
+        // yields the identical sequence (duplicates are adjacent either
+        // way and removed by the dedup that follows).
+        use rayon::prelude::*;
+        batch_keys.par_sort_unstable_by(|a, b| kanari_types::bcs_codec::serialized_key_cmp(a, b));
         batch_keys.dedup();
 
         let epoch = self.access_epoch.checked_add(1).context("State access epoch overflow")?;

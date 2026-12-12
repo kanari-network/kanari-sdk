@@ -302,7 +302,7 @@ impl StateManager {
                     );
                 }
             }
-            let decoded = if Self::is_dynamic_field_type(&object.type_name) {
+            let decoded = if crate::dynamic_object::is_dynamic_field_type(&object.type_name) {
                 self.decode_dynamic_field_locked_values(
                     object_id,
                     &object.type_name,
@@ -432,15 +432,6 @@ impl StateManager {
         }
         namespace_balance_identities(object_id, &mut values);
         Ok(values)
-    }
-
-    fn is_dynamic_field_type(type_name: &str) -> bool {
-        StructTag::from_str(type_name).is_ok_and(|tag| {
-            tag.address.to_hex_literal() == "0x2"
-                && tag.module.as_str() == "dynamic_field"
-                && tag.name.as_str() == "Field"
-                && tag.type_params.len() == 2
-        })
     }
 
     fn decode_dynamic_field_locked_values(

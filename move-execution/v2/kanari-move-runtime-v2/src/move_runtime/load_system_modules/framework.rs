@@ -397,25 +397,23 @@ impl super::super::MoveRuntime {
     }
 }
 
-pub fn load_embedded_move_stdlib_modules() -> Result<Vec<DiscoveredModule>> {
-    let spec = framework_spec("stdlib")?;
+fn load_embedded_modules_for_label(label: &str) -> Result<Vec<DiscoveredModule>> {
+    let spec = framework_spec(label)?;
     let set = spec.set;
-    let std_addr = AccountAddress::from_hex_literal(set.address)?;
-    topo_sort_modules(discover_embedded_modules(set.embedded, std_addr))
+    let address = AccountAddress::from_hex_literal(set.address)?;
+    topo_sort_modules(discover_embedded_modules(set.embedded, address))
+}
+
+pub fn load_embedded_move_stdlib_modules() -> Result<Vec<DiscoveredModule>> {
+    load_embedded_modules_for_label("stdlib")
 }
 
 pub fn load_embedded_kanari_governance_modules() -> Result<Vec<DiscoveredModule>> {
-    let spec = framework_spec("governance")?;
-    let set = spec.set;
-    let governance_addr = AccountAddress::from_hex_literal(set.address)?;
-    topo_sort_modules(discover_embedded_modules(set.embedded, governance_addr))
+    load_embedded_modules_for_label("governance")
 }
 
 pub fn load_embedded_kanari_system_modules() -> Result<Vec<DiscoveredModule>> {
-    let spec = framework_spec("system")?;
-    let set = spec.set;
-    let system_addr = AccountAddress::from_hex_literal(set.address)?;
-    topo_sort_modules(discover_embedded_modules(set.embedded, system_addr))
+    load_embedded_modules_for_label("system")
 }
 
 #[cfg(test)]

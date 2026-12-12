@@ -547,7 +547,8 @@ impl MoveRuntime {
         }
 
         // Extensions are already added by create_session_with_storage_ext() - no need to add again
-        let provided_gas_limit = gas_info.map_or(1_000_000, |(limit, _)| limit);
+        let provided_gas_limit =
+            gas_info.map_or(super::protocol::DEFAULT_EXECUTION_GAS_LIMIT, |(limit, _)| limit);
         let mut metered_gas = crate::kanari_gas_meter::KanariGasMeter::new(provided_gas_limit);
         let execution_result = if bypass_entry_check {
             session.execute_function_bypass_visibility(

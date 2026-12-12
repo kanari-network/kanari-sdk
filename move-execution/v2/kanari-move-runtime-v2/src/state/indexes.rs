@@ -21,6 +21,9 @@ use crate::common::keys::{
 };
 use kanari_types::collection::CollectionModule;
 use kanari_types::krc_721::Krc721Module;
+use kanari_types::layout::MOVE_UID_BYTES;
+use move_core_types::account_address::AccountAddress;
+use rayon::prelude::*;
 
 impl StateManager {
     /// Remove `object_index` entries that no longer have a backing object record.
@@ -280,60 +283,76 @@ impl StateManager {
         indexes.insert(NFT_COLLECTION_INDEX_KEY.to_vec(), BTreeSet::new());
         indexes.insert(MODULE_INDEX_KEY.to_vec(), BTreeSet::new());
 
-        for (id, object) in self.collect_live_objects()? {
-            indexes.entry(OBJECT_INDEX_KEY.to_vec()).or_default().insert(id.clone());
-            if let Some(key) = owned_index_key(&object.owner, &object.owner_kind) {
-                indexes.entry(key).or_default().insert(id.clone());
-            }
-            if matches!(object.owner_kind, ObjectOwnerKind::AddressOwner(_)) {
-                indexes
-                    .entry(OWNER_INDEX_KEY.to_vec())
-                    .or_default()
-                    .insert(object.owner.to_hex_literal());
-            }
-            if kanari_types::package::PackageModule::is_package_type(&object.type_name) {
-                indexes.entry(PACKAGE_INDEX_KEY.to_vec()).or_default().insert(id.clone());
-                // module_index derives from Package objects (publisher +
-                // module names), exactly like the state-root keep-set:
-                // stray `module:` writes without a Package object never
-                // enter either derived view.
-                let package = bcs::from_bytes::<kanari_types::package::Package>(&object.data)
-                    .with_context(|| format!("Malformed Package object {id}"))?;
-                for name in &package.modules {
-                    indexes
-                        .entry(MODULE_INDEX_KEY.to_vec())
-                        .or_default()
-                        .insert(crate::common::keys::module_key(&package.publisher, name));
+        // Per-object membership derivations are independent, so compute
+        // them in parallel and merge serially into the index sets. Error
+        // semantics are unchanged (malformed Package/Nft payloads fail
+        // closed). `module_index` derives from Package objects (publisher
+        // + module names), exactly like the state-root keep-set: stray
+        // `module:` writes without a Package object never enter either
+        // derived view.
+        let objects = self.collect_live_objects()?;
+        let contributions: Vec<Vec<(Vec<u8>, String)>> = objects
+            .par_iter()
+            .map(|(id, object)| -> Result<Vec<(Vec<u8>, String)>> {
+                let mut out = Vec::with_capacity(4);
+                out.push((OBJECT_INDEX_KEY.to_vec(), id.clone()));
+                if let Some(key) = owned_index_key(&object.owner, &object.owner_kind) {
+                    out.push((key, id.clone()));
                 }
-            }
-            if CollectionModule::is_collection_type(&object.type_name) {
-                indexes.entry(NFT_COLLECTION_INDEX_KEY.to_vec()).or_default().insert(id.clone());
-            }
-            if Krc721Module::is_nft_object_type(&object.type_name) {
-                // `Nft` BCS layout: UID (32 bytes) followed by the embedded
-                // `collection` address — the same value `MintLog` carried,
-                // so membership derives from the object itself. Standalone
-                // mints use the zero address and were never event-indexed.
-                // A truncated payload is corruption, not absence: fail
-                // closed like every other canonical decode on this path.
-                ensure!(
-                    object.data.len() >= 64,
-                    "Malformed KRC-721 Nft object {id}: truncated payload"
-                );
-                let coll_bytes: [u8; 32] = object.data[32..64].try_into().expect("length checked");
-                if coll_bytes.iter().any(|b| *b != 0) {
-                    let coll_addr =
-                        move_core_types::account_address::AccountAddress::from_bytes(coll_bytes)
+                if matches!(object.owner_kind, ObjectOwnerKind::AddressOwner(_)) {
+                    out.push((OWNER_INDEX_KEY.to_vec(), object.owner.to_hex_literal()));
+                }
+                if kanari_types::package::PackageModule::is_package_type(&object.type_name) {
+                    out.push((PACKAGE_INDEX_KEY.to_vec(), id.clone()));
+                    let package = bcs::from_bytes::<kanari_types::package::Package>(&object.data)
+                        .with_context(|| format!("Malformed Package object {id}"))?;
+                    for name in &package.modules {
+                        out.push((
+                            MODULE_INDEX_KEY.to_vec(),
+                            crate::common::keys::module_key(&package.publisher, name),
+                        ));
+                    }
+                }
+                if CollectionModule::is_collection_type(&object.type_name) {
+                    out.push((NFT_COLLECTION_INDEX_KEY.to_vec(), id.clone()));
+                }
+                if Krc721Module::is_nft_object_type(&object.type_name) {
+                    // `Nft` BCS layout: UID (32 bytes) followed by the embedded
+                    // `collection` address — the same value `MintLog` carried,
+                    // so membership derives from the object itself. Standalone
+                    // mints use the zero address and were never event-indexed.
+                    // A truncated payload is corruption, not absence: fail
+                    // closed like every other canonical decode on this path.
+                    ensure!(
+                        object.data.len() >= MOVE_UID_BYTES + AccountAddress::LENGTH,
+                        "Malformed KRC-721 Nft object {id}: truncated payload"
+                    );
+                    let coll_bytes: [u8; AccountAddress::LENGTH] = object.data
+                        [MOVE_UID_BYTES..MOVE_UID_BYTES + AccountAddress::LENGTH]
+                        .try_into()
+                        .expect("length checked");
+                    if coll_bytes.iter().any(|b| *b != 0) {
+                        let coll_addr =
+                            move_core_types::account_address::AccountAddress::from_bytes(
+                                coll_bytes,
+                            )
                             .with_context(|| {
                                 format!(
                                     "Malformed KRC-721 Nft object {id}: invalid collection address"
                                 )
                             })?;
-                    let coll_key = collection_members_key(
-                        &crate::common::ids::object_id_for_address(&coll_addr),
-                    );
-                    indexes.entry(coll_key).or_default().insert(id.clone());
+                        let coll_key = collection_members_key(
+                            &crate::common::ids::object_id_for_address(&coll_addr),
+                        );
+                        out.push((coll_key, id.clone()));
+                    }
                 }
+                Ok(out)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for contribution in contributions {
+            for (key, member) in contribution {
+                indexes.entry(key).or_default().insert(member);
             }
         }
         Ok(indexes)
