@@ -4,6 +4,7 @@
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
 import 'frb_generated.dart';
+
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `parse_curve_type`, `to_keypair_data`
@@ -15,8 +16,10 @@ Future<KeyPairData> generateKeypairApi({required String curveName}) =>
 
 /// Derive a keypair from a mnemonic (BIP39).
 ///
-/// All curves are supported, including post-quantum and hybrid curves, which
-/// derive domain-separated sub-seeds deterministically from the BIP39 seed.
+/// All curves are supported. Every curve derives a sub-seed under the unified
+/// `Kanari-Mnemonic-v2` domain with a per-curve label, so one mnemonic never
+/// reuses raw seed or legacy BIP32 material across curves. Changing a domain
+/// invalidates old addresses.
 Future<KeyPairData> deriveKeypairFromMnemonic({
   required String mnemonic,
   required String curveName,
@@ -27,10 +30,10 @@ Future<KeyPairData> deriveKeypairFromMnemonic({
 
 /// Derive a keypair deterministically from raw seed material.
 ///
-/// `seed` must hold at least 64 bytes (e.g. a BIP39 seed). Classical curves
-/// use the first 32 bytes; post-quantum and hybrid curves derive
-/// domain-separated sub-seeds, so the same seed always reproduces the same
-/// keypair for a given curve.
+/// `seed` must hold at least 64 bytes (e.g. a BIP39 seed). Every curve derives
+/// a domain-separated sub-seed from the full seed, so the same seed always
+/// reproduces the same keypair for a given curve while different curves get
+/// independent key material.
 Future<KeyPairData> deriveKeypairFromSeedApi({
   required List<int> seed,
   required String curveName,
@@ -80,7 +83,9 @@ Future<bool> verifySignatureApi({
 Future<String> generateMnemonicApi({required BigInt wordCount}) =>
     RustLib.instance.api.crateApiGenerateMnemonicApi(wordCount: wordCount);
 
-/// Derive a keypair from a mnemonic at a specific derivation path
+/// Derive a keypair from a mnemonic at a specific derivation path.
+/// Paths are BIP44-shaped labels bound with `Kanari-HD-v2`; no BIP32 scalar
+/// derivation is used for any curve.
 Future<KeyPairData> deriveKeypairFromPathApi({
   required String mnemonic,
   required String derivationPath,
@@ -138,20 +143,7 @@ Future<String> zkloginDeriveAddress({
   salt: salt,
 );
 
-/// Canonical zkLogin address-salt (THE primary salt, shared by the CLI and
-/// the Android app): deterministic per (iss, aud, sub), stable across
-/// reinstalls and devices.
-Future<Uint8List> zkloginDeterministicSalt({
-  required String iss,
-  required String aud,
-  required String sub,
-}) => RustLib.instance.api.crateApiZkloginDeterministicSalt(
-  iss: iss,
-  aud: aud,
-  sub: sub,
-);
-
-/// Build the opaque `ZkLogin:` transaction signature bundle (v1 JSON).
+/// Build the opaque `ZkLogin:` transaction signature bundle (v2 JSON).
 /// Returns the exact bytes `encode_zklogin_tx_signature` produces.
 Future<Uint8List> zkloginBuildBundle({
   required String jwt,
@@ -175,7 +167,29 @@ Future<Uint8List> zkloginBuildBundle({
   maxEpoch: maxEpoch,
 );
 
-/// Sign bytes with an ephemeral secret (32 raw bytes from prepare).
+/// Build the opaque `ZkLogin:` PROOF-mode bundle (same wire envelope,
+/// `kind: {"Proof": {...}}` instead of JWT).
+Future<Uint8List> zkloginBuildProofBundle({
+  required List<int> vk,
+  required List<int> inputs,
+  required List<int> randomness,
+  required List<int> proof,
+  required String expectedAddress,
+  required List<int> ephemeralPubkey,
+  required List<int> ephemeralSig,
+  required BigInt maxEpoch,
+}) => RustLib.instance.api.crateApiZkloginBuildProofBundle(
+  vk: vk,
+  inputs: inputs,
+  randomness: randomness,
+  proof: proof,
+  expectedAddress: expectedAddress,
+  ephemeralPubkey: ephemeralPubkey,
+  ephemeralSig: ephemeralSig,
+  maxEpoch: maxEpoch,
+);
+
+/// Sign bytes with an ephemeral secret (raw hybrid secret from prepare).
 Future<Uint8List> zkloginSignEphemeral({
   required List<int> secret,
   required List<int> message,
@@ -184,7 +198,7 @@ Future<Uint8List> zkloginSignEphemeral({
   message: message,
 );
 
-/// Verify an ephemeral Ed25519 signature.
+/// Verify an ephemeral hybrid signature.
 Future<bool> zkloginVerifyEphemeral({
   required List<int> pubkey,
   required List<int> message,
@@ -194,6 +208,37 @@ Future<bool> zkloginVerifyEphemeral({
   message: message,
   signature: signature,
 );
+
+/// Prove session binding (salt/sub + nonce) with a caller-supplied
+/// Groth16 proving key. Returns the serialized proof bytes.
+Future<Uint8List> zkloginProve({
+  required List<int> pkBytes,
+  required String iss,
+  required String aud,
+  required List<int> salt,
+  required String sub,
+  required List<int> randomness,
+  required List<int> ephemeralPubkey,
+  required BigInt maxEpoch,
+  required List<int> address,
+  required List<int> nonce,
+}) => RustLib.instance.api.crateApiZkloginProve(
+  pkBytes: pkBytes,
+  iss: iss,
+  aud: aud,
+  salt: salt,
+  sub: sub,
+  randomness: randomness,
+  ephemeralPubkey: ephemeralPubkey,
+  maxEpoch: maxEpoch,
+  address: address,
+  nonce: nonce,
+);
+
+/// Fresh random 32-byte address salt. Persist it in the wallet salt
+/// store (it is a wallet secret — losing it loses the address).
+Future<Uint8List> zkloginGenerateSalt() =>
+    RustLib.instance.api.crateApiZkloginGenerateSalt();
 
 /// List all supported curves
 Future<List<CurveInfo>> listSupportedCurves() =>
@@ -309,10 +354,9 @@ class ZkLoginClaimsData {
 
 /// zkLogin nonce material: ephemeral pubkey + randomness + nonce.
 ///
-/// NOTE: no salt here - the address-salt is the kanari-crypto standard
-/// (`deterministic_salt`, exposed as `zklogin_deterministic_salt`), derived
-/// after the JWT is known. A random salt per prepare would rotate the wallet
-/// address every login, so prepare must not mint one.
+/// NOTE: no salt here — the address-salt is random per-account secret
+/// material from the wallet salt store (`zklogin_generate_salt`, loaded
+/// or created after the JWT is known and persisted by the caller).
 class ZkLoginNonceData {
   final Uint8List ephemeralPubkey;
   final Uint8List ephemeralSecret;

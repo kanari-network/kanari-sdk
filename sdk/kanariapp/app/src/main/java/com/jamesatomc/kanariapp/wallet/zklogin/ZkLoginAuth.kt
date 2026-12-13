@@ -7,6 +7,7 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.NoCredentialException
+import com.jamesatomc.kanariapp.BuildConfig
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import kotlinx.coroutines.Dispatchers
@@ -14,6 +15,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -33,11 +37,11 @@ import java.net.URL
  * chain, so app and node can never drift. This file owns only the
  * Android glue: credential request, JWKS fetch, session files.
  *
- * 1. Ephemeral key + randomness + nonce (Rust FFI; the address-salt is
- *    the kanari-crypto standard, derived after the JWT is known).
+ * 1. Ephemeral key + randomness + nonce (Rust FFI).
  * 2. Credential Manager Google Sign-In with our nonce (OS bottom sheet).
  * 3. Google JWKS fetch + JWT verify + nonce binding (fail-closed, Rust).
- * 4. Address derivation (Rust) + private session file.
+ * 4. Salt derived by the salt service (required, no local fallback),
+ *    address derivation (Rust) + private session file.
  *
  * Requires an **Android-type** OAuth client ID (package + SHA-1 bound) as
  * the "serverClientId": that is the **Web** client ID of the same project.
@@ -54,6 +58,22 @@ object ZkLoginAuth {
     const val DEFAULT_CLIENT_ID =
         "1041694414791-4e9tgsn3ai7n0bu7296jbm68hsfftjee.apps.googleusercontent.com"
 
+    /**
+     * Epochs added to the node's current epoch when no explicit absolute
+     * `maxEpoch` is given. Epochs are 24h units derived from checkpoint
+     * timestamps, so a two-epoch window guarantees at least ~24h of
+     * session validity regardless of where in the current epoch the
+     * login happens.
+     */
+    const val SESSION_EPOCH_WINDOW: Long = 2L
+
+    /**
+     * The configured dev node on the operator's own LAN. Plaintext HTTP
+     * to exactly this endpoint is tolerated in debug builds only (see
+     * [ensureSaltServiceScheme]); release builds remain HTTPS-only.
+     */
+    const val DEV_SALT_BASE_URL = "http://192.168.1.100:19001"
+
     @Serializable
     data class Session(
         val version: Int = 1,
@@ -64,7 +84,7 @@ object ZkLoginAuth {
         val address: String,
         val saltHex: String,
         val ephemeralPubkeyHex: String,
-        // 32-byte ephemeral Ed25519 SECRET. Needed only to sign transaction
+        // 64-byte ephemeral Ed25519+ML-DSA-65 SECRET. Needed only to sign transaction
         // hashes; never leaves this session file (app-private storage).
         val ephemeralSecretHex: String = "",
         val maxEpoch: Long,
@@ -98,13 +118,30 @@ object ZkLoginAuth {
     suspend fun login(
         context: Context,
         clientId: String = DEFAULT_CLIENT_ID,
-        maxEpoch: Long = 1000,
+        // Absolute expiry epoch baked into the nonce. Null (default)
+        // fetches the node's current epoch and extends it by
+        // SESSION_EPOCH_WINDOW — an absolute constant would already be
+        // expired on a live chain whose epochs are 24h units.
+        maxEpoch: Long? = null,
+        // REQUIRED (or the pinned dev environment URL when null): the
+        // per-account salt is always derived by the salt service at
+        // `<base>/zklogin/salt`, so the same Google identity yields
+        // the same address on every device and there is no
+        // device-local salt fallback. Trust note: that operator's
+        // master key determines every served salt (see Rust
+        // `salt_service` docs). HTTPS required, loopback/emulator
+        // http excepted.
+        saltServiceBaseUrl: String? = null,
     ): LoginResult {
-        // Drop stale non-standard salt storage from older versions: the
-        // standard salt needs nothing stored, so this file must not exist.
-        purgeLegacySaltFiles(context)
         val ffi = com.kanari.kanari_crypto.KanariCrypto
-        val prep = ffi.zkLoginPrepareNonce(maxEpoch)
+        val saltBase = saltServiceBaseUrl
+            ?: com.jamesatomc.kanariapp.network.models.KanariEnvironment.dev.baseUrl
+        // Fail fast on a plaintext salt endpoint before any Google
+        // sign-in work: the JWT must never cross the wire unencrypted.
+        ensureSaltServiceScheme(saltBase)
+        val resolvedMaxEpoch = maxEpoch
+            ?: (fetchCurrentEpoch(saltBase) + SESSION_EPOCH_WINDOW)
+        val prep = ffi.zkLoginPrepareNonce(resolvedMaxEpoch)
         val ephemeralPub = prep.ephemeralPubkey
         val randomness = prep.randomness
         val nonce = prep.nonce
@@ -122,12 +159,20 @@ object ZkLoginAuth {
                 nonce,
                 nowSecs
             )
-        // Address-salt: ONLY the kanari-crypto standard, deterministic per
-        // (iss, aud, sub) — identical to `kanari zklogin` on desktop, stable
-        // after reinstalling the app and across devices. Nothing is stored on device (any
-        // legacy `_salts.json` was purged above), so there is nothing to
-        // lose and the wallet address can never rotate.
-        val finalSalt = ffi.zkLoginDeterministicSalt(claims.iss, clientId, claims.sub)
+        // Address-salt: always derived by the salt service from the
+        // operator master key (same Google identity => same salt =>
+        // same address on every device). There is deliberately no
+        // device-local fallback: if the service is unreachable or
+        // rejects the request, login fails closed. The fetched salt
+        // is still recorded in the session file for this session.
+        val finalSalt = fetchServiceSalt(
+            baseUrl = saltBase,
+            idToken = idToken,
+            ephemeralSecret = prep.ephemeralSecret,
+            ephemeralPubkey = ephemeralPub,
+            randomness = randomness,
+            maxEpoch = resolvedMaxEpoch,
+        )
         val finalSaltHex = ZkLoginCrypto.hex(finalSalt)
         val address = ffi.zkLoginDeriveAddress(claims.iss, clientId, claims.sub, finalSalt)
         val session = Session(
@@ -138,7 +183,7 @@ object ZkLoginAuth {
             saltHex = finalSaltHex,
             ephemeralPubkeyHex = ZkLoginCrypto.hex(ephemeralPub),
             ephemeralSecretHex = ZkLoginCrypto.hex(prep.ephemeralSecret),
-            maxEpoch = maxEpoch,
+            maxEpoch = resolvedMaxEpoch,
             randomnessHex = ZkLoginCrypto.hex(randomness),
             idToken = idToken,
             jsonWebKeySetJson = jsonWebKeySetJson,
@@ -325,25 +370,153 @@ object ZkLoginAuth {
         }
     }
 
-    // NOTE: no salt is persisted on device. The address-salt is always the
-    // kanari-crypto standard (see `login`). Session files hold only the
-    // ephemeral key, the JWT, and the (re-derivable) saltHex the tx bundle
-    // needs — never a non-standard salt.
-    //
-    // One-time cleanup: `_salts.json` (+ tmp leftovers) from older versions
-    // is never read anymore, so delete it outright — no non-standard salt
-    // may linger on disk. Best-effort: must never fail a login.
-    private fun purgeLegacySaltFiles(context: Context) {
-        try {
-            sessionDir(context).listFiles()
-                ?.filter { it.name == "_salts.json" || it.name.startsWith("_salts.json.") }
-                ?.forEach {
-                    try {
-                        it.delete()
-                    } catch (_: Exception) {
-                    }
-                }
+    // No device-local salt store: the salt is always derived by the
+    // salt service at login (see login). Stale _salts.json files
+    // from older builds are ignored.
+
+    /**
+     * Salt-service endpoints carry the JWT under an ephemeral-key
+     * signature, and the epoch fetch runs against the same host: HTTPS
+     * is required everywhere except loopback/emulator HTTP and the
+     * debug-only configured dev node (see [DEV_SALT_BASE_URL]). Enforced
+     * up front in [login] (fail fast, before any Google sign-in) and
+     * again at the salt fetch itself as defense in depth.
+     */
+    private fun ensureSaltServiceScheme(baseUrl: String) {
+        val base = baseUrl.trim().trimEnd('/')
+        val isLoopback = base.startsWith("http://127.0.0.1") ||
+            base.startsWith("http://localhost") ||
+            base.startsWith("http://[::1]") ||
+            base.startsWith("http://10.0.2.2")
+        // Debug-only dev exception: the operator's own configured dev
+        // node over plaintext LAN HTTP. The salt fetch still proves
+        // possession of the ephemeral key by signature, so a sniffed
+        // JWT alone cannot harvest a salt; release builds never reach
+        // this branch.
+        val isDevPlaintext = BuildConfig.DEBUG && base == DEV_SALT_BASE_URL
+        if (!base.startsWith("https://") && !isLoopback && !isDevPlaintext) {
+            throw AuthException(
+                "salt service URL must be https (loopback http excepted); " +
+                    "refusing to send the JWT in plaintext"
+            )
+        }
+    }
+
+    /**
+     * Current chain epoch from the node's `kanari_getStats` (same host
+     * as the salt service). Fail-closed: without a readable epoch the
+     * session expiry cannot be bounded, so login does not proceed.
+     */
+    private suspend fun fetchCurrentEpoch(baseUrl: String): Long = withContext(Dispatchers.IO) {
+        val base = baseUrl.trim().trimEnd('/')
+        val text = try {
+            httpPostJsonCapped(
+                base,
+                """{"jsonrpc":"2.0","method":"kanari_getStats","params":[],"id":1}""",
+            )
+        } catch (e: AuthException) {
+            throw AuthException("cannot fetch current epoch for session expiry: ${e.message}")
+        }
+        val epoch = try {
+            Json.parseToJsonElement(text).jsonObject["result"]?.jsonObject
+                ?.get("epoch")?.jsonPrimitive?.longOrNull
         } catch (_: Exception) {
+            null
+        }
+        epoch ?: throw AuthException("node stats response has no epoch")
+    }
+
+    /**
+     * Fetch (or mint) this account's salt from the salt service. The JWT
+     * is proven fresh by its nonce claim, and possession of the session
+     * ephemeral secret by signature over
+     * `SHA256("kanari-salt-service-v1" || 0x00 || jwt)`. Fail-closed on
+     * every error shape; HTTPS required except loopback/emulator.
+     */
+    private suspend fun fetchServiceSalt(
+        baseUrl: String,
+        idToken: String,
+        ephemeralSecret: ByteArray,
+        ephemeralPubkey: ByteArray,
+        randomness: ByteArray,
+        maxEpoch: Long,
+    ): ByteArray {
+        val ffi = com.kanari.kanari_crypto.KanariCrypto
+        val base = baseUrl.trim().trimEnd('/')
+        ensureSaltServiceScheme(base)
+        val domain = "kanari-salt-service-v1".toByteArray(Charsets.UTF_8)
+        val jwtBytes = idToken.toByteArray(Charsets.UTF_8)
+        val preimage = ByteArray(domain.size + 1 + jwtBytes.size)
+        domain.copyInto(preimage)
+        jwtBytes.copyInto(preimage, domain.size + 1)
+        val message = ZkLoginCrypto.sha256(preimage)
+        val sig = ffi.zkLoginSignEphemeral(ephemeralSecret, message)
+        // JWT is base64url ([A-Za-z0-9._-]) and the rest is hex/number:
+        // none of the interpolated values can break out of the JSON.
+        val body = buildString {
+            append("{\"jwt\":\"").append(idToken)
+            append("\",\"ephemeral_pubkey\":\"").append(ZkLoginCrypto.hex(ephemeralPubkey))
+            append("\",\"randomness\":\"").append(ZkLoginCrypto.hex(randomness))
+            append("\",\"max_epoch\":").append(maxEpoch)
+            append(",\"ephemeral_sig\":\"").append(ZkLoginCrypto.hex(sig))
+            append("\"}")
+        }
+        val text = withContext(Dispatchers.IO) {
+            httpPostJsonCapped("$base/zklogin/salt", body)
+        }
+        val saltHex = try {
+            Json.parseToJsonElement(text).jsonObject["salt_hex"]?.jsonPrimitive?.content
+        } catch (_: Exception) {
+            null
+        } ?: throw AuthException("salt service response has no salt_hex")
+        return try {
+            ZkLoginCrypto.unhex(saltHex).also { salt ->
+                require(salt.size == 32) { "service salt is not 32 bytes" }
+            }
+        } catch (_: Exception) {
+            throw AuthException("salt service returned a malformed salt")
+        }
+    }
+
+    /** Capped POST (same streaming guard as [httpGetCapped]). */
+    private fun httpPostJsonCapped(url: String, body: String): String {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.connectTimeout = 15000
+            conn.readTimeout = 30000
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw AuthException("salt service rejected the salt fetch: HTTP $code")
+            }
+            val declared = conn.getHeaderField("Content-Length")?.toLongOrNull()
+            if (declared != null && declared > MAX_HTTP_BYTES) {
+                throw AuthException("salt service response too large ($declared bytes)")
+            }
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            try {
+                while (true) {
+                    val n = conn.inputStream.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > MAX_HTTP_BYTES) {
+                        throw AuthException("salt service response too large")
+                    }
+                    out.write(buf, 0, n)
+                }
+            } catch (e: AuthException) {
+                throw e
+            } catch (e: java.io.IOException) {
+                throw AuthException("salt service request failed: ${e.message}")
+            }
+            return out.toString("UTF-8")
+        } finally {
+            conn.disconnect()
         }
     }
 }

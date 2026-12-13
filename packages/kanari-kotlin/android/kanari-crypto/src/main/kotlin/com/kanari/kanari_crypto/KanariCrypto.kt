@@ -136,19 +136,6 @@ object KanariCrypto {
         ).toModel()
     }
 
-    /**
-     * Canonical zkLogin address-salt (THE primary salt, from kanari-crypto):
-     * deterministic per (iss, aud, sub), so the same Google account always
-     * derives the same address — CLI, app, reinstalls, new devices.
-     */
-    suspend fun zkLoginDeterministicSalt(
-        iss: String,
-        aud: String,
-        sub: String,
-    ): ByteArray = calculateWithLargeStack {
-        uniffi.kanari_kotlin.zkloginDeterministicSalt(iss, aud, sub).toByteArray()
-    }
-
     /** Derive the canonical v2 zkLogin address (matches chain + CLI). */
     suspend fun zkLoginDeriveAddress(
         iss: String,
@@ -160,16 +147,46 @@ object KanariCrypto {
         uniffi.kanari_kotlin.zkloginDeriveAddress(iss, aud, sub, salt.toUByteList())
     }
 
-    /** Sign bytes with a 32-byte ephemeral secret from `zkLoginPrepareNonce`. */
+    /** Sign bytes with a 64-byte ephemeral secret from `zkLoginPrepareNonce`. */
     suspend fun zkLoginSignEphemeral(secret: ByteArray, message: ByteArray): ByteArray =
         calculateWithLargeStack {
-            require(secret.size == 32) { "ephemeral secret must be 32 bytes" }
+            require(secret.size == 64) { "ephemeral secret must be 64 bytes" }
             uniffi.kanari_kotlin.zkloginSignEphemeral(
                 secret.toUByteList(), message.toUByteList()
             ).toByteArray()
         }
 
-    /** Verify an ephemeral Ed25519 signature (false = wrong, throw = malformed). */
+    /** Fresh random address salt. Persist it in the wallet salt store (losing it loses the address). */
+    suspend fun zkLoginGenerateSalt(): ByteArray = calculateWithLargeStack {
+        uniffi.kanari_kotlin.zkloginGenerateSalt().toByteArray()
+    }
+
+    /** Prove session binding (salt/sub + nonce) with a caller-supplied Groth16 proving key. */
+    suspend fun zkLoginProve(
+        pkBytes: ByteArray,
+        iss: String,
+        aud: String,
+        salt: ByteArray,
+        sub: String,
+        randomness: ByteArray,
+        ephemeralPubkey: ByteArray,
+        maxEpoch: Long,
+        address: ByteArray,
+        nonce: ByteArray,
+    ): ByteArray = calculateWithLargeStack {
+        require(salt.size == 32) { "salt must be 32 bytes" }
+        require(randomness.size == 32) { "randomness must be 32 bytes" }
+        require(ephemeralPubkey.size == 1984) { "ephemeral pubkey must be 1984 bytes" }
+        require(address.size == 32) { "address must be 32 bytes" }
+        require(nonce.size == 32) { "nonce must be 32 bytes" }
+        uniffi.kanari_kotlin.zkloginProve(
+            pkBytes.toUByteList(), iss, aud, salt.toUByteList(), sub,
+            randomness.toUByteList(), ephemeralPubkey.toUByteList(),
+            maxEpoch.toULong(), address.toUByteList(), nonce.toUByteList()
+        ).toByteArray()
+    }
+
+    /** Verify an ephemeral Ed25519+ML-DSA-65 hybrid signature (false = wrong, throw = malformed). */
     suspend fun zkLoginVerifyEphemeral(
         pubkey: ByteArray,
         message: ByteArray,
@@ -194,11 +211,33 @@ object KanariCrypto {
     ): ByteArray = calculateWithLargeStack {
         require(salt.size == 32) { "salt must be 32 bytes" }
         require(randomness.size == 32) { "randomness must be 32 bytes" }
-        require(ephemeralPubkey.size == 32) { "ephemeral pubkey must be 32 bytes" }
-        require(ephemeralSig.size == 64) { "ephemeral sig must be 64 bytes" }
+        require(ephemeralPubkey.size == 1984) { "ephemeral pubkey must be 1984 bytes" }
+        require(ephemeralSig.size == 3375) { "ephemeral sig must be 3375 bytes" }
         uniffi.kanari_kotlin.zkloginBuildBundle(
             jwt, jwksJson, iss, aud,
             salt.toUByteList(), randomness.toUByteList(),
+            ephemeralPubkey.toUByteList(), ephemeralSig.toUByteList(),
+            maxEpoch.toULong()
+        ).toByteArray()
+    }
+
+    /** Build the opaque PROOF-mode zkLogin bundle (Rust owns JSON). */
+    suspend fun zkLoginBuildProofBundle(
+        vk: ByteArray,
+        inputs: ByteArray,
+        randomness: ByteArray,
+        proof: ByteArray,
+        expectedAddress: String,
+        ephemeralPubkey: ByteArray,
+        ephemeralSig: ByteArray,
+        maxEpoch: Long,
+    ): ByteArray = calculateWithLargeStack {
+        require(randomness.size == 32) { "randomness must be 32 bytes" }
+        require(ephemeralPubkey.size == 1984) { "ephemeral pubkey must be 1984 bytes" }
+        require(ephemeralSig.size == 3375) { "ephemeral sig must be 3375 bytes" }
+        uniffi.kanari_kotlin.zkloginBuildProofBundle(
+            vk.toUByteList(), inputs.toUByteList(), randomness.toUByteList(),
+            proof.toUByteList(), expectedAddress,
             ephemeralPubkey.toUByteList(), ephemeralSig.toUByteList(),
             maxEpoch.toULong()
         ).toByteArray()
