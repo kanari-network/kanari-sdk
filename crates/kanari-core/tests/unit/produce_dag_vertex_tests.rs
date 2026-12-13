@@ -170,6 +170,8 @@ fn test_dag_engine_defaults_to_mysticeti_protocol() {
         vec!["auth1".to_string(), "auth2".to_string(), "auth3".to_string(), "auth4".to_string()],
         signing_key,
         public_keys,
+        0,
+        false,
     )
     .unwrap();
 
@@ -194,6 +196,8 @@ fn test_dag_engine_secure_constructor_rejects_mismatched_local_key() {
         vec!["auth1".to_string()],
         wrong,
         public_keys,
+        0,
+        false,
     );
 
     assert!(result.is_err());
@@ -303,6 +307,8 @@ fn build_test_dag_engine(
         authorities,
         local_key,
         public_keys,
+        0,
+        false,
     )
     .unwrap();
     (engine, dag_engine, remote_key)

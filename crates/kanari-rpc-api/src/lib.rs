@@ -255,7 +255,7 @@ pub mod methods {
     // Stats & Info
     #[open_rpc_method(
         summary = "Get chain stats",
-        description = "Returns aggregate blockchain statistics.",
+        description = "Returns aggregate blockchain statistics, including `epoch`: derived from the latest committed checkpoint's timestamp in 24h units, the same value stamped into `tx_context::epoch` and used for zkLogin `max_epoch` expiry.",
         params = [],
         result = ("stats", "Blockchain statistics.", schema_object()),
         errors = [self::err_invalid_params(), self::err_internal_error()],

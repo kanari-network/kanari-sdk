@@ -45,7 +45,7 @@ fn example_pet_package_publishes() -> Result<()> {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory().invariant("init runtime");
 
     let _ = runtime
-        .publish_package_with_context_and_persistence(modules, sender, None, None, None, true)
+        .publish_package_with_context_and_persistence(modules, sender, None, None, None, true, 0)
         .context("publish the kanari_pet example package")?;
 
     for module_id in &module_ids {

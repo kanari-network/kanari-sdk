@@ -217,6 +217,7 @@ fn exec(
             vec![],
             args,
             kanari_move_runtime_v2::move_runtime::EntryFunctionObjectContext {
+                epoch: 0,
                 object_inputs,
                 sender: Some(sender),
                 gas_info: None,

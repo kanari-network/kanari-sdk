@@ -23,6 +23,7 @@ import {
   getFungibleAsset,
   getFungibleAssetHolders,
   getFungibleAssetTransactions,
+  getObjects,
 } from "../../lib/rpc";
 
 type AssetTab = "info" | "holders" | "transactions";
@@ -59,6 +60,7 @@ function FungibleAssetContent() {
   const [holdersCursor, setHoldersCursor] = useState<FungibleAssetHolderCursor | null>(null);
   const [holdersLoadingMore, setHoldersLoadingMore] = useState(false);
   const [transactions, setTransactions] = useState<unknown[]>([]);
+  const [objects, setObjects] = useState<unknown[]>([]);
   const [activeTab, setActiveTab] = useState<AssetTab>("info");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -70,6 +72,12 @@ function FungibleAssetContent() {
       if (!tokenType) return;
       setLoading(true);
       setError("");
+      // Objects of this type load independently: types that are not
+      // fungible assets (e.g. system state objects) have no asset info
+      // but must still list their objects.
+      const objectsList = await getObjects({ object_type: tokenType }).catch(() => [] as unknown[]);
+      if (cancelled) return;
+      setObjects(objectsList);
       try {
         const [assetInfo, holderPage, txList] = await Promise.all([
           getFungibleAsset(tokenType),
@@ -140,7 +148,7 @@ function FungibleAssetContent() {
         </div>
       </PageHeader>
 
-      {error ? <div className="empty-state">{error}</div> : null}
+      {error && objects.length === 0 ? <div className="empty-state">{error}</div> : null}
 
       <section className="panel">
         <div className="panel-head">
@@ -188,8 +196,48 @@ function FungibleAssetContent() {
       ) : null}
       {activeTab === "transactions" ? <AssetTransactionsPanel transactions={transactions} loading={loading} /> : null}
 
-      <RawDetails label="Developer: raw fungible asset data" value={{ asset, holders, transactions }} />
+      <AssetObjectsPanel objects={objects} loading={loading} />
+
+      <RawDetails label="Developer: raw fungible asset data" value={{ asset, holders, transactions, objects }} />
     </div>
+  );
+}
+
+function AssetObjectsPanel({ objects, loading }: { objects: unknown[]; loading: boolean }) {
+  return (
+    <Panel title="Objects of this type" subtitle="Live objects whose type matches this page's type." action={<StatusPill label={`${objects.length} found`} state={objects.length > 0 ? "ok" : "warn"} />}>
+      {loading && objects.length === 0 ? <EmptyState loading label="Loading objects..." /> : null}
+      {!loading && objects.length === 0 ? <EmptyState label="No objects of this type found." /> : null}
+      {objects.length > 0 ? (
+        <div className="data-list">
+          {objects.map((object, index) => {
+            const objectId = readString(object, "id", readString(object, "object_id", "-"));
+            const owner = readString(object, "owner", "-");
+            return (
+              <div className="data-row" key={`${objectId}-${index}`}>
+                <div>
+                  <p className="tiny-label">Object ID</p>
+                  <span className="copy-row copy-row--inline">
+                    <Link className="text-link mono break-anywhere" href={`/account?address=${encodeURIComponent(objectId)}`}>
+                      {objectId}
+                    </Link>
+                    <CopyButton value={objectId} label="Copy object ID" />
+                  </span>
+                </div>
+                <div>
+                  <p className="tiny-label">Owner</p>
+                  <span className="mono break-anywhere">{owner}</span>
+                </div>
+                <div>
+                  <p className="tiny-label">Version</p>
+                  <span className="mono">{formatNumber(readString(object, "version", "-"))}</span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+    </Panel>
   );
 }
 

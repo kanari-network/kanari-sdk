@@ -42,6 +42,7 @@ fn entry_context(
         persist_runtime_state: true,
         state_view: None,
         ids_created: 0,
+        epoch: 0,
     }
 }
 

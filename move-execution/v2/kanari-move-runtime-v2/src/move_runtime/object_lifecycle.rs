@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    AccountAddress, ChangeSet, Clock, ClockModule, Context, GenesisModule, KanariUnwrapExt,
-    MoveRuntime, ObjectOwnerKind, Result, StateManager, StoredObject, UIDRecord,
-    default_owner_kind_for_type, ensure,
+    AccountAddress, ChangeSet, Clock, ClockModule, Context, EpochStateModule, EpochStateRecord,
+    GenesisModule, KanariUnwrapExt, MoveRuntime, ObjectOwnerKind, Result, StateManager,
+    StoredObject, UIDRecord, default_owner_kind_for_type, ensure,
 };
 use kanari_types::layout::{MOVE_U64_BYTES, MOVE_UID_BYTES};
 use kanari_types::object::INITIAL_OBJECT_VERSION;
@@ -350,5 +350,166 @@ impl MoveRuntime {
             },
         ));
         Ok(changeset)
+    }
+
+    /// Deterministic address of the canonical system epoch-state object.
+    pub fn system_epoch_object_id(&self) -> Result<AccountAddress> {
+        crate::common::ids::derive_genesis_object_id(GenesisModule::EPOCH_STATE_TX_HASH_SEED)
+    }
+
+    /// Build the creation changeset for the canonical system epoch-state
+    /// object at the supplied stored epoch. Callers apply it through the
+    /// checkpoint snapshot (like the clock prologue) so a checkpoint that
+    /// fails preparation leaves no orphan object in the store.
+    pub fn build_system_epoch_creation_changeset(
+        &self,
+        epoch: u64,
+        epoch_start_timestamp_ms: u64,
+        epoch_duration_ms: u64,
+    ) -> Result<ChangeSet> {
+        let addr = self.system_epoch_object_id()?;
+        let record = EpochStateRecord {
+            id: UIDRecord::new(addr),
+            epoch,
+            epoch_start_timestamp_ms,
+            epoch_duration_ms,
+        };
+        let epoch_type = {
+            let module_id = EpochStateModule::get_module_id()?;
+            format!(
+                "{}::{}::{}",
+                module_id.address().to_hex_literal(),
+                module_id.name(),
+                EpochStateModule::EPOCH_STATE_STRUCT
+            )
+        };
+        let mut changeset = ChangeSet::new();
+        changeset.created_objects.push((
+            crate::common::ids::object_id_for_address(&addr),
+            crate::changeset::CreatedObject {
+                owner: AccountAddress::ZERO,
+                owner_kind: kanari_types::transaction::ObjectOwnerKind::Shared {
+                    initial_shared_version: 1,
+                },
+                uid: Some(record.id.clone()),
+                id: None,
+                type_: epoch_type,
+                data: bcs::to_bytes(&record).context("Failed to encode system epoch state")?,
+                version: INITIAL_OBJECT_VERSION,
+            },
+        ));
+        Ok(changeset)
+    }
+
+    /// Ensure the canonical system epoch-state object exists, creating it
+    /// lazily at the supplied stored epoch and committing immediately.
+    /// Direct/development callers only — checkpoint prologues must use
+    /// [`Self::build_system_epoch_creation_changeset`] through the
+    /// snapshot apply path so failed preparations cannot orphan it.
+    pub fn ensure_system_epoch(
+        &self,
+        state: &mut StateManager,
+        epoch: u64,
+        epoch_start_timestamp_ms: u64,
+        epoch_duration_ms: u64,
+    ) -> Result<AccountAddress> {
+        if let Some(id) = state.get_system_epoch_object_id()? {
+            return Ok(id);
+        }
+        let changeset = self.build_system_epoch_creation_changeset(
+            epoch,
+            epoch_start_timestamp_ms,
+            epoch_duration_ms,
+        )?;
+        self.commit_genesis_changeset(state, &changeset, SupplyValidation::Skip)?;
+        self.system_epoch_object_id()
+    }
+
+    /// Build a consensus commit prologue changeset advancing the system
+    /// epoch-state object to the supplied stored epoch values. Mirrors
+    /// `consensus_commit_prologue` in `epoch_state.move`: the epoch must
+    /// never move backwards.
+    pub fn build_native_epoch_consensus_commit_prologue(
+        &self,
+        state: &StateManager,
+        epoch_id: AccountAddress,
+        epoch: u64,
+        epoch_start_timestamp_ms: u64,
+        epoch_duration_ms: u64,
+    ) -> Result<ChangeSet> {
+        let object_id = crate::common::ids::object_id_for_address(&epoch_id);
+        let existing = state
+            .get_object(&object_id)?
+            .with_context(|| format!("System epoch-state object {object_id} not found"))?;
+        let current: EpochStateRecord = bcs::from_bytes(&existing.data)
+            .context("Failed to decode system epoch-state object for native prologue")?;
+        ensure!(
+            epoch >= current.epoch,
+            "Epoch must not move backwards: new={} current={}",
+            epoch,
+            current.epoch
+        );
+
+        let record = EpochStateRecord {
+            id: UIDRecord::new(epoch_id),
+            epoch,
+            epoch_start_timestamp_ms,
+            epoch_duration_ms,
+        };
+        let data = bcs::to_bytes(&record).context("Failed to encode native epoch prologue")?;
+        let version = if data == existing.data {
+            existing.version
+        } else {
+            existing.version.saturating_add(1)
+        };
+
+        let mut changeset = ChangeSet::new();
+        changeset.created_objects.push((
+            object_id,
+            crate::changeset::CreatedObject {
+                owner: existing.owner,
+                owner_kind: existing.owner_kind,
+                uid: Some(record.id),
+                id: existing.id,
+                type_: existing.type_,
+                data,
+                version,
+            },
+        ));
+        Ok(changeset)
+    }
+
+    /// Sync the system epoch-state object to the supplied stored epoch
+    /// inside the given (snapshot) state. Creation goes through the
+    /// snapshot apply path — never an immediate store commit — so a
+    /// checkpoint that fails preparation cannot orphan the object
+    /// outside the committed state root.
+    pub fn apply_native_epoch_prologue(
+        &self,
+        state: &mut StateManager,
+        epoch: u64,
+        epoch_start_timestamp_ms: u64,
+        epoch_duration_ms: u64,
+    ) -> Result<()> {
+        let epoch_id = match state.get_system_epoch_object_id()? {
+            Some(id) => id,
+            None => {
+                let creation = self.build_system_epoch_creation_changeset(
+                    epoch,
+                    epoch_start_timestamp_ms,
+                    epoch_duration_ms,
+                )?;
+                state.apply_system_prologue_without_supply_validation(&creation)?;
+                self.system_epoch_object_id()?
+            }
+        };
+        let changeset = self.build_native_epoch_consensus_commit_prologue(
+            state,
+            epoch_id,
+            epoch,
+            epoch_start_timestamp_ms,
+            epoch_duration_ms,
+        )?;
+        state.apply_system_prologue_without_supply_validation(&changeset)
     }
 }

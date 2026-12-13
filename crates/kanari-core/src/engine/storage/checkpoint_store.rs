@@ -33,11 +33,25 @@ impl super::BlockchainEngine {
         checkpoint: &Checkpoint,
     ) -> Result<()> {
         let (updates, deletes) =
-            Self::checkpoint_persistence_raw_changes(store, checkpoint, false)?;
+            Self::checkpoint_persistence_raw_changes(store, checkpoint, false, None)?;
         store
             .apply_raw_changes(&updates, &deletes)
             .context("Failed to persist checkpoint transaction metadata")?;
         Ok(())
+    }
+
+    /// Load the stored epoch state
+    /// `(epoch, epoch_start_timestamp_ms, epoch_duration_ms)` persisted
+    /// atomically with checkpoint commits. Falls back to the
+    /// pre-duration v1 key (duration = protocol constant). `None` on
+    /// stores written before stored epochs existed (bootstrap migrates).
+    pub(super) fn load_epoch_state(store: &PersistentStore) -> Option<(u64, u64, u64)> {
+        if let Ok(Some(state)) = store.load::<(u64, u64, u64)>(Self::epoch_state_key()) {
+            return Some(state);
+        }
+        store.load::<(u64, u64)>(Self::epoch_state_v1_key()).ok().flatten().map(
+            |(epoch, epoch_start)| (epoch, epoch_start, kanari_types::protocol::EPOCH_DURATION_MS),
+        )
     }
 
     /// Computes the raw key-value changes needed to persist a checkpoint.
@@ -45,6 +59,7 @@ impl super::BlockchainEngine {
         store: &PersistentStore,
         checkpoint: &Checkpoint,
         mark_history_persisted: bool,
+        epoch_state: Option<(u64, u64, u64)>,
     ) -> Result<(RawCheckpointUpdates, RawCheckpointDeletes)> {
         let mut updates = RawCheckpointUpdates::new();
         updates.push((
@@ -52,6 +67,12 @@ impl super::BlockchainEngine {
             bcs::to_bytes(&Self::checkpoint_without_transactions(checkpoint))
                 .context("Failed to encode checkpoint metadata")?,
         ));
+        if let Some(epoch_state) = epoch_state {
+            updates.push((
+                Self::epoch_state_key().to_vec(),
+                bcs::to_bytes(&epoch_state).context("Failed to encode epoch state")?,
+            ));
+        }
         let deletes = vec![Self::checkpoint_metadata_json_key(checkpoint.sequence)];
 
         if checkpoint.transactions.is_empty() || checkpoint.sequence == 0 {
@@ -235,6 +256,10 @@ impl super::BlockchainEngine {
         }
 
         store.save(Self::history_persisted_through_key(), &chain.height())?;
+        store.save(
+            Self::epoch_state_key(),
+            &(chain.epoch(), chain.epoch_start_timestamp_ms(), chain.epoch_duration_ms()),
+        )?;
 
         if Self::persist_blockchain_json_snapshot_enabled(store) {
             let mut slim = chain.clone();

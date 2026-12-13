@@ -78,7 +78,11 @@ impl BlockchainEngine {
         })
     }
 
-    /// Applies the system clock prologue to the given state.
+    /// Applies the system clock + epoch-state prologue to the given state.
+    /// The epoch object is synced to the stored epoch in effect for this
+    /// checkpoint's execution (the same value dispatch threads into
+    /// `tx_context::epoch`); the stored epoch itself only advances at
+    /// commit time in `finalize_checkpoint_metadata`.
     pub(crate) fn apply_system_prologue_to_state(
         &self,
         state_arc: &Arc<RwLock<StateManager>>,
@@ -98,13 +102,25 @@ impl BlockchainEngine {
         // after execution before commit, so validating here would be a
         // redundant full object scan.
         state_write
-            .apply_clock_prologue_without_supply_validation(&changeset)
+            .apply_system_prologue_without_supply_validation(&changeset)
             .context("Failed to apply clock prologue changeset")?;
 
         if persist_objects {
             runtime.persist_created_objects(&changeset)?;
             runtime.persist_deleted_objects(&changeset)?;
         }
+
+        // Sync the epoch-state object to the stored epoch for this
+        // execution. Creation is lazy (first prologue) and goes through
+        // the snapshot apply path, never an immediate store commit, so
+        // a checkpoint that fails preparation cannot orphan it.
+        let (epoch, epoch_start, epoch_duration) = {
+            let chain = self.blockchain_read();
+            (chain.epoch(), chain.epoch_start_timestamp_ms(), chain.epoch_duration_ms())
+        };
+        runtime
+            .apply_native_epoch_prologue(&mut state_write, epoch, epoch_start, epoch_duration)
+            .context("Failed to apply epoch prologue")?;
 
         Ok(())
     }
@@ -274,6 +290,16 @@ impl BlockchainEngine {
             !Self::persist_blockchain_json_snapshot_enabled(store)
                 && Self::history_retention_checkpoints().is_none()
         });
+        // End-of-epoch candidate for this checkpoint, computed purely
+        // from the stored state and this checkpoint's timestamp. It is
+        // persisted atomically with the checkpoint below and installed
+        // into the chain only after the commit succeeds (see
+        // `finalize_checkpoint_metadata`), so executions in this
+        // checkpoint still observe the previous epoch.
+        let epoch_state_after = {
+            let chain = self.blockchain_read();
+            chain.epoch_state_after(checkpoint.timestamp)
+        };
 
         // Supply validation, checkpoint metadata, and the durable marker are
         // independent reads of the immutable checkpoint/state. Encoding them in
@@ -299,8 +325,13 @@ impl BlockchainEngine {
                             return Ok((Vec::new(), Vec::new()));
                         };
                         if inline_checkpoint_metadata {
-                            Self::checkpoint_persistence_raw_changes(store, &checkpoint, true)
-                                .context("Failed to encode checkpoint metadata for state commit")
+                            Self::checkpoint_persistence_raw_changes(
+                                store,
+                                &checkpoint,
+                                true,
+                                Some(epoch_state_after),
+                            )
+                            .context("Failed to encode checkpoint metadata for state commit")
                         } else {
                             Ok((Vec::new(), Vec::new()))
                         }
@@ -401,6 +432,7 @@ impl BlockchainEngine {
         let started_at = std::time::Instant::now();
         let tx_count = checkpoint.transactions.len();
         let checkpoint_sequence = checkpoint.sequence;
+        let checkpoint_timestamp = checkpoint.timestamp;
         // Capture committed hashes before moving the checkpoint into chain
         // storage; cloning 100k signed transactions just to drain the mempool
         // is pure hot-path overhead.
@@ -421,7 +453,7 @@ impl BlockchainEngine {
         // sequence/replay checks and insertion stay under the lock.
         let chain_vertex_set_hash =
             crate::blockchain::Blockchain::checkpoint_vertex_set_hash(&checkpoint);
-        {
+        let (previous_epoch, new_epoch, crossed) = {
             let mut chain = self.blockchain_write();
             chain.add_checkpoint_with_prevalidated_hashes(
                 checkpoint,
@@ -429,6 +461,24 @@ impl BlockchainEngine {
                 ordered_tx_hashes,
                 chain_vertex_set_hash,
             )?;
+            // Install the end-of-epoch advance only now that the commit
+            // is durable; idempotent with the candidate encoded into
+            // the atomic checkpoint write above.
+            let previous_epoch = chain.epoch();
+            let crossed = chain.advance_epoch_to_timestamp(checkpoint_timestamp);
+            let new_epoch = chain.epoch();
+            if crossed > 0 {
+                tracing::info!(
+                    checkpoint = checkpoint_sequence,
+                    crossed,
+                    epoch = new_epoch,
+                    "Epoch boundary crossed at checkpoint commit"
+                );
+            }
+            (previous_epoch, new_epoch, crossed)
+        };
+        if crossed > 0 {
+            self.rotate_committee_if_scheduled(previous_epoch, new_epoch);
         }
         let chain_added_at = std::time::Instant::now();
 

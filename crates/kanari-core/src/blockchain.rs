@@ -15,6 +15,7 @@ use kanari_types::error::KanariUnwrapExt;
 use kanari_types::hash::blake3;
 use kanari_types::protocol::{MAX_RETAINED_BLOCKS, MAX_RETAINED_TX_HASHES};
 use kanari_types::transaction::{SignedTransaction, TransactionEffects};
+use kanari_types::tx_context::TxContextModule;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -59,10 +60,29 @@ pub struct Blockchain {
     tx_location_index: HashMap<Vec<u8>, (u64, usize)>,
     #[serde(default)]
     total_transaction_count: usize,
+    /// Stored epoch (see [`Blockchain::epoch`]). Persisted alongside the
+    /// checkpoints (epoch-state store key / JSON snapshot); defaults to
+    /// genesis epoch 0 for pre-epoch snapshots, then bootstraps migrate.
+    #[serde(default)]
+    epoch: u64,
+    /// Stored start timestamp (ms) of the current epoch: genesis anchor
+    /// plus `epoch * epoch_duration_ms` at the last advance.
+    #[serde(default)]
+    epoch_start_timestamp_ms: u64,
+    /// Stored epoch length (ms): the protocol duration snapshot this
+    /// chain advances with. Changing the protocol constant later only
+    /// affects chains initialized after the change; stored boundaries
+    /// are never reinterpreted.
+    #[serde(default = "default_epoch_duration_ms")]
+    epoch_duration_ms: u64,
     /// Hash of committed vertex sets → checkpoint sequence, for O(1)
     /// duplicate detection during commit (avoids O(n) linear scan).
     #[serde(skip)]
     pub(crate) committed_vertex_sets: HashMap<[u8; 32], u64>,
+}
+
+fn default_epoch_duration_ms() -> u64 {
+    TxContextModule::EPOCH_DURATION_MS
 }
 
 fn default_dag_checkpoints() -> VecDeque<Checkpoint> {
@@ -75,13 +95,18 @@ impl Blockchain {
     /// Creates a new blockchain pre-loaded with the genesis checkpoint.
     #[must_use]
     pub fn new() -> Self {
+        let genesis = Checkpoint::genesis();
+        let epoch_start_timestamp_ms = genesis.timestamp;
         Self {
-            dag_checkpoints: vec![Checkpoint::genesis()].into(),
+            dag_checkpoints: vec![genesis].into(),
             executed_tx_hashes: HashSet::new(),
             tx_hash_queue: VecDeque::new(),
             tx_location_index: HashMap::new(),
             total_transaction_count: 0,
             committed_vertex_sets: HashMap::new(),
+            epoch: TxContextModule::DEFAULT_EPOCH,
+            epoch_start_timestamp_ms,
+            epoch_duration_ms: TxContextModule::EPOCH_DURATION_MS,
         }
     }
 
@@ -97,6 +122,131 @@ impl Blockchain {
     #[must_use]
     pub fn height(&self) -> u64 {
         self.latest_checkpoint().sequence
+    }
+
+    /// Recorded creation timestamp (ms) of the genesis checkpoint — the
+    /// anchor epoch boundaries are scheduled from. Genesis is always
+    /// retained, so this is stable for the life of the chain.
+    #[must_use]
+    pub fn genesis_timestamp(&self) -> u64 {
+        self.get_checkpoint(0)
+            .map(|c| c.timestamp)
+            .unwrap_or_else(|| self.dag_checkpoints.front().map_or(0, |c| c.timestamp))
+    }
+
+    /// Adopt the manifest-pinned genesis timestamp on a fresh chain
+    /// (height 0 only, before any checkpoint commits): rewrites the
+    /// genesis checkpoint's timestamp and, while epoch 0 has not
+    /// advanced, the stored epoch start with it. Genesis hash and
+    /// state root exclude the timestamp, so this cannot fork the
+    /// chain. Returns whether the pin was applied.
+    pub fn pin_genesis_timestamp(&mut self, timestamp_ms: u64) -> bool {
+        if timestamp_ms == 0 || self.height() != 0 {
+            return false;
+        }
+        let Some(genesis) = self.dag_checkpoints.front_mut() else {
+            return false;
+        };
+        if genesis.sequence != 0 {
+            return false;
+        }
+        let previous = genesis.timestamp;
+        genesis.timestamp = timestamp_ms;
+        if self.epoch == 0 && self.epoch_start_timestamp_ms == previous {
+            self.epoch_start_timestamp_ms = timestamp_ms;
+        }
+        true
+    }
+
+    /// Stored current epoch. Advances only via
+    /// [`Blockchain::advance_epoch_to_timestamp`] at checkpoint commit;
+    /// this stored value is what `tx_context::epoch`, mempool admission
+    /// expiry, and the RPC-reported epoch all read.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Stored start timestamp (ms) of the current epoch.
+    #[must_use]
+    pub fn epoch_start_timestamp_ms(&self) -> u64 {
+        self.epoch_start_timestamp_ms
+    }
+
+    /// Stored epoch length (ms) this chain advances with.
+    #[must_use]
+    pub fn epoch_duration_ms(&self) -> u64 {
+        if self.epoch_duration_ms == 0 {
+            TxContextModule::EPOCH_DURATION_MS
+        } else {
+            self.epoch_duration_ms
+        }
+    }
+
+    /// Pure end-of-epoch advance: the `(epoch, epoch_start, duration)`
+    /// that would be stored after committing a checkpoint at
+    /// `timestamp_ms`. Boundaries are scheduled from the stored start
+    /// with the stored duration, so advancing is deterministic and
+    /// idempotent for a repeated timestamp.
+    #[must_use]
+    pub fn epoch_state_after(&self, timestamp_ms: u64) -> (u64, u64, u64) {
+        let duration = self.epoch_duration_ms();
+        // First-checkpoint rebase (see `advance_epoch_to_timestamp`):
+        // while the stored start is still the pinned genesis anchor —
+        // candidate computed pre-commit at height 0, or installed just
+        // after the first checkpoint at height 1 — epoch 0's start
+        // anchors to that checkpoint's timestamp instead. Once rebased
+        // (start differs from genesis) normal scheduled math applies.
+        if self.epoch == 0
+            && self.height() <= 1
+            && self.epoch_start_timestamp_ms == self.genesis_timestamp()
+        {
+            return (0, timestamp_ms, duration);
+        }
+        let elapsed = timestamp_ms.saturating_sub(self.epoch_start_timestamp_ms) / duration;
+        if elapsed == 0 {
+            return (self.epoch, self.epoch_start_timestamp_ms, duration);
+        }
+        (
+            self.epoch.saturating_add(elapsed),
+            self.epoch_start_timestamp_ms.saturating_add(elapsed.saturating_mul(duration)),
+            duration,
+        )
+    }
+
+    /// Advance the stored epoch over every scheduled boundary at or
+    /// before `timestamp_ms` (end-of-epoch at checkpoint commit).
+    /// Returns how many epochs were crossed (0 = unchanged).
+    pub fn advance_epoch_to_timestamp(&mut self, timestamp_ms: u64) -> u64 {
+        // The first committed checkpoint anchors epoch 0 to real chain
+        // time (see `epoch_state_after`): rebasing the start to the
+        // first checkpoint's consensus-agreed timestamp keeps epoch 0
+        // covering the chain's first full epoch duration instead of
+        // instantly expiring sessions created at genesis.
+        let next = self.epoch_state_after(timestamp_ms);
+        let crossed = next.0.saturating_sub(self.epoch);
+        if next != (self.epoch, self.epoch_start_timestamp_ms, self.epoch_duration_ms()) {
+            self.epoch = next.0;
+            self.epoch_start_timestamp_ms = next.1;
+            self.epoch_duration_ms = next.2;
+        }
+        crossed
+    }
+
+    /// Install a migrated/loaded epoch state (bootstrap only).
+    pub fn set_epoch_state(
+        &mut self,
+        epoch: u64,
+        epoch_start_timestamp_ms: u64,
+        epoch_duration_ms: u64,
+    ) {
+        self.epoch = epoch;
+        self.epoch_start_timestamp_ms = epoch_start_timestamp_ms;
+        self.epoch_duration_ms = if epoch_duration_ms == 0 {
+            TxContextModule::EPOCH_DURATION_MS
+        } else {
+            epoch_duration_ms
+        };
     }
 
     /// Returns `true` if the given transaction hash has already been executed

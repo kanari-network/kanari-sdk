@@ -583,6 +583,7 @@ fn entry_with_sender(
             type_args,
             args,
             EntryFunctionObjectContext {
+                epoch: 0,
                 object_inputs,
                 sender: Some(sender),
                 gas_info: None,

@@ -82,10 +82,35 @@ impl TxContextModule {
     /// Domain separator for pseudo transaction hashes built for `TxContext`.
     pub const TX_HASH_DOMAIN: &'static [u8] = b"kanari-txctx-v1";
 
-    /// Epoch carried by synthesized `TxContext` values.
+    /// Genesis epoch: `epoch_at_timestamp_ms(genesis_ts, genesis_ts)`.
     pub const DEFAULT_EPOCH: u64 = 0;
 
-    /// Default epoch timestamp (milliseconds) for synthesized `TxContext` values.
+    /// Length of one epoch in milliseconds (24h, Sui-parity). The
+    /// canonical protocol parameter lives in `crate::protocol`; stored
+    /// epoch state carries its own duration snapshot.
+    pub const EPOCH_DURATION_MS: u64 = crate::protocol::EPOCH_DURATION_MS;
+
+    /// Epoch for a checkpoint timestamp: whole `EPOCH_DURATION_MS`
+    /// units elapsed since `genesis_timestamp_ms` (the genesis
+    /// checkpoint's recorded creation time), saturating at 0 before it.
+    ///
+    /// This is the single authoritative epoch derivation: the value in
+    /// `tx_context::epoch` during execution, the mempool-admission
+    /// zkLogin expiry clock, and the RPC-reported epoch are all this
+    /// function applied to committed checkpoint timestamps. Scheduled
+    /// boundaries from the genesis anchor make the derived value equal
+    /// to a stored epoch that advances on schedule (Sui's model) at
+    /// every checkpoint, while deriving from genesis-anchored
+    /// timestamps keeps numbering starting at 0 and execution
+    /// deterministic across validators — never the local clock.
+    #[must_use]
+    pub fn epoch_at_timestamp_ms(timestamp_ms: u64, genesis_timestamp_ms: u64) -> u64 {
+        timestamp_ms.saturating_sub(genesis_timestamp_ms) / Self::EPOCH_DURATION_MS
+    }
+
+    /// Default epoch timestamp (milliseconds) for synthesized `TxContext`
+    /// values on genesis/test runtimes that were not constructed with a
+    /// chain timestamp.
     pub const DEFAULT_EPOCH_TIMESTAMP_MS: u64 = 0;
 
     /// Fresh `TxContext` values start with no ids created.
@@ -182,6 +207,29 @@ mod tests {
         assert_eq!(ctx.tx_hash(), &tx_hash);
         assert_eq!(ctx.epoch_timestamp_ms(), 1_600_000_000);
         assert_eq!(ctx.ids_created(), 2);
+    }
+
+    #[test]
+    fn epoch_derivation_is_pure_and_monotonic() {
+        let day = TxContextModule::EPOCH_DURATION_MS;
+        // Genesis-anchored numbering starts at 0 at genesis time.
+        assert_eq!(TxContextModule::epoch_at_timestamp_ms(0, 0), 0);
+        assert_eq!(TxContextModule::epoch_at_timestamp_ms(day - 1, 0), 0);
+        assert_eq!(TxContextModule::epoch_at_timestamp_ms(day, 0), 1);
+        assert_eq!(TxContextModule::epoch_at_timestamp_ms(2 * day + 5, 0), 2);
+        let anchor = 1_700_000_000_000;
+        assert_eq!(TxContextModule::epoch_at_timestamp_ms(anchor, anchor), 0);
+        assert_eq!(TxContextModule::epoch_at_timestamp_ms(anchor + day - 1, anchor), 0);
+        assert_eq!(TxContextModule::epoch_at_timestamp_ms(anchor + day, anchor), 1);
+        // Timestamps before the anchor saturate to genesis epoch 0.
+        assert_eq!(TxContextModule::epoch_at_timestamp_ms(anchor - 1, anchor), 0);
+        assert_eq!(
+            TxContextModule::epoch_at_timestamp_ms(
+                TxContextModule::DEFAULT_EPOCH_TIMESTAMP_MS,
+                TxContextModule::DEFAULT_EPOCH_TIMESTAMP_MS
+            ),
+            TxContextModule::DEFAULT_EPOCH
+        );
     }
 
     #[test]

@@ -79,6 +79,12 @@ impl super::BlockchainEngine {
         state_view: Option<kanari_move_runtime_v2::StateViewRef>,
         ids_created: u64,
     ) -> Result<ChangeSet> {
+        // Read the stored epoch once per dispatch and thread it as a
+        // pure value into every runtime call below (single calls, PTB
+        // synthetics, publish and upgrade alike). The stored value only
+        // advances at checkpoint commit, so executions in a checkpoint
+        // all observe the previous checkpoint's epoch.
+        let epoch = self.blockchain_read().epoch();
         if let Transaction::Programmable { commands, .. } = tx {
             let mut changeset = self.execute_programmable_commands(
                 tx,
@@ -253,6 +259,7 @@ impl super::BlockchainEngine {
                     timestamp,
                     Some(tx.hash()),
                     persist_runtime_state,
+                    epoch,
                 ) {
                     Ok(move_cs) => changeset.merge(move_cs),
                     Err(e) => {
@@ -268,6 +275,7 @@ impl super::BlockchainEngine {
                     timestamp,
                     Some(tx.hash()),
                     persist_runtime_state,
+                    epoch,
                 ) {
                     Ok(move_cs) => changeset.merge(move_cs),
                     Err(e) => {
@@ -287,6 +295,7 @@ impl super::BlockchainEngine {
                     timestamp,
                     Some(tx.hash()),
                     persist_runtime_state,
+                    epoch,
                 ) {
                     Ok(move_cs) => changeset.merge(move_cs),
                     Err(e) => {
@@ -306,6 +315,7 @@ impl super::BlockchainEngine {
                     timestamp,
                     Some(tx.hash()),
                     persist_runtime_state,
+                    epoch,
                 ) {
                     Ok(move_cs) => changeset.merge(move_cs),
                     Err(e) => {
@@ -413,6 +423,7 @@ impl super::BlockchainEngine {
                             persist_runtime_state,
                             state_view: execution_view,
                             ids_created,
+                            epoch,
                         },
                     ) {
                         Ok((mut move_cs, returns)) => {

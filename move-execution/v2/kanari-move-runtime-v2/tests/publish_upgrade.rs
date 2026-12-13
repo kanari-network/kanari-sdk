@@ -195,6 +195,7 @@ fn package_upgrade_rejects_missing_module_before_storage_changes() {
             None,
             None,
             true,
+            0,
         )
         .expect_err("package upgrade must reject a missing module");
     let msg = err.to_string();
@@ -221,6 +222,7 @@ fn package_publish_rejects_existing_module_before_storage_changes() {
             None,
             None,
             true,
+            0,
         )
         .expect_err("package publish must reject an existing module");
     let msg = err.to_string();
@@ -244,6 +246,7 @@ fn package_upgrade_existing_module_preserves_storage() {
             None,
             None,
             true,
+            0,
         )
         .invariant("package upgrade should accept an existing compatible module");
     assert_module_storage_unchanged(&runtime, &module_id, &module_bytes);
@@ -268,6 +271,7 @@ fn package_upgrade_can_change_metadata() {
             None,
             None,
             true,
+            0,
         )
         .invariant("package metadata-only upgrade should succeed");
     assert_module_storage_unchanged(&runtime, &module_id, &upgraded_bytes);
@@ -286,6 +290,7 @@ fn bootstrap_module_allows_existing_framework_module_idempotently() {
             None,
             None,
             true,
+            0,
         )
         .invariant("bootstrap publish should be idempotent for framework modules");
     assert_module_storage_unchanged(&runtime, &module_id, &module_bytes);
@@ -322,6 +327,7 @@ fn bootstrap_module_rejects_incompatible_existing_framework_module() {
             None,
             None,
             true,
+            0,
         )
         .expect_err("bootstrap must reject incompatible replacement bytes");
     let msg = err.to_string();
@@ -342,6 +348,7 @@ fn package_publish_rejects_declared_name_mismatch_before_storage_changes() {
             None,
             None,
             true,
+            0,
         )
         .expect_err("package publish should reject declared-name mismatch");
     let msg = err.to_string();

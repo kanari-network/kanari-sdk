@@ -309,6 +309,7 @@ fn call_entry(
         vec![],
         args,
         EntryFunctionObjectContext {
+            epoch: 0,
             object_inputs,
             sender: Some(*module_id.address()),
             gas_info: None,
@@ -366,6 +367,7 @@ fn call_entry_no_objects(
         vec![],
         args,
         EntryFunctionObjectContext {
+            epoch: 0,
             object_inputs: vec![],
             sender: Some(*module_id.address()),
             gas_info: None,

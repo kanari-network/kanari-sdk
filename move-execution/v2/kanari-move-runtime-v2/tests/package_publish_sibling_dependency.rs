@@ -67,7 +67,9 @@ fn package_publish_accepts_sibling_dependency_in_any_order() -> Result<()> {
             .collect::<Result<_>>()?;
 
         let _ = runtime
-            .publish_package_with_context_and_persistence(ordered, sender, None, None, None, true)
+            .publish_package_with_context_and_persistence(
+                ordered, sender, None, None, None, true, 0,
+            )
             .with_context(|| format!("publish package in order {order:?}"))?;
 
         for (module_id, bytes) in &modules {
@@ -108,6 +110,7 @@ fn package_publish_rejects_dependency_outside_the_package() -> Result<()> {
             None,
             None,
             true,
+            0,
         )
         .expect_err("a dependency outside the package must be rejected");
     let message = format!("{err:#}");

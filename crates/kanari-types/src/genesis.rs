@@ -40,6 +40,9 @@ impl GenesisModule {
     /// Domain separator for the embedded deny-list `Bag` object id.
     pub const DENY_LIST_BAG_TX_HASH_SEED: &'static [u8] = b"KANARI::GENESIS::DENY_LIST::BAG";
 
+    /// Domain separator for the system epoch-state object id.
+    pub const EPOCH_STATE_TX_HASH_SEED: &'static [u8] = b"KANARI::GENESIS::EPOCH_STATE";
+
     /// Timestamp carried by every genesis pseudo transaction.
     pub const GENESIS_TIMESTAMP_MS: u64 = 0;
 

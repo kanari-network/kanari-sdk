@@ -34,7 +34,7 @@ fuzz_target!(|data: &[u8]| {
             None,
             None,
             None,
-            true,
+            true, 0,
         );
 
         // Random bytes (invalid module).
@@ -44,7 +44,7 @@ fuzz_target!(|data: &[u8]| {
             Some((500, 1)),
             None,
             None,
-            true,
+            true, 0,
         );
 
         // Invalid magic prefix followed by fuzzed bytes.
@@ -56,7 +56,7 @@ fuzz_target!(|data: &[u8]| {
             None,
             None,
             None,
-            true,
+            true, 0,
         );
 
         // Uniform byte patterns of fuzz-chosen length.
@@ -71,7 +71,7 @@ fuzz_target!(|data: &[u8]| {
                 None,
                 None,
                 None,
-                true,
+                true, 0,
             );
         }
 
@@ -82,7 +82,7 @@ fuzz_target!(|data: &[u8]| {
             None,
             None,
             None,
-            true,
+            true, 0,
         );
     }
 });

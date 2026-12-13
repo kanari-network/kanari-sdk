@@ -582,6 +582,8 @@ impl DagEngine {
         authorities: Vec<String>,
         local_signing_key: ed25519_dalek::SigningKey,
         authority_public_keys: BTreeMap<String, Vec<u8>>,
+        epoch: u64,
+        wal_epoch_tagged: bool,
     ) -> Result<Self> {
         anyhow::ensure!(!authorities.is_empty(), "Consensus authority set cannot be empty");
         let unique_authorities = authorities.iter().collect::<BTreeSet<_>>();
@@ -602,6 +604,8 @@ impl DagEngine {
             authorities,
             local_signing_key,
             authority_public_keys,
+            epoch,
+            wal_epoch_tagged,
         )
     }
 
@@ -611,17 +615,25 @@ impl DagEngine {
         authorities: Vec<String>,
         local_signing_key: ed25519_dalek::SigningKey,
         authority_public_keys: BTreeMap<String, Vec<u8>>,
+        epoch: u64,
+        wal_epoch_tagged: bool,
     ) -> Result<Self> {
+        // With an epoch schedule, each epoch's consensus instance gets
+        // its own WAL subdir: block author indices are committee-relative,
+        // so a fresh instance per epoch must never reinterpret another
+        // epoch's WAL. Without a schedule the WAL path is unchanged.
+        let wal_dir = engine
+            .persistent_store
+            .as_ref()
+            .and_then(|_| std::env::var_os("KANARI_DAG_WAL_DIR"))
+            .map(std::path::PathBuf::from)
+            .map(|dir| if wal_epoch_tagged { dir.join(format!("epoch-{epoch}")) } else { dir });
         let mysticeti = MysticetiBackend::new(
             &authority_id,
             authorities.clone(),
             &local_signing_key,
             &authority_public_keys,
-            engine
-                .persistent_store
-                .as_ref()
-                .and_then(|_| std::env::var_os("KANARI_DAG_WAL_DIR"))
-                .map(std::path::PathBuf::from),
+            wal_dir,
         )?;
         let dag_engine = Self {
             engine,

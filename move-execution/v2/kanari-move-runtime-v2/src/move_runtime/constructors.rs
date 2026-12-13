@@ -5,6 +5,7 @@ use super::{
     Arc, CompiledModule, Context, HashMap, HashSet, Identifier, KanariAddress, KanariMoveResolver,
     KanariUnwrapExt, ModuleId, MoveRuntime, MoveVM, MoveVMState, Mutex, NativeFunctionTable,
     ObjectStorage, ObjectStore, PersistentStore, Result, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    TxContextModule,
 };
 use crate::common::keys::MODULE_INDEX_KEY;
 
@@ -18,31 +19,57 @@ impl MoveRuntime {
     }
 
     /// Create a new runtime with custom native functions and default storage.
+    /// Genesis/test path: construction timestamp is the genesis default.
     pub(crate) fn new_with_natives(natives: Vec<NativeFunctionTable>) -> Result<Self> {
         let state =
             if cfg!(miri) { MoveVMState::new_in_memory()? } else { MoveVMState::open_default()? };
-        Self::new_internal(natives, state, None)
+        Self::new_internal(
+            natives,
+            state,
+            None,
+            TxContextModule::DEFAULT_EPOCH_TIMESTAMP_MS,
+            TxContextModule::DEFAULT_EPOCH,
+        )
     }
 
     /// Create a new runtime with custom native functions using in-memory storage.
+    /// Genesis/test path: construction timestamp is the genesis default.
     pub fn new_with_natives_in_memory(natives: Vec<NativeFunctionTable>) -> Result<Self> {
         let state = MoveVMState::new_in_memory()?;
-        Self::new_internal(natives, state, None)
+        Self::new_internal(
+            natives,
+            state,
+            None,
+            TxContextModule::DEFAULT_EPOCH_TIMESTAMP_MS,
+            TxContextModule::DEFAULT_EPOCH,
+        )
     }
 
-    /// Create a new runtime with custom native functions and a shared persistent store.
+    /// Create a new runtime with custom native functions and a shared persistent store,
+    /// stamped at `construction_timestamp_ms` (latest committed checkpoint
+    /// timestamp at startup) for timestamp-less startup synthesizes.
     pub(crate) fn new_with_natives_and_store(
         natives: Vec<NativeFunctionTable>,
         store: Arc<PersistentStore>,
+        construction_timestamp_ms: u64,
+        construction_epoch: u64,
     ) -> Result<Self> {
         let state = MoveVMState::new(store.clone());
-        Self::new_internal(natives, state, Some(store))
+        Self::new_internal(
+            natives,
+            state,
+            Some(store),
+            construction_timestamp_ms,
+            construction_epoch,
+        )
     }
 
     fn new_internal(
         natives: Vec<NativeFunctionTable>,
         state: MoveVMState,
         shared_store: Option<Arc<PersistentStore>>,
+        construction_timestamp_ms: u64,
+        construction_epoch: u64,
     ) -> Result<Self> {
         let all_natives: NativeFunctionTable =
             natives.into_iter().flat_map(|table| table.into_iter()).collect();
@@ -83,6 +110,8 @@ impl MoveRuntime {
             object_storage,
             type_tag_cache: Arc::new(RwLock::new(HashMap::new())),
             module_publish_lock: Arc::new(Mutex::new(())),
+            construction_timestamp_ms,
+            construction_epoch,
         })
     }
 
@@ -106,25 +135,79 @@ impl MoveRuntime {
     }
 
     /// Create a new runtime with Kanari system natives and a shared persistent store.
+    /// Genesis/test path: construction timestamp is the genesis default.
     pub fn new_with_kanari_natives_and_store(store: Arc<PersistentStore>) -> Result<Self> {
-        Self::new_with_kanari_natives_and_store_framework_source(store, false)
+        Self::new_with_kanari_natives_and_store_framework_source(
+            store,
+            false,
+            TxContextModule::DEFAULT_EPOCH_TIMESTAMP_MS,
+            TxContextModule::DEFAULT_EPOCH,
+        )
+    }
+
+    /// Like [`Self::new_with_kanari_natives_and_store`], but stamped at
+    /// `construction_timestamp_ms` (latest committed checkpoint) and
+    /// stored epoch `construction_epoch`, so startup module loads
+    /// synthesize `TxContext`s at the chain's current epoch instead of
+    /// genesis.
+    pub fn new_with_kanari_natives_and_store_at_epoch(
+        store: Arc<PersistentStore>,
+        construction_timestamp_ms: u64,
+        construction_epoch: u64,
+    ) -> Result<Self> {
+        Self::new_with_kanari_natives_and_store_framework_source(
+            store,
+            false,
+            construction_timestamp_ms,
+            construction_epoch,
+        )
     }
 
     /// Create a runtime sharing `store` while loading the embedded frameworks.
     /// Used by in-memory engines so their framework dependency set is stable
     /// and independent of whatever build artifacts happen to be on disk.
+    /// Genesis/test path: construction timestamp is the genesis default.
     pub fn new_with_kanari_natives_and_store_with_embedded_frameworks(
         store: Arc<PersistentStore>,
     ) -> Result<Self> {
-        Self::new_with_kanari_natives_and_store_framework_source(store, true)
+        Self::new_with_kanari_natives_and_store_framework_source(
+            store,
+            true,
+            TxContextModule::DEFAULT_EPOCH_TIMESTAMP_MS,
+            TxContextModule::DEFAULT_EPOCH,
+        )
+    }
+
+    /// Like [`Self::new_with_kanari_natives_and_store_with_embedded_frameworks`],
+    /// but stamped at `construction_timestamp_ms` and stored epoch
+    /// `construction_epoch` (see
+    /// [`Self::new_with_kanari_natives_and_store_at_epoch`]).
+    pub fn new_with_kanari_natives_and_store_with_embedded_frameworks_at_epoch(
+        store: Arc<PersistentStore>,
+        construction_timestamp_ms: u64,
+        construction_epoch: u64,
+    ) -> Result<Self> {
+        Self::new_with_kanari_natives_and_store_framework_source(
+            store,
+            true,
+            construction_timestamp_ms,
+            construction_epoch,
+        )
     }
 
     fn new_with_kanari_natives_and_store_framework_source(
         store: Arc<PersistentStore>,
         use_embedded: bool,
+        construction_timestamp_ms: u64,
+        construction_epoch: u64,
     ) -> Result<Self> {
         let natives = Self::get_kanari_natives_list(true);
-        let runtime = Self::new_with_natives_and_store(natives, store)?;
+        let runtime = Self::new_with_natives_and_store(
+            natives,
+            store,
+            construction_timestamp_ms,
+            construction_epoch,
+        )?;
         if use_embedded {
             runtime.load_embedded_system_modules()?;
         } else {
@@ -273,6 +356,8 @@ impl MoveRuntime {
             object_storage: self.object_storage.clone(),
             type_tag_cache: self.type_tag_cache.clone(),
             module_publish_lock: self.module_publish_lock.clone(),
+            construction_timestamp_ms: self.construction_timestamp_ms,
+            construction_epoch: self.construction_epoch,
         })
     }
 
@@ -306,6 +391,8 @@ impl MoveRuntime {
             object_storage,
             type_tag_cache: Arc::new(RwLock::new(HashMap::new())),
             module_publish_lock: Arc::new(Mutex::new(())),
+            construction_timestamp_ms: self.construction_timestamp_ms,
+            construction_epoch: self.construction_epoch,
         };
 
         runtime.preload_system_modules_into_vm()?;
@@ -443,6 +530,46 @@ impl MoveRuntime {
         self.load_move_stdlib(use_embedded)?;
         self.load_kanari_system(use_embedded)?;
         self.load_kanari_governance(use_embedded)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use move_core_types::account_address::AccountAddress;
+
+    #[test]
+    fn timestamp_less_syntheses_stamp_the_construction_epoch() -> Result<()> {
+        // A runtime constructed at a later checkpoint timestamp (engine
+        // startup after a restart) stamps that epoch when no explicit
+        // checkpoint timestamp is supplied, instead of genesis 0.
+        let day = TxContextModule::EPOCH_DURATION_MS;
+        let runtime =
+            MoveRuntime::new_internal(vec![], MoveVMState::new_in_memory()?, None, 41 * day, 41)?;
+
+        let bytes = runtime.build_tx_context_bytes(
+            None,
+            None,
+            Some(&[7u8; 32]),
+            0,
+            runtime.construction_epoch,
+        )?;
+        let (_sender, _hash, epoch, epoch_timestamp_ms, _ids): (
+            AccountAddress,
+            Vec<u8>,
+            u64,
+            u64,
+            u64,
+        ) = bcs::from_bytes(&bytes)?;
+        assert_eq!(epoch_timestamp_ms, 41 * day);
+        assert_eq!(epoch, 41);
+
+        // Workers inherit the same construction stamp.
+        let worker = runtime.spawn_worker()?;
+        assert_eq!(worker.construction_timestamp_ms, 41 * day);
+        assert_eq!(worker.construction_epoch, 41);
+
         Ok(())
     }
 }

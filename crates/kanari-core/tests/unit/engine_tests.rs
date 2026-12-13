@@ -1834,10 +1834,22 @@ fn zklogin_sender_submits_executes_and_rejects_replay() {
     let e_b64 = URL_SAFE_NO_PAD.encode(rsa_pk.e().to_be_bytes());
     let der = rsa_sk.to_pkcs1_der().unwrap().as_bytes().to_vec();
 
-    // Fixed session: ephemeral seed [42u8;64], epoch 1000, rand [7u8;32].
+    // Engine first: the session expiry is bounded by the chain's current
+    // epoch (derived from the latest checkpoint timestamp), exactly like
+    // a real client reading `kanari_getStats` before login.
+    let temp_dir = tempfile::tempdir().unwrap();
+    let data_dir = temp_dir.path().to_str().unwrap();
+    let mut engine = BlockchainEngine::new_dir(data_dir).unwrap();
+    if engine.persistent_store.is_none() {
+        return;
+    }
+    configure_single_authority_consensus(&mut engine);
+    let max_epoch = engine.blockchain_read().epoch() + 2;
+
+    // Fixed session: ephemeral seed [42u8;64], rand [7u8;32].
     let kp = EphemeralKeypair::from_seed(&[42u8; 64]).unwrap();
     let eph_pub = kp.public_bytes();
-    let nonce = compute_nonce(&eph_pub, 1000, &[7u8; 32]);
+    let nonce = compute_nonce(&eph_pub, max_epoch, &[7u8; 32]);
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
     header.kid = Some("engine-1".to_string());
     let claims = serde_json::json!({
@@ -1859,14 +1871,7 @@ fn zklogin_sender_submits_executes_and_rejects_replay() {
         derive_zklogin_address_v2(ISS_GOOGLE, "kanari-test-client", "1234", &salt).unwrap();
     let tagged_sender = format!("ZkLogin:{address}");
 
-    // Engine + funding for the RAW zkLogin address.
-    let temp_dir = tempfile::tempdir().unwrap();
-    let data_dir = temp_dir.path().to_str().unwrap();
-    let mut engine = BlockchainEngine::new_dir(data_dir).unwrap();
-    if engine.persistent_store.is_none() {
-        return;
-    }
-    configure_single_authority_consensus(&mut engine);
+    // Funding for the RAW zkLogin address (engine created above).
     fund_sender_with_coin(&engine, &address, "0xaaaa", 3_000_000);
     fund_sender_with_coin(&engine, &address, "0x1001", 1_000_000);
 
@@ -1886,7 +1891,7 @@ fn zklogin_sender_submits_executes_and_rejects_replay() {
     let auth = ZkLoginAuthenticator {
         ephemeral_pubkey: eph_pub,
         ephemeral_sig: kp.sign(&tx_hash).unwrap(),
-        max_epoch: 1000,
+        max_epoch,
         kind: ZkAuthKind::Jwt(JwtAuth {
             jwt,
             jwks: jwks.clone(),
@@ -1945,6 +1950,67 @@ fn zklogin_sender_submits_executes_and_rejects_replay() {
         bind_err.to_string().contains("Signature verification failed"),
         "unexpected: {bind_err:#}"
     );
+}
+
+/// Epoch committee rotation: at the boundary checkpoint the cached DAG
+/// instance is dropped and the scheduled roster for the new epoch takes
+/// effect; without a roster change the instance is left alone.
+#[test]
+fn epoch_committee_rotation_rebuilds_dag_engine_at_boundary() {
+    use kanari_types::epoch_state::EpochCommittee;
+    use std::collections::BTreeMap;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let data_dir = temp_dir.path().to_str().unwrap();
+    let mut engine = BlockchainEngine::new_dir(data_dir).unwrap();
+    if engine.persistent_store.is_none() {
+        return;
+    }
+    configure_single_authority_consensus(&mut engine);
+    let (_key, pubkeys_both) =
+        secure_consensus_keys(&["0x1".to_string(), "0x2".to_string()], "0x1");
+    let roster0 = EpochCommittee {
+        epoch: 0,
+        authorities: vec!["0x1".to_string()],
+        public_keys: BTreeMap::from([("0x1".to_string(), pubkeys_both["0x1"].clone())]),
+    };
+    let roster1 = EpochCommittee {
+        epoch: 1,
+        authorities: vec!["0x1".to_string(), "0x2".to_string()],
+        public_keys: pubkeys_both,
+    };
+    engine.set_epoch_committees(vec![roster0, roster1]).unwrap();
+
+    // Instantiate the DAG engine under the epoch-0 roster (empty
+    // produce attempt is fine; several paths return DAG_WAITING).
+    let _ = engine.produce_checkpoint();
+    assert!(
+        engine.dag_engine.read().map(|g| g.is_some()).unwrap_or(false),
+        "DAG instance should be cached after first production attempt"
+    );
+
+    // Advance the stored epoch to the boundary first (as a checkpoint
+    // commit crossing it would), then rotate.
+    {
+        let genesis_ts = engine.blockchain_read().genesis_timestamp();
+        engine.blockchain_write().set_epoch_state(
+            1,
+            genesis_ts,
+            kanari_types::protocol::EPOCH_DURATION_MS,
+        );
+    }
+
+    // Same-epoch rotation is a no-op; the boundary rebuilds.
+    engine.rotate_committee_if_scheduled(1, 1);
+    assert!(engine.dag_engine.read().map(|g| g.is_some()).unwrap_or(false));
+    engine.rotate_committee_if_scheduled(0, 1);
+    assert!(
+        engine.dag_engine.read().map(|g| g.is_none()).unwrap_or(false),
+        "boundary rotation must drop the cached DAG instance"
+    );
+    assert!(engine.is_validator_authority("0x2"));
+    assert_eq!(engine.effective_committee(0).0.len(), 1);
+    assert_eq!(engine.effective_committee(1).0.len(), 2);
 }
 
 /// A committed transaction's hash must stay replay-protected across a restart:
@@ -2156,11 +2222,16 @@ fn in_memory_and_persistent_engines_materialize_same_objects_across_checkpoints(
     assert!(diag.consistency_error.is_none());
 
     // Separate consensus runs intentionally use different wall-clock commit
-    // timestamps. Compare all application materialization while excluding the
-    // singleton system clock object whose value is expected to differ.
+    // timestamps. Compare all application materialization while excluding
+    // the singleton system objects (clock + epoch state) whose values
+    // embed those run-specific timestamps and are expected to differ.
     let clock_key = {
         let mut guard = persistent.state_write();
         let addr = persistent.runtime_pool[0].ensure_system_clock(&mut guard).unwrap();
+        format!("object:{}", kanari_types::object::object_id_for_address(&addr))
+    };
+    let epoch_key = {
+        let addr = persistent.runtime_pool[0].system_epoch_object_id().unwrap();
         format!("object:{}", kanari_types::object::object_id_for_address(&addr))
     };
     let without_clock = |engine: &BlockchainEngine| {
@@ -2168,7 +2239,7 @@ fn in_memory_and_persistent_engines_materialize_same_objects_across_checkpoints(
             .try_canonical_state_snapshot_dump(None)
             .expect("canonical snapshot dump")
             .into_iter()
-            .filter(|(key, _)| key != &clock_key)
+            .filter(|(key, _)| key != &clock_key && key != &epoch_key)
             .collect::<Vec<_>>()
     };
     assert_eq!(

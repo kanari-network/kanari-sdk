@@ -886,7 +886,7 @@
     {
       "name": "kanari_getStats",
       "summary": "Get chain stats",
-      "description": "Returns aggregate blockchain statistics.",
+      "description": "Returns aggregate blockchain statistics, including `epoch`: derived from the latest committed checkpoint's timestamp in 24h units, the same value stamped into `tx_context::epoch` and used for zkLogin `max_epoch` expiry.",
       "params": [],
       "result": {
         "name": "stats",

@@ -21,6 +21,7 @@ use kanari_system_natives::object::{DeletedObject, DeletedObjectsExt};
 use kanari_system_natives::transfer_natives::{TransferredObject, TransferredObjectsExt};
 use kanari_system_natives::types::ClaimedWitnessesExt;
 use kanari_types::clock::{Clock, ClockModule};
+use kanari_types::epoch_state::{EpochStateModule, EpochStateRecord};
 use kanari_types::hash::blake3;
 
 use kanari_types::error::KanariUnwrapExt;
@@ -80,6 +81,20 @@ pub struct MoveRuntime {
     pub(crate) type_tag_cache: Arc<RwLock<HashMap<String, TypeTag>>>,
     // Serialize module publishes so compatibility checks and storage writes cannot race.
     pub(crate) module_publish_lock: Arc<Mutex<()>>,
+    /// Chain timestamp (ms) this runtime was constructed at: the latest
+    /// committed checkpoint's timestamp at startup, or the genesis
+    /// default (0) for genesis/test runtimes. Executions carrying an
+    /// explicit checkpoint timestamp derive their epoch from it (see
+    /// `TxContextModule::epoch_at_timestamp_ms`); this value only stamps
+    /// `TxContext`s synthesized without one (startup module loads).
+    /// Immutable after construction — execution paths never mutate it.
+    pub(crate) construction_timestamp_ms: u64,
+    /// Stored chain epoch at construction (startup): stamped into
+    /// `TxContext`s synthesized without an explicit execution epoch
+    /// (startup module loads, genesis). Immutable after construction;
+    /// per-transaction execution always carries its own epoch value
+    /// from the chain's stored state at dispatch time.
+    pub(crate) construction_epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +301,10 @@ pub struct EntryFunctionObjectContext {
     /// Programmable transactions thread the cumulative count across commands
     /// so derived object ids stay unique within the transaction.
     pub ids_created: u64,
+    /// Stored chain epoch for every `TxContext` synthesized during this
+    /// execution (the value dispatch read from chain state). Pure
+    /// per-call value: the runtime holds no mutable epoch state.
+    pub epoch: u64,
 }
 
 #[derive(Clone)]
@@ -299,6 +318,7 @@ struct ExecutionOptions {
     bypass_entry_check: bool,
     state_view: Option<crate::StateViewRef>,
     ids_created: u64,
+    epoch: u64,
 }
 
 impl ExecutionOptions {
@@ -318,6 +338,7 @@ impl ExecutionOptions {
             bypass_entry_check: false,
             state_view: None,
             ids_created: 0,
+            epoch: TxContextModule::DEFAULT_EPOCH,
         }
     }
 
@@ -338,6 +359,11 @@ impl ExecutionOptions {
 
     fn with_ids_created(mut self, ids_created: u64) -> Self {
         self.ids_created = ids_created;
+        self
+    }
+
+    const fn with_epoch(mut self, epoch: u64) -> Self {
+        self.epoch = epoch;
         self
     }
 

@@ -31,6 +31,12 @@ pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const GOOGLE_JWKS_URL: &str = "https://www.googleapis.com/oauth2/v3/certs";
 const HTTP_TIMEOUT_SECS: u64 = 30;
 
+/// Epochs added to the node's current epoch when `--max-epoch` is not
+/// given. Epochs are 24h units, so a two-epoch window guarantees at
+/// least ~24h of session validity regardless of where in the current
+/// epoch the login happens.
+const DEFAULT_SESSION_EPOCH_WINDOW: u64 = 2;
+
 /// Built-in default OAuth client ID (same value as the app's
 /// `DEFAULT_CLIENT_ID`). Public identifier, safe to embed — never put a
 /// client *secret* here.
@@ -46,9 +52,13 @@ pub struct Login {
     /// OIDC provider. Only `google` is supported for now.
     #[arg(long, default_value = "google")]
     pub provider: String,
-    /// Validity bound baked into the nonce (epochs).
-    #[arg(long, default_value = "1000")]
-    pub max_epoch: u64,
+    /// Absolute expiry epoch baked into the nonce. When omitted, the
+    /// current epoch is fetched from the node's `kanari_getStats` and
+    /// extended by a two-epoch (48h) session window — epochs are 24h
+    /// units derived from checkpoint timestamps, so an absolute default
+    /// would already be expired on a live chain.
+    #[arg(long)]
+    pub max_epoch: Option<u64>,
     /// Loopback port for the OAuth redirect (`http://127.0.0.1:<port>/callback`).
     /// Must be registered for Web-application clients; Desktop clients accept any port.
     #[arg(long, default_value = "8765")]
@@ -102,6 +112,32 @@ impl Login {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string());
 
+        // The salt service is the only salt path (no device-local
+        // fallback), resolved up front because the default session
+        // expiry also reads the current epoch from the same node.
+        let salt_service_url = self
+            .salt_service
+            .clone()
+            .or_else(|| {
+                std::env::var("KANARI_ZKLOGIN_SALT_SERVICE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .context(
+                "no salt service configured: pass --salt-service <https-url> or set \
+                 KANARI_ZKLOGIN_SALT_SERVICE_URL (device-local salts are not supported)",
+            )?;
+        let http = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(HTTP_TIMEOUT_SECS))
+            .build()
+            .context("cannot build HTTP client")?;
+        let max_epoch = match self.max_epoch {
+            Some(explicit) => explicit,
+            None => fetch_current_epoch(&http, &salt_service_url)?
+                .checked_add(DEFAULT_SESSION_EPOCH_WINDOW)
+                .context("current epoch overflow")?,
+        };
+
         // --- 1-2. Ephemeral key + randomness + nonce ---
         // NOTE: no salt here on purpose. The random per-account salt is
         // loaded or created AFTER the JWT tells us the `sub` (see step 7)
@@ -109,7 +145,7 @@ impl Login {
         let ephemeral = EphemeralKeypair::generate().context("cannot generate ephemeral key")?;
         let randomness = generate_randomness().context("cannot sample randomness")?;
         let pubkey = ephemeral.public_bytes();
-        let nonce = compute_nonce(&pubkey, self.max_epoch, &randomness);
+        let nonce = compute_nonce(&pubkey, max_epoch, &randomness);
 
         // --- PKCE (public-client code exchange, no secret required) ---
         let verifier = URL_SAFE_NO_PAD.encode(randomness);
@@ -143,10 +179,6 @@ impl Login {
         };
 
         // --- 5. Code -> id_token (+ optional client secret for Web clients) ---
-        let http = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(HTTP_TIMEOUT_SECS))
-            .build()
-            .context("cannot build HTTP client")?;
         let id_token = exchange_code(&http, &client_id, &redirect_uri, &code, &verifier, None)
             .or_else(|e| {
                 if !needs_client_secret(&e) {
@@ -202,18 +234,6 @@ impl Login {
         // there is no device-local salt store to lose or diverge. The
         // fetched salt is still recorded in the session file (needed
         // to build bundles offline within this session's lifetime).
-        let salt_service_url = self
-            .salt_service
-            .clone()
-            .or_else(|| {
-                std::env::var("KANARI_ZKLOGIN_SALT_SERVICE_URL")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .context(
-                "no salt service configured: pass --salt-service <https-url> or set \
-                 KANARI_ZKLOGIN_SALT_SERVICE_URL (device-local salts are not supported)",
-            )?;
         let salt = fetch_service_salt(
             &http,
             &salt_service_url,
@@ -221,7 +241,7 @@ impl Login {
             &ephemeral,
             &pubkey,
             &randomness,
-            self.max_epoch,
+            max_epoch,
         )?;
         eprintln!(
             "Salt derived by salt service at {salt_service_url}. \
@@ -239,7 +259,7 @@ impl Login {
             salt_hex: hex::encode(salt),
             ephemeral_pubkey_hex: hex::encode(pubkey),
             ephemeral_secret_hex: hex::encode(ephemeral.secret_bytes()),
-            max_epoch: self.max_epoch,
+            max_epoch,
             randomness_hex: hex::encode(randomness),
             id_token,
             obtained_at_unix: now,
@@ -263,7 +283,7 @@ impl Login {
         eprintln!(
             "WARNING: the session file holds the ephemeral secret (usable until max_epoch {}). \
              Keep it owner-only; `kanari zklogin logout` deletes it.",
-            self.max_epoch
+            max_epoch
         );
         if self.proof {
             let pk_path = self.pk.clone().context("--proof requires --pk <proving-key-file>")?;
@@ -521,6 +541,53 @@ fn exchange_code(
 /// proven fresh by the nonce claim, and possession of the session
 /// ephemeral key is proven by signature, so a replayed JWT alone can
 /// never harvest a salt. Fail-closed on every error shape.
+/// Node/salt-service URLs carry the JWT (salt fetch) or must simply be
+/// the configured operator endpoint (epoch fetch): HTTPS is required
+/// except for loopback, so credentials never cross the wire in plaintext.
+fn ensure_service_scheme(base: &str) -> Result<()> {
+    let is_loopback = base.starts_with("http://127.0.0.1")
+        || base.starts_with("http://localhost")
+        || base.starts_with("http://[::1]");
+    anyhow::ensure!(
+        base.starts_with("https://") || is_loopback,
+        "salt service URL must be https (loopback http excepted); refusing to send the JWT in plaintext"
+    );
+    Ok(())
+}
+
+/// Current chain epoch from the node's `kanari_getStats` (same host as
+/// the salt service). Fail-closed: without a readable epoch we cannot
+/// bound the session expiry, so login does not proceed.
+fn fetch_current_epoch(http: &reqwest::blocking::Client, base_url: &str) -> Result<u64> {
+    let base = base_url.trim().trim_end_matches('/');
+    ensure_service_scheme(base)?;
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "kanari_getStats",
+        "params": [],
+        "id": 1,
+    });
+    let http_resp = http
+        .post(base)
+        .header("Content-Type", "application/json")
+        .body(body.to_string())
+        .send()
+        .with_context(|| format!("epoch fetch request to {base} failed (network?)"))?;
+    let status = http_resp.status();
+    let resp_bytes = read_capped(http_resp)?;
+    anyhow::ensure!(
+        status.is_success(),
+        "epoch fetch rejected ({status}): {}",
+        String::from_utf8_lossy(&resp_bytes)
+    );
+    let resp: serde_json::Value =
+        serde_json::from_slice(&resp_bytes).context("node stats did not return JSON")?;
+    resp.get("result")
+        .and_then(|r| r.get("epoch"))
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow::anyhow!("node stats response has no epoch"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fetch_service_salt(
     http: &reqwest::blocking::Client,
@@ -532,13 +599,7 @@ fn fetch_service_salt(
     max_epoch: u64,
 ) -> Result<[u8; 32]> {
     let base = base_url.trim().trim_end_matches('/');
-    let is_loopback = base.starts_with("http://127.0.0.1")
-        || base.starts_with("http://localhost")
-        || base.starts_with("http://[::1]");
-    anyhow::ensure!(
-        base.starts_with("https://") || is_loopback,
-        "salt service URL must be https (loopback http excepted); refusing to send the JWT in plaintext"
-    );
+    ensure_service_scheme(base)?;
     let msg = kanari_crypto::signatures::salt_service::salt_service_signing_message(jwt);
     let sig = ephemeral
         .sign(&msg)

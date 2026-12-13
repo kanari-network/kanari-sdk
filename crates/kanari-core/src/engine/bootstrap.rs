@@ -350,14 +350,63 @@ impl BlockchainEngine {
         let workers = Self::runtime_worker_count();
         let mut runtime_pool = Vec::new();
 
+        // Stamp startup synthesizes (system-module loads below) at the
+        // latest committed checkpoint's timestamp, so they synthesize
+        // `TxContext`s at the chain's current epoch after a restart
+        // instead of genesis epoch 0. Per-transaction execution derives
+        // its epoch from the checkpoint timestamp it is dispatched with.
+        // Load the stored epoch state, migrating pre-epoch stores by
+        // scheduling from the genesis anchor through the latest
+        // checkpoint timestamp (the value derivation produced before
+        // stored epochs existed), then persist the migrated state.
+        let construction_epoch = {
+            let mut chain = blockchain.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match persistent_store.as_ref().and_then(|store| Self::load_epoch_state(store)) {
+                Some((epoch, epoch_start, epoch_duration)) => {
+                    chain.set_epoch_state(epoch, epoch_start, epoch_duration)
+                }
+                None => {
+                    let genesis_timestamp = chain.genesis_timestamp();
+                    let latest_timestamp = chain.latest_checkpoint().timestamp;
+                    chain.set_epoch_state(
+                        kanari_types::tx_context::TxContextModule::DEFAULT_EPOCH,
+                        genesis_timestamp,
+                        kanari_types::protocol::EPOCH_DURATION_MS,
+                    );
+                    chain.advance_epoch_to_timestamp(latest_timestamp);
+                    if let Some(store) = &persistent_store {
+                        store.save(
+                            Self::epoch_state_key(),
+                            &(
+                                chain.epoch(),
+                                chain.epoch_start_timestamp_ms(),
+                                chain.epoch_duration_ms(),
+                            ),
+                        )?;
+                    }
+                }
+            }
+            chain.epoch()
+        };
+        let construction_timestamp_ms = {
+            let chain = blockchain.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            chain.latest_checkpoint().timestamp
+        };
+
         // Persistent nodes intentionally load framework bytecode from disk so
         // on-disk framework upgrades take effect. Only in-memory engines use
         // the embedded snapshot; tests use that snapshot too for determinism.
         let base_runtime = match if persistent_store.is_some() {
-            MoveRuntime::new_with_kanari_natives_and_store(shared_runtime_store)
-        } else {
-            MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(
+            MoveRuntime::new_with_kanari_natives_and_store_at_epoch(
                 shared_runtime_store,
+                construction_timestamp_ms,
+                construction_epoch,
+            )
+        } else {
+            MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks_at_epoch(
+                shared_runtime_store,
+                construction_timestamp_ms,
+                construction_epoch,
             )
         } {
             Ok(rt) => rt,
@@ -466,6 +515,7 @@ impl BlockchainEngine {
             authorities,
             consensus_signing_key: None,
             consensus_public_keys: BTreeMap::new(),
+            epoch_committees: Arc::new(RwLock::new(Vec::new())),
             observed_network_height: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
 

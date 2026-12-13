@@ -15,9 +15,17 @@ impl MoveRuntime {
         args: Vec<Vec<u8>>,
         timestamp: Option<u64>,
         tx_hash: Option<Vec<u8>>,
+        epoch: u64,
     ) -> Result<ChangeSet> {
-        self.execute_init_function_internal(module_addr, module_name, args, timestamp, tx_hash)
-            .require("Failed to execute init()")
+        self.execute_init_function_internal(
+            module_addr,
+            module_name,
+            args,
+            timestamp,
+            tx_hash,
+            epoch,
+        )
+        .require("Failed to execute init()")
     }
     fn execute_init_function_internal(
         &self,
@@ -26,6 +34,7 @@ impl MoveRuntime {
         args: Vec<Vec<u8>>,
         timestamp: Option<u64>,
         tx_hash: Option<Vec<u8>>,
+        epoch: u64,
     ) -> Result<ChangeSet> {
         let module_id = ModuleId::new(module_addr, Identifier::new(module_name)?);
         self.execute_entry_function_internal(
@@ -33,7 +42,9 @@ impl MoveRuntime {
             GenesisModule::INIT_FUNCTION,
             vec![],
             args,
-            ExecutionOptions::new(Some(module_addr), None, timestamp, tx_hash).bypass_entry_check(),
+            ExecutionOptions::new(Some(module_addr), None, timestamp, tx_hash)
+                .with_epoch(epoch)
+                .bypass_entry_check(),
         )
         .map(|(changeset, _)| changeset)
     }
@@ -112,9 +123,13 @@ impl MoveRuntime {
         timestamp: Option<u64>,
         tx_hash: Option<&[u8]>,
         ids_created: u64,
+        epoch: u64,
     ) -> Result<Vec<u8>> {
         let sender_addr = sender.unwrap_or(AccountAddress::ZERO);
-        let epoch_timestamp_ms = timestamp.unwrap_or(TxContextModule::DEFAULT_EPOCH_TIMESTAMP_MS);
+        // The epoch is an explicit stored-state value threaded by the
+        // caller; only the timestamp field falls back (to the
+        // construction timestamp) for timestamp-less synthesizes.
+        let epoch_timestamp_ms = timestamp.unwrap_or(self.construction_timestamp_ms);
         let tx_hash = if let Some(raw_tx_hash) = tx_hash {
             anyhow::ensure!(
                 raw_tx_hash.len() == TxContextModule::TX_HASH_LENGTH as usize,
@@ -133,7 +148,7 @@ impl MoveRuntime {
         let move_value = MoveValue::Struct(MoveStruct(vec![
             MoveValue::Address(sender_addr),
             MoveValue::vector_u8(tx_hash),
-            MoveValue::U64(TxContextModule::DEFAULT_EPOCH),
+            MoveValue::U64(epoch),
             MoveValue::U64(epoch_timestamp_ms),
             MoveValue::U64(ids_created),
         ]));

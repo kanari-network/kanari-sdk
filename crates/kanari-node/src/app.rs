@@ -267,6 +267,14 @@ pub fn create_engine_with_genesis(
         let manifest = BlockchainEngine::read_genesis_manifest(path)?;
         engine.validate_genesis_manifest(&manifest, network.as_str())?;
         tracing::info!(path = %path.display(), "Genesis manifest validated");
+        if manifest.genesis_timestamp_ms > 0
+            && engine.pin_genesis_timestamp(manifest.genesis_timestamp_ms)
+        {
+            tracing::info!(
+                genesis_timestamp_ms = manifest.genesis_timestamp_ms,
+                "Pinned manifest genesis timestamp as epoch anchor"
+            );
+        }
     }
 
     install_authenticator_vk_pins(&engine)?;
@@ -338,7 +346,53 @@ pub fn configure_consensus_signing_key(
         public_keys.insert(authority, decode_hex_exact("consensus public key", &key_hex, 32)?);
     }
 
-    engine.set_consensus_signing_key(signing_key, public_keys)
+    engine.set_consensus_signing_key(signing_key, public_keys)?;
+
+    // Optional epoch committee schedule: JSON list of
+    // {"epoch":N,"authorities":[...],"public_keys":{authority:hex32}}.
+    // Identities/public keys only — signing secrets stay with each
+    // authority. Unset = the configured roster serves every epoch.
+    if let Ok(schedule_path) = std::env::var("KANARI_EPOCH_COMMITTEES_PATH") {
+        let raw: serde_json::Value = read_json_file(std::path::Path::new(&schedule_path))
+            .with_context(|| format!("Invalid epoch committees JSON {}", schedule_path))?;
+        let entries = raw.as_array().context("epoch committees file must be a JSON list")?;
+        let mut schedule = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let epoch = entry
+                .get("epoch")
+                .and_then(|v| v.as_u64())
+                .context("epoch committee entry missing numeric epoch")?;
+            let authorities: Vec<String> = entry
+                .get("authorities")
+                .and_then(|v| v.as_array())
+                .context("epoch committee entry missing authorities list")?
+                .iter()
+                .map(|a| a.as_str().map(str::to_string).context("authority id must be a string"))
+                .collect::<Result<Vec<_>>>()?;
+            let keys_obj = entry
+                .get("public_keys")
+                .and_then(|v| v.as_object())
+                .context("epoch committee entry missing public_keys object")?;
+            let mut committee_public_keys = BTreeMap::new();
+            for (authority, key_hex) in keys_obj {
+                let key_hex =
+                    key_hex.as_str().context("committee public key must be a hex string")?;
+                committee_public_keys.insert(
+                    authority.clone(),
+                    decode_hex_exact("committee public key", key_hex, 32)?,
+                );
+            }
+            schedule.push(kanari_types::epoch_state::EpochCommittee {
+                epoch,
+                authorities,
+                public_keys: committee_public_keys,
+            });
+        }
+        engine.set_epoch_committees(schedule)?;
+        tracing::info!("installed epoch committee schedule from {}", schedule_path);
+    }
+
+    Ok(())
 }
 
 fn log_shutdown() {

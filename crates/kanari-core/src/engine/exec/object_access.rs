@@ -460,12 +460,23 @@ impl super::BlockchainEngine {
                     "DAG consensus requires an explicit signing key. Call set_consensus_signing_key() before producing or syncing DAG vertices."
                 )
             })?;
+            let epoch = self.blockchain_read().epoch();
+            let (authorities, public_keys) = self.effective_committee(epoch);
+            let wal_epoch_tagged = self.epoch_committees_active();
+            if wal_epoch_tagged && !authorities.iter().any(|a| a == &self.authority_id) {
+                anyhow::bail!(
+                    "Local authority {} is not in the epoch-{epoch} committee; checkpoint-sync only",
+                    self.authority_id
+                );
+            }
             let engine = DagEngine::new_secure(
                 Arc::new(self.clone_for_dag()),
                 self.authority_id.clone(),
-                self.authorities.clone(),
+                authorities,
                 signing_key,
-                self.consensus_public_keys.clone(),
+                public_keys,
+                epoch,
+                wal_epoch_tagged,
             )?;
             *dag_engine_guard = Some(engine);
         }

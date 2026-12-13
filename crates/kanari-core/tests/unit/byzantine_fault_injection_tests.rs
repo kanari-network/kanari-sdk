@@ -188,6 +188,8 @@ fn byzantine_peer_policy_map_cannot_rewrite_committee_or_quorum() {
         authorities.clone(),
         local_key.clone(),
         public_keys.clone(),
+        0,
+        false,
     )
     .unwrap();
     let baseline = original.production_policy();
@@ -207,6 +209,8 @@ fn byzantine_peer_policy_map_cannot_rewrite_committee_or_quorum() {
         policy_authorities,
         local_key,
         public_keys,
+        0,
+        false,
     );
     let err = match forged {
         Ok(_) => panic!("committee derived from a peer policy map must be rejected"),

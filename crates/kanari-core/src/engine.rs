@@ -22,6 +22,7 @@ use kanari_types::env::{
     env_flag, env_flag_default_true, env_u64_interval, env_u64_positive, env_u64_positive_opt,
     env_usize_positive,
 };
+use kanari_types::epoch_state::EpochCommittee;
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::gas_coin::GAS_COIN;
 use kanari_types::object::object_id_for_address;
@@ -60,6 +61,13 @@ pub struct GenesisManifest {
     pub state_schema_version: String,
     pub genesis_checkpoint_hash: String,
     pub genesis_state_root: String,
+    /// Genesis creation time (ms) pinned once when the manifest is
+    /// generated. Fresh nodes initializing from this manifest adopt it
+    /// as the epoch anchor (epoch 0 starts at actual genesis time,
+    /// identical on every node). `0` on legacy manifests means no pin:
+    /// the protocol default anchor applies.
+    #[serde(default)]
+    pub genesis_timestamp_ms: u64,
 }
 
 /// Checks whether a manifest protocol version is compatible with the local version.
@@ -297,6 +305,11 @@ pub struct BlockchainEngine {
     // deterministic demo keys for tests/local development only.
     consensus_signing_key: Option<ed25519_dalek::SigningKey>,
     consensus_public_keys: BTreeMap<String, Vec<u8>>,
+    /// Epoch committee schedule (empty = the configured roster above is
+    /// effective for every epoch). When set, the roster for the stored
+    /// epoch governs production and the DAG instance is rebuilt at
+    /// epoch boundaries. Shared with the DAG clone.
+    epoch_committees: Arc<RwLock<Vec<EpochCommittee>>>,
     // Highest peer height observed by sync. Used to gate tx admission on
     // nodes that are far behind so they catch up instead of stalling on
     // missing DAG/quorum evidence.

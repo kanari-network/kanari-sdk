@@ -41,6 +41,14 @@ struct GenGenesis {
     /// Genesis DAO fee-collector override (default: canonical DAO wallet)
     #[arg(long)]
     dao_address: Option<String>,
+
+    /// Genesis creation timestamp (ms) to pin. Default: the protocol
+    /// anchor (`GENESIS_EPOCH_ANCHOR_MS`), matching every existing DB.
+    /// Pass an explicit value only when launching a brand-new network
+    /// genesis at a chosen moment; existing DBs anchored differently
+    /// will (correctly) refuse this manifest.
+    #[arg(long)]
+    genesis_timestamp_ms: Option<u64>,
 }
 
 impl GenGenesis {
@@ -79,6 +87,16 @@ impl GenGenesis {
         );
         let root_hex = hex::encode(&root);
 
+        // Genesis creation time, pinned into every manifest written by
+        // this run: fresh nodes initializing from a manifest adopt it as
+        // the epoch anchor, so all nodes share one genesis moment. The
+        // default is the protocol anchor constant, so regenerating
+        // manifests for an existing network never re-anchors its epoch
+        // schedule under running databases.
+        let genesis_timestamp_ms =
+            self.genesis_timestamp_ms.unwrap_or(kanari_types::protocol::GENESIS_EPOCH_ANCHOR_MS);
+        ensure!(genesis_timestamp_ms > 0, "genesis timestamp must be positive");
+
         let networks: Vec<String> = if self.network.is_empty() {
             DEFAULT_NETWORKS.iter().map(|name| name.to_string()).collect()
         } else {
@@ -102,6 +120,7 @@ impl GenGenesis {
                 state_schema_version: STATE_SCHEMA_VERSION.to_string(),
                 genesis_checkpoint_hash: hash.clone(),
                 genesis_state_root: root_hex.clone(),
+                genesis_timestamp_ms,
             };
             let path = self.out_dir.join(format!("{network}-genesis.json"));
             write_json_pretty_atomically(&path, &manifest)

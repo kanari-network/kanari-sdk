@@ -163,6 +163,7 @@ fn main() {
             vec![],
             mint_args,
             EntryFunctionObjectContext {
+                epoch: 0,
                 object_inputs: mint_inputs,
                 sender: Some(publish_sender),
                 gas_info: None,

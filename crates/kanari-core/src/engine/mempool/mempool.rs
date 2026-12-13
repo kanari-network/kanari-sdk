@@ -230,20 +230,23 @@ impl BlockchainEngine {
                 Ok((serialized_transaction, tx_hash))
             })
             .collect::<Result<Vec<_>>>()?;
-        // Advance the zkLogin validator epoch clock to the current chain
-        // height before signature verification, so `max_epoch` expiry is
-        // enforced against real chain progress at every admission (the
-        // epoch is defined as the latest checkpoint sequence). Without
-        // this sync the policy epoch would sit at its startup value and
-        // proof-mode sessions would never expire at admission.
+        // Advance the zkLogin validator epoch clock before signature
+        // verification, so `max_epoch` expiry is enforced against the
+        // current chain epoch at every admission. The epoch is derived
+        // from the latest committed checkpoint's timestamp
+        // (`Blockchain::epoch`) — the exact value execution stamps into
+        // `tx_context::epoch` — so admission and
+        // Move-side checks can never disagree. Without this sync the
+        // policy epoch would sit at its startup value and proof-mode
+        // sessions would never expire at admission.
         if signed_txs.iter().any(|tx| {
             matches!(
                 KeyPair::parse_tagged_address(tx.transaction.sender()),
                 Some((CurveType::ZkLogin, _))
             )
         }) {
-            let height = self.blockchain_read().height();
-            set_zklogin_chain_epoch(height);
+            let epoch = self.blockchain_read().epoch();
+            set_zklogin_chain_epoch(epoch);
         }
         Self::verify_admission_signatures(&signed_txs, &prepared)?;
 

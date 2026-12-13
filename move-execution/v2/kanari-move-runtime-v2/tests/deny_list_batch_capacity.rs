@@ -256,6 +256,7 @@ fn execute(
         vec![],
         args,
         EntryFunctionObjectContext {
+            epoch: 0,
             object_inputs,
             sender: Some(*module_id.address()),
             gas_info,
