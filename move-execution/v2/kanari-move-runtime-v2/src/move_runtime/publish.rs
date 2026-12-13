@@ -28,6 +28,7 @@ impl MoveRuntime {
             timestamp,
             None,
             true,
+            self.construction_epoch,
         )
     }
 
@@ -46,6 +47,7 @@ impl MoveRuntime {
             timestamp,
             None,
             true,
+            self.construction_epoch,
         )
     }
 
@@ -58,6 +60,7 @@ impl MoveRuntime {
         timestamp: Option<u64>,
         tx_hash: Option<Vec<u8>>,
         persist_runtime_state: bool,
+        epoch: u64,
     ) -> Result<ChangeSet> {
         self.publish_module_with_intent_and_persistence(
             module_bytes,
@@ -67,6 +70,7 @@ impl MoveRuntime {
             tx_hash,
             persist_runtime_state,
             ModulePublishIntent::Bootstrap,
+            epoch,
         )
     }
 
@@ -79,6 +83,7 @@ impl MoveRuntime {
         timestamp: Option<u64>,
         tx_hash: Option<Vec<u8>>,
         persist_runtime_state: bool,
+        epoch: u64,
     ) -> Result<ChangeSet> {
         self.publish_module_with_intent_and_persistence(
             module_bytes,
@@ -88,6 +93,7 @@ impl MoveRuntime {
             tx_hash,
             persist_runtime_state,
             ModulePublishIntent::Upgrade,
+            epoch,
         )
     }
 
@@ -100,6 +106,7 @@ impl MoveRuntime {
         timestamp: Option<u64>,
         tx_hash: Option<Vec<u8>>,
         persist_runtime_state: bool,
+        epoch: u64,
     ) -> Result<ChangeSet> {
         self.publish_module_with_intent_and_persistence(
             module_bytes,
@@ -109,6 +116,7 @@ impl MoveRuntime {
             tx_hash,
             persist_runtime_state,
             ModulePublishIntent::Publish,
+            epoch,
         )
     }
 
@@ -121,6 +129,7 @@ impl MoveRuntime {
         tx_hash: Option<Vec<u8>>,
         persist_runtime_state: bool,
         intent: ModulePublishIntent,
+        epoch: u64,
     ) -> Result<ChangeSet> {
         // The caller provides these context fields for API compatibility. The
         // bytecode publish path has no TxContext and must not fabricate them;
@@ -163,6 +172,7 @@ impl MoveRuntime {
                     tx_hash,
                     &mut metered_gas,
                     &mut cs,
+                    epoch,
                 )?;
             }
 
@@ -194,6 +204,7 @@ impl MoveRuntime {
         timestamp: Option<u64>,
         tx_hash: Option<Vec<u8>>,
         persist_runtime_state: bool,
+        epoch: u64,
     ) -> Result<ChangeSet> {
         self.publish_package_with_intent_and_persistence(
             modules,
@@ -203,6 +214,7 @@ impl MoveRuntime {
             tx_hash,
             persist_runtime_state,
             ModulePublishIntent::Publish,
+            epoch,
         )
     }
 
@@ -215,6 +227,7 @@ impl MoveRuntime {
         timestamp: Option<u64>,
         tx_hash: Option<Vec<u8>>,
         persist_runtime_state: bool,
+        epoch: u64,
     ) -> Result<ChangeSet> {
         self.publish_package_with_intent_and_persistence(
             modules,
@@ -224,6 +237,7 @@ impl MoveRuntime {
             tx_hash,
             persist_runtime_state,
             ModulePublishIntent::Upgrade,
+            epoch,
         )
     }
 
@@ -236,6 +250,7 @@ impl MoveRuntime {
         tx_hash: Option<Vec<u8>>,
         persist_runtime_state: bool,
         intent: ModulePublishIntent,
+        epoch: u64,
     ) -> Result<ChangeSet> {
         // Package publishing shares the same context rule as single modules.
         let publish_guard = kanari_types::sync::mutex_lock_or_recover(&self.module_publish_lock);
@@ -320,6 +335,7 @@ impl MoveRuntime {
                         Some(init_tx_hash),
                         &mut metered_gas,
                         &mut cs,
+                        epoch,
                     )?;
                 }
             }
@@ -467,6 +483,7 @@ impl MoveRuntime {
         tx_hash: Option<Vec<u8>>,
         metered_gas: &mut crate::kanari_gas_meter::KanariGasMeter,
         cs: &mut ChangeSet,
+        epoch: u64,
     ) -> Result<()> {
         use move_core_types::language_storage::TypeTag;
 
@@ -516,6 +533,7 @@ impl MoveRuntime {
             timestamp,
             tx_hash.as_deref(),
             kanari_types::tx_context::TxContextModule::DEFAULT_IDS_CREATED,
+            epoch,
         )?;
         final_args.push(tx_context_bytes);
 

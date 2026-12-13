@@ -23,6 +23,7 @@ use kanari_types::clock::ClockModule;
 use kanari_types::coin::CoinModule;
 use kanari_types::collection::CollectionModule;
 use kanari_types::env::env_flag;
+use kanari_types::epoch_state::EpochStateModule;
 use kanari_types::layout::MOVE_UID_BYTES;
 #[cfg(test)]
 use kanari_types::object::{INITIAL_OBJECT_VERSION, NEW_OBJECT_VERSION_PLACEHOLDER};
@@ -148,10 +149,11 @@ impl StateManager {
     /// Apply the native consensus-clock prologue while retaining a previously
     /// validated supply inventory.
     ///
-    /// The prologue is host-built and may only rewrite the `Clock` object. A
-    /// changeset carrying any other object mutation, dynamic field, Move write
-    /// or gas effect is rejected instead of silently carrying a stale inventory.
-    pub fn apply_clock_prologue_without_supply_validation(
+    /// The prologue is host-built and may only rewrite a system singleton
+    /// object (the `Clock` or the epoch-state object). A changeset carrying
+    /// any other object mutation, dynamic field, Move write or gas effect
+    /// is rejected instead of silently carrying a stale inventory.
+    pub fn apply_system_prologue_without_supply_validation(
         &mut self,
         changeset: &ChangeSet,
     ) -> Result<()> {
@@ -166,10 +168,13 @@ impl StateManager {
                 && changeset.immutable_inputs.is_empty()
                 && changeset.gas_object_refs.is_empty()
                 && changeset.gas_fee_coins.is_empty()
-                && ClockModule::is_clock_type(&changeset.created_objects[0].1.type_)
+                && (ClockModule::is_clock_type(&changeset.created_objects[0].1.type_)
+                    || EpochStateModule::is_epoch_state_type(
+                        &changeset.created_objects[0].1.type_
+                    ))
                 && CoinModule::treasury_cap_token_type(&changeset.created_objects[0].1.type_)
                     .is_none(),
-            "Clock prologue changeset contains a non-clock object effect"
+            "System prologue changeset contains a non-system object effect"
         );
         let cached = self.cached_object_supply_inventory();
         let result = self.apply_changeset_without_supply_validation(changeset);

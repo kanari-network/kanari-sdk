@@ -61,7 +61,8 @@ impl MoveRuntime {
             function_name,
             type_args,
             args,
-            ExecutionOptions::new(sender, gas_info, timestamp, tx_hash),
+            ExecutionOptions::new(sender, gas_info, timestamp, tx_hash)
+                .with_epoch(self.construction_epoch),
         )
         .map(|(changeset, _)| changeset)
     }
@@ -127,6 +128,7 @@ impl MoveRuntime {
             .with_persistence(context.persist_runtime_state)
             .with_state_view(context.state_view)
             .with_ids_created(context.ids_created)
+            .with_epoch(context.epoch)
             .bypass_entry_check(),
         )
     }
@@ -158,7 +160,8 @@ impl MoveRuntime {
             .with_object_inputs(context.object_inputs)
             .with_persistence(context.persist_runtime_state)
             .with_state_view(context.state_view)
-            .with_ids_created(context.ids_created),
+            .with_ids_created(context.ids_created)
+            .with_epoch(context.epoch),
         )
     }
 
@@ -180,6 +183,7 @@ impl MoveRuntime {
             bypass_entry_check,
             state_view,
             ids_created,
+            epoch,
         } = options;
 
         // When no explicit tx hash is provided, derive a unique one per execution
@@ -237,7 +241,7 @@ impl MoveRuntime {
             .extend(arg_object_ids.iter().map(|id| format!("object:{id}").into_bytes()));
         let singleton_policy_snapshot = self.preload_well_known_singletons(state_view.as_ref())?;
         let tx_context_bytes =
-            self.build_tx_context_bytes(sender, timestamp, Some(&tx_hash), ids_created)?;
+            self.build_tx_context_bytes(sender, timestamp, Some(&tx_hash), ids_created, epoch)?;
 
         let mut loaded_mutable_objects: Vec<LoadedMutableObject> = Vec::new();
         // Filled inside the load_function block below (where the function

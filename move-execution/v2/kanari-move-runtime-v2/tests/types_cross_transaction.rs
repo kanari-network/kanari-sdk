@@ -106,6 +106,7 @@ fn call_entry(runtime: &MoveRuntime, module_id: &ModuleId, function: &str) -> Re
         vec![],
         vec![],
         EntryFunctionObjectContext {
+            epoch: 0,
             object_inputs: vec![],
             sender: Some(*module_id.address()),
             gas_info: None,

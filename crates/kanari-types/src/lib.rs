@@ -13,6 +13,7 @@ pub mod decimal;
 pub mod deny_list;
 pub mod encoding;
 pub mod env;
+pub mod epoch_state;
 pub mod error;
 pub mod event;
 pub mod gas_coin;

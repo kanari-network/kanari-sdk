@@ -105,6 +105,11 @@ export type NodeHealth = {
   online: boolean;
   status: string;
   height: number | null;
+  /** Current stored epoch from `kanari_getStats`. */
+  epoch: number | null;
+  epochStartMs: number | null;
+  epochDurationMs: number | null;
+  committeeAuthorities: string[] | null;
   stateRoot: string | null;
   totalTransactions: number | null;
   totalAccounts: number | null;
@@ -420,11 +425,26 @@ export async function getNodeHealth(
       getStats(endpoint.url),
       getHealth(endpoint.url).catch(() => null),
     ]);
+    const epochRaw = readField(stats, "epoch");
+    const epochValue = epochRaw === null || epochRaw === undefined ? NaN : Number(epochRaw);
+    const epochStartRaw = readField(stats, "epoch_start_timestamp_ms");
+    const epochStartValue =
+      epochStartRaw === null || epochStartRaw === undefined ? NaN : Number(epochStartRaw);
+    const epochDurationRaw = readField(stats, "epoch_duration_ms");
+    const epochDurationValue =
+      epochDurationRaw === null || epochDurationRaw === undefined ? NaN : Number(epochDurationRaw);
     return {
       endpoint,
       online: true,
       status: String(readField(health, "status") ?? "ok"),
       height: Number(readField(stats, "height") ?? 0),
+      epoch: Number.isFinite(epochValue) ? epochValue : null,
+      epochStartMs: Number.isFinite(epochStartValue) ? epochStartValue : null,
+      epochDurationMs: Number.isFinite(epochDurationValue) ? epochDurationValue : null,
+      committeeAuthorities: (() => {
+        const raw = readField(stats, "committee_authorities");
+        return Array.isArray(raw) ? raw.filter((a): a is string => typeof a === "string") : null;
+      })(),
       stateRoot:
         String(
           readField(stats, "state_root") ?? readField(stats, "stateRoot") ?? "",
@@ -446,6 +466,10 @@ export async function getNodeHealth(
       online: false,
       status: "offline",
       height: null,
+      epoch: null,
+      epochStartMs: null,
+      epochDurationMs: null,
+      committeeAuthorities: null,
       stateRoot: null,
       totalTransactions: null,
       totalAccounts: null,

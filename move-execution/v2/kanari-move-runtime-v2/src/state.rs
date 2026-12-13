@@ -46,6 +46,7 @@ mod access;
 mod apply;
 mod clock;
 mod commit;
+mod epoch;
 mod indexes;
 mod objects;
 mod owners;

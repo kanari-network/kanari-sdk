@@ -96,6 +96,10 @@ pub async fn handle_get_stats(state: &RpcServerState, request: &RpcRequest) -> R
     let stats = state.engine.get_stats();
     let blockchain_stats = kanari_rpc_api::BlockchainStats {
         height: stats.height,
+        epoch: stats.epoch,
+        epoch_start_timestamp_ms: stats.epoch_start_timestamp_ms,
+        epoch_duration_ms: stats.epoch_duration_ms,
+        committee_authorities: stats.committee_authorities,
         total_blocks: stats.total_blocks,
         total_transactions: stats.total_transactions,
         pending_transactions: stats.pending_transactions,

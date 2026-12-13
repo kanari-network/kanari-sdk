@@ -86,8 +86,6 @@ fn merge_jwks_unions_by_kid_with_fetched_priority_and_cap() {
     assert_eq!(kids, vec!["new1", "shared", "old1"]);
 
     // Cap: a hostile endpoint cannot grow the set past 16.
-    let big = JwksDocument {
-        keys: (0..32).map(|i| jwk(&format!("k{i}"))).collect(),
-    };
+    let big = JwksDocument { keys: (0..32).map(|i| jwk(&format!("k{i}"))).collect() };
     assert_eq!(super::merge_jwks(&existing, &big).keys.len(), 16);
 }

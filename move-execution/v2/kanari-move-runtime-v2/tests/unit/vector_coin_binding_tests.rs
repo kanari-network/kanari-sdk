@@ -127,6 +127,7 @@ fn divide_into_n_return_materializes_coin_and_splits_elements() -> Result<()> {
         vec![TypeTag::Struct(Box::new(StructTag::from_str(kanari_types::gas_coin::GAS_COIN)?))],
         vec![AccountAddress::from_hex_literal(coin_id)?.to_vec(), bcs::to_bytes(&2u64)?],
         EntryFunctionObjectContext {
+            epoch: 0,
             object_inputs: vec![coin_object_input(coin_id, sender)],
             sender: Some(sender),
             gas_info: None,
@@ -193,6 +194,7 @@ fn multi_version_view_feeds_predecessor_coin_balance_to_vm() -> Result<()> {
             vec![TypeTag::Struct(Box::new(StructTag::from_str(kanari_types::gas_coin::GAS_COIN)?))],
             vec![AccountAddress::from_hex_literal(&coin_id)?.to_vec(), bcs::to_bytes(&2u64)?],
             EntryFunctionObjectContext {
+                epoch: 0,
                 object_inputs: vec![coin_object_input(&coin_id, sender)],
                 sender: Some(sender),
                 gas_info: None,
@@ -281,6 +283,7 @@ fn join_vec_and_pay_uses_authoritative_coin_balances_end_to_end() -> Result<()> 
         vec![TypeTag::Struct(Box::new(StructTag::from_str(kanari_types::gas_coin::GAS_COIN)?))],
         vec![raw_vector, bcs::to_bytes(&amount)?, bcs::to_bytes(&receiver)?],
         EntryFunctionObjectContext {
+            epoch: 0,
             object_inputs: vec![
                 coin_object_input(first_id, sender),
                 coin_object_input(second_id, sender),
@@ -352,6 +355,7 @@ fn join_vec_accepts_zero_uid_stored_coin_data_end_to_end() -> Result<()> {
         vec![TypeTag::Struct(Box::new(StructTag::from_str(kanari_types::gas_coin::GAS_COIN)?))],
         vec![raw_vector, bcs::to_bytes(&amount)?, bcs::to_bytes(&receiver)?],
         EntryFunctionObjectContext {
+            epoch: 0,
             object_inputs: vec![
                 coin_object_input(first_id, sender),
                 coin_object_input(second_id, sender),
@@ -422,6 +426,7 @@ fn zero_owned_coin_is_readable_but_not_mutably_borrowable() -> Result<()> {
         vec![coin_type.clone()],
         vec![AccountAddress::from_hex_literal(coin_id)?.to_vec()],
         EntryFunctionObjectContext {
+            epoch: 0,
             object_inputs: vec![read_input],
             sender: Some(sender),
             gas_info: None,
@@ -453,6 +458,7 @@ fn zero_owned_coin_is_readable_but_not_mutably_borrowable() -> Result<()> {
                 bcs::to_bytes(&receiver)?,
             ],
             EntryFunctionObjectContext {
+                epoch: 0,
                 object_inputs: vec![mutable_input],
                 sender: Some(sender),
                 gas_info: None,
@@ -512,6 +518,7 @@ fn system_owned_coin_is_readable_but_not_mutably_borrowable() -> Result<()> {
         vec![coin_type.clone()],
         vec![AccountAddress::from_hex_literal(coin_id)?.to_vec()],
         EntryFunctionObjectContext {
+            epoch: 0,
             object_inputs: vec![read_input],
             sender: Some(sender),
             gas_info: None,
@@ -541,6 +548,7 @@ fn system_owned_coin_is_readable_but_not_mutably_borrowable() -> Result<()> {
                 bcs::to_bytes(&receiver)?,
             ],
             EntryFunctionObjectContext {
+                epoch: 0,
                 object_inputs: vec![mutable_input],
                 sender: Some(sender),
                 gas_info: None,

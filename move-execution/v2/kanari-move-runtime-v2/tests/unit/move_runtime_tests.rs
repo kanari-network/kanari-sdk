@@ -65,8 +65,8 @@ fn tx_context_without_timestamp_is_deterministic() -> Result<()> {
     let runtime = MoveRuntime::new_with_natives_in_memory(vec![])?;
     let sender = AccountAddress::from_hex_literal("0x1111")?;
 
-    let first = runtime.build_tx_context_bytes(Some(sender), None, None, 0)?;
-    let second = runtime.build_tx_context_bytes(Some(sender), None, None, 0)?;
+    let first = runtime.build_tx_context_bytes(Some(sender), None, None, 0, 0)?;
+    let second = runtime.build_tx_context_bytes(Some(sender), None, None, 0, 0)?;
     let ctx: SerializedTxContext = bcs::from_bytes(&first)?;
 
     assert_eq!(first, second);
@@ -84,13 +84,84 @@ fn tx_context_uses_canonical_timestamp_and_hash() -> Result<()> {
     let sender = AccountAddress::from_hex_literal("0x1111")?;
     let tx_hash = vec![7u8; 32];
 
-    let bytes = runtime.build_tx_context_bytes(Some(sender), Some(42), Some(&tx_hash), 3)?;
+    let bytes = runtime.build_tx_context_bytes(Some(sender), Some(42), Some(&tx_hash), 3, 9)?;
     let ctx: SerializedTxContext = bcs::from_bytes(&bytes)?;
 
     assert_eq!(ctx.sender, sender);
     assert_eq!(ctx.tx_hash, tx_hash);
+    assert_eq!(ctx.epoch, 9);
     assert_eq!(ctx.epoch_timestamp_ms, 42);
     assert_eq!(ctx.ids_created, 3);
+
+    Ok(())
+}
+
+#[test]
+fn tx_context_epoch_is_the_explicit_threaded_value() -> Result<()> {
+    let runtime = MoveRuntime::new_with_natives_in_memory(vec![])?;
+    let sender = AccountAddress::from_hex_literal("0x1111")?;
+    let tx_hash = vec![7u8; 32];
+    let day = kanari_types::tx_context::TxContextModule::EPOCH_DURATION_MS;
+
+    // The epoch is the stored chain value threaded by the caller, never
+    // derived from the local clock or the runtime: genesis synthesizes
+    // stamp 0, later executions stamp whatever epoch dispatch read
+    // from stored chain state, at any checkpoint timestamp.
+    let bytes = runtime.build_tx_context_bytes(Some(sender), None, Some(&tx_hash), 0, 0)?;
+    let ctx: SerializedTxContext = bcs::from_bytes(&bytes)?;
+    assert_eq!(ctx.epoch, 0);
+    assert_eq!(ctx.epoch_timestamp_ms, 0);
+
+    for (timestamp_ms, epoch) in [(41 * day, 41), (42 * day, 42), (0, 7)] {
+        let bytes = runtime.build_tx_context_bytes(
+            Some(sender),
+            Some(timestamp_ms),
+            Some(&tx_hash),
+            0,
+            epoch,
+        )?;
+        let ctx: SerializedTxContext = bcs::from_bytes(&bytes)?;
+        assert_eq!(ctx.epoch, epoch);
+        assert_eq!(ctx.epoch_timestamp_ms, timestamp_ms);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn system_epoch_object_is_created_and_synced() -> Result<()> {
+    use kanari_types::epoch_state::EpochStateRecord;
+    let runtime = MoveRuntime::new_with_natives_in_memory(vec![])?;
+    let mut state = crate::state::StateManager::new_in_memory();
+
+    // Lazily created at the stored epoch (first prologue), like the clock.
+    let epoch_id = runtime.ensure_system_epoch(&mut state, 3, 1_000, 86_400_000)?;
+    assert_eq!(state.get_system_epoch_object_id()?, Some(epoch_id));
+    let object_id = crate::common::ids::object_id_for_address(&epoch_id);
+    let stored = state.get_object(&object_id)?.expect("epoch object exists");
+    let record: EpochStateRecord = bcs::from_bytes(&stored.data)?;
+    assert_eq!(record.epoch, 3);
+    assert_eq!(record.epoch_start_timestamp_ms, 1_000);
+    assert_eq!(record.epoch_duration_ms, 86_400_000);
+
+    // Prologue sync advances the stored values; epoch never goes back.
+    let changeset = runtime
+        .build_native_epoch_consensus_commit_prologue(&state, epoch_id, 4, 2_000, 86_400_000)?;
+    state.apply_system_prologue_without_supply_validation(&changeset)?;
+    let stored = state.get_object(&object_id)?.expect("epoch object exists");
+    let record: EpochStateRecord = bcs::from_bytes(&stored.data)?;
+    assert_eq!(record.epoch, 4);
+    assert_eq!(record.epoch_start_timestamp_ms, 2_000);
+
+    // The prologue path creates the object through the changeset apply
+    // path (no immediate store commit), so failed preparations cannot
+    // orphan it outside the committed state.
+    let mut fresh = crate::state::StateManager::new_in_memory();
+    runtime.apply_native_epoch_prologue(&mut fresh, 5, 3_000, 86_400_000)?;
+    let stored = fresh.get_object(&object_id)?.expect("epoch object exists");
+    let record: EpochStateRecord = bcs::from_bytes(&stored.data)?;
+    assert_eq!(record.epoch, 5);
+    assert_eq!(record.epoch_start_timestamp_ms, 3_000);
 
     Ok(())
 }
@@ -99,7 +170,7 @@ fn tx_context_uses_canonical_timestamp_and_hash() -> Result<()> {
 fn tx_context_rejects_non_digest_length() -> Result<()> {
     let runtime = MoveRuntime::new_with_natives_in_memory(vec![])?;
     let error = runtime
-        .build_tx_context_bytes(None, None, Some(&[7; 31]), 0)
+        .build_tx_context_bytes(None, None, Some(&[7; 31]), 0, 0)
         .expect_err("Sui transaction digests are 32 bytes");
 
     assert!(error.to_string().contains("transaction digest must be 32 bytes"));
@@ -305,6 +376,7 @@ fn kanari_transfer_keeps_distinct_sender_gas_coin_objects() -> Result<()> {
         vec![],
         vec![vec![], bcs::to_bytes(&transfer_amount)?, bcs::to_bytes(&recipient)?],
         EntryFunctionObjectContext {
+            epoch: 0,
             object_inputs: vec![ObjectInput {
                 object_ref: ObjectRef::new(
                     transfer_coin.id.clone(),
@@ -392,6 +464,7 @@ fn entry_binds_mutable_coin_from_declared_object_input() -> Result<()> {
             bcs::to_bytes("escrow description")?,
         ],
         EntryFunctionObjectContext {
+            epoch: 0,
             object_inputs: vec![ObjectInput {
                 object_ref: ObjectRef::new(coin.id.clone(), coin.version, coin.digest()),
                 owner: Some(coin.owner_kind.clone()),
@@ -479,6 +552,7 @@ fn entry_requires_declared_object_input_for_mutable_coin() -> Result<()> {
                 bcs::to_bytes("escrow description")?,
             ],
             EntryFunctionObjectContext {
+                epoch: 0,
                 object_inputs: vec![],
                 sender: Some(sender),
                 gas_info: Some((100_000, 1)),
@@ -522,6 +596,7 @@ fn run_gas_transfer(
             vec![],
             vec![vec![], bcs::to_bytes(&100_000_000u64)?, bcs::to_bytes(&recipient)?],
             EntryFunctionObjectContext {
+                epoch: 0,
                 object_inputs: vec![ObjectInput {
                     object_ref: ObjectRef::new(coin_id.to_string(), 1, "0xdigest".to_string()),
                     owner: Some(ObjectOwnerKind::address_owner(&sender)),
@@ -632,6 +707,7 @@ fn raw_address_arg_cannot_mutably_borrow_non_coin_object_from_other_owner() -> R
             vec![],
             vec![],
             EntryFunctionObjectContext {
+                epoch: 0,
                 object_inputs: vec![],
                 sender: Some(sender),
                 gas_info: Some((100_000, 1)),
@@ -686,6 +762,7 @@ fn explicit_object_input_cannot_mutably_borrow_address_owned_defi_object_from_ot
             vec![],
             vec![],
             EntryFunctionObjectContext {
+                epoch: 0,
                 object_inputs: vec![ObjectInput {
                     object_ref: ObjectRef::new(
                         marker_id.to_string(),
@@ -766,6 +843,7 @@ fn entry_function_returns_pure_values_to_caller() -> Result<()> {
         vec![],
         vec![],
         EntryFunctionObjectContext {
+            epoch: 0,
             object_inputs: vec![],
             sender: None,
             gas_info: None,
@@ -803,6 +881,7 @@ fn publish_runs_module_init_effects() -> Result<()> {
         None,
         None,
         true,
+        0,
     )?;
 
     // The init event is merged into the publish changeset.
@@ -832,6 +911,7 @@ fn publish_runs_witness_style_init() -> Result<()> {
         None,
         None,
         true,
+        0,
     )?;
 
     // The one-time-witness slot is synthesized by the entry machinery.
@@ -857,6 +937,7 @@ fn upgrade_never_reruns_module_init() -> Result<()> {
         None,
         None,
         true,
+        0,
     )?;
 
     let v2_dir = init_v2_test_package_dir()?;
@@ -869,6 +950,7 @@ fn upgrade_never_reruns_module_init() -> Result<()> {
         None,
         None,
         true,
+        0,
     )?;
 
     // v2's init (which would emit 888) must not run on upgrade.

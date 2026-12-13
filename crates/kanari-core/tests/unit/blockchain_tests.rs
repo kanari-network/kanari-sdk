@@ -5,6 +5,60 @@ use super::*;
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::transaction::{ObjectRef, Transaction};
 
+#[test]
+fn stored_epoch_advances_on_scheduled_boundaries() {
+    use kanari_types::tx_context::TxContextModule;
+    let day = TxContextModule::EPOCH_DURATION_MS;
+    let mut chain = Blockchain::new();
+    let anchor = chain.genesis_timestamp();
+
+    // Genesis epoch 0 anchored at the genesis checkpoint timestamp.
+    assert_eq!(chain.epoch(), 0);
+    assert_eq!(chain.epoch_start_timestamp_ms(), anchor);
+
+    // First-checkpoint rebase: before any checkpoint commits, the
+    // candidate anchors epoch 0's start to the supplied timestamp
+    // instead of jumping by the whole span since the genesis anchor.
+    assert_eq!(chain.epoch_state_after(anchor + 1_000), (0, anchor + 1_000, day));
+    assert_eq!(chain.advance_epoch_to_timestamp(anchor + 1_000), 0);
+    assert_eq!(chain.epoch(), 0);
+    assert_eq!(chain.epoch_start_timestamp_ms(), anchor + 1_000);
+
+    // Commit checkpoint 1 (height 1); rebase stays idempotent.
+    let checkpoint = Checkpoint::new(
+        1,
+        vec![[1u8; 32]],
+        vec![test_tx("0xaaaa")],
+        vec![2u8; 32],
+        anchor + 1_000,
+        chain.latest_checkpoint().hash().invariant("checkpoint hash"),
+    );
+    chain.add_checkpoint_with_validation(checkpoint, false).invariant("test operation");
+    assert_eq!(chain.advance_epoch_to_timestamp(anchor + 1_000), 0);
+    assert_eq!(chain.epoch_start_timestamp_ms(), anchor + 1_000);
+
+    // Crossing two boundaries advances by two, start stays scheduled.
+    assert_eq!(chain.advance_epoch_to_timestamp(anchor + 1_000 + 2 * day + 5), 2);
+    assert_eq!(chain.epoch(), 2);
+    assert_eq!(chain.epoch_start_timestamp_ms(), anchor + 1_000 + 2 * day);
+
+    // Idempotent for the same commit timestamp.
+    assert_eq!(chain.advance_epoch_to_timestamp(anchor + 1_000 + 2 * day + 5), 0);
+    assert_eq!(chain.epoch(), 2);
+
+    // Earlier timestamps never move the stored epoch backwards.
+    assert_eq!(chain.advance_epoch_to_timestamp(anchor), 0);
+    assert_eq!(chain.epoch(), 2);
+
+    // A stored duration snapshot governs future boundaries only.
+    let start = chain.epoch_start_timestamp_ms();
+    chain.set_epoch_state(2, start, 1_000);
+    assert_eq!(chain.advance_epoch_to_timestamp(start + 2_500), 2);
+    assert_eq!(chain.epoch(), 4);
+    assert_eq!(chain.epoch_start_timestamp_ms(), start + 2_000);
+    assert_eq!(chain.epoch_duration_ms(), 1_000);
+}
+
 fn test_tx(coin_object_id: &str) -> SignedTransaction {
     SignedTransaction::new(Transaction::new_transfer_with_object_ref(
         "0x1".to_string(),

@@ -348,6 +348,9 @@ async fn rpc_runtime_backed_endpoints_smoke() {
     let stats = rpc_call(app.clone(), methods::GET_STATS, serde_json::json!([]), 2).await;
     assert!(stats["total_supply"].as_u64().invariant("total supply") >= 500);
     assert!(stats["total_owners"].as_u64().is_some());
+    // `epoch` is derived from the latest checkpoint timestamp and must
+    // be present as a number (its exact value depends on chain time).
+    assert!(stats["epoch"].as_u64().is_some());
 
     let smt_status =
         rpc_call(app.clone(), methods::GET_SMT_STATUS, serde_json::json!([]), 20).await;

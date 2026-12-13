@@ -108,6 +108,26 @@ fn pinned_genesis_manifests_use_canonical_object_root() {
             manifest.genesis_state_root, canonical_root,
             "{network}: genesis state root must be the canonical object root"
         );
+        // Continuity guardrail: post-genesis framework additions (e.g.
+        // `epoch_state`, loaded into the VM at startup but excluded
+        // from the genesis publish) must not change the genesis root —
+        // existing databases have to keep booting. Changing this pin
+        // requires a deliberate genesis rebuild + DB reset decision.
+        assert_eq!(
+            manifest.genesis_state_root,
+            "16b51652c366d4168344f3cf048eb144247becbfd81a19d3440350026370997e",
+            "{network}: genesis root must stay pinned for DB continuity"
+        );
+        assert!(
+            manifest.genesis_timestamp_ms > 0,
+            "{network}: manifest must pin the genesis creation timestamp"
+        );
+        assert_eq!(
+            manifest.genesis_timestamp_ms,
+            kanari_types::protocol::GENESIS_EPOCH_ANCHOR_MS,
+            "{network}: pinned manifests must keep the protocol genesis anchor \
+             (existing DBs validate against it; re-anchoring is a new-network launch decision)"
+        );
         assert_eq!(
             manifest.state_schema_version, STATE_SCHEMA_VERSION,
             "{network}: genesis manifest must pin the current state schema"

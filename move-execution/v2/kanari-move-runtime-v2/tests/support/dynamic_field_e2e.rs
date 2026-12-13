@@ -254,6 +254,7 @@ fn call_with_host(
         vec![],
         args,
         EntryFunctionObjectContext {
+            epoch: 0,
             object_inputs: vec![host_object_input(state, host_id, *module_id.address(), true)?],
             sender: Some(*module_id.address()),
             gas_info: None,

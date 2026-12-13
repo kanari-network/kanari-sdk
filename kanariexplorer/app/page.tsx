@@ -497,6 +497,10 @@ function MysticetiNodeGraph({
       : configuredEndpoints.map(
         (endpoint): NodeHealth => ({
           endpoint,
+          epoch: null,
+          epochDurationMs: null,
+          committeeAuthorities: null,
+          epochStartMs: null,
           error: undefined,
           height: null,
           latencyMs: null,
@@ -634,6 +638,12 @@ export default function Home() {
   const totalAccounts = maxNullable(nodes.map((node) => node.totalAccounts));
   const pendingTransactions =
     maxNullable((syncedAuthorityNodes.length > 0 ? syncedAuthorityNodes : onlineNodes).map((node) => node.pendingTransactions)) ?? 0;
+  const currentEpoch = maxNullable(nodes.map((node) => node.epoch));
+  const currentEpochStartMs = maxNullable(nodes.map((node) => node.epochStartMs));
+  const currentEpochDurationMs = maxNullable(nodes.map((node) => node.epochDurationMs));
+  const currentCommitteeCount = maxNullable(
+    nodes.map((node) => (node.committeeAuthorities ? node.committeeAuthorities.length : null)),
+  );
   const latestCheckpointEffectCount = readArrayLength(latestBlock, "transaction_effects");
   const latestCheckpointObjectChangeCount = readArrayLength(latestBlock, "object_changes");
   const latestCheckpointGraphEdgeCount = readArrayLength(latestBlock, "object_graph_edges");
@@ -806,6 +816,7 @@ export default function Home() {
       <section className="stat-grid explorer-stat-grid">
         <StatCard label="Nodes" value={`${onlineNodes.length}/${nodes.length || configuredEndpoints.length}`} detail={offlineNodes ? `${offlineNodes} offline` : `${laggingNodes} lagging`} />
         <StatCard label="Height" value={formatNumber(maxHeight || blockHeight)} detail="Highest reported checkpoint height" />
+        <StatCard label="Epoch" value={currentEpoch === null ? "-" : formatNumber(currentEpoch)} detail={currentEpochStartMs === null ? "Stored epoch state — advances at checkpoint commit" : `Starts ${new Date(currentEpochStartMs).toISOString().slice(0, 10)} · ${currentEpochDurationMs !== null && currentEpochDurationMs % 3_600_000 === 0 ? `${currentEpochDurationMs / 3_600_000}h` : `${currentEpochDurationMs ?? "-"}ms`} epochs${currentCommitteeCount === null ? "" : ` · ${currentCommitteeCount} authorities`}`} />
         <StatCard label="Transactions" value={formatNumber(totalTransactions)} detail={`${formatNumber(pendingTransactions)} pending on synced authority`} />
         <StatCard label="Tokens" value={formatNumber(tokenCount)} detail={`${formatNumber(totalAccounts)} accounts indexed`} />
         <StatCard
@@ -848,6 +859,10 @@ export default function Home() {
               : configuredEndpoints.map(
                 (endpoint): NodeHealth => ({
                   endpoint,
+                  epoch: null,
+                  epochDurationMs: null,
+          committeeAuthorities: null,
+          epochStartMs: null,
                   error: undefined,
                   height: null,
                   latencyMs: null,
@@ -876,6 +891,7 @@ export default function Home() {
                   <div>
                     <p className="tiny-label">Height</p>
                     <span className="mono">{formatNumber(node.height)}</span>
+                    <div className="muted-text mono">epoch {node.epoch === null ? "-" : formatNumber(node.epoch)}</div>
                   </div>
                   <div>
                     <p className="tiny-label">Latency</p>
@@ -889,7 +905,7 @@ export default function Home() {
 
         <Panel
           title="Latest Checkpoint"
-          subtitle={blockHeight === null ? "Waiting for checkpoint height" : `Height ${formatNumber(blockHeight)}`}
+          subtitle={blockHeight === null ? "Waiting for checkpoint height" : `Height ${formatNumber(blockHeight)}${currentEpoch === null ? "" : ` · Epoch ${formatNumber(currentEpoch)}`}`}
           action={<StatusPill label={latestBlock ? "Loaded" : "Pending"} state={latestBlock ? "ok" : "warn"} />}
         >
           <div className="block-summary">

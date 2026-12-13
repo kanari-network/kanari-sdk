@@ -266,8 +266,17 @@ impl BlockchainEngine {
         };
         let pending_transactions = self.pending_transaction_len();
 
+        // Stored epoch state, advanced at checkpoint commit — the same
+        // value execution stamps into `tx_context::epoch` and admission
+        // uses for zkLogin expiry.
+        let height = chain.height();
+        let epoch = chain.epoch();
         Ok(BlockchainStats {
-            height: chain.height(),
+            height,
+            epoch,
+            epoch_start_timestamp_ms: chain.epoch_start_timestamp_ms(),
+            epoch_duration_ms: chain.epoch_duration_ms(),
+            committee_authorities: self.effective_committee(epoch).0,
             total_blocks: chain.dag_checkpoints.len(),
             total_transactions: chain.get_transaction_count(),
             pending_transactions,

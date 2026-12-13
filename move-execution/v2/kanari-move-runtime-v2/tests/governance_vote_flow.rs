@@ -534,6 +534,7 @@ fn call_entry(
         vec![],
         args,
         EntryFunctionObjectContext {
+            epoch: 0,
             object_inputs,
             sender: Some(AccountAddress::from_hex_literal(sender)?),
             gas_info: None,

@@ -13,6 +13,21 @@ use super::{
 
 type CanonicalModuleKeys = ahash::AHashSet<Vec<u8>>;
 
+/// Canonicalize an object type string for comparison: the address
+/// segment is rewritten to padded `to_hex_literal` form so short
+/// (`0x2::mod::S`) and padded (`0x000…002::mod::S`) spellings match
+/// regardless of which form was stored or queried. Unparseable types
+/// compare verbatim.
+fn normalize_object_type(type_name: &str) -> String {
+    let Some((address, rest)) = type_name.split_once("::") else {
+        return type_name.to_string();
+    };
+    match AccountAddress::from_hex_literal(address) {
+        Ok(parsed) => format!("{}::{}", parsed.to_hex_literal(), rest),
+        Err(_) => type_name.to_string(),
+    }
+}
+
 impl StateManager {
     pub(crate) fn write_balance_to_object_bytes(
         data: &mut [u8],
@@ -347,7 +362,7 @@ impl StateManager {
                 }
             }
             if let Some(object_type) = object_type
-                && object.type_ != object_type
+                && normalize_object_type(&object.type_) != normalize_object_type(object_type)
             {
                 continue;
             }
@@ -366,5 +381,27 @@ impl StateManager {
         }
 
         Ok(objects)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_object_type;
+
+    #[test]
+    fn object_type_matching_is_address_form_insensitive() {
+        let short = normalize_object_type("0x2::authenticator_state::AuthenticatorState");
+        let padded = normalize_object_type(
+            "0x0000000000000000000000000000000000000000000000000000000000000002::authenticator_state::AuthenticatorState",
+        );
+        assert_eq!(short, padded);
+        // Non-address types compare verbatim.
+        assert_eq!(normalize_object_type("weird-type"), "weird-type");
+        assert_eq!(
+            normalize_object_type("0x2::coin::Coin<0x2::kanari::KANARI>"),
+            normalize_object_type(
+                "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x2::kanari::KANARI>"
+            )
+        );
     }
 }

@@ -37,6 +37,19 @@ pub struct BlockInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockchainStats {
     pub height: u64,
+    /// Current stored epoch, advanced at checkpoint commit on scheduled
+    /// boundaries from the genesis anchor. This is the same value
+    /// stamped into `tx_context::epoch` during execution and used by
+    /// mempool admission for zkLogin `max_epoch` expiry.
+    pub epoch: u64,
+    /// Start timestamp (ms) of the current epoch.
+    pub epoch_start_timestamp_ms: u64,
+    /// Length of one epoch in milliseconds (stored protocol parameter).
+    pub epoch_duration_ms: u64,
+    /// Authorities in effect for the current epoch (scheduled roster
+    /// when a schedule is installed, else the configured roster). The
+    /// scheduling epoch is `epoch` itself.
+    pub committee_authorities: Vec<String>,
     pub total_blocks: usize,
     pub total_transactions: usize,
     pub pending_transactions: usize,

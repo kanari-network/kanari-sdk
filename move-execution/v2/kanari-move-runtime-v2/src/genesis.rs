@@ -14,6 +14,7 @@ use anyhow::{Context, Result, ensure};
 use kanari_types::address::{Address as KanariAddress, GenesisAddresses};
 use kanari_types::authenticator_state::AuthenticatorStateModule;
 use kanari_types::coin::CoinModule;
+use kanari_types::epoch_state::EpochStateModule;
 use kanari_types::gas_coin::{GAS_COIN, GasModule};
 use kanari_types::gas_market::{GasMarketModule, GasPriceTable};
 use kanari_types::genesis::GenesisModule;
@@ -110,8 +111,19 @@ pub fn init_genesis(state: &mut StateManager) -> Result<()> {
     let system_addr = KanariAddress::kanari_system_account_address();
 
     // Discover framework modules and publish them in dependency order.
-    let sorted_modules = load_system_modules::load_embedded_kanari_system_modules()
+    let mut sorted_modules = load_system_modules::load_embedded_kanari_system_modules()
         .context("Failed to load embedded system modules")?;
+
+    // `epoch_state` is deliberately excluded from the genesis publish:
+    // it arrived as a post-genesis framework addition, and publishing it
+    // here would change the canonical genesis root and orphan every
+    // existing database. The module still loads into the VM at startup
+    // (like every framework upgrade), so contracts can call it; only
+    // its canonical Package object is absent, which nothing reads —
+    // the EpochState object itself is created lazily by the epoch
+    // prologue. Move code changes must keep working from existing DBs
+    // this way instead of forcing a genesis rebuild.
+    sorted_modules.retain(|m| m.module_name != EpochStateModule::EPOCH_STATE_MODULE);
 
     log::info!("Discovered {} framework modules", sorted_modules.len());
     log::info!("Publishing {} framework modules in dependency order", sorted_modules.len());
@@ -172,6 +184,7 @@ fn publish_framework_bundle(
             None, // No timestamp
             None, // No transaction hash
             true, // Persist genesis framework state
+            runtime.construction_epoch,
         ) {
             Ok(changeset) => changeset,
             Err(e) => {
@@ -261,6 +274,7 @@ fn execute_framework_init(
         args,
         Some(GenesisModule::GENESIS_TIMESTAMP_MS),
         Some(init_tx_hash),
+        runtime.construction_epoch,
     ) {
         Ok(mut init_changeset) => {
             // `kanari::init` mints the supply and TreasuryCap to the genesis

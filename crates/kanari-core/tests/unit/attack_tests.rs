@@ -423,6 +423,8 @@ fn attack_dag_secure_constructor_rejects_mismatched_local_key() {
         vec!["auth1".to_string()],
         wrong,
         public_keys,
+        0,
+        false,
     );
     assert!(result.is_err());
 }

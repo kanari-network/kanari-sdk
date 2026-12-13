@@ -208,7 +208,14 @@ impl super::BlockchainEngine {
             state_schema_version: STATE_SCHEMA_VERSION.to_string(),
             genesis_checkpoint_hash: genesis.hash,
             genesis_state_root: genesis.state_root,
+            genesis_timestamp_ms: genesis.timestamp,
         })
+    }
+
+    /// Adopt the manifest-pinned genesis timestamp on a fresh chain
+    /// (see `Blockchain::pin_genesis_timestamp`). Returns whether applied.
+    pub fn pin_genesis_timestamp(&self, timestamp_ms: u64) -> bool {
+        self.blockchain_write().pin_genesis_timestamp(timestamp_ms)
     }
 
     /// Validates a genesis manifest against the local chain's genesis checkpoint.
@@ -253,6 +260,20 @@ impl super::BlockchainEngine {
             manifest.genesis_state_root,
             local.genesis_state_root
         );
+        // A pinned genesis timestamp describes when this network's
+        // genesis was created. On an existing chain (height > 0) it must
+        // match the recorded genesis anchor; on a fresh chain (height 0)
+        // the local genesis still carries the protocol default anchor
+        // and the pinned value is adopted right after validation
+        // (`pin_genesis_timestamp`), so it is not compared here.
+        if manifest.genesis_timestamp_ms != 0 && self.get_stats().height > 0 {
+            ensure!(
+                manifest.genesis_timestamp_ms == local.genesis_timestamp_ms,
+                "Genesis timestamp mismatch: manifest={}, local={}",
+                manifest.genesis_timestamp_ms,
+                local.genesis_timestamp_ms
+            );
+        }
         Ok(())
     }
 
