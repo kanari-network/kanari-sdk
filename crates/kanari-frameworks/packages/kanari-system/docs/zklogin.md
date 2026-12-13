@@ -6,10 +6,16 @@
 zkLogin (Sui-style) — Phase 3b (linkable JWT path) + Phase 3c (private
 Groth16 path).
 
-- <code>verify</code> / <code>verify_session</code>: ephemeral Ed25519 signature + JWT RS256
-against a JWK + claim binding (iss/aud/exp/nonce) + <code>max_epoch</code> vs the
-chain epoch. <code>sub</code> and <code>salt</code> are visible inputs — simple Google-login
-UX, but linkable.
+- <code>verify_pinned</code> / <code>verify_pinned_session</code>: ephemeral Ed25519+ML-DSA-65
+hybrid signature (both halves must verify; nonce binds SHA-256 of
+the ephemeral public key)
++ JWT RS256 against a PINNED JWK-set hash + claim binding
+(iss/aud/exp/nonce) + <code>max_epoch</code> vs the chain epoch. <code>sub</code> and <code>salt</code>
+are visible inputs — simple Google-login UX, but linkable. Unpinned
+JWT verification does not exist at this layer: a caller-supplied JWKS
+document is attacker-controlled by construction, so accepting it
+would let anyone forge identity claims. The unpinned primitives are
+module-private and only reachable through the pinned entry points.
 - <code>verify_pinned_proof</code> / <code>verify_private_session</code>: BN254 Groth16 proof
 against a PINNED ceremony VK hash + public inputs. Unpinned proof
 acceptance does not exist at this layer: any other VK aborts with
@@ -24,6 +30,7 @@ derived address).
 -  [Function `salt_length`](#0x2_zklogin_salt_length)
 -  [Function `verify`](#0x2_zklogin_verify)
 -  [Function `native_verify`](#0x2_zklogin_native_verify)
+-  [Function `verify_pinned`](#0x2_zklogin_verify_pinned)
 -  [Function `verify_ephemeral`](#0x2_zklogin_verify_ephemeral)
 -  [Function `native_verify_ephemeral`](#0x2_zklogin_native_verify_ephemeral)
 -  [Function `derive_address`](#0x2_zklogin_derive_address)
@@ -31,13 +38,13 @@ derived address).
 -  [Function `check_nonce`](#0x2_zklogin_check_nonce)
 -  [Function `native_check_nonce`](#0x2_zklogin_native_check_nonce)
 -  [Function `verify_proof`](#0x2_zklogin_verify_proof)
--  [Function `native_verify_proof`](#0x2_zklogin_native_verify_proof)
 -  [Function `verify_pinned_proof`](#0x2_zklogin_verify_pinned_proof)
 -  [Function `verify_private_session`](#0x2_zklogin_verify_private_session)
--  [Function `verify_session`](#0x2_zklogin_verify_session)
+-  [Function `verify_pinned_session`](#0x2_zklogin_verify_pinned_session)
 
 
 <pre><code><b>use</b> <a href="dependencies/move-stdlib/hash.md#0x1_hash">0x1::hash</a>;
+<b>use</b> <a href="groth16.md#0x2_groth16">0x2::groth16</a>;
 <b>use</b> <a href="tx_context.md#0x2_tx_context">0x2::tx_context</a>;
 </code></pre>
 
@@ -48,11 +55,21 @@ derived address).
 ## Constants
 
 
+<a name="0x2_zklogin_E_INVALID_PROOF"></a>
+
+Groth16 verifying key / proof malformed.
+
+
+<pre><code><b>const</b> <a href="zklogin.md#0x2_zklogin_E_INVALID_PROOF">E_INVALID_PROOF</a>: u64 = 6;
+</code></pre>
+
+
+
 <a name="0x2_zklogin_EPHEMERAL_PUBKEY_LENGTH"></a>
 
 
 
-<pre><code><b>const</b> <a href="zklogin.md#0x2_zklogin_EPHEMERAL_PUBKEY_LENGTH">EPHEMERAL_PUBKEY_LENGTH</a>: u64 = 32;
+<pre><code><b>const</b> <a href="zklogin.md#0x2_zklogin_EPHEMERAL_PUBKEY_LENGTH">EPHEMERAL_PUBKEY_LENGTH</a>: u64 = 1984;
 </code></pre>
 
 
@@ -61,7 +78,7 @@ derived address).
 
 
 
-<pre><code><b>const</b> <a href="zklogin.md#0x2_zklogin_EPHEMERAL_SIG_LENGTH">EPHEMERAL_SIG_LENGTH</a>: u64 = 64;
+<pre><code><b>const</b> <a href="zklogin.md#0x2_zklogin_EPHEMERAL_SIG_LENGTH">EPHEMERAL_SIG_LENGTH</a>: u64 = 3375;
 </code></pre>
 
 
@@ -112,16 +129,6 @@ JWT malformed or failed to parse.
 
 
 <pre><code><b>const</b> <a href="zklogin.md#0x2_zklogin_E_INVALID_JWT">E_INVALID_JWT</a>: u64 = 1;
-</code></pre>
-
-
-
-<a name="0x2_zklogin_E_INVALID_PROOF"></a>
-
-Groth16 verifying key / proof malformed.
-
-
-<pre><code><b>const</b> <a href="zklogin.md#0x2_zklogin_E_INVALID_PROOF">E_INVALID_PROOF</a>: u64 = 6;
 </code></pre>
 
 
@@ -228,8 +235,13 @@ Verify JWT RS256 against <code>jwks_json</code> (<code>{"keys":[...]}</code>) an
 <code>iss</code>/<code>aud</code>/expiry at <code>now_secs</code>. Returns true on success.
 Aborts with the codes above on malformed input.
 
+Module-private on purpose: the JWKS document is caller-supplied
+and therefore untrusted — integrators must use <code>verify_pinned</code>,
+which binds the document to a pinned hash before any signature
+work is trusted.
 
-<pre><code><b>public</b> <b>fun</b> <a href="zklogin.md#0x2_zklogin_verify">verify</a>(jwt: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, jwks_json: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, iss: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, aud: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, now_secs: u64): bool
+
+<pre><code><b>fun</b> <a href="zklogin.md#0x2_zklogin_verify">verify</a>(jwt: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, jwks_json: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, iss: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, aud: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, now_secs: u64): bool
 </code></pre>
 
 
@@ -238,7 +250,7 @@ Aborts with the codes above on malformed input.
 <summary>Implementation</summary>
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="zklogin.md#0x2_zklogin_verify">verify</a>(
+<pre><code><b>fun</b> <a href="zklogin.md#0x2_zklogin_verify">verify</a>(
     jwt: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
     jwks_json: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
     iss: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
@@ -282,11 +294,48 @@ Aborts with the codes above on malformed input.
 
 </details>
 
+<a name="0x2_zklogin_verify_pinned"></a>
+
+## Function `verify_pinned`
+
+Pinned-JWKS JWT check: aborts unless <code>sha2_256(jwks_json)</code> equals
+the expected JWK-set hash, then verifies the JWT. Deployments pin
+the hash of the issuer's published JWK set; a forged JWKS document
+(own key pair, invented claims) can never match the pin.
+
+
+<pre><code><b>public</b> <b>fun</b> <a href="zklogin.md#0x2_zklogin_verify_pinned">verify_pinned</a>(expected_jwks_hash: <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, jwt: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, jwks_json: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, iss: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, aud: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, now_secs: u64): bool
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b> <b>fun</b> <a href="zklogin.md#0x2_zklogin_verify_pinned">verify_pinned</a>(
+    expected_jwks_hash: <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
+    jwt: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
+    jwks_json: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
+    iss: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
+    aud: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
+    now_secs: u64
+): bool {
+    <b>assert</b>!(<a href="dependencies/move-stdlib/vector.md#0x1_vector_length">vector::length</a>(&expected_jwks_hash) == 32, <a href="zklogin.md#0x2_zklogin_E_VK_MISMATCH">E_VK_MISMATCH</a>);
+    <b>assert</b>!(std::hash::sha2_256(*jwks_json) == expected_jwks_hash, <a href="zklogin.md#0x2_zklogin_E_VK_MISMATCH">E_VK_MISMATCH</a>);
+    <a href="zklogin.md#0x2_zklogin_verify">verify</a>(jwt, jwks_json, iss, aud, now_secs)
+}
+</code></pre>
+
+
+
+</details>
+
 <a name="0x2_zklogin_verify_ephemeral"></a>
 
 ## Function `verify_ephemeral`
 
-Ed25519 check for the ephemeral session key (non-aborting).
+Ed25519+ML-DSA-65 hybrid check for the ephemeral session key (non-aborting).
 Argument order is (sig, pk, msg): the native pops <code>msg</code>, then <code>pk</code>,
 then <code>sig</code> off the call stack, so the first declared parameter binds
 to the signature. Verified by <code>test_verify_ephemeral_accepts_fixture</code>
@@ -410,6 +459,11 @@ Derive the 32-byte zkLogin address from claims + salt.
 
 True iff the JWT <code>nonce</code> claim equals the ephemeral binding.
 
+WARNING: this reads claims from an UNVERIFIED JWT (no signature
+or expiry check). It is only sound when composed with
+<code>verify_pinned</code> in the same expression, as <code>verify_pinned_session</code>
+does. Never use it as a standalone authentication gate.
+
 
 <pre><code><b>public</b> <b>fun</b> <a href="zklogin.md#0x2_zklogin_check_nonce">check_nonce</a>(jwt: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, ephemeral_pubkey: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, max_epoch: u64, randomness: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;): bool
 </code></pre>
@@ -477,8 +531,12 @@ compressed <code>Proof&lt;Bn254&gt;</code>. No <code>sub</code>/<code>salt</code
 so a circuit that keeps them private gives real unlinkability.
 Aborts <code><a href="zklogin.md#0x2_zklogin_E_INVALID_PROOF">E_INVALID_PROOF</a></code> on empty/malformed key or proof.
 
+Module-private on purpose: a caller-supplied verifying key proves
+nothing about the canonical ceremony — integrators must use
+<code>verify_pinned_proof</code>, which pins the VK hash before pairing.
 
-<pre><code><b>public</b> <b>fun</b> <a href="zklogin.md#0x2_zklogin_verify_proof">verify_proof</a>(vk_bytes: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, public_inputs_bytes: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, proof_bytes: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;): bool
+
+<pre><code><b>fun</b> <a href="zklogin.md#0x2_zklogin_verify_proof">verify_proof</a>(vk_bytes: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, public_inputs_bytes: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, proof_bytes: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;): bool
 </code></pre>
 
 
@@ -487,41 +545,15 @@ Aborts <code><a href="zklogin.md#0x2_zklogin_E_INVALID_PROOF">E_INVALID_PROOF</a
 <summary>Implementation</summary>
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="zklogin.md#0x2_zklogin_verify_proof">verify_proof</a>(
+<pre><code><b>fun</b> <a href="zklogin.md#0x2_zklogin_verify_proof">verify_proof</a>(
     vk_bytes: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
     public_inputs_bytes: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
     proof_bytes: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;
 ): bool {
     <b>assert</b>!(<a href="dependencies/move-stdlib/vector.md#0x1_vector_length">vector::length</a>(vk_bytes) &gt; 0, <a href="zklogin.md#0x2_zklogin_E_INVALID_PROOF">E_INVALID_PROOF</a>);
     <b>assert</b>!(<a href="dependencies/move-stdlib/vector.md#0x1_vector_length">vector::length</a>(proof_bytes) &gt; 0, <a href="zklogin.md#0x2_zklogin_E_INVALID_PROOF">E_INVALID_PROOF</a>);
-    <a href="zklogin.md#0x2_zklogin_native_verify_proof">native_verify_proof</a>(vk_bytes, public_inputs_bytes, proof_bytes)
+    <a href="groth16.md#0x2_groth16_verify_groth16_proof">groth16::verify_groth16_proof</a>(vk_bytes, public_inputs_bytes, proof_bytes)
 }
-</code></pre>
-
-
-
-</details>
-
-<a name="0x2_zklogin_native_verify_proof"></a>
-
-## Function `native_verify_proof`
-
-
-
-<pre><code><b>fun</b> <a href="zklogin.md#0x2_zklogin_native_verify_proof">native_verify_proof</a>(vk_bytes: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, public_inputs_bytes: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, proof_bytes: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;): bool
-</code></pre>
-
-
-
-<details>
-<summary>Implementation</summary>
-
-
-<pre><code><b>native</b> <b>fun</b> <a href="zklogin.md#0x2_zklogin_native_verify_proof">native_verify_proof</a>(
-    vk_bytes: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
-    public_inputs_bytes: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
-    proof_bytes: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;
-): bool;
 </code></pre>
 
 
@@ -607,12 +639,13 @@ only if you re-check the pin yourself.
 
 </details>
 
-<a name="0x2_zklogin_verify_session"></a>
+<a name="0x2_zklogin_verify_pinned_session"></a>
 
-## Function `verify_session`
+## Function `verify_pinned_session`
 
-Full session check: JWT valid AND session live AND nonce bound AND
-ephemeral sig valid. One call for login gates.
+Full pinned session check: JWT valid against the pinned JWK set
+AND session live AND nonce bound AND ephemeral sig valid. One call
+for login gates.
 
 <code>max_epoch</code> is enforced against the chain epoch: sessions from an
 older epoch abort with <code><a href="zklogin.md#0x2_zklogin_E_EXPIRED">E_EXPIRED</a></code>. This is the on-chain counterpart
@@ -620,7 +653,7 @@ of the Rust <code>check_max_epoch</code> used at admission — and the ONLY
 timeliness bound proof-mode sessions have (they carry no JWT <code>exp</code>).
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="zklogin.md#0x2_zklogin_verify_session">verify_session</a>(jwt: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, jwks_json: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, iss: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, aud: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, now_secs: u64, ephemeral_pubkey: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, max_epoch: u64, randomness: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, msg: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, ephemeral_sig: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, ctx: &<a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>): bool
+<pre><code><b>public</b> <b>fun</b> <a href="zklogin.md#0x2_zklogin_verify_pinned_session">verify_pinned_session</a>(expected_jwks_hash: <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, jwt: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, jwks_json: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, iss: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, aud: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, now_secs: u64, ephemeral_pubkey: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, max_epoch: u64, randomness: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, msg: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, ephemeral_sig: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;, ctx: &<a href="tx_context.md#0x2_tx_context_TxContext">tx_context::TxContext</a>): bool
 </code></pre>
 
 
@@ -629,7 +662,8 @@ timeliness bound proof-mode sessions have (they carry no JWT <code>exp</code>).
 <summary>Implementation</summary>
 
 
-<pre><code><b>public</b> <b>fun</b> <a href="zklogin.md#0x2_zklogin_verify_session">verify_session</a>(
+<pre><code><b>public</b> <b>fun</b> <a href="zklogin.md#0x2_zklogin_verify_pinned_session">verify_pinned_session</a>(
+    expected_jwks_hash: <a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
     jwt: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
     jwks_json: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
     iss: &<a href="dependencies/move-stdlib/vector.md#0x1_vector">vector</a>&lt;u8&gt;,
@@ -643,7 +677,7 @@ timeliness bound proof-mode sessions have (they carry no JWT <code>exp</code>).
     ctx: &TxContext
 ): bool {
     <b>assert</b>!(max_epoch &gt;= <a href="tx_context.md#0x2_tx_context_epoch">tx_context::epoch</a>(ctx), <a href="zklogin.md#0x2_zklogin_E_EXPIRED">E_EXPIRED</a>);
-    <a href="zklogin.md#0x2_zklogin_verify">verify</a>(jwt, jwks_json, iss, aud, now_secs)
+    <a href="zklogin.md#0x2_zklogin_verify_pinned">verify_pinned</a>(expected_jwks_hash, jwt, jwks_json, iss, aud, now_secs)
         && <a href="zklogin.md#0x2_zklogin_check_nonce">check_nonce</a>(jwt, ephemeral_pubkey, max_epoch, randomness)
         && <a href="zklogin.md#0x2_zklogin_verify_ephemeral">verify_ephemeral</a>(ephemeral_sig, ephemeral_pubkey, msg)
 }

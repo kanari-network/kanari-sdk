@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>__PAGE_TITLE__</title>
+    <style>
+      :root {
+        --ink: #111b18;
+        --cream: #f7f4eb;
+        --paper: #fffdf7;
+        --lime: #c8f43d;
+        --purple: #cabdff;
+        --purple-strong: #7868da;
+        --deep-green: #111b18;
+        --inverted-text: #f7f4eb;
+        --on-accent: #111b18;
+        --line: rgba(17, 27, 24, 0.18);
+        --muted: rgba(17, 27, 24, 0.66);
+        --chrome-surface: color-mix(in srgb, var(--paper) 80%, transparent);
+        --noise-dot: color-mix(in srgb, var(--ink) 16%, transparent);
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        color: var(--ink);
+        background: var(--cream);
+        font-family: Inter, Arial, Helvetica, sans-serif;
+      }
+      ::selection {
+        color: var(--on-accent);
+        background: var(--lime);
+      }
+      .noise {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        z-index: 20;
+        opacity: 0.22;
+        background-image: radial-gradient(
+          var(--noise-dot) 0.65px,
+          transparent 0.65px
+        );
+        background-size: 5px 5px;
+        mix-blend-mode: multiply;
+      }
+      .site-header {
+        width: min(1240px, calc(100% - 24px));
+        height: 64px;
+        margin: 18px auto 0;
+        padding: 0 10px 0 18px;
+        border: 1px solid var(--line);
+        border-radius: 40px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        background: var(--chrome-surface);
+        backdrop-filter: blur(18px);
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        font-size: 23px;
+        font-weight: 950;
+        letter-spacing: -0.08em;
+        text-transform: uppercase;
+        color: var(--ink);
+      }
+      .brand-dot {
+        width: 32px;
+        height: 32px;
+        border-radius: 50%;
+        background: var(--lime);
+        box-shadow: 0 0 0 5px color-mix(in srgb, var(--lime) 25%, transparent);
+        display: inline-block;
+      }
+      .brand small {
+        margin-left: 2px;
+        padding-left: 10px;
+        border-left: 1px solid var(--line);
+        color: var(--purple-strong);
+        font-size: 10px;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+      }
+      .status-pill {
+        padding: 9px 14px;
+        border: 1px solid var(--line);
+        border-radius: 20px;
+        font-size: 10px;
+        font-weight: 950;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        background: var(--paper);
+        color: var(--ink);
+      }
+      .status-pill--success {
+        background: var(--lime);
+        color: var(--on-accent);
+        border-color: var(--lime);
+      }
+      .status-pill--error {
+        background: var(--paper);
+        color: #a72b23;
+        border-color: #a72b23;
+      }
+      .wrap {
+        width: min(620px, calc(100% - 24px));
+        margin: 0 auto;
+        padding: 20px 0 36px;
+      }
+      .card {
+        position: relative;
+        overflow: hidden;
+        padding: 36px 36px 32px;
+        border: 1px solid var(--ink);
+        border-radius: 28px;
+        background: var(--paper);
+        box-shadow: 14px 14px 0 rgba(17, 27, 24, 0.28);
+      }
+      .card::after {
+        content: "";
+        position: absolute;
+        width: 300px;
+        height: 300px;
+        right: -130px;
+        bottom: -190px;
+        border: 1px solid color-mix(in srgb, var(--on-accent) 20%, transparent);
+        border-radius: 50%;
+        background: var(--purple);
+      }
+      .orb {
+        width: 62px;
+        height: 62px;
+        margin-bottom: 20px;
+        display: grid;
+        place-items: center;
+        border: 1px solid var(--line);
+        border-radius: 50%;
+        color: var(--on-accent);
+        background: var(--lime);
+        box-shadow: 0 0 0 6px color-mix(in srgb, var(--lime) 28%, transparent);
+      }
+      .orb--error {
+        background: var(--purple);
+        color: var(--on-accent);
+        box-shadow: 0 0 0 6px color-mix(in srgb, var(--purple) 45%, transparent);
+      }
+      .kicker {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        margin: 0 0 18px;
+        color: color-mix(in srgb, var(--ink) 68%, transparent);
+        font-size: 11px;
+        font-weight: 900;
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+      }
+      .kicker span {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: var(--lime);
+        box-shadow: 0 0 0 5px color-mix(in srgb, var(--lime) 25%, transparent);
+      }
+      h1 {
+        margin: 0 0 14px;
+        font-size: clamp(52px, 10vw, 74px);
+        font-weight: 950;
+        letter-spacing: -0.09em;
+        line-height: 0.9;
+      }
+      h1 span {
+        color: var(--purple-strong);
+      }
+      .description {
+        max-width: 520px;
+        margin: 0 0 20px;
+        color: color-mix(in srgb, var(--ink) 72%, transparent);
+        font-size: 17px;
+        line-height: 1.55;
+      }
+      .error-box {
+        margin: 0 0 24px;
+        padding: 16px 18px;
+        border: 1px solid #a72b23;
+        border-radius: 14px;
+        color: #a72b23;
+        background: color-mix(in srgb, #a72b23 7%, var(--paper));
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 13px;
+        line-height: 1.55;
+        overflow-wrap: anywhere;
+      }
+      .terminal {
+        overflow: hidden;
+        margin-bottom: 22px;
+        border: 1px solid
+          color-mix(in srgb, var(--inverted-text) 15%, transparent);
+        border-radius: 18px;
+        background: var(--deep-green);
+        color: var(--inverted-text);
+        box-shadow: 10px 12px 0 rgba(17, 27, 24, 0.18);
+      }
+      .terminal-top {
+        padding: 13px 16px;
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        border-bottom: 1px solid
+          color-mix(in srgb, var(--inverted-text) 12%, transparent);
+        color: color-mix(in srgb, var(--inverted-text) 55%, transparent);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+      }
+      .terminal-top i {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--lime);
+      }
+      .terminal-top i:nth-child(2) {
+        background: var(--purple);
+      }
+      .terminal-top i:nth-child(3) {
+        margin-right: 9px;
+        background: color-mix(in srgb, var(--inverted-text) 30%, transparent);
+      }
+      .terminal pre {
+        margin: 0;
+        padding: 16px 18px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 14px;
+        line-height: 1.7;
+        color: color-mix(in srgb, var(--inverted-text) 78%, transparent);
+        white-space: pre-wrap;
+      }
+      .terminal pre .ok {
+        color: var(--lime);
+      }
+      .button {
+        position: relative;
+        z-index: 1;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        padding: 17px 23px;
+        border: 0;
+        border-radius: 30px;
+        font: inherit;
+        font-size: 12px;
+        font-weight: 950;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        color: var(--on-accent);
+        background: var(--lime);
+        cursor: pointer;
+        transition:
+          transform 0.25s ease,
+          background 0.25s ease;
+      }
+      .button:hover {
+        transform: translateY(-3px);
+      }
+      .button:focus-visible {
+        outline: 3px solid var(--purple-strong);
+        outline-offset: 3px;
+      }
+      .hint {
+        position: relative;
+        z-index: 1;
+        margin: 14px 0 0;
+        color: var(--muted);
+        font-size: 13px;
+        line-height: 1.5;
+      }
+      .footnote {
+        margin: 22px 0 0;
+        text-align: center;
+        color: var(--muted);
+        font-size: 12px;
+        letter-spacing: 0.04em;
+      }
+      @media (max-width: 540px) {
+        .card {
+          padding: 34px 24px 30px;
+          box-shadow: 8px 10px 0 rgba(17, 27, 24, 0.28);
+        }
+        .button {
+          width: 100%;
+        }
+        .brand {
+          font-size: 20px;
+        }
+        .brand small {
+          display: none;
+        }
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --ink: #f7f4eb;
+          --cream: #0d1512;
+          --paper: #17211e;
+          --line: rgba(255, 255, 255, 0.18);
+          --muted: rgba(247, 244, 235, 0.82);
+          --chrome-surface: color-mix(in srgb, var(--paper) 84%, transparent);
+          --noise-dot: color-mix(in srgb, var(--ink) 16%, transparent);
+        }
+        .noise {
+          opacity: 0.11;
+          mix-blend-mode: screen;
+        }
+        .card {
+          border-color: var(--ink);
+          box-shadow: 14px 14px 0 rgba(0, 0, 0, 0.45);
+        }
+        .kicker,
+        .description {
+          color: var(--muted);
+        }
+        h1 span {
+          color: var(--lime);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="noise" aria-hidden="true"></div>
+    <header class="site-header">
+      <span class="brand"
+        ><span class="brand-dot" aria-hidden="true"></span>Kanari<small
+          >zkLogin</small
+        ></span
+      >
+      <span class="status-pill status-pill--__STATUS__">__STATUS_LABEL__</span>
+    </header>
+    <main class="wrap">
+      <section class="card" role="status">
+        <div class="orb orb--__STATUS__" aria-hidden="true">__ORB__</div>
+        <p class="kicker"><span aria-hidden="true"></span>Kanari zkLogin</p>
+        <h1>__TITLE__<br /><span>__ACCENT__</span></h1>
+        <p class="description">__MESSAGE__</p>
+        __DETAIL__
+        <div class="terminal" aria-hidden="true">
+          <div class="terminal-top">
+            <i></i><i></i><i></i><span>kanari cli</span>
+          </div>
+          <pre>$ kanari zklogin login
+<span class="ok">__TERMINAL_LINE__</span></pre>
+        </div>
+        <button class="button" type="button" id="close-tab">
+          __BUTTON__ &#8594;
+        </button>
+        <p class="hint">__HINT__</p>
+      </section>
+      <p class="footnote">
+        Served by the Kanari CLI on 127.0.0.1 &mdash; safe to close this tab.
+      </p>
+    </main>
+    <script>
+      document
+        .getElementById("close-tab")
+        .addEventListener("click", function () {
+          window.close();
+        });
+    </script>
+  </body>
+</html>

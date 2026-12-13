@@ -2,7 +2,7 @@
   "format_version": 1,
   "network": "testnet",
   "protocol_version": "0.4.2",
-  "state_schema_version": "canonical-state-root-v5",
-  "genesis_checkpoint_hash": "cf0a73d2c6ffd2df7ff634fb3f2453df1f43ebe5d65ae2a3cfd8a863c3c5ae3a",
-  "genesis_state_root": "f6396c222b6e9635b7218fa218502768519fd2e0dbd3fd690f1c7bcf6fc3f936"
+  "state_schema_version": "canonical-state-root-v6",
+  "genesis_checkpoint_hash": "0e42dbaf4f3559471a302cf1519a8acac562a148ed6b2a11cf36e7d86c13b439",
+  "genesis_state_root": "16b51652c366d4168344f3cf048eb144247becbfd81a19d3440350026370997e"
 }

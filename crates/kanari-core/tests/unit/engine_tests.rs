@@ -1834,8 +1834,8 @@ fn zklogin_sender_submits_executes_and_rejects_replay() {
     let e_b64 = URL_SAFE_NO_PAD.encode(rsa_pk.e().to_be_bytes());
     let der = rsa_sk.to_pkcs1_der().unwrap().as_bytes().to_vec();
 
-    // Fixed session: ephemeral secret [42u8;32], epoch 1000, rand [7u8;32].
-    let kp = EphemeralKeypair::from_secret([42u8; 32]).unwrap();
+    // Fixed session: ephemeral seed [42u8;64], epoch 1000, rand [7u8;32].
+    let kp = EphemeralKeypair::from_seed(&[42u8; 64]).unwrap();
     let eph_pub = kp.public_bytes();
     let nonce = compute_nonce(&eph_pub, 1000, &[7u8; 32]);
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
@@ -1885,7 +1885,7 @@ fn zklogin_sender_submits_executes_and_rejects_replay() {
     let tx_hash = tx.hash();
     let auth = ZkLoginAuthenticator {
         ephemeral_pubkey: eph_pub,
-        ephemeral_sig: kp.sign(&tx_hash).as_slice().try_into().unwrap(),
+        ephemeral_sig: kp.sign(&tx_hash).unwrap(),
         max_epoch: 1000,
         kind: ZkAuthKind::Jwt(JwtAuth {
             jwt,
@@ -1905,7 +1905,7 @@ fn zklogin_sender_submits_executes_and_rejects_replay() {
     // pending-duplicate and committed-tx guards below stay the deciders.
     kanari_crypto::signatures::zk_authenticator::install_zklogin_admission_policy(
         kanari_crypto::signatures::zk_authenticator::ZkLoginAdmissionPolicy {
-            vk_pin: None,
+            vk_pins: vec![],
             allowed_issuers: vec![ISS_GOOGLE.to_string()],
             allowed_audiences: vec!["kanari-test-client".to_string()],
             pinned_jwks: Some(jwks),

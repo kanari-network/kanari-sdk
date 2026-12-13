@@ -22,10 +22,10 @@ use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer};
 use tracing::{debug, info};
 
 use crate::constants::{
-    DEFAULT_RPC_ID, JSON_MEDIA_TYPE, MAX_RPC_BODY_BYTES, RATE_LIMIT_ERROR_CODE, RATE_LIMIT_MESSAGE,
-    RPC_CONCURRENCY_LIMIT, RPC_RATE_LIMIT_PER_WINDOW, RPC_RATE_LIMIT_WINDOW,
-    RPC_RATE_LIMITER_MAX_TRACKED_IPS, RPC_ROUTE_METRICS, RPC_ROUTE_ROOT, RPC_ROUTE_RPC,
-    RPC_TIMEOUT_SECS,
+    DEFAULT_RPC_ID, JSON_MEDIA_TYPE, MAX_RPC_BODY_BYTES, MAX_ZKLOGIN_PK_BYTES,
+    RATE_LIMIT_ERROR_CODE, RATE_LIMIT_MESSAGE, RPC_CONCURRENCY_LIMIT, RPC_RATE_LIMIT_PER_WINDOW,
+    RPC_RATE_LIMIT_WINDOW, RPC_RATE_LIMITER_MAX_TRACKED_IPS, RPC_ROUTE_METRICS, RPC_ROUTE_ROOT,
+    RPC_ROUTE_RPC, RPC_ROUTE_ZKLOGIN_PK, RPC_ROUTE_ZKLOGIN_SALT, RPC_TIMEOUT_SECS,
 };
 
 use crate::{
@@ -147,6 +147,8 @@ pub fn create_router(state: RpcServerState) -> Router {
         .route(RPC_ROUTE_ROOT, post(handle_rpc))
         .route(RPC_ROUTE_RPC, post(handle_rpc))
         .route(RPC_ROUTE_METRICS, get(handle_metrics))
+        .route(RPC_ROUTE_ZKLOGIN_PK, get(handle_zklogin_pk))
+        .route(RPC_ROUTE_ZKLOGIN_SALT, post(handle_zklogin_salt))
         .layer(RequestBodyLimitLayer::new(MAX_RPC_BODY_BYTES))
         .layer(tower::limit::ConcurrencyLimitLayer::new(RPC_CONCURRENCY_LIMIT))
         .layer(TimeoutLayer::with_status_code(
@@ -377,6 +379,161 @@ async fn handle_rpc(State(state): State<RpcServerState>, req: Request) -> impl I
     };
 
     (StatusCode::OK, Json(response)).into_response()
+}
+
+/// Serve the zkLogin Groth16 proving key (public material — proving keys
+/// are not secret). The operator points `KANARI_ZKLOGIN_PK_PATH` at the
+/// ceremony PK file; unset/missing yields 404 so clients fall back to the
+/// linkable JWT bundle path. This is the distribution leg of the prover
+/// infrastructure (clients cache the ~42 MiB file locally).
+async fn handle_zklogin_pk(State(state): State<RpcServerState>) -> Response {
+    let Some(path) = state.zklogin_pk_path.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "proving key not configured on this node",
+        )
+            .into_response();
+    };
+    match tokio::fs::metadata(path).await {
+        Ok(meta) if meta.len() <= MAX_ZKLOGIN_PK_BYTES as u64 => {}
+        Ok(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                "configured proving key exceeds size cap",
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                "proving key file not found",
+            )
+                .into_response();
+        }
+    }
+    match tokio::fs::read(path).await {
+        Ok(bytes) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/octet-stream")], bytes)
+            .into_response(),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "proving key file not found",
+        )
+            .into_response(),
+    }
+}
+
+/// Salt-service request body (hex fields decode fail-closed).
+#[derive(serde::Deserialize)]
+struct SaltRequestJson {
+    jwt: String,
+    ephemeral_pubkey: String,
+    randomness: String,
+    max_epoch: u64,
+    ephemeral_sig: String,
+}
+
+/// Custodial salt recovery (`POST /zklogin/salt`): returns the caller's
+/// per-account random salt after JWT + nonce + ephemeral-possession
+/// verification (see `kanari_crypto::signatures::salt_service` for the
+/// trust model). Unconfigured service answers 404; an uninstalled
+/// admission policy (no pinned JWKS/allowlists) answers 503.
+async fn handle_zklogin_salt(
+    State(state): State<RpcServerState>,
+    Json(req): Json<SaltRequestJson>,
+) -> Response {
+    use kanari_crypto::SignatureError;
+    use kanari_crypto::signatures::salt_service::SaltServiceRequest;
+
+    let Some(service) = state.zklogin_salt_service.clone() else {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "salt service not configured on this node",
+        )
+            .into_response();
+    };
+    let Some(policy) = kanari_crypto::signatures::zk_authenticator::zklogin_admission_policy()
+    else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "zkLogin admission policy not installed on this node",
+        )
+            .into_response();
+    };
+    let Some(pinned_jwks) = policy.pinned_jwks.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "zkLogin admission policy has no pinned JWKS",
+        )
+            .into_response();
+    };
+
+    let decode_hex = |s: &str| hex::decode(s.trim().trim_start_matches("0x"));
+    let (ephemeral_pubkey, ephemeral_sig) =
+        match (decode_hex(&req.ephemeral_pubkey), decode_hex(&req.ephemeral_sig)) {
+            (Ok(p), Ok(s)) => (p, s),
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                    "hex fields must be hex-encoded",
+                )
+                    .into_response();
+            }
+        };
+    let randomness: [u8; 32] =
+        match decode_hex(&req.randomness).ok().and_then(|b| b.try_into().ok()) {
+            Some(r) => r,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                    "randomness must be 32 bytes",
+                )
+                    .into_response();
+            }
+        };
+
+    let salt_req = SaltServiceRequest {
+        jwt: req.jwt,
+        ephemeral_pubkey,
+        randomness,
+        max_epoch: req.max_epoch,
+        ephemeral_sig,
+    };
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut guard = service.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match guard.resolve_salt(
+        &salt_req,
+        &pinned_jwks,
+        &policy.allowed_issuers,
+        &policy.allowed_audiences,
+        now_secs,
+    ) {
+        Ok(salt) => Json(serde_json::json!({ "salt_hex": hex::encode(salt) })).into_response(),
+        Err(SignatureError::InvalidFormat(_)) | Err(SignatureError::InvalidPublicKey(_)) => (
+            StatusCode::BAD_REQUEST,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "malformed salt request",
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::UNAUTHORIZED,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "salt request rejected",
+        )
+            .into_response(),
+    }
 }
 
 /// Handle Prometheus metrics

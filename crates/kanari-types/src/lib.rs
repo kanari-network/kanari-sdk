@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod address;
+pub mod authenticator_state;
 pub mod balance;
 pub mod bcs_codec;
 pub mod block;

@@ -10,6 +10,10 @@ pub const RPC_TIMEOUT_SECS: u64 = 30;
 pub const RPC_ROUTE_ROOT: &str = "/";
 pub const RPC_ROUTE_RPC: &str = "/rpc";
 pub const RPC_ROUTE_METRICS: &str = "/metrics";
+pub const RPC_ROUTE_ZKLOGIN_PK: &str = "/zklogin/pk";
+pub const RPC_ROUTE_ZKLOGIN_SALT: &str = "/zklogin/salt";
+/// Max proving-key size served at `RPC_ROUTE_ZKLOGIN_PK` (current circuit PK is ~42 MiB).
+pub const MAX_ZKLOGIN_PK_BYTES: usize = 64 * 1024 * 1024;
 pub const JSON_MEDIA_TYPE: &str = "application/json";
 pub const JSONRPC_VERSION: &str = kanari_rpc_api::JSONRPC_VERSION;
 pub const DEFAULT_RPC_ID: u64 = 0;

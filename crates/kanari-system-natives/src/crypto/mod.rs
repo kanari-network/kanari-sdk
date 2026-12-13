@@ -4,6 +4,7 @@
 mod ecdsa_k1;
 mod ecdsa_r1;
 mod ed25519;
+mod groth16;
 mod pqc;
 mod rs256;
 mod zklogin;
@@ -238,5 +239,11 @@ pub fn make_rs256(
 pub fn make_zklogin(
     gas_params: GasParameters,
 ) -> impl Iterator<Item = (String, move_vm_runtime::native_functions::NativeFunction)> {
-    zklogin::make_zklogin_natives(gas_params.zklogin_verify, gas_params.zklogin_proof_verify)
+    zklogin::make_zklogin_natives(gas_params.zklogin_verify)
+}
+
+pub fn make_groth16(
+    gas_params: GasParameters,
+) -> impl Iterator<Item = (String, move_vm_runtime::native_functions::NativeFunction)> {
+    groth16::make_groth16_natives(gas_params.zklogin_proof_verify)
 }

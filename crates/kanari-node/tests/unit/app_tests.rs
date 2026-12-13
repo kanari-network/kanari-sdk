@@ -66,3 +66,28 @@ fn bounded_outgoing_queue_applies_backpressure() {
     assert!(queue_network_message(&sender, P2PMessage::CheckpointRequest(1, 1), "first"));
     assert!(!queue_network_message(&sender, P2PMessage::CheckpointRequest(2, 2), "full"));
 }
+
+#[test]
+fn merge_jwks_unions_by_kid_with_fetched_priority_and_cap() {
+    use kanari_crypto::signatures::zklogin::{JwksDocument, RsaJwk};
+    fn jwk(kid: &str) -> RsaJwk {
+        RsaJwk {
+            kid: Some(kid.to_string()),
+            kty: "RSA".to_string(),
+            alg: Some("RS256".to_string()),
+            n: kid.to_string(),
+            e: "AQAB".to_string(),
+        }
+    }
+    let existing = JwksDocument { keys: vec![jwk("old1"), jwk("shared")] };
+    let fetched = JwksDocument { keys: vec![jwk("new1"), jwk("shared")] };
+    let merged = super::merge_jwks(&existing, &fetched);
+    let kids: Vec<&str> = merged.keys.iter().filter_map(|k| k.kid.as_deref()).collect();
+    assert_eq!(kids, vec!["new1", "shared", "old1"]);
+
+    // Cap: a hostile endpoint cannot grow the set past 16.
+    let big = JwksDocument {
+        keys: (0..32).map(|i| jwk(&format!("k{i}"))).collect(),
+    };
+    assert_eq!(super::merge_jwks(&existing, &big).keys.len(), 16);
+}

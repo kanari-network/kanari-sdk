@@ -90,6 +90,44 @@ fn genesis_canonical_dev_keeps_initial_supply() {
 }
 
 #[test]
+fn genesis_creates_authenticator_state_with_dao_admin() {
+    use kanari_types::authenticator_state::AuthenticatorStateModule;
+
+    let state = StateManager::new_in_memory();
+    let objects = stored_objects_by_type(&state, &AuthenticatorStateModule::state_type());
+    assert_eq!(
+        objects.len(),
+        1,
+        "exactly one AuthenticatorState must exist at genesis (state_type={}, type_names containing 'authenticator': {:?})",
+        AuthenticatorStateModule::state_type(),
+        state
+            .store()
+            .logical_entries()
+            .expect("store entries")
+            .into_iter()
+            .filter_map(|(_, value)| {
+                bcs::from_bytes::<crate::storage::object_storage::StoredObject>(&value)
+                    .ok()
+                    .map(|o| o.type_name)
+            })
+            .filter(|t| t.contains("authenticator") || t.contains("Authenticator"))
+            .collect::<Vec<_>>()
+    );
+    // BCS layout: UID(32) || admin(32) || vec<u64 len + pin[32]>...
+    let admin_bytes = &objects[0].data[32..64];
+    assert_eq!(admin_bytes, GenesisAddresses::canonical().dao().as_ref());
+    let pins = AuthenticatorStateModule::parse_vk_pins(&objects[0].data)
+        .expect("genesis AuthenticatorState must parse");
+    assert!(pins.is_empty(), "genesis AuthenticatorState starts with no VK pins");
+    // Shared object: no single owner (owner_kind shared).
+    assert!(
+        objects[0].owner_kind.is_shared(),
+        "AuthenticatorState must be a shared object, got {:?}",
+        objects[0].owner_kind
+    );
+}
+
+#[test]
 fn genesis_root_matches_between_in_memory_and_persistent() {
     let mem = StateManager::new_in_memory();
     let mem_root = mem.try_compute_state_root().expect("mem root");

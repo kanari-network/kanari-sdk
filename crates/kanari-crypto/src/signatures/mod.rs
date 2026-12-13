@@ -46,9 +46,8 @@ pub mod secp256k1_helpers;
 pub(crate) mod slh_dsa_provider;
 pub mod sphincs;
 pub(crate) mod validation;
-pub mod zk_authenticator;
-pub mod zklogin;
-pub mod zklogin_circuit;
+pub mod zk;
+pub use zk::{salt_service, zk_authenticator, zklogin, zklogin_circuit};
 
 pub use batch::{BatchVerificationItem, verify_batch_tagged, verify_batch_with_curve};
 pub(crate) use validation::MAX_PUBLIC_KEY_OR_ADDRESS_SIZE;

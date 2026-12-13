@@ -113,8 +113,6 @@ The total supply of Kanari denominated in Mist (11 Million * 10^9)
 
 
 <pre><code><b>fun</b> <a href="kanari.md#0x2_kanari_init">init</a>(witness: <a href="kanari.md#0x2_kanari_KANARI">KANARI</a>, ctx: &<b>mut</b> TxContext) {
-    // <b>assert</b>!(<a href="tx_context.md#0x2_tx_context_sender">tx_context::sender</a>(ctx) == @0x0, ENotSystemAddress); // Sender check might be too strict for init
-    // <b>assert</b>!(<a href="tx_context.md#0x2_tx_context_epoch">tx_context::epoch</a>(ctx) == 0, EAlreadyMinted); // Epoch check might be okay
 
     <b>let</b> (treasury, metadata) = <a href="coin.md#0x2_coin_create_currency">coin::create_currency</a>(
         witness,
@@ -135,8 +133,11 @@ The total supply of Kanari denominated in Mist (11 Million * 10^9)
     <b>let</b> treasury_cap = treasury;
 
     // Mint the initial supply into two <a href="coin.md#0x2_coin">coin</a> objects so the dev wallet <b>has</b>
-    // a dedicated gas <a href="coin.md#0x2_coin">coin</a> from genesis onward.
-    <b>let</b> dev_address: <b>address</b> = @0x3ba63b92aac5f2bff87e580e820b61faf1c5fe9ae12f0bc8addd931a340b3146;
+    // a dedicated gas <a href="coin.md#0x2_coin">coin</a> from genesis onward. The recipient is the
+    // genesis sender placeholder (`0x2` during genesis init); Rust
+    // genesis retargets ownership <b>to</b> the configured dev wallet before
+    // the genesis state is committed.
+    <b>let</b> dev_address: <b>address</b> = <a href="tx_context.md#0x2_tx_context_sender">tx_context::sender</a>(ctx);
     <b>let</b> primary_coin: Coin&lt;<a href="kanari.md#0x2_kanari_KANARI">KANARI</a>&gt; = <a href="coin.md#0x2_coin_mint">coin::mint</a>(
         &<b>mut</b> treasury_cap,
         <a href="kanari.md#0x2_kanari_TOTAL_SUPPLY_MIST">TOTAL_SUPPLY_MIST</a> - <a href="kanari.md#0x2_kanari_DEV_GAS_RESERVE_MIST">DEV_GAS_RESERVE_MIST</a>,
@@ -146,9 +147,10 @@ The total supply of Kanari denominated in Mist (11 Million * 10^9)
     <a href="transfer.md#0x2_transfer_public_transfer">transfer::public_transfer</a>(primary_coin, dev_address);
     <a href="transfer.md#0x2_transfer_public_transfer">transfer::public_transfer</a>(gas_coin, dev_address);
 
-    // Transfer the treasury cap <b>to</b> the dev <b>address</b> (deployer/admin) so that
-    // minting authority lives <b>with</b> a real account that holds a private key,
-    // rather than the framework <b>address</b> 0x2 which <b>has</b> no <a href="dependencies/move-stdlib/signer.md#0x1_signer">signer</a>.
+    // Transfer the treasury cap <b>to</b> the same genesis recipient; Rust
+    // genesis retargets it <b>to</b> the dev wallet (deployer/admin) so that
+    // minting authority lives <b>with</b> a real account that holds a private
+    // key, rather than the framework <b>address</b> 0x2 which <b>has</b> no <a href="dependencies/move-stdlib/signer.md#0x1_signer">signer</a>.
     <a href="transfer.md#0x2_transfer_public_transfer">transfer::public_transfer</a>(treasury_cap, dev_address);
 }
 </code></pre>

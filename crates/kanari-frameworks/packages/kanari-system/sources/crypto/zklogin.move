@@ -4,7 +4,9 @@
 /// zkLogin (Sui-style) — Phase 3b (linkable JWT path) + Phase 3c (private
 /// Groth16 path).
 ///
-/// - `verify_pinned` / `verify_pinned_session`: ephemeral Ed25519 signature
+/// - `verify_pinned` / `verify_pinned_session`: ephemeral Ed25519+ML-DSA-65
+///   hybrid signature (both halves must verify; nonce binds SHA-256 of
+///   the ephemeral public key)
 ///   + JWT RS256 against a PINNED JWK-set hash + claim binding
 ///   (iss/aud/exp/nonce) + `max_epoch` vs the chain epoch. `sub` and `salt`
 ///   are visible inputs — simple Google-login UX, but linkable. Unpinned
@@ -21,6 +23,7 @@
 module kanari_system::zklogin {
 
     use std::vector;
+    use kanari_system::groth16;
     use kanari_system::tx_context::{Self, TxContext};
 
     #[allow(unused_const)]
@@ -49,8 +52,8 @@ module kanari_system::zklogin {
 
     /// Pinned verifying-key hash mismatch.
     const E_VK_MISMATCH: u64 = 7;
-    const EPHEMERAL_PUBKEY_LENGTH: u64 = 32;
-    const EPHEMERAL_SIG_LENGTH: u64 = 64;
+    const EPHEMERAL_PUBKEY_LENGTH: u64 = 1984;
+    const EPHEMERAL_SIG_LENGTH: u64 = 3375;
     const SALT_LENGTH: u64 = 32;
 
     /// Returns the ephemeral public key length for zkLogin.
@@ -112,7 +115,7 @@ module kanari_system::zklogin {
         verify(jwt, jwks_json, iss, aud, now_secs)
     }
 
-    /// Ed25519 check for the ephemeral session key (non-aborting).
+    /// Ed25519+ML-DSA-65 hybrid check for the ephemeral session key (non-aborting).
     /// Argument order is (sig, pk, msg): the native pops `msg`, then `pk`,
     /// then `sig` off the call stack, so the first declared parameter binds
     /// to the signature. Verified by `test_verify_ephemeral_accepts_fixture`
@@ -155,6 +158,11 @@ module kanari_system::zklogin {
     ): vector<u8>;
 
     /// True iff the JWT `nonce` claim equals the ephemeral binding.
+    ///
+    /// WARNING: this reads claims from an UNVERIFIED JWT (no signature
+    /// or expiry check). It is only sound when composed with
+    /// `verify_pinned` in the same expression, as `verify_pinned_session`
+    /// does. Never use it as a standalone authentication gate.
     public fun check_nonce(
         jwt: &vector<u8>,
         ephemeral_pubkey: &vector<u8>,
@@ -193,14 +201,8 @@ module kanari_system::zklogin {
     ): bool {
         assert!(vector::length(vk_bytes) > 0, E_INVALID_PROOF);
         assert!(vector::length(proof_bytes) > 0, E_INVALID_PROOF);
-        native_verify_proof(vk_bytes, public_inputs_bytes, proof_bytes)
+        groth16::verify_groth16_proof(vk_bytes, public_inputs_bytes, proof_bytes)
     }
-
-    native fun native_verify_proof(
-        vk_bytes: &vector<u8>,
-        public_inputs_bytes: &vector<u8>,
-        proof_bytes: &vector<u8>
-    ): bool;
 
     /// Pinned-key proof check: aborts unless `sha2_256(vk_bytes)` equals the
     /// ceremony VK hash the contract trusts, then verifies the proof.
@@ -293,8 +295,8 @@ module kanari_system::zklogin {
 
     #[test]
     fun test_constants() {
-        assert!(ephemeral_pubkey_length() == 32, 0);
-        assert!(ephemeral_sig_length() == 64, 1);
+        assert!(ephemeral_pubkey_length() == 1984, 0);
+        assert!(ephemeral_sig_length() == 3375, 1);
         assert!(salt_length() == 32, 2);
     }
 

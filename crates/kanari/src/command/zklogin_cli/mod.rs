@@ -7,6 +7,7 @@
 //! lives in `kanari_crypto::signatures::zklogin`; this module is the network
 //! + browser + session glue.
 
+mod callback;
 pub mod circuits;
 pub mod login;
 pub mod session;
@@ -35,6 +36,8 @@ pub enum ZkLoginCommand {
     Prove(circuits::Prove),
     /// Verify a proof package offline (REQUIRED ceremony pin + Groth16 verify)
     VerifyProof(circuits::VerifyProof),
+    /// Audit a ceremony transcript against its VK/PK files and chain link
+    VerifyTranscript(circuits::VerifyTranscript),
 }
 
 impl ZkLoginCommand {
@@ -47,6 +50,7 @@ impl ZkLoginCommand {
             ZkLoginCommand::SetupCircuit(cmd) => cmd.execute(),
             ZkLoginCommand::Prove(cmd) => cmd.execute(),
             ZkLoginCommand::VerifyProof(cmd) => cmd.execute(),
+            ZkLoginCommand::VerifyTranscript(cmd) => cmd.execute(),
         }
     }
 }

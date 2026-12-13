@@ -1029,3 +1029,120 @@ async fn lightweight_rpc_remains_responsive_during_blocking_dispatch_load() {
         task.await.invariant("blocking dispatch task join").expect("dispatch work");
     }
 }
+
+async fn get_request(app: Router, uri: &str) -> Response {
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .body(Body::empty())
+        .invariant("build get request");
+    app.oneshot(request).await.invariant("get response")
+}
+
+#[tokio::test]
+async fn zklogin_pk_endpoint_serves_configured_file_and_fails_closed() {
+    let _guard = test_guard().await;
+    let route = crate::constants::RPC_ROUTE_ZKLOGIN_PK;
+
+    // Missing configured file: 404 (clients fall back to JWT bundles).
+    let missing = std::env::temp_dir().join("kanari-pk-endpoint-missing.pk");
+    let _ = std::fs::remove_file(&missing);
+    let app = create_router(RpcServerState::new(build_test_engine()).with_zklogin_pk_path(missing));
+    let response = get_request(app, route).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Configured file at/below the cap: served verbatim as octet-stream.
+    let pk_bytes = b"fake-proving-key-bytes-for-endpoint-test";
+    let pk_path =
+        std::env::temp_dir().join(format!("kanari-pk-endpoint-{}.pk", std::process::id()));
+    std::fs::write(&pk_path, pk_bytes).invariant("write pk fixture");
+    let app =
+        create_router(RpcServerState::new(build_test_engine()).with_zklogin_pk_path(&pk_path));
+    let response = get_request(app, route).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("content-type").invariant("content-type header"),
+        "application/octet-stream"
+    );
+    let body = to_bytes(response.into_body(), usize::MAX).await.invariant("pk body bytes");
+    assert_eq!(&body[..], &pk_bytes[..]);
+    let _ = std::fs::remove_file(&pk_path);
+
+    // Oversized configured file: 413 instead of streaming unbounded bytes.
+    let big_path =
+        std::env::temp_dir().join(format!("kanari-pk-endpoint-big-{}.pk", std::process::id()));
+    let file = std::fs::File::create(&big_path).invariant("create oversized pk fixture");
+    file.set_len((crate::constants::MAX_ZKLOGIN_PK_BYTES + 1) as u64)
+        .invariant("size oversized pk fixture");
+    drop(file);
+    let app =
+        create_router(RpcServerState::new(build_test_engine()).with_zklogin_pk_path(&big_path));
+    let response = get_request(app, route).await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let _ = std::fs::remove_file(&big_path);
+}
+
+async fn post_json_request(app: Router, uri: &str, body: serde_json::Value) -> Response {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .invariant("build post json request");
+    app.oneshot(request).await.invariant("post json response")
+}
+
+#[tokio::test]
+async fn zklogin_salt_endpoint_fails_closed_when_unconfigured() {
+    let _guard = test_guard().await;
+    let route = crate::constants::RPC_ROUTE_ZKLOGIN_SALT;
+    let well_formed = serde_json::json!({
+        "jwt": "aaa.bbb.ccc",
+        "ephemeral_pubkey": "00".repeat(1984),
+        "randomness": "00".repeat(32),
+        "max_epoch": 1000,
+        "ephemeral_sig": "00".repeat(3375),
+    });
+
+    // No salt service configured on the node: 404, never a salt.
+    let app = build_test_router();
+    let response = post_json_request(app, route, well_formed.clone()).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Service configured but no admission policy (no pinned JWKS):
+    // 503 fail-closed instead of verifying against operator-supplied keys.
+    kanari_crypto::signatures::zk_authenticator::clear_zklogin_admission_policy();
+    let svc = kanari_crypto::signatures::salt_service::SaltService::new([9u8; 32]);
+    let app =
+        create_router(RpcServerState::new(build_test_engine()).with_zklogin_salt_service(svc));
+    let response = post_json_request(app.clone(), route, well_formed).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Malformed body never reaches the service: axum's Json extractor
+    // rejects incomplete bodies with 422 before the handler runs.
+    let response = post_json_request(app, route, serde_json::json!({})).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[test]
+fn salt_master_key_file_is_created_once_and_stable() {
+    let dir = std::env::temp_dir().join(format!("kanari-salt-key-test-{}", std::process::id()));
+    let path = dir.join("zklogin").join("salt-master.key");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // First call creates the file with a fresh key...
+    let k1 = load_or_create_master_key_file(&path).invariant("create master key file");
+    assert!(path.exists());
+    // ...second call loads the same key back (restart stability).
+    let k2 = load_or_create_master_key_file(&path).invariant("reload master key file");
+    assert_eq!(k1, k2);
+    // File content is exactly the hex key.
+    let text = std::fs::read_to_string(&path).invariant("read master key file");
+    assert_eq!(parse_master_key_hex(&text), Some(k1));
+
+    // A malformed existing file fails closed instead of minting a new key.
+    std::fs::write(&path, "not-hex").invariant("corrupt master key file");
+    assert!(load_or_create_master_key_file(&path).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

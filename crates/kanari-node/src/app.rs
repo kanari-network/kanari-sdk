@@ -201,7 +201,52 @@ pub fn create_engine_required(
 ) -> Result<BlockchainEngine> {
     configure_engine_environment(Some(data_dir), network)?;
     tracing::info!("Using required data directory: {}", data_dir.display());
-    BlockchainEngine::new_dir_required(path_to_env_value(data_dir)?)
+    let engine = BlockchainEngine::new_dir_required(path_to_env_value(data_dir)?)?;
+    install_authenticator_vk_pins(&engine)?;
+    Ok(engine)
+}
+
+/// Load ceremony VK pins from the on-chain `AuthenticatorState` object
+/// (authoritative source) into the installed zkLogin admission policy.
+/// Runs once at startup after the engine (and its genesis state) exists;
+/// pin rotation subsequently requires a node restart to take effect.
+fn install_authenticator_vk_pins(engine: &BlockchainEngine) -> Result<()> {
+    use kanari_crypto::signatures::zk_authenticator::{
+        install_zklogin_admission_policy, zklogin_admission_policy,
+    };
+    let type_str = kanari_types::authenticator_state::AuthenticatorStateModule::state_type();
+    let objs = engine.get_objects_by_type(&type_str)?;
+    if objs.is_empty() {
+        tracing::warn!(
+            "no AuthenticatorState object found; zkLogin proof VK pins stay empty (proof bundles rejected)"
+        );
+        return Ok(());
+    }
+    anyhow::ensure!(
+        objs.len() == 1,
+        "expected exactly one AuthenticatorState object, found {}",
+        objs.len()
+    );
+    let pins =
+        kanari_types::authenticator_state::AuthenticatorStateModule::parse_vk_pins(&objs[0].data)
+            .map_err(anyhow::Error::msg)?;
+    match zklogin_admission_policy() {
+        Some(mut policy) => {
+            let count = pins.len();
+            policy.vk_pins = pins;
+            install_zklogin_admission_policy(policy);
+            tracing::info!("installed {count} zkLogin VK pin(s) from authenticator state");
+        }
+        None if !pins.is_empty() => {
+            tracing::warn!(
+                "authenticator state has {} VK pin(s) but no zkLogin env policy is installed; \
+                 admission stays disabled",
+                pins.len()
+            );
+        }
+        None => {}
+    }
+    Ok(())
 }
 
 pub fn create_engine_with_genesis(
@@ -224,6 +269,7 @@ pub fn create_engine_with_genesis(
         tracing::info!(path = %path.display(), "Genesis manifest validated");
     }
 
+    install_authenticator_vk_pins(&engine)?;
     Ok(engine)
 }
 
@@ -438,6 +484,84 @@ fn should_drop_invalid_pending_transaction(error_text: &str) -> bool {
         || error_text.contains("digest mismatch")
 }
 
+/// Union of two JWKS documents by `kid` (fetched keys first), capped
+/// at 16 keys so a hostile/broken endpoint cannot grow the pin set
+/// without bound. Overlap keeps yesterday's keys valid through a
+/// provider rotation window.
+fn merge_jwks(
+    existing: &kanari_crypto::signatures::zklogin::JwksDocument,
+    fetched: &kanari_crypto::signatures::zklogin::JwksDocument,
+) -> kanari_crypto::signatures::zklogin::JwksDocument {
+    use kanari_crypto::signatures::zklogin::JwksDocument;
+    let mut keys = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for k in fetched.keys.iter().chain(existing.keys.iter()) {
+        let kid = k.kid.clone().unwrap_or_default();
+        if !kid.is_empty() && !seen.insert(kid) {
+            continue;
+        }
+        keys.push(k.clone());
+        if keys.len() >= 16 {
+            break;
+        }
+    }
+    JwksDocument { keys }
+}
+
+/// One JWKS refresh: fetch the provider set (`KANARI_ZKLOGIN_JWKS_URL`,
+/// default Google certs), union it with the pinned set, and reinstall
+/// the admission policy only when a genuinely new `kid` appeared.
+async fn refresh_zklogin_jwks_once() -> Result<()> {
+    use kanari_crypto::signatures::zk_authenticator::{
+        install_zklogin_admission_policy, zklogin_admission_policy,
+    };
+    let Some(mut policy) = zklogin_admission_policy() else {
+        return Ok(());
+    };
+    let pinned = policy.pinned_jwks.clone().ok_or_else(|| anyhow::anyhow!("no pinned JWKS"))?;
+    let url = std::env::var("KANARI_ZKLOGIN_JWKS_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://www.googleapis.com/oauth2/v3/certs".to_string());
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
+    let resp = client.get(&url).send().await?;
+    anyhow::ensure!(resp.status().is_success(), "JWKS fetch HTTP {}", resp.status());
+    let bytes = resp.bytes().await?;
+    anyhow::ensure!(bytes.len() <= 256 * 1024, "JWKS response too large");
+    let fetched: kanari_crypto::signatures::zklogin::JwksDocument =
+        serde_json::from_slice(&bytes).context("fetched JWKS is not valid JSON")?;
+    anyhow::ensure!(!fetched.keys.is_empty(), "fetched JWKS has no keys");
+    let merged = merge_jwks(&pinned, &fetched);
+    if merged.keys.len() == pinned.keys.len() {
+        tracing::debug!("zkLogin JWKS refresh: no new provider keys");
+        return Ok(());
+    }
+    tracing::info!(
+        "zkLogin JWKS refreshed: {} -> {} keys (replay guard reset by policy reinstall)",
+        pinned.keys.len(),
+        merged.keys.len()
+    );
+    policy.pinned_jwks = Some(merged);
+    install_zklogin_admission_policy(policy);
+    Ok(())
+}
+
+/// Spawn the periodic JWKS refresher (12h). No-op when no admission
+/// policy is installed (zkLogin disabled — nothing to refresh).
+fn spawn_zklogin_jwks_refresh() {
+    if kanari_crypto::signatures::zk_authenticator::zklogin_admission_policy().is_none() {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            sleep(Duration::from_secs(12 * 3600)).await;
+            if let Err(e) = refresh_zklogin_jwks_once().await {
+                tracing::warn!("zkLogin JWKS refresh failed (keeping pinned set): {e:#}");
+            }
+        }
+    });
+}
+
 pub async fn run_node(
     engine: Arc<BlockchainEngine>,
     network: String,
@@ -492,6 +616,7 @@ pub async fn run_node(
     let peer_id = keypair.public().to_peer_id().to_string();
     tracing::info!(peer_id = %short_value(&peer_id), "Node peer identity ready");
     emit_startup_divergence_diagnostics(&engine, &peer_id);
+    spawn_zklogin_jwks_refresh();
 
     let node_indexer = match NodeIndexer::new(data_dir.clone()) {
         Ok(idx) => {
