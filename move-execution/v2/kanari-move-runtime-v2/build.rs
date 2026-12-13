@@ -3,6 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn watch_package_sources(path: &Path) {
+    // Watch each directory itself too: cargo only tracks the explicit
+    // per-file paths below, so a newly added source file (whose parent
+    // directory mtime changes) would otherwise never be embedded.
+    println!("cargo:rerun-if-changed={}", path.display());
     let entries = fs::read_dir(path)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
     for entry in entries.flatten() {

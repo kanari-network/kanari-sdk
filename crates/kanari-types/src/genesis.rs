@@ -27,6 +27,10 @@ impl GenesisModule {
     /// Domain-separated pseudo transaction hash for `gas_market::init`.
     pub const GAS_MARKET_INIT_TX_HASH_SEED: &'static [u8] = b"KANARI::GENESIS::INIT::GAS_MARKET";
 
+    /// Domain-separated pseudo transaction hash for `authenticator_state::init`.
+    pub const AUTHENTICATOR_STATE_INIT_TX_HASH_SEED: &'static [u8] =
+        b"KANARI::GENESIS::INIT::AUTHENTICATOR_STATE";
+
     /// Domain-separated pseudo transaction hash for `governance::init`.
     pub const GOVERNANCE_INIT_TX_HASH_SEED: &'static [u8] = b"KANARI::GENESIS::INIT::GOVERNANCE";
 

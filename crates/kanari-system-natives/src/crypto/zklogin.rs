@@ -3,15 +3,15 @@
 
 //! zkLogin native functions (Phase 3b + 3c).
 //!
-//! Two verification paths share the ephemeral Ed25519 session key:
+//! Two verification paths share the ephemeral Ed25519+ML-DSA-65 session key:
 //! - Phase 3b (linkable): JWT RS256 verification against an approved JWK +
 //!   claim binding (iss/aud/exp/nonce). `sub` and `salt` are visible inputs.
 //! - Phase 3c (private): BN254 Groth16 proof against a caller-supplied
 //!   verifying key + public inputs. Private witnesses (`sub`/`salt`) never
 //!   reach the chain when the circuit keeps them private.
 
+use kanari_crypto::signatures::dilithium3::verify_signature_dilithium3;
 use kanari_crypto::signatures::ed25519::verify_signature_ed25519;
-use kanari_crypto::signatures::groth16::{MAX_PROOF_BYTES, MAX_VK_BYTES, verify_groth16_proof};
 use kanari_crypto::signatures::zklogin::{
     JwksDocument, compute_nonce, decode_jwt_claims, derive_zklogin_address_v2, verify_jwt_with_jwks,
 };
@@ -37,6 +37,9 @@ pub const E_INVALID_EPHEMERAL_SIG: u64 = 3;
 pub const E_CLAIM_MISMATCH: u64 = 4;
 pub const E_EXPIRED: u64 = 5;
 /// Groth16 verifying key / proof malformed (must match zklogin.move).
+/// Kept for parity with the Move error codes and the test below; the
+/// abort now originates in `kanari_system::groth16` (code 1 there).
+#[allow(dead_code)]
 pub const E_INVALID_PROOF: u64 = 6;
 
 // Bounds (DoS caps, aligned with other crypto natives)
@@ -104,7 +107,10 @@ fn make_verify_native(gas_cost: InternalGas) -> NativeFunction {
 }
 
 /// `zklogin::verify_ephemeral(ephemeral_pubkey, msg, sig) -> bool`
-/// Ed25519 check for the session key (non-aborting: false on bad input).
+/// Ed25519+ML-DSA-65 hybrid check for the session key (non-aborting:
+/// false on bad input). Wire format matches the wallet hybrid scheme:
+/// pubkey = Ed25519 pub (32B) || ML-DSA-65 pub (1,952B); signature =
+/// `[u16 BE=64][Ed25519 sig 64B][ML-DSA-65 sig 3,309B]`.
 fn make_verify_ephemeral_native(gas_cost: InternalGas) -> NativeFunction {
     make_native(move |context, ty_args, mut arguments| -> PartialVMResult<NativeResult> {
         use move_vm_types::natives::function::NativeResult as NR;
@@ -121,7 +127,18 @@ fn make_verify_ephemeral_native(gas_cost: InternalGas) -> NativeFunction {
             return Ok(NR::ok(context.gas_used(), smallvec![Value::bool(false)]));
         }
         let ok = std::panic::catch_unwind(|| {
-            verify_signature_ed25519(&hex::encode(&pk), &msg, &sig).unwrap_or(false)
+            if pk.len() != 1_984 || sig.len() != 3_375 {
+                return false;
+            }
+            let classical_len = u16::from_be_bytes([sig[0], sig[1]]) as usize;
+            if classical_len != 64 {
+                return false;
+            }
+            let ed_ok = verify_signature_ed25519(&hex::encode(&pk[..32]), &msg, &sig[2..66])
+                .unwrap_or(false);
+            let pq_ok = verify_signature_dilithium3(&hex::encode(&pk[32..]), &msg, &sig[66..])
+                .unwrap_or(false);
+            ed_ok && pq_ok
         })
         .unwrap_or_default();
         Ok(NR::ok(context.gas_used(), smallvec![Value::bool(ok)]))
@@ -189,56 +206,15 @@ fn make_check_nonce_native(gas_cost: InternalGas) -> NativeFunction {
     })
 }
 
-/// `zklogin::verify_proof(vk_bytes, public_inputs_bytes, proof_bytes) -> bool`
-/// BN254 Groth16 check (Phase 3c). Non-aborting: `false` for a well-formed
-/// but unsatisfying proof; aborts `E_INVALID_PROOF` on malformed input.
-fn make_verify_proof_native(gas_cost: InternalGas) -> NativeFunction {
-    make_native(move |context, ty_args, mut arguments| -> PartialVMResult<NativeResult> {
-        use move_vm_types::natives::function::NativeResult as NR;
-        native_charge_gas_early_exit!(context, gas_cost);
-        expect_native_signature(arguments.len(), 3, ty_args.len(), 0)?;
-
-        let proof_ref: VectorRef = pop_arg!(arguments, VectorRef);
-        let inputs_ref: VectorRef = pop_arg!(arguments, VectorRef);
-        let vk_ref: VectorRef = pop_arg!(arguments, VectorRef);
-        let vk_bytes = vk_ref.as_bytes_ref().to_vec();
-        let inputs_bytes = inputs_ref.as_bytes_ref().to_vec();
-        let proof_bytes = proof_ref.as_bytes_ref().to_vec();
-        if vk_bytes.len() > MAX_VK_BYTES || proof_bytes.len() > MAX_PROOF_BYTES {
-            return Ok(err(E_INVALID_PROOF, context));
-        }
-        // Panic catcher: arkworks deserialization is fallible, but a
-        // native must never unwind into the VM.
-        let verified = std::panic::catch_unwind(|| {
-            verify_groth16_proof(&vk_bytes, &inputs_bytes, &proof_bytes)
-        });
-        match verified {
-            Ok(Ok(valid)) => Ok(NR::ok(context.gas_used(), smallvec![Value::bool(valid)])),
-            Ok(Err(e)) => {
-                use kanari_crypto::signatures::SignatureError;
-                match e {
-                    SignatureError::InvalidFormat(_) => Ok(err(E_INVALID_PROOF, context)),
-                    // Well-formed inputs that fail inside the SNARK: not
-                    // attributable to the caller, report `false`.
-                    _ => Ok(NR::ok(context.gas_used(), smallvec![Value::bool(false)])),
-                }
-            }
-            Err(_) => Ok(err(E_INVALID_PROOF, context)),
-        }
-    })
-}
-
 /// Creates the zklogin native functions iterator.
 pub fn make_zklogin_natives(
     gas_cost: InternalGas,
-    proof_gas_cost: InternalGas,
 ) -> impl Iterator<Item = (String, NativeFunction)> {
     let natives = vec![
         ("native_verify".to_string(), make_verify_native(gas_cost)),
         ("native_verify_ephemeral".to_string(), make_verify_ephemeral_native(gas_cost)),
         ("native_derive_address".to_string(), make_derive_address_native(gas_cost)),
         ("native_check_nonce".to_string(), make_check_nonce_native(gas_cost)),
-        ("native_verify_proof".to_string(), make_verify_proof_native(proof_gas_cost)),
     ];
 
     crate::helpers::make_module_natives(natives)
@@ -255,14 +231,15 @@ mod tests {
         assert_eq!(super::E_INVALID_EPHEMERAL_SIG, 3);
         assert_eq!(E_CLAIM_MISMATCH, 4);
         assert_eq!(E_EXPIRED, 5);
-        assert_eq!(E_INVALID_PROOF, 6);
+        // zklogin module's own proof-error code (6, matching zklogin.move
+        // wrapper guards); the groth16 module has its own code 1.
+        assert_eq!(super::E_INVALID_PROOF, 6);
+        assert_eq!(crate::crypto::groth16::E_INVALID_PROOF, 1);
     }
 
     #[test]
     fn bounds_are_sane() {
         assert_eq!(MAX_JWT_BYTES, 16 * 1024);
         assert_eq!(MAX_JWKS_BYTES, 64 * 1024);
-        assert_eq!(MAX_VK_BYTES, 32 * 1024);
-        assert_eq!(MAX_PROOF_BYTES, 1024);
     }
 }

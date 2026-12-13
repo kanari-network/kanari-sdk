@@ -131,20 +131,6 @@ pub(crate) fn delete_session_in(dir: &std::path::Path, address: &str) -> Result<
     Ok(true)
 }
 
-/// Standard address-salt: one 32-byte value per (iss, aud, sub), derived
-/// purely from [`kanari_crypto::signatures::zklogin::deterministic_salt`].
-///
-/// This is THE standard salt — the exact same value the Android app derives
-/// via FFI — so CLI and app always agree on the address for the same Google
-/// account, on any machine, with nothing stored: no vault files, no random
-/// salts, no backups. Stale `salts/` entries left by older versions are
-/// intentionally never read. (The address derives from the salt, so any
-/// per-device randomness here would mint a NEW address every reinstall.)
-pub fn standard_salt(iss: &str, aud: &str, sub: &str) -> Result<[u8; 32]> {
-    kanari_crypto::signatures::zklogin::deterministic_salt(iss, aud, sub)
-        .map_err(|e| anyhow::anyhow!("cannot derive standard salt: {e:?}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,27 +174,5 @@ mod tests {
         // Only hex survives: no traversal possible, ever.
         // ("../../etc/passwd" keeps e,c from "etc" and a,d from "passwd".)
         assert_eq!(session_path_in(&dir, "../../etc/passwd").unwrap(), dir.join("ecad.json"));
-    }
-
-    #[test]
-    fn standard_salt_matches_shared_vector() {
-        // No filesystem involved: the standard salt is pure derivation,
-        // identical to what the Android app gets from kanari-crypto FFI.
-        // Same fixture as `deterministic_salt_is_stable_and_shared_vector`.
-        let s1 =
-            standard_salt("https://accounts.google.com", "kanari-test-client", "1234").unwrap();
-        assert_eq!(
-            hex::encode(s1),
-            "82364ea8d3563ad90cd8876b4242a2d44be88114b1b4ca114b39ca7027617fe0"
-        );
-        // Same account -> same salt, every call, every machine.
-        let s2 =
-            standard_salt("https://accounts.google.com", "kanari-test-client", "1234").unwrap();
-        assert_eq!(s1, s2);
-        // Different sub -> different salt. Different aud -> different salt.
-        let s3 = standard_salt("https://accounts.google.com", "kanari-test-client", "u2").unwrap();
-        assert_ne!(s1, s3);
-        let s4 = standard_salt("https://accounts.google.com", "other", "1234").unwrap();
-        assert_ne!(s1, s4);
     }
 }

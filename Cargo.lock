@@ -3781,6 +3781,7 @@ dependencies = [
  "libp2p-tcp",
  "libp2p-yamux",
  "proptest",
+ "reqwest",
  "serde",
  "serde_json",
  "sha3",

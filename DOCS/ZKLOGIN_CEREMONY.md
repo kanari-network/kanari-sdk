@@ -199,8 +199,30 @@ verification failed`).
    export KANARI_ZKLOGIN_JWKS_PATH="config/zklogin/google-jwks.json"
    export KANARI_ZKLOGIN_REPLAY_TTL_SECS="3600"   # default if unset
    export KANARI_ZKLOGIN_CHAIN_EPOCH="0"          # start; advance as chain progresses
-   # KANARI_ZKLOGIN_VK_PIN: leave UNSET until the ceremony (§1) runs.
-   # With no pin, proof mode stays disabled — only JWT mode is admitted.
+   # Salt service is ENABLED FROM THE START (derived salts,
+   # Sui/Enoki style — see kanari_crypto::signatures::salt_service
+   # trust model). Stateless derivation, no per-user DB:
+   #   salt = HMAC-SHA256(master_key, iss|aud|sub)
+   # Master key resolution order:
+   #   1. KANARI_ZKLOGIN_SALT_MASTER_KEY env (64 hex) — recommended
+   #      KMS/HSM injection for production.
+   #   2. Persisted file <data_dir>/zklogin/salt-master.key, created
+   #      with OS randomness on first start (0600 on Unix) and reused
+   #      across restarts. Override path with
+   #      KANARI_ZKLOGIN_SALT_MASTER_KEY_PATH.
+   # BACK UP that file encrypted, never rotate the key (every served
+   # address changes with it), and keep a copy off the node.
+   # Clients MUST use it: CLI --salt-service <https-url> (or env
+   # KANARI_ZKLOGIN_SALT_SERVICE_URL); the app defaults to the pinned
+   # environment node URL. There is no device-local salt fallback.
+   # Proving key distribution likewise defaults to
+   # <data_dir>/zklogin/ceremony.pk (override:
+   # KANARI_ZKLOGIN_PK_PATH); 404 until the ceremony writes it there.
+   # VK pins are NOT env: they live in the on-chain AuthenticatorState
+   # object (kanari_system::authenticator_state). Pin the ceremony VK
+   # fingerprint with a DAO-admin `add_vk_pin` transaction (§1), then
+   # (re)start the node so it installs the pin list from state. With an
+   # empty pin list, proof mode stays disabled — only JWT mode is admitted.
    ```
 
    Malformed values abort startup (fail-closed); set only ONE of
@@ -218,19 +240,24 @@ verification failed`).
 
 Google rotates its JWKS keys: after rotation the old `kid` disappears
 from the endpoint, and sessions/JWTs signed with the retired key fail
-admission (unknown kid) until the pinned snapshot is refreshed. Refresh
-on a schedule (weekly is safe) and restart the node:
+admission (unknown kid) until the pinned set includes the new key.
+
+The node refreshes automatically: every 12 hours it fetches the
+provider JWKS (`KANARI_ZKLOGIN_JWKS_URL`, default Google certs),
+unions it with the currently pinned set by `kid` (capped at 16 keys,
+so the overlap keeps retired keys valid through the rotation window),
+and reinstalls the admission policy only when a genuinely new `kid`
+appears. Fetch failures keep the existing pinned set. The pinned
+snapshot file (`KANARI_ZKLOGIN_JWKS_PATH`) still seeds the initial
+set at startup; manual refresh + restart remains possible:
 
 ```bash
 curl -sf https://www.googleapis.com/oauth2/v3/certs \
   -o config/zklogin/google-jwks.json && <restart node>
 ```
 
-Keep BOTH current and previous keys in the snapshot during rotation
-(the endpoint serves the overlap itself — fetch the whole document,
-don't merge by hand). If transfers suddenly fail with signature
-verification after working before, a stale JWKS pin is the first thing
-to check.
+If transfers suddenly fail with signature verification after working
+before, a stale JWKS pin is the first thing to check.
 
 ## 3. Done elsewhere (for the record)
 

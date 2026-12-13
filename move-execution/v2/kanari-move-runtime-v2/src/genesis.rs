@@ -12,6 +12,7 @@ use crate::move_runtime::{MoveRuntime, SupplyValidation, load_system_modules};
 use crate::state::StateManager;
 use anyhow::{Context, Result, ensure};
 use kanari_types::address::{Address as KanariAddress, GenesisAddresses};
+use kanari_types::authenticator_state::AuthenticatorStateModule;
 use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::{GAS_COIN, GasModule};
 use kanari_types::gas_market::{GasMarketModule, GasPriceTable};
@@ -63,6 +64,12 @@ fn system_inits() -> Vec<GenesisInit> {
             module_name: GasMarketModule::GAS_MARKET_MODULE,
             args: GenesisModule::no_args(),
             tx_hash_seed: GenesisModule::GAS_MARKET_INIT_TX_HASH_SEED,
+        },
+        GenesisInit {
+            file_name: GenesisModule::module_file_name(AuthenticatorStateModule::MODULE),
+            module_name: AuthenticatorStateModule::MODULE,
+            args: GenesisModule::no_args(),
+            tx_hash_seed: GenesisModule::AUTHENTICATOR_STATE_INIT_TX_HASH_SEED,
         },
     ]
 }
@@ -275,6 +282,9 @@ fn execute_framework_init(
                     state.genesis_addresses(),
                 )?;
             }
+            if module_name == AuthenticatorStateModule::MODULE {
+                seed_authenticator_admin(&mut init_changeset, state.genesis_addresses().dao())?;
+            }
             log::info!(
                 "   ✓ {module_name}::init() executed ({} objects created, {} events)",
                 init_changeset.created_objects.len(),
@@ -370,6 +380,24 @@ fn seed_gas_market_from_protocol(
         }
     }
     ensure!(seeded_table, "gas_market::init did not create a PriceTable object");
+    Ok(())
+}
+
+/// Retarget the genesis `AuthenticatorState.admin` field (BCS offset
+/// 32..64, right after the UID) from the genesis sender placeholder to
+/// the DAO wallet. The object itself is shared from birth (`init` shares
+/// it), so only the in-data admin field needs rewriting.
+fn seed_authenticator_admin(cs: &mut ChangeSet, dao: AccountAddress) -> Result<()> {
+    let state_type = AuthenticatorStateModule::state_type();
+    let mut seeded = false;
+    for (_, obj) in &mut cs.created_objects {
+        if obj.type_ == state_type {
+            ensure!(obj.data.len() >= 64, "AuthenticatorState data too short");
+            obj.data[32..64].copy_from_slice(dao.as_ref());
+            seeded = true;
+        }
+    }
+    ensure!(seeded, "authenticator_state::init did not create an AuthenticatorState object");
     Ok(())
 }
 

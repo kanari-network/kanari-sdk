@@ -54,6 +54,7 @@ The Kanari System is built on top of the Move programming language, providing a 
 -  [`0x2::falcon1024`](falcon1024.md#0x2_falcon1024)
 -  [`0x2::falcon512`](falcon512.md#0x2_falcon512)
 -  [`0x2::gas_market`](gas_market.md#0x2_gas_market)
+-  [`0x2::groth16`](groth16.md#0x2_groth16)
 -  [`0x2::hex`](hex.md#0x2_hex)
 -  [`0x2::k256_dilithium3`](k256_dilithium3.md#0x2_k256_dilithium3)
 -  [`0x2::kanari`](kanari.md#0x2_kanari)

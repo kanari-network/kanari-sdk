@@ -15,7 +15,9 @@ use super::{
 };
 use ahash::AHashSet;
 use kanari_crypto::keys::{CurveType, KeyPair};
-use kanari_crypto::signatures::zk_authenticator::record_zklogin_admission;
+use kanari_crypto::signatures::zk_authenticator::{
+    record_zklogin_admission, set_zklogin_chain_epoch,
+};
 use kanari_crypto::{BatchVerificationItem, verify_batch_with_curve};
 use kanari_types::env::env_flag;
 
@@ -228,6 +230,21 @@ impl BlockchainEngine {
                 Ok((serialized_transaction, tx_hash))
             })
             .collect::<Result<Vec<_>>>()?;
+        // Advance the zkLogin validator epoch clock to the current chain
+        // height before signature verification, so `max_epoch` expiry is
+        // enforced against real chain progress at every admission (the
+        // epoch is defined as the latest checkpoint sequence). Without
+        // this sync the policy epoch would sit at its startup value and
+        // proof-mode sessions would never expire at admission.
+        if signed_txs.iter().any(|tx| {
+            matches!(
+                KeyPair::parse_tagged_address(tx.transaction.sender()),
+                Some((CurveType::ZkLogin, _))
+            )
+        }) {
+            let height = self.blockchain_read().height();
+            set_zklogin_chain_epoch(height);
+        }
         Self::verify_admission_signatures(&signed_txs, &prepared)?;
 
         let mut verified_txs: Vec<VerifiedMempoolTx> = signed_txs

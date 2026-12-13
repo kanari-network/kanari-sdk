@@ -37,7 +37,6 @@ Price encoding: <code>price_usd_micros</code> = USD value of ONE whole token, sc
 -  [Function `publish_prices`](#0x2_gas_market_publish_prices)
 -  [Function `quote_for_coin`](#0x2_gas_market_quote_for_coin)
 -  [Function `find_config`](#0x2_gas_market_find_config)
--  [Function `is_supported_gas_coin`](#0x2_gas_market_is_supported_gas_coin)
 -  [Function `version`](#0x2_gas_market_version)
 -  [Function `usd_per_gas_unit`](#0x2_gas_market_usd_per_gas_unit)
 -  [Function `num_coins`](#0x2_gas_market_num_coins)
@@ -385,42 +384,13 @@ Micro-USD scale (6 decimals, USDC-style).
         max_staleness_checkpoints: 600
     };
 
-    // Seed the same version-1 whitelist the Rust executor enforces, so the
-    // shared <a href="gas_market.md#0x2_gas_market_PriceTable">PriceTable</a> <a href="object.md#0x2_object">object</a> is discoverable <b>with</b> both settlement coins
-    // from genesis. The coins' `CoinMetadata&lt;T&gt;` objects remain canonical
-    // objects in `<a href="coin.md#0x2_coin">0x2::coin</a>`; this <a href="table.md#0x2_table">table</a> only stores the gas-market config.
-    <a href="dependencies/move-stdlib/vector.md#0x1_vector_push_back">vector::push_back</a>(
-        &<b>mut</b> <a href="table.md#0x2_table">table</a>.configs,
-        <a href="gas_market.md#0x2_gas_market_GasCoinConfig">GasCoinConfig</a> {
-            coin_type: <a href="dependencies/move-stdlib/string.md#0x1_string_utf8">string::utf8</a>(b"<a href="kanari.md#0x2_kanari_KANARI">0x2::kanari::KANARI</a>"),
-            decimals: 9,
-            active: <b>true</b>
-        }
-    );
-    <a href="dependencies/move-stdlib/vector.md#0x1_vector_push_back">vector::push_back</a>(
-        &<b>mut</b> <a href="table.md#0x2_table">table</a>.prices,
-        <a href="gas_market.md#0x2_gas_market_PriceTick">PriceTick</a> {
-            price_usd_micros: 2_000_000,
-            updated_at_ms: 0,
-            checkpoint_seq: 0
-        }
-    );
-    <a href="dependencies/move-stdlib/vector.md#0x1_vector_push_back">vector::push_back</a>(
-        &<b>mut</b> <a href="table.md#0x2_table">table</a>.configs,
-        <a href="gas_market.md#0x2_gas_market_GasCoinConfig">GasCoinConfig</a> {
-            coin_type: <a href="dependencies/move-stdlib/string.md#0x1_string_utf8">string::utf8</a>(b"<a href="usd.md#0x2_usd_USD">0x2::usd::USD</a>"),
-            decimals: 6,
-            active: <b>true</b>
-        }
-    );
-    <a href="dependencies/move-stdlib/vector.md#0x1_vector_push_back">vector::push_back</a>(
-        &<b>mut</b> <a href="table.md#0x2_table">table</a>.prices,
-        <a href="gas_market.md#0x2_gas_market_PriceTick">PriceTick</a> {
-            price_usd_micros: 1_000_000,
-            updated_at_ms: 0,
-            checkpoint_seq: 0
-        }
-    );
+    // The shared <a href="gas_market.md#0x2_gas_market_PriceTable">PriceTable</a> starts EMPTY here: the Rust genesis driver
+    // seeds version/base-fee/staleness and the settlement-<a href="coin.md#0x2_coin">coin</a> configs
+    // and price ticks from the protocol `GasPriceTable` (the same <a href="table.md#0x2_table">table</a>
+    // the executor enforces) before committing genesis, and retargets
+    // the caps below from the genesis sender placeholder <b>to</b> the DAO /
+    // dev wallets configured in Rust. No prices, decimals, or wallet
+    // addresses are baked into this bytecode.
 
     <a href="transfer.md#0x2_transfer_public_transfer">transfer::public_transfer</a>(admin, <a href="tx_context.md#0x2_tx_context_sender">tx_context::sender</a>(ctx));
     <a href="transfer.md#0x2_transfer_public_transfer">transfer::public_transfer</a>(feeder, <a href="tx_context.md#0x2_tx_context_sender">tx_context::sender</a>(ctx));
@@ -597,7 +567,6 @@ Register (or re-enable) a gas coin. Admin only.
     checkpoint_seq: u64
 ) {
     <b>let</b> name = <a href="dependencies/move-stdlib/string.md#0x1_string_utf8">string::utf8</a>(coin_type);
-    <b>assert</b>!(<a href="gas_market.md#0x2_gas_market_is_supported_gas_coin">is_supported_gas_coin</a>(&name), <a href="gas_market.md#0x2_gas_market_EUNSUPPORTED_GAS_COIN">EUNSUPPORTED_GAS_COIN</a>);
     <b>assert</b>!(decimals &lt;= 9, <a href="gas_market.md#0x2_gas_market_EINVALID_DECIMALS">EINVALID_DECIMALS</a>);
     <b>let</b> i = <a href="gas_market.md#0x2_gas_market_find_config">find_config</a>(<a href="table.md#0x2_table">table</a>, &name);
     <b>if</b> (i &lt; <a href="dependencies/move-stdlib/vector.md#0x1_vector_length">vector::length</a>(&<a href="table.md#0x2_table">table</a>.configs)) {
@@ -728,7 +697,6 @@ Publish fresh price ticks. Feeder only; bumps version once per batch.
     <b>let</b> i = 0;
     <b>while</b> (i &lt; len) {
         <b>let</b> name = <a href="dependencies/move-stdlib/vector.md#0x1_vector_borrow">vector::borrow</a>(&coin_types, i);
-        <b>assert</b>!(<a href="gas_market.md#0x2_gas_market_is_supported_gas_coin">is_supported_gas_coin</a>(name), <a href="gas_market.md#0x2_gas_market_EUNSUPPORTED_GAS_COIN">EUNSUPPORTED_GAS_COIN</a>);
         <b>let</b> j = <a href="gas_market.md#0x2_gas_market_find_config">find_config</a>(<a href="table.md#0x2_table">table</a>, name);
         <b>assert</b>!(j &lt; <a href="dependencies/move-stdlib/vector.md#0x1_vector_length">vector::length</a>(&<a href="table.md#0x2_table">table</a>.configs), <a href="gas_market.md#0x2_gas_market_EUNSUPPORTED_GAS_COIN">EUNSUPPORTED_GAS_COIN</a>);
         <b>let</b> tick = <a href="dependencies/move-stdlib/vector.md#0x1_vector_borrow_mut">vector::borrow_mut</a>(&<b>mut</b> <a href="table.md#0x2_table">table</a>.prices, j);
@@ -749,9 +717,10 @@ Publish fresh price ticks. Feeder only; bumps version once per batch.
 
 ## Function `quote_for_coin`
 
-Quote gas for <code>coin_type</code> against the live table, enforcing whitelist,
-staleness, and the sender's slippage cap. Aborts on violation so the
-failure is explicit in Move execution rather than silent under-charge.
+Quote gas for <code>coin_type</code> against the live table, enforcing table
+membership (registration by the admin is the whitelist), staleness,
+and the sender's slippage cap. Aborts on violation so the failure is
+explicit in Move execution rather than silent under-charge.
 
 
 <pre><code><b>public</b> <b>fun</b> <a href="gas_market.md#0x2_gas_market_quote_for_coin">quote_for_coin</a>(<a href="table.md#0x2_table">table</a>: &<a href="gas_market.md#0x2_gas_market_PriceTable">gas_market::PriceTable</a>, coin_type: <a href="dependencies/move-stdlib/string.md#0x1_string_String">string::String</a>, gas_units: u64, current_checkpoint: u64, max_price_per_unit: u64): u64
@@ -770,7 +739,6 @@ failure is explicit in Move execution rather than silent under-charge.
     current_checkpoint: u64,
     max_price_per_unit: u64
 ): u64 {
-    <b>assert</b>!(<a href="gas_market.md#0x2_gas_market_is_supported_gas_coin">is_supported_gas_coin</a>(&coin_type), <a href="gas_market.md#0x2_gas_market_EUNSUPPORTED_GAS_COIN">EUNSUPPORTED_GAS_COIN</a>);
     <b>let</b> i = <a href="gas_market.md#0x2_gas_market_find_config">find_config</a>(<a href="table.md#0x2_table">table</a>, &coin_type);
     <b>assert</b>!(i &lt; <a href="dependencies/move-stdlib/vector.md#0x1_vector_length">vector::length</a>(&<a href="table.md#0x2_table">table</a>.configs), <a href="gas_market.md#0x2_gas_market_EUNSUPPORTED_GAS_COIN">EUNSUPPORTED_GAS_COIN</a>);
     <b>let</b> cfg = <a href="dependencies/move-stdlib/vector.md#0x1_vector_borrow">vector::borrow</a>(&<a href="table.md#0x2_table">table</a>.configs, i);
@@ -832,31 +800,6 @@ failure is explicit in Move execution rather than silent under-charge.
 
 </details>
 
-<a name="0x2_gas_market_is_supported_gas_coin"></a>
-
-## Function `is_supported_gas_coin`
-
-
-
-<pre><code><b>fun</b> <a href="gas_market.md#0x2_gas_market_is_supported_gas_coin">is_supported_gas_coin</a>(coin_type: &<a href="dependencies/move-stdlib/string.md#0x1_string_String">string::String</a>): bool
-</code></pre>
-
-
-
-<details>
-<summary>Implementation</summary>
-
-
-<pre><code><b>fun</b> <a href="gas_market.md#0x2_gas_market_is_supported_gas_coin">is_supported_gas_coin</a>(coin_type: &String): bool {
-    *coin_type == <a href="dependencies/move-stdlib/string.md#0x1_string_utf8">string::utf8</a>(b"<a href="kanari.md#0x2_kanari_KANARI">0x2::kanari::KANARI</a>")
-        || *coin_type == <a href="dependencies/move-stdlib/string.md#0x1_string_utf8">string::utf8</a>(b"<a href="usd.md#0x2_usd_USD">0x2::usd::USD</a>")
-}
-</code></pre>
-
-
-
-</details>
-
 <a name="0x2_gas_market_version"></a>
 
 ## Function `version`
@@ -911,7 +854,7 @@ USD base fee per gas unit (micro-USD).
 
 ## Function `num_coins`
 
-Number of whitelisted gas coin configs.
+Number of registered gas coin configs.
 
 
 <pre><code><b>public</b> <b>fun</b> <a href="gas_market.md#0x2_gas_market_num_coins">num_coins</a>(<a href="table.md#0x2_table">table</a>: &<a href="gas_market.md#0x2_gas_market_PriceTable">gas_market::PriceTable</a>): u64

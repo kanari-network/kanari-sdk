@@ -5,8 +5,8 @@
 //!
 //! Flow (no client secret needed for Desktop clients; Web clients are asked
 //! for it only if Google rejects the PKCE exchange):
-//! 1. Generate ephemeral Ed25519 key + `randomness` (the address-salt is
-//!    the kanari-crypto standard, derived in step 7 — nothing is stored).
+//! 1. Generate ephemeral Ed25519+ML-DSA-65 hybrid key + `randomness`.
+//!    The per-account salt is loaded in step 7 (salt service or local store).
 //! 2. `nonce = compute_nonce(ephemeral_pubkey, max_epoch, randomness)`.
 //! 3. Open the Google login URL (loopback redirect + PKCE S256).
 //! 4. Catch the authorization `code` on `127.0.0.1:<port>` (or paste it).
@@ -23,6 +23,7 @@ use kanari_crypto::signatures::zklogin::{
 };
 use sha2::{Digest, Sha256};
 
+use super::callback::callback_page;
 use super::session::{self, SESSION_VERSION, ZkLoginSession};
 
 pub const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -66,6 +67,25 @@ pub struct Login {
     /// Seconds to wait for the browser redirect before giving up.
     #[arg(long, default_value = "300")]
     pub timeout_secs: u64,
+    /// After login, also generate a Groth16 privacy proof package for
+    /// this session (requires `--pk`).
+    #[arg(long)]
+    pub proof: bool,
+    /// Proving key file for `--proof` (e.g. downloaded from the node's
+    /// `/zklogin/pk` endpoint or produced by `setup-circuit`).
+    #[arg(long)]
+    pub pk: Option<String>,
+    /// REQUIRED salt-service base URL (e.g. `https://node.example:19001`).
+    /// The per-account salt is always derived by the service at
+    /// `<url>/zklogin/salt` after login, so the same Google identity
+    /// yields the same address on every device; there is no
+    /// device-local salt fallback. Trust note: the service operator's
+    /// master key determines every served salt — see
+    /// `kanari_crypto::signatures::salt_service`. HTTPS is required
+    /// except for loopback. Falls back to
+    /// `KANARI_ZKLOGIN_SALT_SERVICE_URL`.
+    #[arg(long)]
+    pub salt_service: Option<String>,
 }
 
 impl Login {
@@ -83,9 +103,9 @@ impl Login {
             .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string());
 
         // --- 1-2. Ephemeral key + randomness + nonce ---
-        // NOTE: no salt here on purpose. The standard salt derives AFTER
-        // the JWT tells us the `sub` (see step 7) — purely from
-        // (iss, aud, sub) via kanari-crypto, so it is identical every login.
+        // NOTE: no salt here on purpose. The random per-account salt is
+        // loaded or created AFTER the JWT tells us the `sub` (see step 7)
+        // from the local salt store, so the address is stable per device.
         let ephemeral = EphemeralKeypair::generate().context("cannot generate ephemeral key")?;
         let randomness = generate_randomness().context("cannot sample randomness")?;
         let pubkey = ephemeral.public_bytes();
@@ -102,7 +122,7 @@ impl Login {
 
         let redirect_uri = format!("http://127.0.0.1:{}/callback", self.port);
         let auth_url = build_auth_url(&client_id, &redirect_uri, &nonce, &challenge, &state);
-        eprintln!("Ephemeral pubkey: {}", hex::encode(pubkey));
+        eprintln!("Ephemeral pubkey: {}", hex::encode(&pubkey));
         eprintln!("Nonce:            {nonce}");
         eprintln!("\nOpen this URL to log in with Google:\n{auth_url}\n");
         if !self.no_browser {
@@ -176,24 +196,37 @@ impl Login {
                 .map_err(|e| anyhow::anyhow!("JWT verification failed: {e:?}"))?;
 
         // --- 7. Address + session (canonical v2 scheme, matches chain) ---
-        // Standard salt from kanari-crypto: same account -> same address
-        // here AND on the Android app, on any machine, with nothing stored.
-        // Purge the stale `salts/` vault from older versions (never read
-        // anymore) so no non-standard salt lingers on disk. Best-effort.
-        if let Ok(dir) = session::session_dir() {
-            let vault = dir.join("salts");
-            if vault.exists() {
-                match std::fs::remove_dir_all(&vault) {
-                    Ok(()) => eprintln!(
-                        "Removed stale salt vault (only the kanari-crypto standard is used)."
-                    ),
-                    Err(e) => {
-                        eprintln!("Note: cannot remove stale salt vault {}: {e:#}", vault.display())
-                    }
-                }
-            }
-        }
-        let salt = session::standard_salt(&claims.iss, &client_id, &claims.sub)?;
+        // The per-account salt ALWAYS comes from the salt service
+        // (derived server-side from the operator master key): the same
+        // Google identity recovers the same address on any device, and
+        // there is no device-local salt store to lose or diverge. The
+        // fetched salt is still recorded in the session file (needed
+        // to build bundles offline within this session's lifetime).
+        let salt_service_url = self
+            .salt_service
+            .clone()
+            .or_else(|| {
+                std::env::var("KANARI_ZKLOGIN_SALT_SERVICE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .context(
+                "no salt service configured: pass --salt-service <https-url> or set \
+                 KANARI_ZKLOGIN_SALT_SERVICE_URL (device-local salts are not supported)",
+            )?;
+        let salt = fetch_service_salt(
+            &http,
+            &salt_service_url,
+            &id_token,
+            &ephemeral,
+            &pubkey,
+            &randomness,
+            self.max_epoch,
+        )?;
+        eprintln!(
+            "Salt derived by salt service at {salt_service_url}. \
+             Trust note: that operator's master key determines this salt."
+        );
         let address = derive_zklogin_address_v2(&claims.iss, &client_id, &claims.sub, &salt)
             .map_err(|e| anyhow::anyhow!("address derivation failed: {e:?}"))?;
         let session = ZkLoginSession {
@@ -223,14 +256,21 @@ impl Login {
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| "unknown".to_string())
         );
-        // The standard salt re-derives from the account itself (kanari-crypto),
-        // so it needs no backup and is identical on the Android app.
-        eprintln!("Salt (kanari-crypto standard, shared with the app): {}", session.salt_hex);
+        eprintln!(
+            "Address salt is service-derived (see above) and recorded in the session \
+             file for this session's bundles."
+        );
         eprintln!(
             "WARNING: the session file holds the ephemeral secret (usable until max_epoch {}). \
              Keep it owner-only; `kanari zklogin logout` deletes it.",
             self.max_epoch
         );
+        if self.proof {
+            let pk_path = self.pk.clone().context("--proof requires --pk <proving-key-file>")?;
+            let out_path = path.with_extension("proof.json");
+            super::circuits::prove_for_session(&session, &pk_path, &out_path.to_string_lossy())?;
+            eprintln!("privacy proof package: {}", out_path.display());
+        }
         Ok(())
     }
 }
@@ -387,12 +427,12 @@ fn wait_for_code(port: u16, timeout_secs: u64, expected_state: &str) -> Result<S
         let path = request.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
         let outcome = check_state(path, expected_state).and_then(|p| extract_code(&p));
         let body = match &outcome {
-            Ok(_) => "<h1>Logged in</h1><p>You can close this tab and return to the CLI.</p>",
-            Err(e) => &format!("<h1>Login failed</h1><p>{e:#}</p>"),
+            Ok(_) => callback_page(true, None),
+            Err(e) => callback_page(false, Some(&format!("{e:#}"))),
         };
         let _ = stream.write_all(
             format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             )
@@ -474,6 +514,66 @@ fn exchange_code(
     let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("unknown");
     let desc = resp.get("error_description").and_then(|v| v.as_str()).unwrap_or("");
     anyhow::bail!("token exchange failed [{err}]: {desc}")
+}
+
+/// Fetch (or mint) this account's salt from the salt service. The JWT
+/// travels to the service over TLS (loopback HTTP excepted): it is
+/// proven fresh by the nonce claim, and possession of the session
+/// ephemeral key is proven by signature, so a replayed JWT alone can
+/// never harvest a salt. Fail-closed on every error shape.
+#[allow(clippy::too_many_arguments)]
+fn fetch_service_salt(
+    http: &reqwest::blocking::Client,
+    base_url: &str,
+    jwt: &str,
+    ephemeral: &EphemeralKeypair,
+    pubkey: &[u8],
+    randomness: &[u8; 32],
+    max_epoch: u64,
+) -> Result<[u8; 32]> {
+    let base = base_url.trim().trim_end_matches('/');
+    let is_loopback = base.starts_with("http://127.0.0.1")
+        || base.starts_with("http://localhost")
+        || base.starts_with("http://[::1]");
+    anyhow::ensure!(
+        base.starts_with("https://") || is_loopback,
+        "salt service URL must be https (loopback http excepted); refusing to send the JWT in plaintext"
+    );
+    let msg = kanari_crypto::signatures::salt_service::salt_service_signing_message(jwt);
+    let sig = ephemeral
+        .sign(&msg)
+        .map_err(|e| anyhow::anyhow!("cannot sign salt-service message: {e:?}"))?;
+    let body = serde_json::json!({
+        "jwt": jwt,
+        "ephemeral_pubkey": hex::encode(pubkey),
+        "randomness": hex::encode(randomness),
+        "max_epoch": max_epoch,
+        "ephemeral_sig": hex::encode(sig),
+    });
+    let url = format!("{base}/zklogin/salt");
+    let http_resp = http
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .body(body.to_string())
+        .send()
+        .with_context(|| format!("salt service request to {url} failed (network?)"))?;
+    let status = http_resp.status();
+    let resp_bytes = read_capped(http_resp)?;
+    anyhow::ensure!(
+        status.is_success(),
+        "salt service rejected the request ({status}): {}",
+        String::from_utf8_lossy(&resp_bytes)
+    );
+    let resp: serde_json::Value =
+        serde_json::from_slice(&resp_bytes).context("salt service did not return JSON")?;
+    let salt_hex = resp
+        .get("salt_hex")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("salt service response has no salt_hex"))?;
+    let bytes = hex::decode(salt_hex).context("salt service returned non-hex salt")?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("salt service returned a salt that is not 32 bytes"))
 }
 
 /// Google rejects secretless PKCE exchange for Web-application clients.
