@@ -1130,22 +1130,43 @@ async fn zklogin_salt_endpoint_fails_closed_when_unconfigured() {
 #[test]
 fn salt_master_key_file_is_created_once_and_stable() {
     let dir = std::env::temp_dir().join(format!("kanari-salt-key-test-{}", std::process::id()));
-    let path = dir.join("zklogin").join("salt-master.key");
+    let path = dir.join("kanari-zklogin-salt").join("salt-master.key");
     let _ = std::fs::remove_dir_all(&dir);
 
-    // First call creates the file with a fresh key...
-    let k1 = load_or_create_master_key_file(&path).invariant("create master key file");
+    let pass = "test-salt-passphrase";
+    let hex_of = |k: &[u8; 32]| k.iter().map(|b| format!("{b:02x}")).collect::<String>();
+
+    // First call creates the file with a fresh key (encrypted at rest)...
+    let k1 = load_or_create_master_key_file(&path, Some(pass)).invariant("create master key file");
     assert!(path.exists());
     // ...second call loads the same key back (restart stability).
-    let k2 = load_or_create_master_key_file(&path).invariant("reload master key file");
+    let k2 = load_or_create_master_key_file(&path, Some(pass)).invariant("reload master key file");
     assert_eq!(k1, k2);
-    // File content is exactly the hex key.
+    // File content must NOT contain the plaintext key: it is an
+    // encrypted document now, never a bare hex secret.
     let text = std::fs::read_to_string(&path).invariant("read master key file");
-    assert_eq!(parse_master_key_hex(&text), Some(k1));
+    assert_eq!(parse_master_key_hex(&text), None);
+    assert!(!text.contains(&hex_of(&k1)), "key material must not appear in plaintext");
+    // Wrong or missing passphrase fails closed (never mints a new key).
+    assert!(load_or_create_master_key_file(&path, Some("wrong-passphrase")).is_err());
+    assert!(load_or_create_master_key_file(&path, None).is_err());
+
+    // Legacy plaintext hex files: refused without a passphrase, and
+    // migrated in place to encrypted form with the SAME key bytes
+    // (addresses unchanged) when one is supplied.
+    std::fs::write(&path, hex_of(&k1)).invariant("write legacy plaintext key file");
+    assert!(load_or_create_master_key_file(&path, None).is_err());
+    let migrated =
+        load_or_create_master_key_file(&path, Some(pass)).invariant("migrate legacy key");
+    assert_eq!(migrated, k1);
+    let text = std::fs::read_to_string(&path).invariant("read migrated key file");
+    assert_eq!(parse_master_key_hex(&text), None);
+    let k3 = load_or_create_master_key_file(&path, Some(pass)).invariant("reload migrated key");
+    assert_eq!(k3, k1);
 
     // A malformed existing file fails closed instead of minting a new key.
     std::fs::write(&path, "not-hex").invariant("corrupt master key file");
-    assert!(load_or_create_master_key_file(&path).is_err());
+    assert!(load_or_create_master_key_file(&path, Some(pass)).is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

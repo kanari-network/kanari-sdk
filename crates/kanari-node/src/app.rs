@@ -34,7 +34,7 @@ pub fn default_data_dir() -> std::path::PathBuf {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(home).join(".kanari").join("kanari-db")
+    std::path::PathBuf::from(home).join(".kanari").join("db").join("kanari-db")
 }
 
 fn env_write_guard() -> &'static Mutex<()> {

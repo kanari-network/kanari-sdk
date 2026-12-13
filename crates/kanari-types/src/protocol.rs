@@ -56,15 +56,6 @@ pub const DEFAULT_PROOF_CACHE_CAPACITY: usize = 1_000;
 /// boundaries — past epochs are never reinterpreted.
 pub const EPOCH_DURATION_MS: u64 = 86_400_000;
 
-/// Default genesis epoch anchor (2025-01-01T00:00:00Z) for genesis
-/// checkpoints constructed without a manifest pin. Production fresh
-/// chains adopt the manifest-pinned genesis creation time instead
-/// (see `GenesisManifest::genesis_timestamp_ms`); the constant keeps
-/// in-process/test genesis construction deterministic. (The genesis
-/// checkpoint hash and state root exclude the timestamp, so pinned
-/// manifests are unaffected either way.)
-pub const GENESIS_EPOCH_ANCHOR_MS: u64 = 1_735_689_600_000;
-
 pub const MAX_RETAINED_BLOCKS: usize = 1000;
 pub const MAX_RETAINED_TX_HASHES: usize = 2_000_000;
 

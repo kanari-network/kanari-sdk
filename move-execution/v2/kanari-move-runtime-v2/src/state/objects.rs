@@ -13,19 +13,10 @@ use super::{
 
 type CanonicalModuleKeys = ahash::AHashSet<Vec<u8>>;
 
-/// Canonicalize an object type string for comparison: the address
-/// segment is rewritten to padded `to_hex_literal` form so short
-/// (`0x2::mod::S`) and padded (`0x000…002::mod::S`) spellings match
-/// regardless of which form was stored or queried. Unparseable types
-/// compare verbatim.
+/// Canonicalize an object type string for comparison (see
+/// `kanari_types::address::normalize_object_type_name`).
 fn normalize_object_type(type_name: &str) -> String {
-    let Some((address, rest)) = type_name.split_once("::") else {
-        return type_name.to_string();
-    };
-    match AccountAddress::from_hex_literal(address) {
-        Ok(parsed) => format!("{}::{}", parsed.to_hex_literal(), rest),
-        Err(_) => type_name.to_string(),
-    }
+    kanari_types::address::normalize_object_type_name(type_name)
 }
 
 impl StateManager {

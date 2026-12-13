@@ -56,6 +56,24 @@ export function shortHash(value: unknown, head = 10, tail = 8) {
   return `${text.slice(0, head)}...${text.slice(-tail)}`;
 }
 
+/**
+ * Canonical short form of an address: `0x` prefix plus the hex value
+ * with leading zero padding stripped (`0x000…0003` -> `0x3`). Non-hex
+ * input passes through trimmed; empty input yields "".
+ */
+export function normalizeAddress(value: unknown) {
+  const text = String(value ?? "").trim();
+  if (!/^0x/i.test(text)) return text;
+  const stripped = text.slice(2).replace(/^0+(?=[0-9a-fA-F])/, "");
+  return stripped ? `0x${stripped}` : "0x0";
+}
+
+export function shortAddress(value: unknown) {
+  const text = String(value ?? "").trim();
+  if (!text) return "-";
+  return shortHash(normalizeAddress(text));
+}
+
 export function stripHexPrefix(value: unknown) {
   return String(value ?? "").replace(/^0x/i, "");
 }

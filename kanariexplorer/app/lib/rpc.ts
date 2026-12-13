@@ -845,5 +845,5 @@ export async function getNftsByCollection(collectionId: string) {
 }
 
 export async function getAccountPackages(address: string) {
-  return callRpc(RPC_METHODS.GET_ACCOUNT_PACKAGES, [{ address }]);
+  return callRpc(RPC_METHODS.GET_ACCOUNT_PACKAGES, { address });
 }

@@ -274,20 +274,6 @@ impl Address {
         Ok(())
     }
 
-    /// Validates padding bytes are zeros
-    fn validate_padding(bytes: &[u8]) -> Result<(), AddressParseError> {
-        let first_non_zero = bytes.iter().position(|&b| b != 0);
-        match first_non_zero {
-            Some(idx) => {
-                if idx < bytes.len() - Self::LENGTH {
-                    return Err(AddressParseError::InvalidPadding);
-                }
-                Ok(())
-            }
-            None => Ok(()),
-        }
-    }
-
     /// Enhanced hex validation
     fn validate_hex(hex: &str) -> Result<(), AddressParseError> {
         if hex.is_empty() {
@@ -316,7 +302,8 @@ impl Address {
         let bytes =
             <[u8; Self::LENGTH]>::from_hex(hex).map_err(|_| AddressParseError::InvalidHexString)?;
 
-        // Optional: Uncomment if zero addresses should be rejected
+        // Strict parsing rejects the zero address (write paths); query
+        // paths use `parse_to_account_address_lenient` instead.
         Self::validate_non_zero(&Self(bytes))?;
 
         Ok(Self(bytes))
@@ -423,6 +410,50 @@ impl Address {
             }
         }
     }
+
+    /// Like [`Self::parse_to_account_address`], but the zero address is
+    /// accepted. Read/query paths need this: shared system objects are
+    /// owned by the zero address, so owner queries for `0x0` must work.
+    /// Write paths (recipients, senders) keep the strict parser.
+    pub fn parse_to_account_address_lenient(s: &str) -> Result<AccountAddress, AddressParseError> {
+        match Self::parse_to_account_address(s) {
+            Ok(addr) => Ok(addr),
+            Err(AddressParseError::ZeroAddress) => Ok(AccountAddress::ZERO),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Canonicalize every `0x…` address segment in an object type name to
+/// padded 64-hex lowercase form, so short (`0x2::coin::Coin<0x2::kanari::KANARI>`)
+/// and padded spellings of the same type compare equal. Segments that
+/// do not parse as hex addresses pass through verbatim. This is the
+/// single type-matching normalization used by object queries.
+#[must_use]
+pub fn normalize_object_type_name(type_name: &str) -> String {
+    let bytes = type_name.as_bytes();
+    let mut out = String::with_capacity(type_name.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'0' && i + 1 < bytes.len() && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X')
+        {
+            let start = i + 2;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() && end - start < 64 {
+                end += 1;
+            }
+            if end > start {
+                out.push_str("0x");
+                out.push_str(&format!("{:0>64}", &type_name[start..end]));
+                i = end;
+                continue;
+            }
+        }
+        let ch_len = type_name[i..].chars().next().map_or(1, |c| c.len_utf8());
+        out.push_str(&type_name[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
 }
 
 impl fmt::Display for Address {
@@ -471,14 +502,8 @@ impl TryFrom<&[u8]> for Address {
             return Err(AddressParseError::InvalidLength(bytes.len()));
         }
 
-        // Validate padding if present
-        Self::validate_padding(bytes)?;
-
         let mut address = [0u8; Self::LENGTH];
         address.copy_from_slice(bytes);
-
-        // Optional: Uncomment if zero addresses should be rejected
-        // Self::validate_non_zero(&Self(address))?;
 
         Ok(Self(address))
     }
@@ -563,6 +588,47 @@ pub struct AddressFunctions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lenient_parse_accepts_zero_strict_rejects_it() {
+        // Strict parsing (write paths) refuses the zero address...
+        assert!(Address::parse_to_account_address("0x0").is_err());
+        assert!(
+            Address::parse_to_account_address(
+                "0x0000000000000000000000000000000000000000000000000000000000000000"
+            )
+            .is_err()
+        );
+        // ...while query paths accept it as the shared-object owner.
+        assert_eq!(Address::parse_to_account_address_lenient("0x0").unwrap(), AccountAddress::ZERO);
+        assert_eq!(
+            Address::parse_to_account_address_lenient(
+                "0x0000000000000000000000000000000000000000000000000000000000000000"
+            )
+            .unwrap(),
+            AccountAddress::ZERO
+        );
+        // Non-zero results are unchanged.
+        assert_eq!(
+            Address::parse_to_account_address_lenient("0x3").unwrap(),
+            Address::parse_to_account_address("0x3").unwrap()
+        );
+    }
+
+    #[test]
+    fn normalize_object_type_name_pads_every_address_segment() {
+        assert_eq!(
+            normalize_object_type_name("0x2::coin::Coin<0x2::kanari::KANARI>"),
+            normalize_object_type_name(
+                "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x0000000000000000000000000000000000000000000000000000000000000002::kanari::KANARI>"
+            )
+        );
+        assert_eq!(normalize_object_type_name("plain-type"), "plain-type");
+        assert_eq!(
+            normalize_object_type_name("0x2::authenticator_state::AuthenticatorState"),
+            "0x0000000000000000000000000000000000000000000000000000000000000002::authenticator_state::AuthenticatorState"
+        );
+    }
 
     #[test]
     fn test_from_hex_literal_tagged_address() {

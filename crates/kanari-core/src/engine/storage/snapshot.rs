@@ -262,11 +262,14 @@ impl super::BlockchainEngine {
         );
         // A pinned genesis timestamp describes when this network's
         // genesis was created. On an existing chain (height > 0) it must
-        // match the recorded genesis anchor; on a fresh chain (height 0)
-        // the local genesis still carries the protocol default anchor
-        // and the pinned value is adopted right after validation
+        // match the recorded genesis anchor. On a fresh chain (height 0)
+        // the local genesis still carries the placeholder timestamp and
+        // the pinned value is adopted right after validation
         // (`pin_genesis_timestamp`), so it is not compared here.
-        if manifest.genesis_timestamp_ms != 0 && self.get_stats().height > 0 {
+        if manifest.genesis_timestamp_ms != 0
+            && self.get_stats().height > 0
+            && local.genesis_timestamp_ms != 0
+        {
             ensure!(
                 manifest.genesis_timestamp_ms == local.genesis_timestamp_ms,
                 "Genesis timestamp mismatch: manifest={}, local={}",

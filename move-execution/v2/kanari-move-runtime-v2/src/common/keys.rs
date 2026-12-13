@@ -58,9 +58,15 @@ pub fn object_owned_objects_key(parent: &AccountAddress) -> Vec<u8> {
 /// objects which are not owned by anyone.
 pub fn owned_index_key(owner: &AccountAddress, owner_kind: &ObjectOwnerKind) -> Option<Vec<u8>> {
     match owner_kind {
-        ObjectOwnerKind::AddressOwner(_) => Some(owned_objects_key(owner)),
+        // Address-owned and immutable-owned objects both belong to the
+        // owner's owned-objects list (Sui semantics: immutable objects
+        // such as packages are owned by their publisher address).
+        // Shared objects have no owning account and stay unindexed here.
+        ObjectOwnerKind::AddressOwner(_) | ObjectOwnerKind::Immutable => {
+            Some(owned_objects_key(owner))
+        }
         ObjectOwnerKind::ObjectOwner(_) => Some(object_owned_objects_key(owner)),
-        ObjectOwnerKind::Shared { .. } | ObjectOwnerKind::Immutable => None,
+        ObjectOwnerKind::Shared { .. } => None,
     }
 }
 

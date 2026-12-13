@@ -3,8 +3,8 @@ param(
     [int]$NodeCount = 3,
     [ValidateSet("mainnet", "testnet", "devnet")]
     [string]$Network = "testnet",
-    [string]$SourceNodeDataDir = "$env:USERPROFILE\.kanari\kanari-db",
-    [string]$ReplicaBaseDataDir = "$env:USERPROFILE\.kanari\node-db",
+    [string]$SourceNodeDataDir = "$env:USERPROFILE\.kanari\db\kanari-db",
+    [string]$ReplicaBaseDataDir = "$env:USERPROFILE\.kanari\db\node-db",
     [int]$BasePeerPort = 19000,
     [int]$BaseRpcPort = 19001,
     [string]$RpcHost = "0.0.0.0",

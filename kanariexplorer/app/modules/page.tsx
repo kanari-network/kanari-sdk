@@ -1,13 +1,16 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { asArray, EmptyState, PageHeader, Panel, RawDetails, readString, SearchForm, shortHash, StatusPill } from "../components/ExplorerUI";
+import { asArray, EmptyState, normalizeAddress, PageHeader, Panel, RawDetails, readString, SearchForm, shortAddress, StatusPill } from "../components/ExplorerUI";
 import { listModules } from "../lib/rpc";
 
 function moduleSearchText(module: unknown) {
   return [
     readString(module, "name", ""),
     readString(module, "address", ""),
+    // Short canonical form (e.g. 0x2) so address searches match
+    // regardless of zero-padding in the raw registry value.
+    shortAddress(readString(module, "address", "")),
     readString(module, "bytecode_hash", ""),
     readString(module, "size", ""),
     readString(module, "function_count", ""),
@@ -28,7 +31,7 @@ export default function ModulesPage() {
   const [modules, setModules] = useState<unknown[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const normalizedSearch = search.trim().toLowerCase();
+  const normalizedSearch = normalizeAddress(search.trim().toLowerCase());
   const filteredModules = normalizedSearch
     ? modules.filter((module) => moduleSearchText(module).includes(normalizedSearch))
     : modules;
@@ -73,7 +76,7 @@ export default function ModulesPage() {
               <div className="module-row" key={`${readString(module, "address", "module")}-${readString(module, "name", String(index))}`}>
                 <div className="primary-text">
                   <strong>{readString(module, "name", `Module ${index + 1}`)}</strong>
-                  <div className="muted-text mono">{shortHash(readString(module, "address"))}</div>
+                  <div className="muted-text mono">{shortAddress(readString(module, "address"))}</div>
                 </div>
                 <div>
                   <p className="tiny-label">Size</p>

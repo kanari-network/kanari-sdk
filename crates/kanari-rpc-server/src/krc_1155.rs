@@ -91,7 +91,7 @@ pub async fn handle_get_owned_krc1155_balances(
         Err(response) => return *response,
     };
 
-    let addr = match Address::parse_to_account_address(&owner) {
+    let addr = match Address::parse_to_account_address_lenient(&owner) {
         Ok(a) => a,
         Err(_) => return invalid_params_response(request.id, "Invalid owner address format"),
     };
