@@ -782,7 +782,7 @@ class KanariClient(private val environment: KanariEnvironment) {
     /**
      * Zero-knowledge login native transfer. The sender is the raw derived address as
      * `ZkLogin:<address>` and the transaction hash is signed with the
-     * session's ephemeral Ed25519 key; the resulting JWT bundle becomes the
+     * session's ephemeral hybrid key; the resulting JWT bundle becomes the
      * opaque `signature` the chain re-verifies. Throws
      * [SessionExpiredException] when the Google id_token is
      * too old — the caller should route the user back through sign-in.

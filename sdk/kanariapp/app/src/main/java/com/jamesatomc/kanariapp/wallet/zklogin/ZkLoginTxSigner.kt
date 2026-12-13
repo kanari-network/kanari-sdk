@@ -16,9 +16,9 @@ import kotlinx.serialization.json.jsonObject
  * `ZkLoginTxSignature` in `kanari-crypto/src/signatures/zk_authenticator.rs`:
  *
  * ```json
- * {"v":1,"auth":{
- *    "ephemeral_pubkey":"<64 hex, lowercase, no 0x>",
- *    "ephemeral_sig":"<128 hex>",
+ * {"v":2,"auth":{
+ *    "ephemeral_pubkey":"<3968 hex, lowercase, no 0x>",
+ *    "ephemeral_sig":"<6750 hex>",
  *    "max_epoch":0,
  *    "kind":{"Jwt":{
  *       "jwt":"<raw id_token>",
@@ -53,7 +53,7 @@ object ZkLoginTxSigner {
         Exception("session file too old — sign in with Google again")
 
     @Serializable
-    data class BundleEnvelope(val v: Int = 1, val auth: Auth)
+    data class BundleEnvelope(val v: Int = 2, val auth: Auth)
 
     @Serializable
     data class Auth(
@@ -86,8 +86,8 @@ object ZkLoginTxSigner {
     )
 
     /**
-     * Pure assembler (JVM-testable). [ephemeralSigHex] is the 64-byte
-     * Ed25519 signature over the transaction hash as lowercase hex.
+     * Pure assembler (JVM-testable). [ephemeralSigHex] is the
+     * Ed25519+ML-DSA-65 hybrid signature over the transaction hash as lowercase hex.
      */
     fun bundleJson(session: ZkLoginAuth.Session, ephemeralSigHex: String): String {
         val keySet = try {
@@ -127,42 +127,23 @@ object ZkLoginTxSigner {
      * against the embedded JSON Web Key Set, nonce binding, address match) before
      * returning the bytes to submit as the transaction `signature`.
      */
-    suspend fun sign(
+    /**
+     * Sign [txHash] with the session ephemeral secret and locally
+     * re-verify the signature. Returns the (pubkey, signature) pair.
+     * The transient secret copy is wiped even on failure.
+     */
+    private suspend fun signEphemeralChecked(
         session: ZkLoginAuth.Session,
         txHash: ByteArray,
-        nowSecs: Long,
-    ): ByteArray {
-        ensureFresh(session, nowSecs)
+    ): Pair<ByteArray, ByteArray> {
         val secret = ZkLoginCrypto.unhex(session.ephemeralSecretHex)
         try {
             val pub = ZkLoginCrypto.unhex(session.ephemeralPubkeyHex)
             val sig = KanariCrypto.zkLoginSignEphemeral(secret, txHash)
-            val sigOk = KanariCrypto.zkLoginVerifyEphemeral(pub, txHash, sig)
-            if (!sigOk) throw IllegalStateException("ephemeral signature failed local check")
-
-            // Mirror node-side verify_zklogin_authenticator fail-closed before emitting.
-            val nonce = expectedNonce(session)
-            val claims = KanariCrypto.zkLoginVerifyJwt(
-                session.idToken, session.jsonWebKeySetJson, session.iss, session.aud, nonce, nowSecs,
-            )
-            val derived = KanariCrypto.zkLoginDeriveAddress(
-                claims.iss, session.aud, claims.sub, ZkLoginCrypto.unhex(session.saltHex),
-            )
-            require(derived.equals(session.address, ignoreCase = true)) {
-                "Zero-knowledge login address mismatch: derived $derived != session ${session.address}"
+            if (!KanariCrypto.zkLoginVerifyEphemeral(pub, txHash, sig)) {
+                throw IllegalStateException("ephemeral signature failed local check")
             }
-            // Rust owns bundle serialization (no Kotlin manual JSON assembly) — `lib.rs:275`
-            return KanariCrypto.zkLoginBuildBundle(
-                jwt = session.idToken,
-                jwksJson = session.jsonWebKeySetJson,
-                iss = session.iss,
-                aud = session.aud,
-                salt = ZkLoginCrypto.unhex(session.saltHex),
-                randomness = ZkLoginCrypto.unhex(session.randomnessHex),
-                ephemeralPubkey = pub,
-                ephemeralSig = sig,
-                maxEpoch = session.maxEpoch,
-            )
+            return pub to sig
         } finally {
             // Best-effort: wipe the transient secret copy (the session file
             // keeps its own hex for future signing; GC may retain copies —
@@ -170,4 +151,131 @@ object ZkLoginTxSigner {
             secret.fill(0)
         }
     }
+
+    suspend fun sign(
+        session: ZkLoginAuth.Session,
+        txHash: ByteArray,
+        nowSecs: Long,
+    ): ByteArray {
+        ensureFresh(session, nowSecs)
+        val (pub, sig) = signEphemeralChecked(session, txHash)
+
+        // Mirror node-side verify_zklogin_authenticator fail-closed before emitting.
+        val nonce = expectedNonce(session)
+        val claims = KanariCrypto.zkLoginVerifyJwt(
+            session.idToken, session.jsonWebKeySetJson, session.iss, session.aud, nonce, nowSecs,
+        )
+        val derived = KanariCrypto.zkLoginDeriveAddress(
+            claims.iss, session.aud, claims.sub, ZkLoginCrypto.unhex(session.saltHex),
+        )
+        require(derived.equals(session.address, ignoreCase = true)) {
+            "Zero-knowledge login address mismatch: derived $derived != session ${session.address}"
+        }
+        // Rust owns bundle serialization (no Kotlin manual JSON assembly) — `lib.rs:275`
+        return KanariCrypto.zkLoginBuildBundle(
+            jwt = session.idToken,
+            jwksJson = session.jsonWebKeySetJson,
+            iss = session.iss,
+            aud = session.aud,
+            salt = ZkLoginCrypto.unhex(session.saltHex),
+            randomness = ZkLoginCrypto.unhex(session.randomnessHex),
+            ephemeralPubkey = pub,
+            ephemeralSig = sig,
+            maxEpoch = session.maxEpoch,
+        )
+    }
+
+    /**
+     * Privacy path: prove session binding with [pkBytes] (downloaded via
+     * [downloadProvingKey], ~42 MiB) and assemble the PROOF-mode bundle.
+     * The chain learns only the derived address + nonce, never the JWT,
+     * `sub`, or salt. Requires a VK pinned at the node (admission fails
+     * closed otherwise).
+     */
+    suspend fun signWithProof(
+        session: ZkLoginAuth.Session,
+        txHash: ByteArray,
+        pkBytes: ByteArray,
+        vkBytes: ByteArray,
+    ): ByteArray {
+        ensureFresh(session, System.currentTimeMillis() / 1000)
+        val (pub, sig) = signEphemeralChecked(session, txHash)
+        run {
+            val salt = ZkLoginCrypto.unhex(session.saltHex)
+            val randomness = ZkLoginCrypto.unhex(session.randomnessHex)
+            val nonceBytes = ZkLoginCrypto.unhex(expectedNonce(session))
+            val addressBytes = ZkLoginCrypto.unhex(session.address.removePrefix("0x"))
+            val proof = KanariCrypto.zkLoginProve(
+                pkBytes = pkBytes,
+                iss = session.iss,
+                aud = session.aud,
+                salt = salt,
+                sub = session.sub,
+                randomness = randomness,
+                ephemeralPubkey = pub,
+                maxEpoch = session.maxEpoch,
+                address = addressBytes,
+                nonce = nonceBytes,
+            )
+            // Public inputs wire format: 64 x 32-byte BE (address ++ nonce).
+            val inputs = ByteArray(64 * 32)
+            for (i in 0 until 32) {
+                inputs[i * 32 + 31] = addressBytes[i]
+                inputs[1024 + i * 32 + 31] = nonceBytes[i]
+            }
+            return KanariCrypto.zkLoginBuildProofBundle(
+                vk = vkBytes,
+                inputs = inputs,
+                randomness = randomness,
+                proof = proof,
+                expectedAddress = session.address,
+                ephemeralPubkey = pub,
+                ephemeralSig = sig,
+                maxEpoch = session.maxEpoch,
+            )
+        }
+    }
+
+    /**
+     * Download the proving key from a node's `/zklogin/pk` endpoint into
+     * app-private storage (42 MiB cap, atomic tmp+rename). The PK is
+     * public material; integrity comes from the VK fingerprint the node
+     * pins at admission (a tampered PK just yields unverifiable proofs).
+     */
+    suspend fun downloadProvingKey(nodeBaseUrl: String, dest: java.io.File): java.io.File =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val url = java.net.URL(nodeBaseUrl.trimEnd('/') + "/zklogin/pk")
+            val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 120_000
+            }
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) throw IllegalStateException("PK download failed: HTTP $code")
+                val tmp = java.io.File(dest.parentFile, dest.name + ".tmp")
+                conn.inputStream.use { input ->
+                    tmp.outputStream().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > 64L * 1024 * 1024) {
+                                tmp.delete()
+                                throw IllegalStateException("proving key exceeds 64 MiB cap")
+                            }
+                            out.write(buf, 0, n)
+                        }
+                    }
+                }
+                if (!tmp.renameTo(dest)) {
+                    tmp.copyTo(dest, overwrite = true)
+                    tmp.delete()
+                }
+                dest
+            } finally {
+                conn.disconnect()
+            }
+        }
 }

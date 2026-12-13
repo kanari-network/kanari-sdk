@@ -167,10 +167,9 @@ pub fn derive_multiple_addresses_api(
 
 /// zkLogin nonce material: ephemeral pubkey + randomness + nonce.
 ///
-/// NOTE: no salt here - the address-salt is the kanari-crypto standard
-/// (`deterministic_salt`, exposed as `zklogin_deterministic_salt`), derived
-/// after the JWT is known. A random salt per prepare would rotate the wallet
-/// address every login, so prepare must not mint one.
+/// NOTE: no salt here — the address-salt is random per-account secret
+/// material from the wallet salt store (`zklogin_generate_salt`, loaded
+/// or created after the JWT is known and persisted by the caller).
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ZkLoginNonceData {
     pub ephemeral_pubkey: Vec<u8>,
@@ -253,21 +252,7 @@ pub fn zklogin_derive_address(
         .map_err(|e| format!("address derivation failed: {e:?}"))
 }
 
-/// Canonical zkLogin address-salt (THE primary salt, shared by the CLI and
-/// the Android app): deterministic per (iss, aud, sub), stable across
-/// reinstalls and devices.
-pub fn zklogin_deterministic_salt(
-    iss: String,
-    aud: String,
-    sub: String,
-) -> Result<Vec<u8>, String> {
-    use kanari_crypto::signatures::zklogin::deterministic_salt;
-    deterministic_salt(&iss, &aud, &sub)
-        .map(|s| s.to_vec())
-        .map_err(|e| format!("salt derivation failed: {e:?}"))
-}
-
-/// Build the opaque `ZkLogin:` transaction signature bundle (v1 JSON).
+/// Build the opaque `ZkLogin:` transaction signature bundle (v2 JSON).
 /// Returns the exact bytes `encode_zklogin_tx_signature` produces.
 pub fn zklogin_build_bundle(
     jwt: String,
@@ -289,13 +274,10 @@ pub fn zklogin_build_bundle(
     let salt_arr: [u8; 32] = salt.try_into().map_err(|_| "salt must be 32 bytes".to_string())?;
     let rand_arr: [u8; 32] =
         randomness.try_into().map_err(|_| "randomness must be 32 bytes".to_string())?;
-    let pub_arr: [u8; 32] =
-        ephemeral_pubkey.try_into().map_err(|_| "ephemeral pubkey must be 32 bytes".to_string())?;
-    let sig_arr: [u8; 64] =
-        ephemeral_sig.try_into().map_err(|_| "ephemeral sig must be 64 bytes".to_string())?;
+
     let auth = ZkLoginAuthenticator {
-        ephemeral_pubkey: pub_arr,
-        ephemeral_sig: sig_arr,
+        ephemeral_pubkey,
+        ephemeral_sig,
         max_epoch,
         kind: ZkAuthKind::Jwt(JwtAuth {
             jwt,
@@ -309,16 +291,47 @@ pub fn zklogin_build_bundle(
     encode_zklogin_tx_signature(&auth).map_err(|e| format!("bundle encode failed: {e:?}"))
 }
 
-/// Sign bytes with an ephemeral secret (32 raw bytes from prepare).
-pub fn zklogin_sign_ephemeral(secret: Vec<u8>, message: Vec<u8>) -> Result<Vec<u8>, String> {
-    use kanari_crypto::signatures::zklogin::EphemeralKeypair;
-    let raw: [u8; 32] =
-        secret.try_into().map_err(|_| "ephemeral secret must be 32 bytes".to_string())?;
-    let kp = EphemeralKeypair::from_secret(raw).map_err(|e| format!("bad secret: {e:?}"))?;
-    Ok(kp.sign(&message))
+/// Build the opaque `ZkLogin:` PROOF-mode bundle (same wire envelope,
+/// `kind: {"Proof": {...}}` instead of JWT).
+#[allow(clippy::too_many_arguments)]
+pub fn zklogin_build_proof_bundle(
+    vk: Vec<u8>,
+    inputs: Vec<u8>,
+    randomness: Vec<u8>,
+    proof: Vec<u8>,
+    expected_address: String,
+    ephemeral_pubkey: Vec<u8>,
+    ephemeral_sig: Vec<u8>,
+    max_epoch: u64,
+) -> Result<Vec<u8>, String> {
+    use kanari_crypto::signatures::zk_authenticator::{
+        ProofAuth, ZkAuthKind, ZkLoginAuthenticator, encode_zklogin_tx_signature,
+    };
+    let rand_arr: [u8; 32] =
+        randomness.try_into().map_err(|_| "randomness must be 32 bytes".to_string())?;
+    let auth = ZkLoginAuthenticator {
+        ephemeral_pubkey,
+        ephemeral_sig,
+        max_epoch,
+        kind: ZkAuthKind::Proof(ProofAuth {
+            vk,
+            inputs,
+            randomness: Some(rand_arr),
+            proof,
+            expected_address,
+        }),
+    };
+    encode_zklogin_tx_signature(&auth).map_err(|e| format!("bundle encode failed: {e:?}"))
 }
 
-/// Verify an ephemeral Ed25519 signature.
+/// Sign bytes with an ephemeral secret (raw hybrid secret from prepare).
+pub fn zklogin_sign_ephemeral(secret: Vec<u8>, message: Vec<u8>) -> Result<Vec<u8>, String> {
+    use kanari_crypto::signatures::zklogin::EphemeralKeypair;
+    let kp = EphemeralKeypair::from_secret(&secret).map_err(|e| format!("bad secret: {e:?}"))?;
+    kp.sign(&message).map_err(|e| format!("ephemeral sign failed: {e:?}"))
+}
+
+/// Verify an ephemeral hybrid signature.
 pub fn zklogin_verify_ephemeral(
     pubkey: Vec<u8>,
     message: Vec<u8>,
@@ -330,6 +343,44 @@ pub fn zklogin_verify_ephemeral(
         Err(kanari_crypto::signatures::SignatureError::VerificationFailed) => Ok(false),
         Err(e) => Err(format!("malformed ephemeral input: {e:?}")),
     }
+}
+
+/// Prove session binding (salt/sub + nonce) with a caller-supplied
+/// Groth16 proving key. Returns the serialized proof bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn zklogin_prove(
+    pk_bytes: Vec<u8>,
+    iss: String,
+    aud: String,
+    salt: Vec<u8>,
+    sub: String,
+    randomness: Vec<u8>,
+    ephemeral_pubkey: Vec<u8>,
+    max_epoch: u64,
+    address: Vec<u8>,
+    nonce: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    kanari_crypto::signatures::zklogin_circuit::prove_zklogin_binding(
+        &pk_bytes,
+        iss.as_bytes(),
+        aud.as_bytes(),
+        &salt,
+        sub.as_bytes(),
+        &randomness,
+        &ephemeral_pubkey,
+        max_epoch,
+        &address,
+        &nonce,
+    )
+    .map_err(|e| format!("prove failed: {e:?}"))
+}
+
+/// Fresh random 32-byte address salt. Persist it in the wallet salt
+/// store (it is a wallet secret — losing it loses the address).
+pub fn zklogin_generate_salt() -> Result<Vec<u8>, String> {
+    kanari_crypto::signatures::zklogin::generate_salt()
+        .map(|s| s.to_vec())
+        .map_err(|e| format!("salt generation failed: {e:?}"))
 }
 
 /// List all supported curves

@@ -4,11 +4,14 @@
 // ignore_for_file: unused_import, unused_element, unnecessary_import, duplicate_ignore, invalid_use_of_internal_member, annotate_overrides, non_constant_identifier_names, curly_braces_in_flow_control_structures, prefer_const_literals_to_create_immutables, unused_field
 
 import 'api.dart';
+
 import 'dart:async';
 import 'dart:convert';
+
 import 'frb_generated.dart';
 import 'frb_generated.io.dart'
     if (dart.library.js_interop) 'frb_generated.web.dart';
+
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 /// Main entrypoint of the Rust API
@@ -64,7 +67,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1279237213;
+  int get rustContentHash => -596092757;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -137,6 +140,17 @@ abstract class RustLibApi extends BaseApi {
     required BigInt maxEpoch,
   });
 
+  Future<Uint8List> crateApiZkloginBuildProofBundle({
+    required List<int> vk,
+    required List<int> inputs,
+    required List<int> randomness,
+    required List<int> proof,
+    required String expectedAddress,
+    required List<int> ephemeralPubkey,
+    required List<int> ephemeralSig,
+    required BigInt maxEpoch,
+  });
+
   Future<String> crateApiZkloginDeriveAddress({
     required String iss,
     required String aud,
@@ -144,14 +158,23 @@ abstract class RustLibApi extends BaseApi {
     required List<int> salt,
   });
 
-  Future<Uint8List> crateApiZkloginDeterministicSalt({
-    required String iss,
-    required String aud,
-    required String sub,
-  });
+  Future<Uint8List> crateApiZkloginGenerateSalt();
 
   Future<ZkLoginNonceData> crateApiZkloginPrepareNonce({
     required BigInt maxEpoch,
+  });
+
+  Future<Uint8List> crateApiZkloginProve({
+    required List<int> pkBytes,
+    required String iss,
+    required String aud,
+    required List<int> salt,
+    required String sub,
+    required List<int> randomness,
+    required List<int> ephemeralPubkey,
+    required BigInt maxEpoch,
+    required List<int> address,
+    required List<int> nonce,
   });
 
   Future<Uint8List> crateApiZkloginSignEphemeral({
@@ -623,6 +646,71 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   );
 
   @override
+  Future<Uint8List> crateApiZkloginBuildProofBundle({
+    required List<int> vk,
+    required List<int> inputs,
+    required List<int> randomness,
+    required List<int> proof,
+    required String expectedAddress,
+    required List<int> ephemeralPubkey,
+    required List<int> ephemeralSig,
+    required BigInt maxEpoch,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_list_prim_u_8_loose(vk, serializer);
+          sse_encode_list_prim_u_8_loose(inputs, serializer);
+          sse_encode_list_prim_u_8_loose(randomness, serializer);
+          sse_encode_list_prim_u_8_loose(proof, serializer);
+          sse_encode_String(expectedAddress, serializer);
+          sse_encode_list_prim_u_8_loose(ephemeralPubkey, serializer);
+          sse_encode_list_prim_u_8_loose(ephemeralSig, serializer);
+          sse_encode_u_64(maxEpoch, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 13,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_prim_u_8_strict,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiZkloginBuildProofBundleConstMeta,
+        argValues: [
+          vk,
+          inputs,
+          randomness,
+          proof,
+          expectedAddress,
+          ephemeralPubkey,
+          ephemeralSig,
+          maxEpoch,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiZkloginBuildProofBundleConstMeta =>
+      const TaskConstMeta(
+        debugName: "zklogin_build_proof_bundle",
+        argNames: [
+          "vk",
+          "inputs",
+          "randomness",
+          "proof",
+          "expectedAddress",
+          "ephemeralPubkey",
+          "ephemeralSig",
+          "maxEpoch",
+        ],
+      );
+
+  @override
   Future<String> crateApiZkloginDeriveAddress({
     required String iss,
     required String aud,
@@ -640,7 +728,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 13,
+            funcId: 14,
             port: port_,
           );
         },
@@ -662,22 +750,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<Uint8List> crateApiZkloginDeterministicSalt({
-    required String iss,
-    required String aud,
-    required String sub,
-  }) {
+  Future<Uint8List> crateApiZkloginGenerateSalt() {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_String(iss, serializer);
-          sse_encode_String(aud, serializer);
-          sse_encode_String(sub, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 14,
+            funcId: 15,
             port: port_,
           );
         },
@@ -685,18 +766,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeSuccessData: sse_decode_list_prim_u_8_strict,
           decodeErrorData: sse_decode_String,
         ),
-        constMeta: kCrateApiZkloginDeterministicSaltConstMeta,
-        argValues: [iss, aud, sub],
+        constMeta: kCrateApiZkloginGenerateSaltConstMeta,
+        argValues: [],
         apiImpl: this,
       ),
     );
   }
 
-  TaskConstMeta get kCrateApiZkloginDeterministicSaltConstMeta =>
-      const TaskConstMeta(
-        debugName: "zklogin_deterministic_salt",
-        argNames: ["iss", "aud", "sub"],
-      );
+  TaskConstMeta get kCrateApiZkloginGenerateSaltConstMeta =>
+      const TaskConstMeta(debugName: "zklogin_generate_salt", argNames: []);
 
   @override
   Future<ZkLoginNonceData> crateApiZkloginPrepareNonce({
@@ -710,7 +788,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 15,
+            funcId: 16,
             port: port_,
           );
         },
@@ -732,6 +810,78 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<Uint8List> crateApiZkloginProve({
+    required List<int> pkBytes,
+    required String iss,
+    required String aud,
+    required List<int> salt,
+    required String sub,
+    required List<int> randomness,
+    required List<int> ephemeralPubkey,
+    required BigInt maxEpoch,
+    required List<int> address,
+    required List<int> nonce,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_list_prim_u_8_loose(pkBytes, serializer);
+          sse_encode_String(iss, serializer);
+          sse_encode_String(aud, serializer);
+          sse_encode_list_prim_u_8_loose(salt, serializer);
+          sse_encode_String(sub, serializer);
+          sse_encode_list_prim_u_8_loose(randomness, serializer);
+          sse_encode_list_prim_u_8_loose(ephemeralPubkey, serializer);
+          sse_encode_u_64(maxEpoch, serializer);
+          sse_encode_list_prim_u_8_loose(address, serializer);
+          sse_encode_list_prim_u_8_loose(nonce, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 17,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_prim_u_8_strict,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiZkloginProveConstMeta,
+        argValues: [
+          pkBytes,
+          iss,
+          aud,
+          salt,
+          sub,
+          randomness,
+          ephemeralPubkey,
+          maxEpoch,
+          address,
+          nonce,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiZkloginProveConstMeta => const TaskConstMeta(
+    debugName: "zklogin_prove",
+    argNames: [
+      "pkBytes",
+      "iss",
+      "aud",
+      "salt",
+      "sub",
+      "randomness",
+      "ephemeralPubkey",
+      "maxEpoch",
+      "address",
+      "nonce",
+    ],
+  );
+
+  @override
   Future<Uint8List> crateApiZkloginSignEphemeral({
     required List<int> secret,
     required List<int> message,
@@ -745,7 +895,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 16,
+            funcId: 18,
             port: port_,
           );
         },
@@ -782,7 +932,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 17,
+            funcId: 19,
             port: port_,
           );
         },
@@ -825,7 +975,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 18,
+            funcId: 20,
             port: port_,
           );
         },

@@ -698,11 +698,15 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_kanari_kotlin_checksum_func_zklogin_build_bundle(
     ): Int
+    external fun uniffi_kanari_kotlin_checksum_func_zklogin_build_proof_bundle(
+    ): Int
     external fun uniffi_kanari_kotlin_checksum_func_zklogin_derive_address(
     ): Int
-    external fun uniffi_kanari_kotlin_checksum_func_zklogin_deterministic_salt(
+    external fun uniffi_kanari_kotlin_checksum_func_zklogin_generate_salt(
     ): Int
     external fun uniffi_kanari_kotlin_checksum_func_zklogin_prepare_nonce(
+    ): Int
+    external fun uniffi_kanari_kotlin_checksum_func_zklogin_prove(
     ): Int
     external fun uniffi_kanari_kotlin_checksum_func_zklogin_sign_ephemeral(
     ): Int
@@ -749,11 +753,15 @@ internal object UniffiLib {
     ): Byte
     external fun uniffi_kanari_kotlin_fn_func_zklogin_build_bundle(`jwt`: RustBuffer.ByValue,`jwksJson`: RustBuffer.ByValue,`iss`: RustBuffer.ByValue,`aud`: RustBuffer.ByValue,`salt`: RustBuffer.ByValue,`randomness`: RustBuffer.ByValue,`ephemeralPubkey`: RustBuffer.ByValue,`ephemeralSig`: RustBuffer.ByValue,`maxEpoch`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_kanari_kotlin_fn_func_zklogin_build_proof_bundle(`vk`: RustBuffer.ByValue,`inputs`: RustBuffer.ByValue,`randomness`: RustBuffer.ByValue,`proof`: RustBuffer.ByValue,`expectedAddress`: RustBuffer.ByValue,`ephemeralPubkey`: RustBuffer.ByValue,`ephemeralSig`: RustBuffer.ByValue,`maxEpoch`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_kanari_kotlin_fn_func_zklogin_derive_address(`iss`: RustBuffer.ByValue,`aud`: RustBuffer.ByValue,`sub`: RustBuffer.ByValue,`salt`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_kanari_kotlin_fn_func_zklogin_deterministic_salt(`iss`: RustBuffer.ByValue,`aud`: RustBuffer.ByValue,`sub`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_kanari_kotlin_fn_func_zklogin_generate_salt(uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_kanari_kotlin_fn_func_zklogin_prepare_nonce(`maxEpoch`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_kanari_kotlin_fn_func_zklogin_prove(`pkBytes`: RustBuffer.ByValue,`iss`: RustBuffer.ByValue,`aud`: RustBuffer.ByValue,`salt`: RustBuffer.ByValue,`sub`: RustBuffer.ByValue,`randomness`: RustBuffer.ByValue,`ephemeralPubkey`: RustBuffer.ByValue,`maxEpoch`: Long,`address`: RustBuffer.ByValue,`nonce`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_kanari_kotlin_fn_func_zklogin_sign_ephemeral(`secret`: RustBuffer.ByValue,`message`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -916,13 +924,19 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_kanari_kotlin_checksum_func_zklogin_build_bundle() and 0xFFFF) != 56463) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_kanari_kotlin_checksum_func_zklogin_build_proof_bundle() and 0xFFFF) != 32057) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_kanari_kotlin_checksum_func_zklogin_derive_address() and 0xFFFF) != 7306) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_kanari_kotlin_checksum_func_zklogin_deterministic_salt() and 0xFFFF) != 29401) {
+    if ((lib.uniffi_kanari_kotlin_checksum_func_zklogin_generate_salt() and 0xFFFF) != 42886) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_kanari_kotlin_checksum_func_zklogin_prepare_nonce() and 0xFFFF) != 38387) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_kanari_kotlin_checksum_func_zklogin_prove() and 0xFFFF) != 56874) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_kanari_kotlin_checksum_func_zklogin_sign_ephemeral() and 0xFFFF) != 29848) {
@@ -1690,6 +1704,24 @@ public object FfiConverterSequenceTypeKeyPairData: FfiConverterRustBuffer<List<K
     )
     }
     
+ fun `zkloginBuildProofBundle`(`vk`: List<kotlin.UByte>, `inputs`: List<kotlin.UByte>, `randomness`: List<kotlin.UByte>, `proof`: List<kotlin.UByte>, `expectedAddress`: kotlin.String, `ephemeralPubkey`: List<kotlin.UByte>, `ephemeralSig`: List<kotlin.UByte>, `maxEpoch`: kotlin.ULong): List<kotlin.UByte> {
+            return FfiConverterSequenceUByte.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_kanari_kotlin_fn_func_zklogin_build_proof_bundle(
+    
+        
+        FfiConverterSequenceUByte.lower(`vk`),
+        FfiConverterSequenceUByte.lower(`inputs`),
+        FfiConverterSequenceUByte.lower(`randomness`),
+        FfiConverterSequenceUByte.lower(`proof`),
+        FfiConverterString.lower(`expectedAddress`),
+        FfiConverterSequenceUByte.lower(`ephemeralPubkey`),
+        FfiConverterSequenceUByte.lower(`ephemeralSig`),
+        FfiConverterULong.lower(`maxEpoch`),_status)
+}
+    )
+    }
+    
  fun `zkloginDeriveAddress`(`iss`: kotlin.String, `aud`: kotlin.String, `sub`: kotlin.String, `salt`: List<kotlin.UByte>): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
@@ -1704,15 +1736,12 @@ public object FfiConverterSequenceTypeKeyPairData: FfiConverterRustBuffer<List<K
     )
     }
     
- fun `zkloginDeterministicSalt`(`iss`: kotlin.String, `aud`: kotlin.String, `sub`: kotlin.String): List<kotlin.UByte> {
+ fun `zkloginGenerateSalt`(): List<kotlin.UByte> {
             return FfiConverterSequenceUByte.lift(
     uniffiRustCall() { _status ->
-    UniffiLib.uniffi_kanari_kotlin_fn_func_zklogin_deterministic_salt(
+    UniffiLib.uniffi_kanari_kotlin_fn_func_zklogin_generate_salt(
     
-        
-        FfiConverterString.lower(`iss`),
-        FfiConverterString.lower(`aud`),
-        FfiConverterString.lower(`sub`),_status)
+        _status)
 }
     )
     }
@@ -1724,6 +1753,26 @@ public object FfiConverterSequenceTypeKeyPairData: FfiConverterRustBuffer<List<K
     
         
         FfiConverterULong.lower(`maxEpoch`),_status)
+}
+    )
+    }
+    
+ fun `zkloginProve`(`pkBytes`: List<kotlin.UByte>, `iss`: kotlin.String, `aud`: kotlin.String, `salt`: List<kotlin.UByte>, `sub`: kotlin.String, `randomness`: List<kotlin.UByte>, `ephemeralPubkey`: List<kotlin.UByte>, `maxEpoch`: kotlin.ULong, `address`: List<kotlin.UByte>, `nonce`: List<kotlin.UByte>): List<kotlin.UByte> {
+            return FfiConverterSequenceUByte.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_kanari_kotlin_fn_func_zklogin_prove(
+    
+        
+        FfiConverterSequenceUByte.lower(`pkBytes`),
+        FfiConverterString.lower(`iss`),
+        FfiConverterString.lower(`aud`),
+        FfiConverterSequenceUByte.lower(`salt`),
+        FfiConverterString.lower(`sub`),
+        FfiConverterSequenceUByte.lower(`randomness`),
+        FfiConverterSequenceUByte.lower(`ephemeralPubkey`),
+        FfiConverterULong.lower(`maxEpoch`),
+        FfiConverterSequenceUByte.lower(`address`),
+        FfiConverterSequenceUByte.lower(`nonce`),_status)
 }
     )
     }

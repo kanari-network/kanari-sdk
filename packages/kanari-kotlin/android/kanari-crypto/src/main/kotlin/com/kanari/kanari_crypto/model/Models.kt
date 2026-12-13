@@ -39,8 +39,9 @@ data class CurveInfoModel(
 
 /**
  * Fresh login material from `zklogin_prepare_nonce` (Rust-owned crypto).
- * No salt here: the address-salt is the kanari-crypto standard
- * (`zkLoginDeterministicSalt`), derived after the JWT is known.
+ * No salt here: the address-salt is random secret material from the
+ * wallet salt store (`zkLoginGenerateSalt`), loaded or created after
+ * the JWT is known.
  */
 data class ZkLoginNonceModel(
     val ephemeralPubkey: ByteArray,

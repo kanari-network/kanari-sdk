@@ -35,6 +35,9 @@ android {
     }
     buildFeatures {
         compose = true
+        // Generated BuildConfig (used for the debug-only dev plaintext
+        // salt-endpoint exception in ZkLoginAuth).
+        buildConfig = true
     }
 
     
