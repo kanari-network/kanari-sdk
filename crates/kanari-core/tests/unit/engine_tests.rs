@@ -3090,22 +3090,22 @@ fn mvcc_lite_intra_group_created_object_dependency_replays_to_strict_serial() {
     let tx_create =
         signed_transfer_with_refs(&sender_e, &middle.address, coin_e, 1_000_000, gas_e, 1_000_000);
 
-    // Discover the coin tx_create mints to `middle` by executing it once on
-    // a throwaway engine with its own store. Executing against the test
-    // engine's live state can leak the created coin into the shared object
-    // store and make the wave execution below nondeterministic (observed
-    // only under the full test suite). The created id derives from
-    // tx_hash + per-tx counter, so it is identical on the scratch engine.
+    // Discover the coin tx_create mints to `middle` by executing it once
+    // against a CLONE of this engine's funded state (changeset discarded,
+    // so nothing leaks into the live store the wave below runs against).
+    // A separate scratch engine was used before, but its runtime/framework
+    // state can differ from this engine's under full-suite parallelism,
+    // changing which objects tx_create creates and thus the created id —
+    // the dependent spend then failed in BOTH paths while they still
+    // agreed with each other. Same-engine clone discovery cannot drift.
     let created_coin_id = {
-        let scratch = BlockchainEngine::new_in_memory().unwrap();
-        fund_sender_with_coin(&scratch, &sender_e.address, coin_e, 1_000_000);
-        fund_sender_with_coin(&scratch, &sender_e.address, gas_e, 1_000_000);
-        let changeset = scratch
+        let discovery_state = Arc::new(RwLock::new(engine.state_read().clone()));
+        let changeset = engine
             .execute_transaction_with_runtime_internal(
                 &tx_create.transaction,
                 tx_create.transaction_hash(),
-                &scratch.runtime_pool[0],
-                &scratch.state,
+                &engine.runtime_pool[0],
+                &discovery_state,
                 false,
                 Some(999),
                 false,
@@ -3169,7 +3169,8 @@ fn mvcc_lite_intra_group_created_object_dependency_replays_to_strict_serial() {
     assert_eq!(
         (executed, failed),
         (4, 1),
-        "double-spend retry must fail, dependent spend and independents succeed"
+        "double-spend retry must fail, dependent spend and independents succeed; \
+         created_coin={created_coin_id} parallel_effects={actual_effects:?} strict_effects={strict_effects:?}"
     );
     assert_eq!(actual_effects[1].status, "failed");
     assert_eq!(actual_effects[3].status, "success");

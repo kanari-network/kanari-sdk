@@ -99,7 +99,7 @@ fn kem_all_parameter_sets_roundtrip() {
 
         let dec = decapsulate_with_level(level, &kp.private_key, &enc.ciphertext).unwrap();
         assert_eq!(*enc.shared_secret, *dec, "{level:?}");
-        assert_eq!(level.curve_type().to_string().contains("MlKem"), true);
+        assert!(level.curve_type().to_string().contains("MlKem"));
     }
 }
 
