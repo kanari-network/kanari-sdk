@@ -42,11 +42,11 @@ struct GenGenesis {
     #[arg(long)]
     dao_address: Option<String>,
 
-    /// Genesis creation timestamp (ms) to pin. Default: the protocol
-    /// anchor (`GENESIS_EPOCH_ANCHOR_MS`), matching every existing DB.
-    /// Pass an explicit value only when launching a brand-new network
-    /// genesis at a chosen moment; existing DBs anchored differently
-    /// will (correctly) refuse this manifest.
+    /// Genesis creation timestamp (ms) to pin. Default: now (the actual
+    /// genesis creation moment, Sui-style: epoch 0 starts at real
+    /// genesis time). Pass an explicit value only when launching a
+    /// brand-new network genesis at a chosen moment; existing DBs
+    /// anchored differently will (correctly) refuse this manifest.
     #[arg(long)]
     genesis_timestamp_ms: Option<u64>,
 }
@@ -87,14 +87,20 @@ impl GenGenesis {
         );
         let root_hex = hex::encode(&root);
 
-        // Genesis creation time, pinned into every manifest written by
-        // this run: fresh nodes initializing from a manifest adopt it as
-        // the epoch anchor, so all nodes share one genesis moment. The
-        // default is the protocol anchor constant, so regenerating
-        // manifests for an existing network never re-anchors its epoch
-        // schedule under running databases.
-        let genesis_timestamp_ms =
-            self.genesis_timestamp_ms.unwrap_or(kanari_types::protocol::GENESIS_EPOCH_ANCHOR_MS);
+        // Genesis creation time (now, unless explicitly overridden),
+        // pinned into every manifest written by this run: fresh nodes
+        // initializing from a manifest adopt it as the epoch anchor, so
+        // all nodes share one genesis moment — epoch 0 starts at the
+        // network's actual birth, like Sui's genesis epoch start.
+        // Regenerating manifests for an existing network writes a new
+        // timestamp that existing DBs at height > 0 will refuse:
+        // re-anchoring a live network is a (correctly) refused act.
+        let genesis_timestamp_ms = self.genesis_timestamp_ms.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        });
         ensure!(genesis_timestamp_ms > 0, "genesis timestamp must be positive");
 
         let networks: Vec<String> = if self.network.is_empty() {

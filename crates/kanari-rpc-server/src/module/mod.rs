@@ -4,6 +4,7 @@
 use kanari_rpc_api::{
     GetObjectByRefRequest, GetObjectsRequest, ModuleInfo, ObjectInfo, RpcRequest, RpcResponse,
 };
+use kanari_types::address::{Address, normalize_object_type_name};
 use move_binary_format::CompiledModule;
 
 use crate::{
@@ -82,12 +83,25 @@ pub async fn handle_get_module(state: &RpcServerState, request: &RpcRequest) -> 
         Err(response) => return *response,
     };
 
+    // Canonicalize the address up front: short (`0x2`) and padded
+    // spellings resolve identically, and the response echoes the
+    // canonical padded form like every other module endpoint here.
+    let canonical_address = match Address::parse_to_account_address(&params.address) {
+        Ok(addr) => addr.to_hex_literal(),
+        Err(_) => {
+            return invalid_params_response(
+                request.id,
+                format!("Invalid address: {}", params.address),
+            );
+        }
+    };
+
     // Get module bytecode from Move storage
-    match state.engine.get_module_bytecode(&params.address, &params.name) {
+    match state.engine.get_module_bytecode(&canonical_address, &params.name) {
         Some(bytecode) => {
             let functions = extract_module_functions(&bytecode);
             let module_info = ModuleInfo {
-                address: params.address,
+                address: canonical_address,
                 name: params.name,
                 bytecode_hash: hex::encode(&blake3::hash(&bytecode).as_bytes()[..]),
                 size: bytecode.len(),
@@ -114,7 +128,10 @@ pub async fn handle_list_modules(state: &RpcServerState, request: &RpcRequest) -
             let dependencies =
                 bytecode_opt.as_deref().map(extract_module_dependencies).unwrap_or_default();
             ModuleInfo {
-                address: address.clone(),
+                // Canonical padded form, matching get_module/verify_module.
+                address: Address::parse_to_account_address(address)
+                    .map(|a| a.to_hex_literal())
+                    .unwrap_or_else(|_| address.clone()),
                 name: name.clone(),
                 bytecode_hash: bytecode_opt
                     .as_ref()
@@ -177,7 +194,10 @@ pub async fn handle_get_object(state: &RpcServerState, request: &RpcRequest) -> 
         Err(response) => return *response,
     };
 
-    let id = req.object_id;
+    // Canonicalize short object ids (`0x3`) to the stored padded form
+    // so lookups and the echoed id agree with every other endpoint.
+    let id = kanari_types::object::canonical_object_id(&req.object_id)
+        .unwrap_or_else(|| req.object_id.clone());
     let state_guard = state.engine.state_read();
 
     if let Ok(Some(obj)) = state_guard.get_object(&id) {
@@ -195,13 +215,18 @@ pub async fn handle_get_owned_objects(state: &RpcServerState, request: &RpcReque
             Err(response) => return *response,
         };
 
-    // Parse owner address using kanari_types::address::Address::parse_to_account_address
-    let owner_addr = match kanari_types::address::Address::parse_to_account_address(&req.owner) {
-        Ok(addr) => addr,
-        Err(e) => {
-            return invalid_params_response(request.id, format!("Invalid owner address: {}", e));
-        }
-    };
+    // Parse owner address (lenient: the zero address owns shared system
+    // objects and must be queryable here).
+    let owner_addr =
+        match kanari_types::address::Address::parse_to_account_address_lenient(&req.owner) {
+            Ok(addr) => addr,
+            Err(e) => {
+                return invalid_params_response(
+                    request.id,
+                    format!("Invalid owner address: {}", e),
+                );
+            }
+        };
 
     let state_guard = state.engine.state_read();
 
@@ -220,9 +245,12 @@ pub async fn handle_get_owned_objects(state: &RpcServerState, request: &RpcReque
     let mut objects = Vec::new();
     for uid in owned_ids {
         if let Ok(Some(obj)) = state_guard.get_object(&uid) {
-            // If object_type filter is specified, check if it matches
+            // If object_type filter is specified, check if it matches.
+            // Compare normalized forms so padding differences between
+            // the filter and the stored type cannot hide matches.
             if let Some(ref filter_type) = req.object_type
-                && !obj.type_.contains(filter_type)
+                && !normalize_object_type_name(&obj.type_)
+                    .contains(&normalize_object_type_name(filter_type))
             {
                 continue;
             }
@@ -256,8 +284,6 @@ pub async fn handle_get_objects_by_type(
             Err(response) => return *response,
         };
 
-    let state_guard = state.engine.state_read();
-    drop(state_guard);
     let objects = match state.engine.get_objects_by_type(&req.object_type) {
         Ok(objects) => objects,
         Err(e) => {
@@ -338,17 +364,23 @@ pub async fn handle_get_account_packages(
         Err(response) => return *response,
     };
 
-    let owner_addr = match kanari_types::address::Address::parse_to_account_address(&params.address)
-    {
-        Ok(addr) => addr,
-        Err(e) => return invalid_params_response(request.id, format!("Invalid address: {}", e)),
-    };
-    let normalized = format!("{:#x}", owner_addr).to_lowercase();
-
+    let owner_addr =
+        match kanari_types::address::Address::parse_to_account_address_lenient(&params.address) {
+            Ok(addr) => addr,
+            Err(e) => {
+                return invalid_params_response(request.id, format!("Invalid address: {}", e));
+            }
+        };
     let modules_data = state.engine.list_all_modules();
     let modules: Vec<ModuleInfo> = modules_data
         .iter()
-        .filter(|(address, _)| address.to_lowercase() == normalized)
+        // Compare parsed addresses, not strings: short (`0x3`) and padded
+        // (`0x000…003`) spellings of the same address must match.
+        .filter(|(address, _)| {
+            kanari_types::address::Address::parse_to_account_address(address)
+                .map(|parsed| parsed == owner_addr)
+                .unwrap_or(false)
+        })
         .map(|(address, name)| {
             let bytecode_opt = state.engine.get_module_bytecode(address, name);
             let functions =

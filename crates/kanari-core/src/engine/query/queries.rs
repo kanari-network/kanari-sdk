@@ -327,10 +327,13 @@ impl BlockchainEngine {
     /// objects. There is no per-address metadata row to bootstrap.
     pub fn try_get_owner_info(&self, owner: &str) -> Result<Option<OwnerInfo>> {
         let state = self.state_read();
-        let address = KanariAddress::parse_to_account_address(owner)?;
+        // Lenient parse: the zero address is a legitimate queryable
+        // owner (every shared system object lives under it), even
+        // though write paths reject it as a sender/recipient.
+        let address = KanariAddress::parse_to_account_address_lenient(owner)?;
         let modules = state.owner_modules(address)?;
         let owned_objects = self.resolve_account_objects(&state, &address)?;
-        if owned_objects.is_empty() {
+        if owned_objects.is_empty() && address != AccountAddress::ZERO {
             return Ok(None);
         }
         self.build_owner_info(&state, owner, address, modules, owned_objects).map(Some)
@@ -365,7 +368,9 @@ impl BlockchainEngine {
         max_version: Option<u64>,
     ) -> Result<Vec<ObjectInfo>> {
         let state = self.state_read();
-        let owner_addr = owner.map(KanariAddress::parse_to_account_address).transpose()?;
+        // Lenient: the zero address owns every shared system object and
+        // must stay queryable through this read path.
+        let owner_addr = owner.map(KanariAddress::parse_to_account_address_lenient).transpose()?;
         let owner_kind_filter = owner_kind.as_ref().map(|kind| match kind {
             RpcObjectOwnerKindFilter::Address => ObjectOwnerKind::AddressOwner(String::new()),
             RpcObjectOwnerKindFilter::Shared => {

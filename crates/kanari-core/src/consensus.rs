@@ -147,11 +147,12 @@ impl Checkpoint {
             object_changes: Vec::new().into(),
             object_graph_edges: Vec::new().into(),
             state_root,
-            // Fixed protocol anchor (identical on every node): epoch
-            // boundaries derive from checkpoint timestamps relative to
-            // genesis, so the anchor must never depend on which node
-            // initialized the chain or when. The v0 genesis hash
-            // excludes the timestamp and the state root is
+            // Placeholder timestamp (0) until a genesis manifest pin
+            // replaces it at height 0 (see `genesis_timestamp_ms`):
+            // epoch boundaries derive from checkpoint timestamps
+            // relative to genesis, so the anchor must never depend on
+            // which node initialized the chain or when. The v0 genesis
+            // hash excludes the timestamp and the state root is
             // timestamp-independent, so this changes neither.
             timestamp: genesis_timestamp_ms(),
             prev_checkpoint_hash: vec![0u8; 32],
@@ -159,16 +160,17 @@ impl Checkpoint {
     }
 }
 
-/// Genesis timestamp default: the fixed protocol anchor
-/// (`GENESIS_EPOCH_ANCHOR_MS`), identical on every node and every fresh
-/// initialization. Production nodes initializing from a genesis
-/// manifest replace it with the manifest-pinned creation time
+/// Genesis timestamp for checkpoints constructed without a manifest
+/// pin (in-process/test genesis): zero — the placeholder epoch anchor.
+/// Production nodes initializing from a genesis manifest replace it
+/// with the manifest-pinned actual creation time
 /// (`GenesisManifest::genesis_timestamp_ms`, applied at height 0 via
-/// `Blockchain::pin_genesis_timestamp`); a per-process wall clock
-/// would anchor epoch boundaries differently on each node that
-/// initializes its own chain.
+/// `Blockchain::pin_genesis_timestamp`) before any checkpoint commits;
+/// the first committed checkpoint rebases epoch 0's start to its own
+/// consensus timestamp either way. There is deliberately no fallback
+/// anchor constant: the manifest is the single source of genesis time.
 fn genesis_timestamp_ms() -> u64 {
-    kanari_types::protocol::GENESIS_EPOCH_ANCHOR_MS
+    0
 }
 
 /// Compute once from a fresh canonical object state. Cached because many

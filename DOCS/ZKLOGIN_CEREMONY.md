@@ -203,15 +203,14 @@ verification failed`).
    # Sui/Enoki style — see kanari_crypto::signatures::salt_service
    # trust model). Stateless derivation, no per-user DB:
    #   salt = HMAC-SHA256(master_key, iss|aud|sub)
-   # Master key resolution order:
-   #   1. KANARI_ZKLOGIN_SALT_MASTER_KEY env (64 hex) — recommended
-   #      KMS/HSM injection for production.
-   #   2. Persisted file <data_dir>/zklogin/salt-master.key, created
-   #      with OS randomness on first start (0600 on Unix) and reused
-   #      across restarts. Override path with
-   #      KANARI_ZKLOGIN_SALT_MASTER_KEY_PATH.
-   # BACK UP that file encrypted, never rotate the key (every served
-   # address changes with it), and keep a copy off the node.
+   # Master key: held by the salt service itself in its own store
+   # (<data_dir>/../kanari-zklogin-salt/salt-master.key), created with
+   # OS randomness on first start and reused across restarts — the
+   # Sui/Enoki model: the service secret is independent of the chain
+   # DB lifecycle, so resetting the chain DB does NOT change derived
+   # addresses. Back up that key file encrypted, never rotate it
+   # (every served address changes with it). Deleting the salt
+   # service dir is the only way to rotate (new wallet addresses).
    # Clients MUST use it: CLI --salt-service <https-url> (or env
    # KANARI_ZKLOGIN_SALT_SERVICE_URL); the app defaults to the pinned
    # environment node URL. There is no device-local salt fallback.

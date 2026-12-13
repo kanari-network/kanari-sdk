@@ -13,6 +13,7 @@ import {
   EmptyState,
   formatBalance,
   formatGasFee,
+  normalizeAddress,
   PageHeader,
   RawDetails,
   readString,
@@ -32,7 +33,7 @@ import {
   getTokens,
   getTransaction,
   getAccountPackages,
-  listModules,
+  getObjects,
 } from "../lib/rpc";
 import { useTxPager, type TxPager } from "../lib/useTxPager";
 
@@ -202,7 +203,9 @@ function readOwnerKindLabel(value: unknown) {
 
 function AccountContent() {
   const searchParams = useSearchParams();
-  const [address, setAddress] = useState(searchParams.get("address") ?? "");
+  const [address, setAddress] = useState(() =>
+    normalizeAddress(searchParams.get("address") ?? ""),
+  );
   const [account, setAccount] = useState<unknown>(null);
   const [balances, setBalances] = useState<unknown[]>([]);
   const [tokenRegistry, setTokenRegistry] = useState<unknown[]>([]);
@@ -245,6 +248,7 @@ function AccountContent() {
         nftData,
         krc1155Data,
         objectData,
+        ownerFieldData,
         registryData,
       ] = await Promise.all([
         getAccount(trimmed).catch(() => null),
@@ -252,6 +256,10 @@ function AccountContent() {
         getOwnedNfts(trimmed).catch(() => []),
         getOwnedKrc1155Balances(trimmed).catch(() => []),
         getOwnedObjects(trimmed).catch(() => []),
+        // Owner-field matches regardless of kind: shared system objects
+        // (owner 0x0) and immutable packages are invisible to the owned
+        // index, so merge them in (deduped) for this address view.
+        getObjects({ owner: trimmed }).catch(() => []),
         getTokens().catch(() => []),
       ]);
       setAccount(accountData);
@@ -262,18 +270,11 @@ function AccountContent() {
       setObjects(
         dedupeObjects([
           ...asArray(objectData),
+          ...asArray(ownerFieldData),
           ...readArrayField(accountData, "owned_objects"),
         ]),
       );
-      let pkgData = await getAccountPackages(trimmed).catch(() => null);
-      if (!Array.isArray(pkgData)) {
-        const all = await listModules().catch(() => []);
-        const target = trimmed.trim().toLowerCase();
-        pkgData = asArray(all).filter((m) => {
-          const r = (m ?? {}) as Record<string, unknown>;
-          return readString(r, "address", "").toLowerCase() === target;
-        });
-      }
+      const pkgData = await getAccountPackages(trimmed).catch(() => []);
       setPublishedModules(asArray(pkgData));
     } finally {
       setLoading(false);
@@ -324,7 +325,9 @@ function AccountContent() {
     >();
     for (const item of publishedModules) {
       const r = (item ?? {}) as Record<string, unknown>;
-      const packageId = readString(r, "address", "").toLowerCase();
+      const packageId = normalizeAddress(
+        readString(r, "address", ""),
+      ).toLowerCase();
       if (!packageId) continue;
       const e = byId.get(packageId) ?? { packageId, modules: [] };
       e.modules.push(r);
@@ -364,10 +367,12 @@ function AccountContent() {
               <div className="panel-subtitle mono account-address-copy">
                 <span className="copy-row copy-row--wrap">
                   <span className="break-anywhere">
-                    {readString(account, "address", address)}
+                    {normalizeAddress(readString(account, "address", address))}
                   </span>
                   <CopyButton
-                    value={readString(account, "address", address)}
+                    value={normalizeAddress(
+                      readString(account, "address", address),
+                    )}
                     label="Copy account address"
                   />
                 </span>
@@ -949,9 +954,12 @@ function AccountContent() {
                       <p className="tiny-label">Owner</p>
                       <span className="copy-row copy-row--inline">
                         <span className="mono muted-text break-anywhere">
-                          {owner}
+                          {normalizeAddress(owner)}
                         </span>
-                        <CopyButton value={owner} label="Copy owner address" />
+                        <CopyButton
+                          value={normalizeAddress(owner)}
+                          label="Copy owner address"
+                        />
                       </span>
                     </div>
                     <div className="object-detail-field">

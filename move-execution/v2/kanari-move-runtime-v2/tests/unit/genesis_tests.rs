@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use kanari_types::address::Address as KanariAddress;
+use kanari_types::address::{Address as KanariAddress, GenesisAddresses};
 use kanari_types::gas_coin::GAS_COIN;
+use kanari_types::gas_market::GasMarketModule;
 
 const TOTAL_SUPPLY_MIST: u64 = 11_000_000 * 1_000_000_000;
 
