@@ -91,7 +91,7 @@ pub struct Login {
     /// yields the same address on every device; there is no
     /// device-local salt fallback. Trust note: the service operator's
     /// master key determines every served salt — see
-    /// `kanari_crypto::signatures::salt_service`. HTTPS is required
+    /// `shared_crypto::salt_service`. HTTPS is required
     /// except for loopback. Falls back to
     /// `KANARI_ZKLOGIN_SALT_SERVICE_URL`.
     #[arg(long)]
@@ -600,7 +600,7 @@ fn fetch_service_salt(
 ) -> Result<[u8; 32]> {
     let base = base_url.trim().trim_end_matches('/');
     ensure_service_scheme(base)?;
-    let msg = kanari_crypto::signatures::salt_service::salt_service_signing_message(jwt);
+    let msg = shared_crypto::salt_service::salt_service_signing_message(jwt);
     let sig = ephemeral
         .sign(&msg)
         .map_err(|e| anyhow::anyhow!("cannot sign salt-service message: {e:?}"))?;

@@ -438,7 +438,7 @@ struct SaltRequestJson {
 
 /// Custodial salt recovery (`POST /zklogin/salt`): returns the caller's
 /// per-account random salt after JWT + nonce + ephemeral-possession
-/// verification (see `kanari_crypto::signatures::salt_service` for the
+/// verification (see `shared_crypto::salt_service` for the
 /// trust model). Unconfigured service answers 404; an uninstalled
 /// admission policy (no pinned JWKS/allowlists) answers 503.
 async fn handle_zklogin_salt(
@@ -446,7 +446,7 @@ async fn handle_zklogin_salt(
     Json(req): Json<SaltRequestJson>,
 ) -> Response {
     use kanari_crypto::SignatureError;
-    use kanari_crypto::signatures::salt_service::SaltServiceRequest;
+    use shared_crypto::salt_service::SaltServiceRequest;
 
     let Some(service) = state.zklogin_salt_service.clone() else {
         return (

@@ -7,10 +7,9 @@
 //! session-binding circuit (`zklogin_circuit`). Generic Groth16 plumbing
 //! stays in [`crate::signatures::groth16`].
 
-pub mod salt_service;
+pub mod zk_authenticator;
 #[cfg(test)]
 #[path = "../../../tests/unit/zk_test_fixtures.rs"]
 pub(crate) mod test_fixtures;
-pub mod zk_authenticator;
 pub mod zklogin;
 pub mod zklogin_circuit;

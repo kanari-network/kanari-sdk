@@ -55,17 +55,18 @@ admission disabled (`Ok(None)`). Setting any of them with a malformed
 value aborts startup with an error — a half-configured trust root must
 never run.
 
-| Variable                           | Required             | Default                          | Meaning                                                                                     |
-| ---------------------------------- | -------------------- | -------------------------------- | ------------------------------------------------------------------------------------------- |
-| `KANARI_ZKLOGIN_ALLOWED_ISSUERS`   | for JWT mode         | —                                | Comma-separated JWT `iss` allow-list, e.g. `https://accounts.google.com`                    |
-| `KANARI_ZKLOGIN_ALLOWED_AUDIENCES` | for JWT mode         | —                                | Comma-separated JWT `aud` allow-list (your OAuth client IDs)                                |
-| `KANARI_ZKLOGIN_JWKS_PATH`         | for JWT mode         | —                                | Path to a pinned JWKS snapshot file (JSON)                                                  |
-| `KANARI_ZKLOGIN_JWKS_JSON`         | alternative to above | —                                | Inline JWKS JSON. Set exactly one of `JWKS_PATH` / `JWKS_JSON`; both set is a startup error |
-| `KANARI_ZKLOGIN_REPLAY_TTL_SECS`   | no                   | `3600`                           | Replay-guard cache TTL in seconds                                                           |
-| `KANARI_ZKLOGIN_CHAIN_EPOCH`       | no                   | `0`                              | Starting validator epoch used by admission checks                                           |
-| `KANARI_ZKLOGIN_SALT_PASSPHRASE`   | for salt service     | —                                | Passphrase that encrypts/decrypts the salt master key at rest (see §1.2)                    |
-| `KANARI_ZKLOGIN_PK_PATH`           | no                   | `<data_dir>/zklogin/ceremony.pk` | Proving key file served at `GET /zklogin/pk` (see §1.3)                                     |
-| `KANARI_STATE_DB`                  | no                   | built-in default data dir        | Chain data directory; anchors the default PK and salt-key paths                             |
+| Variable                              | Required             | Default                          | Meaning                                                                                                        |
+| ------------------------------------- | -------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `KANARI_ZKLOGIN_ALLOWED_ISSUERS`      | for JWT mode         | —                                | Comma-separated JWT `iss` allow-list, e.g. `https://accounts.google.com`                                       |
+| `KANARI_ZKLOGIN_ALLOWED_AUDIENCES`    | for JWT mode         | —                                | Comma-separated JWT `aud` allow-list (your OAuth client IDs)                                                   |
+| `KANARI_ZKLOGIN_JWKS_PATH`            | for JWT mode         | —                                | Path to a pinned JWKS snapshot file (JSON)                                                                     |
+| `KANARI_ZKLOGIN_JWKS_JSON`            | alternative to above | —                                | Inline JWKS JSON. Set exactly one of `JWKS_PATH` / `JWKS_JSON`; both set is a startup error                    |
+| `KANARI_ZKLOGIN_REPLAY_TTL_SECS`      | no                   | `3600`                           | Replay-guard cache TTL in seconds                                                                              |
+| `KANARI_ZKLOGIN_CHAIN_EPOCH`          | no                   | `0`                              | Starting validator epoch used by admission checks                                                              |
+| `KANARI_ZKLOGIN_SALT_PASSPHRASE`      | for salt service     | —                                | Passphrase that encrypts/decrypts the salt master key at rest (see §1.2)                                       |
+| `KANARI_ZKLOGIN_SALT_PASSPHRASE_FILE` | alternative to above | —                                | Path to a secret file holding the passphrase (Docker/K8s secret, KMS-injected). Set exactly one of inline/file |
+| `KANARI_ZKLOGIN_PK_PATH`              | no                   | `<data_dir>/zklogin/ceremony.pk` | Proving key file served at `GET /zklogin/pk` (see §1.3)                                                        |
+| `KANARI_STATE_DB`                     | no                   | built-in default data dir        | Chain data directory; anchors the default PK and salt-key paths                                                |
 
 Notes:
 
@@ -96,19 +97,40 @@ trust for every served address**, so it is stored encrypted at rest:
   must not rotate addresses; the service secret outlives chain resets,
   Sui/Enoki model).
 - **Format:** AES-256-GCM + Argon2id document (`kanari_crypto::encryption`,
-  format v2, JSON), owner-only permissions (`0600` on Unix; restrict
-  the ACL on Windows).
-- **Unlock:** `KANARI_ZKLOGIN_SALT_PASSPHRASE` environment variable,
-  read once at construction. Without it the salt service does not
-  start: the endpoint answers `404` (fail-closed).
-- **Creation:** first start with the passphrase set generates a fresh
-  32-byte key from OS randomness and writes it encrypted. No plaintext
-  key file is ever created.
+  format v2 JSON). The plaintext key never touches disk. v1/legacy
+  encrypted documents are rejected as unsupported.
+- **Unlock:** exactly one of
+  - `KANARI_ZKLOGIN_SALT_PASSPHRASE` (inline), or
+  - `KANARI_ZKLOGIN_SALT_PASSPHRASE_FILE` (path to a secret file —
+    the standard way to consume a Docker/Kubernetes secret or a
+    KMS-injected file).
+
+  Setting both is a startup error. Setting neither leaves the salt
+  service disabled: the endpoint answers `404` (fail-closed). On Unix
+  the secret file must not be readable by group/others (`chmod 600`);
+  a looser mode is rejected rather than silently accepted.
+
+- **Permissions:** Unix `0600` from creation; Windows the node applies
+  `icacls /inheritance:r /grant:r <current user>:F` before the key is
+  published into place. If permissions cannot be restricted, key
+  writing fails and the service stays disabled — an unrestricted key
+  file is never published.
+- **Atomicity:** the encrypted document is written to a sibling
+  `salt-master.key.tmp`, permissions are hardened, then it is renamed
+  over the target. A crash can never leave a truncated or
+  looser-permission key file.
+- **Creation:** first start with a passphrase generates a fresh 32-byte
+  key from OS randomness. No plaintext key file is ever created.
 - **Legacy migration:** a pre-existing plaintext hex key file is
   migrated in place on first start **with the passphrase set** —
-  same key bytes, same derived addresses, written via temp-file +
-  rename. Without a passphrase the legacy file is refused and the
-  service stays disabled with a log line explaining the migration.
+  same key bytes, same derived addresses. Without a passphrase the
+  legacy file is refused and the service stays disabled.
+- **Fingerprint:** the node logs a public SHA-256 fingerprint of the
+  key (`key fingerprint <hex>`) at startup. Record it with the backup:
+  it proves a restore holds the same key without revealing it.
+- **Backup drill:** `kanari zklogin salt-key [--path <file>]` verifies
+  an encrypted key file read-only and prints its fingerprint. Run it
+  against the offline backup after every rotation of the backup media.
 - **Rotation:** never rotate. Rotating or losing the key (or its
   passphrase) permanently changes every derived address. Back up the
   encrypted file **and** the passphrase together, offline/encrypted.
@@ -138,14 +160,22 @@ $env:KANARI_ZKLOGIN_ALLOWED_AUDIENCES = "1041694414791-4e9tgsn3ai7n0bu7296jbm68h
 $env:KANARI_ZKLOGIN_JWKS_PATH         = "D:\move-jamae\kanari-sdk\config\zklogin\google-jwks.json"
 
 # --- Salt service: unlocks (or creates + migrates) the encrypted key ---
+# Option A (inline):
 $env:KANARI_ZKLOGIN_SALT_PASSPHRASE = "<long passphrase chosen on this machine>"
+# Option B (secret file — preferred on shared hosts / containers):
+# $env:KANARI_ZKLOGIN_SALT_PASSPHRASE_FILE = "D:\secrets\kanari-salt-pass"
+# Set exactly one of A/B. The secret file must be readable only by the node user.
 
 # --- Optional: explicit proving key location ---
 # $env:KANARI_ZKLOGIN_PK_PATH = "<data_dir>\zklogin\ceremony.pk"
 
 # Start the node; expect in the log:
 #   "installed 1 zkLogin VK pin(s) from authenticator state"
-#   "zkLogin derived-salt service enabled"
+#   "zkLogin derived-salt service enabled (key fingerprint <hex>)"
+# Record that fingerprint with the encrypted key backup.
+
+# Backup drill (read-only; run on the backup copy):
+kanari zklogin salt-key --path D:\backup\salt-master.key
 ```
 
 Get a fresh Google JWKS snapshot into the pinned file (operator step,
@@ -203,16 +233,17 @@ randomness)` — identical on every device for the same Google
 
 ### 2.2 CLI reference (`kanari zklogin ...`)
 
-| Command             | Purpose                                                            | Key flags                                                                                                                                                                                                      |
-| ------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `login`             | Google login; saves a session                                      | `--client-id`, `--provider google`, `--max-epoch`, `--port 8765`, `--manual`, `--no-browser`, `--client-secret`, `--proof`, `--pk <file>`, `--salt-service <https-url>` (or `KANARI_ZKLOGIN_SALT_SERVICE_URL`) |
-| `status`            | Show session (address, expiry, validity)                           | —                                                                                                                                                                                                              |
-| `logout`            | Delete a session (default: latest)                                 | —                                                                                                                                                                                                              |
-| `sign`              | Sign bytes with a session ephemeral secret                         | `--address`, `--message`, `--message-hex`                                                                                                                                                                      |
-| `setup-circuit`     | Demo-grade Groth16 setup (**toxic waste — not production**)        | `--iss`, `--aud`, `--out-pk`, `--out-vk`, `--contributor`, `--prev-transcript`, `--out-transcript`                                                                                                             |
-| `prove`             | Generate a proof package for a session                             | `--pk <file>`, `--out <package.json>`, `--address`                                                                                                                                                             |
-| `verify-proof`      | Verify a proof package offline against a required ceremony pin     | `--package`, `--pin`                                                                                                                                                                                           |
-| `verify-transcript` | Audit a ceremony transcript against VK/PK files and the chain link | (see `ZKLOGIN_CEREMONY.md`)                                                                                                                                                                                    |
+| Command             | Purpose                                                                              | Key flags                                                                                                                                                                                                      |
+| ------------------- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `login`             | Google login; saves a session                                                        | `--client-id`, `--provider google`, `--max-epoch`, `--port 8765`, `--manual`, `--no-browser`, `--client-secret`, `--proof`, `--pk <file>`, `--salt-service <https-url>` (or `KANARI_ZKLOGIN_SALT_SERVICE_URL`) |
+| `status`            | Show session (address, expiry, validity)                                             | —                                                                                                                                                                                                              |
+| `logout`            | Delete a session (default: latest)                                                   | —                                                                                                                                                                                                              |
+| `sign`              | Sign bytes with a session ephemeral secret                                           | `--address`, `--message`, `--message-hex`                                                                                                                                                                      |
+| `setup-circuit`     | Demo-grade Groth16 setup (**toxic waste — not production**)                          | `--iss`, `--aud`, `--out-pk`, `--out-vk`, `--contributor`, `--prev-transcript`, `--out-transcript`                                                                                                             |
+| `prove`             | Generate a proof package for a session                                               | `--pk <file>`, `--out <package.json>`, `--address`                                                                                                                                                             |
+| `verify-proof`      | Verify a proof package offline against a required ceremony pin                       | `--package`, `--pin`                                                                                                                                                                                           |
+| `verify-transcript` | Audit a ceremony transcript against VK/PK files and the chain link                   | (see `ZKLOGIN_CEREMONY.md`)                                                                                                                                                                                    |
+| `salt-key`          | Verify an encrypted salt key file read-only (backup drill) and print its fingerprint | `--path` (default: `<data_dir>/../kanari-zklogin-salt/salt-master.key`); passphrase via env / secret file                                                                                                      |
 
 Example (proof mode, end-to-end):
 
@@ -363,11 +394,26 @@ Rules and abort codes:
 - **Fail-closed by construction.** No env → no admission. No
   passphrase → no salt service. No pin → no proof mode. Malformed
   config → startup error, never a half-open trust root.
-- **Salt key custody is the single largest residual risk.** The
-  encrypted-at-rest file + passphrase protect against casual file
-  disclosure; they do not replace KMS/HSM custody. Anyone who obtains
-  both the file and the passphrase can derive every served salt and
-  link identities. Treat the pair like a root key.
+- **Salt key at rest.** The key file is AES-256-GCM + Argon2id
+  encrypted, written atomically, and restricted to the node user
+  (`0600` on Unix; `icacls`-scoped ACL on Windows, enforced before the
+  file is published). An unrestricted or plaintext key file is never
+  created or accepted.
+- **Passphrase custody.** The passphrase comes from the process
+  environment or a secret file; use the file form with Docker/K8s
+  secrets or a KMS-injected path on shared hosts. Prefer injecting
+  secrets this way over embedding them in service unit files.
+- **Backup verifiability.** Record the startup key fingerprint with the
+  backup and re-run `kanari zklogin salt-key` against the backup
+  periodically. A matching fingerprint proves the backup restores the
+  same network addresses.
+- **Residual operational risk (not closable by code).** The passphrase
+  still lives on the host (env or secret file); a root-level attacker
+  who reads both the key file and the secret can derive every served
+  salt. Only external custody — KMS/HSM with policy-gated unwrap — plus
+  host hardening removes that class of risk; the code boundary for it
+  is `shared_crypto::salt_key` (single place that
+  resolves and decrypts the key).
 - **Replay protection.** Admission records accepted bundle digests in
   a TTL-bounded replay guard (`KANARI_ZKLOGIN_REPLAY_TTL_SECS`); a
   rejected attempt does not burn the honest sender's slot.
@@ -379,13 +425,29 @@ Rules and abort codes:
   transcript verification described in `ZKLOGIN_CEREMONY.md`; an
   independent audit of the circuit/ceremony remains outstanding.
 
+## 4.1 Production readiness gates
+
+Code-side items are complete and covered by tests. The remaining gates
+require people/network operations outside this repository, and must be
+tracked as release blockers rather than assumed:
+
+| Gate                                                                                                                      | Owner             | Evidence required                                                                             |
+| ------------------------------------------------------------------------------------------------------------------------- | ----------------- | --------------------------------------------------------------------------------------------- |
+| KMS/HSM (or equivalent) custody for the salt passphrase, no long-lived secret readable by a compromised host              | Operator security | KMS key policy + unwrap audit trail; `salt_key` passphrase sourced from the KMS-injected file |
+| Encrypted offline backup of key + passphrase, restore drill with matching `kanari zklogin salt-key` fingerprint           | Operator          | Dated drill record with fingerprint                                                           |
+| Multi-node epoch committee rotation drill on a real network (partition window, boundary checkpoint, non-member sync-only) | Infra             | Runbook + observed logs across the epoch boundary                                             |
+| Independent security audit of the zkLogin circuit, ceremony, and node admission path                                      | External auditor  | Published audit report with findings closed                                                   |
+| MPC ceremony (production VK pinned on-chain, transcript verified)                                                         | Multi-party       | `verify-transcript` output + on-chain pin transaction                                         |
+
 ## 5. Troubleshooting
 
 | Symptom                                                        | Likely cause                                                                   | Fix                                                                                                  |
 | -------------------------------------------------------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
 | Salt endpoint `404`                                            | Salt service not configured: no passphrase env, or key file missing/unreadable | Set `KANARI_ZKLOGIN_SALT_PASSPHRASE`; check the startup log for the exact reason                     |
 | Salt endpoint `503`                                            | Admission policy not installed, or no pinned JWKS                              | Set the §1.1 env vars (issuers, audiences, JWKS) and restart                                         |
-| Log: `cannot decrypt salt master key`                          | Wrong `KANARI_ZKLOGIN_SALT_PASSPHRASE`                                         | Use the passphrase the file was encrypted/migrated with                                              |
+| Log: `cannot decrypt salt master key`                          | Wrong `KANARI_ZKLOGIN_SALT_PASSPHRASE` / secret file                           | Use the passphrase the file was encrypted/migrated with                                              |
+| Log: `both ...SALT_PASSPHRASE and ..._FILE are set`            | Two passphrase sources configured                                              | Keep exactly one                                                                                     |
+| Log: `cannot restrict permissions on ...`                      | `icacls` failed (Windows) or `chmod` failed (Unix)                             | Fix directory/file permissions or run as the node user; key writing is refused until then            |
 | Log: `legacy plaintext salt master key ... no longer accepted` | Old plaintext key file and no passphrase set                                   | Set the passphrase; first start migrates in place with the same key                                  |
 | Log: `installed 0 zkLogin VK pin(s)` / proof bundles rejected  | No pin on-chain, or node not restarted after pinning                           | Pin via §3.4 from the admin address; restart the node                                                |
 | `/zklogin/pk` `404`                                            | PK path unset or `ceremony.pk` missing at `<data_dir>/zklogin/`                | Place the ceremony PK there or set `KANARI_ZKLOGIN_PK_PATH`                                          |
