@@ -16,6 +16,7 @@ kanari-rpc-api.workspace = true
 kanari-types.workspace = true
 kanari-core.workspace = true
 kanari-crypto.workspace = true
+shared-crypto.workspace = true
 kanari-move-runtime-v2 = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }

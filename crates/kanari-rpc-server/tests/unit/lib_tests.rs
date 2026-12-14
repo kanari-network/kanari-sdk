@@ -1115,7 +1115,7 @@ async fn zklogin_salt_endpoint_fails_closed_when_unconfigured() {
     // Service configured but no admission policy (no pinned JWKS):
     // 503 fail-closed instead of verifying against operator-supplied keys.
     kanari_crypto::signatures::zk_authenticator::clear_zklogin_admission_policy();
-    let svc = kanari_crypto::signatures::salt_service::SaltService::new([9u8; 32]);
+    let svc = shared_crypto::salt_service::SaltService::new([9u8; 32]);
     let app =
         create_router(RpcServerState::new(build_test_engine()).with_zklogin_salt_service(svc));
     let response = post_json_request(app.clone(), route, well_formed).await;

@@ -10,6 +10,7 @@
 mod callback;
 pub mod circuits;
 pub mod login;
+pub mod salt_key;
 pub mod session;
 pub mod sign;
 pub mod status;
@@ -38,6 +39,9 @@ pub enum ZkLoginCommand {
     VerifyProof(circuits::VerifyProof),
     /// Audit a ceremony transcript against its VK/PK files and chain link
     VerifyTranscript(circuits::VerifyTranscript),
+    /// Verify an encrypted salt master key file (backup drill) and print
+    /// its public fingerprint; never modifies the file
+    SaltKey(salt_key::SaltKey),
 }
 
 impl ZkLoginCommand {
@@ -51,6 +55,7 @@ impl ZkLoginCommand {
             ZkLoginCommand::Prove(cmd) => cmd.execute(),
             ZkLoginCommand::VerifyProof(cmd) => cmd.execute(),
             ZkLoginCommand::VerifyTranscript(cmd) => cmd.execute(),
+            ZkLoginCommand::SaltKey(cmd) => cmd.execute(),
         }
     }
 }

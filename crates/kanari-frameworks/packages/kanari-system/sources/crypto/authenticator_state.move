@@ -31,7 +31,7 @@ module kanari_system::authenticator_state {
         admin: address,
         vk_pins: vector<vector<u8>>
     }
-    
+
     #[allow(unused_function)]
     fun init(ctx: &mut TxContext) {
         let state = AuthenticatorState {

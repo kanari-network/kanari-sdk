@@ -28,8 +28,8 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::SignatureError;
-use crate::signatures::zklogin::{
+use kanari_crypto::SignatureError;
+use kanari_crypto::signatures::zklogin::{
     EphemeralKeypair, JwksDocument, compute_nonce, verify_jwt_with_jwks,
 };
 
@@ -182,14 +182,14 @@ mod tests {
     const MAX_EPOCH: u64 = 1000;
 
     fn fixture_jwks() -> JwksDocument {
-        crate::signatures::zk::test_fixtures::jwks_fixture("salt-test-1")
+        crate::test_fixtures::jwks_fixture("salt-test-1")
     }
 
     fn fixture_request() -> (SaltServiceRequest, EphemeralKeypair) {
         let kp = EphemeralKeypair::from_seed(&[42u8; 64]).unwrap();
         let randomness = [7u8; 32];
         let nonce = compute_nonce(&kp.public_bytes(), MAX_EPOCH, &randomness);
-        let (_, _, der) = crate::signatures::zk::test_fixtures::test_rsa_key();
+        let (_, _, der) = crate::test_fixtures::test_rsa_key();
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
         header.kid = Some("salt-test-1".to_string());
         let jwt = jsonwebtoken::encode(

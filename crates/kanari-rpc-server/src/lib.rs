@@ -54,7 +54,7 @@ pub struct RpcServerState {
     /// `None` only when the service key cannot be loaded/created:
     /// endpoint answers 404.
     pub(crate) zklogin_salt_service:
-        Option<Arc<std::sync::Mutex<kanari_crypto::signatures::salt_service::SaltService>>>,
+        Option<Arc<std::sync::Mutex<shared_crypto::salt_service::SaltService>>>,
 }
 
 /// Chain data directory (set by node startup via `KANARI_STATE_DB`),
@@ -76,173 +76,84 @@ fn zklogin_pk_path_from_env() -> Option<std::path::PathBuf> {
     zklogin_data_dir_from_env().map(|d| d.join("zklogin").join("ceremony.pk"))
 }
 
+#[cfg(test)]
 fn parse_master_key_hex(text: &str) -> Option<[u8; 32]> {
     hex::decode(text.trim()).ok().and_then(|b| b.try_into().ok())
 }
 
-/// Passphrase that unlocks/encrypts the salt master key at rest
-/// (AES-256-GCM + Argon2id via `kanari_crypto::encryption`). Read once
-/// at construction. Without it the salt service stays disabled
-/// (fail-closed): a plaintext key file is never created or accepted.
-fn salt_master_key_passphrase_from_env() -> Option<String> {
-    std::env::var("KANARI_ZKLOGIN_SALT_PASSPHRASE")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-}
-
-fn encrypt_master_key(key: &[u8; 32], passphrase: &str) -> Result<String, String> {
-    let encrypted = kanari_crypto::encryption::encrypt_data(key, passphrase)
-        .map_err(|e| format!("cannot encrypt salt master key: {e}"))?;
-    serde_json::to_string(&encrypted)
-        .map_err(|e| format!("cannot serialize encrypted salt master key: {e}"))
-}
-
-fn decrypt_master_key(text: &str, passphrase: &str) -> Result<[u8; 32], String> {
-    let encrypted: kanari_crypto::encryption::EncryptedData = serde_json::from_str(text)
-        .map_err(|e| format!("salt master key file is not an encrypted key document: {e}"))?;
-    let bytes = kanari_crypto::encryption::decrypt_data(&encrypted, passphrase).map_err(|_| {
-        "cannot decrypt salt master key (wrong KANARI_ZKLOGIN_SALT_PASSPHRASE?)".to_string()
-    })?;
-    bytes.try_into().map_err(|_| "decrypted salt master key has wrong length".to_string())
-}
-
-/// Write the encrypted key document (owner-only 0600 on Unix).
-/// `overwrite` (legacy migration) writes a temp file then renames, so
-/// a crash mid-write can never truncate the only copy of the key.
-fn write_master_key_file(
-    path: &std::path::Path,
-    contents: &str,
-    overwrite: bool,
-) -> Result<(), String> {
-    let tmp_path = path.with_extension("key.tmp");
-    let target = if overwrite { &tmp_path } else { path };
-    if overwrite {
-        let _ = std::fs::remove_file(target);
-    }
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(target)
-            .map_err(|e| format!("cannot create salt master key {}: {e}", target.display()))?;
-        f.write_all(contents.as_bytes())
-            .and_then(|()| f.write_all(b"\n"))
-            .map_err(|e| format!("cannot write salt master key {}: {e}", target.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(target, format!("{contents}\n"))
-            .map_err(|e| format!("cannot write salt master key {}: {e}", target.display()))?;
-    }
-    if overwrite {
-        std::fs::rename(target, path)
-            .map_err(|e| format!("cannot install salt master key {}: {e}", path.display()))?;
-    }
-    Ok(())
-}
-
-/// Load-or-create the salt-service master key file, encrypted at rest
-/// (AES-256-GCM + Argon2id, passphrase from `KANARI_ZKLOGIN_SALT_PASSPHRASE`).
-/// The file IS the salt root of trust: back it up (with the passphrase)
-/// and never rotate it — every served address is derived from it.
-///
-/// Legacy plaintext hex files are migrated in place to the encrypted
-/// form using the SAME key bytes (addresses unchanged) when a
-/// passphrase is supplied; without one they are refused, never used.
+/// Test seam: exercises the canonical salt-key module (`kanari_crypto`)
+/// through the same entry point the node uses.
+#[cfg(test)]
 fn load_or_create_master_key_file(
     path: &std::path::Path,
     passphrase: Option<&str>,
 ) -> Result<[u8; 32], String> {
-    if let Ok(existing) = std::fs::read_to_string(path) {
-        let text = existing.trim();
-        // Authoritative format: encrypted v2 document.
-        if let Ok(encrypted) =
-            serde_json::from_str::<kanari_crypto::encryption::EncryptedData>(text)
-        {
-            if encrypted.version >= 2 {
-                let pass = passphrase.ok_or(
-                    "salt master key file is encrypted at rest; set \
-                     KANARI_ZKLOGIN_SALT_PASSPHRASE to unlock it",
-                )?;
-                return decrypt_master_key(text, pass);
-            }
-        }
-        // Legacy plaintext hex: migrate in place (same key) or refuse.
-        if let Some(key) = parse_master_key_hex(text) {
-            let pass = passphrase.ok_or_else(|| {
-                format!(
-                    "legacy plaintext salt master key at {} is no longer accepted; set \
-                     KANARI_ZKLOGIN_SALT_PASSPHRASE to migrate it to encrypted form \
-                     (same key material, addresses unchanged)",
-                    path.display()
-                )
-            })?;
-            let contents = encrypt_master_key(&key, pass)?;
-            write_master_key_file(path, &contents, true)?;
-            tracing::warn!(
-                "migrated legacy plaintext zkLogin salt master key at {} to encrypted form \
-                 (same key material — BACK IT UP with its passphrase and never rotate it)",
-                path.display()
-            );
-            return Ok(key);
-        }
-        return Err(format!("salt master key file {} is malformed", path.display()));
-    }
-    let pass = passphrase.ok_or(
-        "KANARI_ZKLOGIN_SALT_PASSPHRASE is not set; refusing to create a \
-         plaintext salt master key file (set it to enable the salt service)",
-    )?;
-    let key = kanari_crypto::signatures::zklogin::generate_randomness()
-        .map_err(|e| format!("cannot generate salt master key: {e:?}"))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    }
-    let contents = encrypt_master_key(&key, pass)?;
-    write_master_key_file(path, &contents, false)?;
-    tracing::warn!(
-        "generated encrypted zkLogin salt master key at {} — BACK IT UP with \
-         KANARI_ZKLOGIN_SALT_PASSPHRASE and never rotate it",
-        path.display()
-    );
-    Ok(key)
+    shared_crypto::salt_key::load_or_create(path, passphrase)
+        .map(|loaded| loaded.key)
+        .map_err(|e| e.to_string())
 }
 
 /// Salt-service secret location: its own directory beside the chain DB
 /// (`<data_dir>/../kanari-zklogin-salt/`), deliberately separate from
 /// the chain database so wiping/recreating the chain does not rotate
 /// derived addresses — the service secret outlives chain resets, like
-/// Enoki's salt-service key. `None` without a chain data dir.
+/// Enoki's salt-service key.
 fn salt_master_key_path() -> Option<std::path::PathBuf> {
-    let db_dir = zklogin_data_dir_from_env()?;
-    let service_dir = match db_dir.parent() {
-        Some(parent) => parent.join("kanari-zklogin-salt"),
-        None => db_dir.join("../kanari-zklogin-salt"),
-    };
-    Some(service_dir.join("salt-master.key"))
+    shared_crypto::salt_key::default_key_path()
 }
 
 /// Load the derived-salt service once at construction from the
-/// service-held master key (created on first start). Fail-closed: a
-/// malformed key disables the endpoint instead of deriving salts from
-/// a wrong key.
+/// service-held master key (created on first start when a passphrase is
+/// configured). Fail-closed: any key error disables the endpoint
+/// instead of deriving salts from a wrong key.
 fn load_salt_service()
--> Option<Arc<std::sync::Mutex<kanari_crypto::signatures::salt_service::SaltService>>> {
-    use kanari_crypto::signatures::salt_service::SaltService;
-    let key_path = salt_master_key_path()?;
-    let passphrase = salt_master_key_passphrase_from_env();
-    match load_or_create_master_key_file(&key_path, passphrase.as_deref()) {
-        Ok(master_key) => {
-            tracing::info!("zkLogin derived-salt service enabled");
-            Some(Arc::new(std::sync::Mutex::new(SaltService::new(master_key))))
+-> Option<Arc<std::sync::Mutex<shared_crypto::salt_service::SaltService>>> {
+    use shared_crypto::salt_key::{self, SaltKeyError};
+    use shared_crypto::salt_service::SaltService;
+
+    let Some(key_path) = salt_master_key_path() else {
+        tracing::info!("zkLogin salt service disabled: no chain data dir");
+        return None;
+    };
+    let passphrase = match salt_key::resolve_passphrase() {
+        Ok(passphrase) => passphrase,
+        Err(err) => {
+            tracing::error!("{err}; salt service disabled");
+            return None;
         }
-        Err(e) => {
-            tracing::error!("{e}; salt service disabled");
+    };
+    match salt_key::load_or_create(&key_path, passphrase.as_deref().map(String::as_str)) {
+        Ok(loaded) => {
+            if loaded.created {
+                tracing::warn!(
+                    "generated encrypted zkLogin salt master key at {} — BACK IT UP with its \
+                     passphrase and never rotate it",
+                    key_path.display()
+                );
+            }
+            if loaded.migrated_legacy_plaintext {
+                tracing::warn!(
+                    "migrated legacy plaintext zkLogin salt master key at {} to encrypted form \
+                     (same key material — addresses unchanged; back it up with its passphrase)",
+                    key_path.display()
+                );
+            }
+            tracing::info!(
+                "zkLogin derived-salt service enabled (key fingerprint {})",
+                salt_key::key_fingerprint(&loaded.key)
+            );
+            Some(Arc::new(std::sync::Mutex::new(SaltService::new(loaded.key))))
+        }
+        Err(SaltKeyError::MissingPassphrase | SaltKeyError::Locked) => {
+            tracing::warn!(
+                "zkLogin salt service disabled: passphrase not set (configure {} or {})",
+                salt_key::PASSPHRASE_ENV,
+                salt_key::PASSPHRASE_FILE_ENV
+            );
+            None
+        }
+        Err(err) => {
+            tracing::error!("{err}; salt service disabled");
             None
         }
     }
@@ -276,7 +187,7 @@ impl RpcServerState {
     #[must_use]
     pub fn with_zklogin_salt_service(
         mut self,
-        service: kanari_crypto::signatures::salt_service::SaltService,
+        service: shared_crypto::salt_service::SaltService,
     ) -> Self {
         self.zklogin_salt_service = Some(Arc::new(std::sync::Mutex::new(service)));
         self

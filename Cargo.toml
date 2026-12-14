@@ -57,7 +57,8 @@ members = [
       "crates/kanari-move-fmt", 
       "crates/kanari-move-analyzer", 
       "crates/kanari-move-audit", 
-      "crates/genesis",
+      "crates/genesis", 
+      "crates/shared-crypto",
 ]
 
 
@@ -299,6 +300,7 @@ termcolor = "1.4.1"
 # ============================================================================
 kanari-common = { path = "crates/kanari-common" }
 kanari-crypto = { path = "crates/kanari-crypto" }
+shared-crypto = { path = "crates/shared-crypto" }
 kanari-auth = { path = "crates/kanari-auth" }
 kanari-types = { path = "crates/kanari-types" }
 kanari-frameworks = { path = "crates/kanari-frameworks" }

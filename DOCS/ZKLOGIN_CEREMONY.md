@@ -200,7 +200,7 @@ verification failed`).
    export KANARI_ZKLOGIN_REPLAY_TTL_SECS="3600"   # default if unset
    export KANARI_ZKLOGIN_CHAIN_EPOCH="0"          # start; advance as chain progresses
    # Salt service is ENABLED FROM THE START (derived salts,
-   # Sui/Enoki style — see kanari_crypto::signatures::salt_service
+   # Sui/Enoki style — see shared_crypto::salt_service
    # trust model). Stateless derivation, no per-user DB:
    #   salt = HMAC-SHA256(master_key, iss|aud|sub)
    # Master key: held by the salt service itself in its own store

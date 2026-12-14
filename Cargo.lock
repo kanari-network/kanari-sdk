@@ -3432,6 +3432,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "shared-crypto",
  "tempfile",
  "tokio",
 ]
@@ -3887,6 +3888,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "shared-crypto",
  "tokio",
  "tower",
  "tower-http 0.7.1",
@@ -7116,6 +7118,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
 dependencies = [
  "lazy_static",
+]
+
+[[package]]
+name = "shared-crypto"
+version = "0.4.2"
+dependencies = [
+ "base64",
+ "hex",
+ "jsonwebtoken",
+ "kanari-crypto",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
