@@ -23,7 +23,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     // 2) Save mnemonic into keystore with a strong password
     //    The library enforces a minimum-strength policy, so use mixed case,
     //    digits, and special characters.
-    let password = "Str0ngP@ssw0rd!2025";
+    let password_env = std::env::var("KANARI_EXAMPLE_PASSWORD")
+        .expect("set KANARI_EXAMPLE_PASSWORD to a demo password for this example");
+    let password = password_env.as_str();
     save_mnemonic(&mnemonic, password, addresses)?;
     println!("Saved mnemonic into keystore (encrypted)");
 
