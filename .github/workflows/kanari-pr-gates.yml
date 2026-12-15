@@ -329,4 +329,14 @@ jobs:
       - name: Unit tests
         run: |
           chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest
+          # Plugin portal / network resolution can flake transiently
+          # ("plugin was not found in any of the following sources");
+          # retry once before failing the gate.
+          for attempt in 1 2; do
+            if ./gradlew :app:testDebugUnitTest; then
+              break
+            fi
+            if [ "$attempt" = "2" ]; then exit 1; fi
+            echo "Gradle attempt $attempt failed; retrying in 20s ..."
+            sleep 20
+          done
