@@ -122,6 +122,33 @@ pub(crate) fn signed_transfer_with_refs(
     signed_tx
 }
 
+/// Like [`signed_transfer_with_refs`] but takes the coin `ObjectRef`
+/// verbatim (e.g. the ref discovered from a changeset that minted the
+/// coin mid-wave) instead of recomputing its digest from assumed data.
+pub(crate) fn signed_transfer_with_explicit_ref(
+    sender: &KeyPair,
+    recipient: &str,
+    coin_ref: ObjectRef,
+    gas_object_id: &str,
+    gas_balance: u64,
+) -> SignedTransaction {
+    let mut tx = Transaction::new_transfer_with_object_ref_and_gas(
+        sender.tagged_address(),
+        coin_ref,
+        recipient.to_string(),
+        1,
+        100_000,
+        1,
+    );
+    if let Transaction::ExecuteFunction { gas_payment: Some(gas_payment), .. } = &mut tx {
+        gas_payment.payment_objects =
+            vec![native_coin_object_ref(&sender.address, gas_object_id, gas_balance)];
+    }
+    let mut signed_tx = SignedTransaction::new(tx);
+    signed_tx.sign(&sender.private_key, sender.curve_type).unwrap();
+    signed_tx
+}
+
 /// DAG-test variant: refs digest over zero-UID coin data with the owner
 /// kind spelled from the sender's tagged address. Must be paired with
 /// [`fund_sender_with_native_coin`], whose funded coin data is also
