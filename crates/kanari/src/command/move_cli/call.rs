@@ -620,7 +620,7 @@ fn parse_numeric_suffix(s: &str) -> Result<Option<MoveValue>> {
             "u64" => MoveValue::U64(parse_int_literal(digits, s)?),
             "u128" => MoveValue::U128(parse_int_literal(digits, s)?),
             "u256" => MoveValue::U256(parse_int_literal(digits, s)?),
-            _ => unreachable!("SUFFIXES and the match arms must stay in sync"),
+            _ => return Ok(None),
         }));
     }
     Ok(None)

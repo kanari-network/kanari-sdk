@@ -198,7 +198,7 @@ fn main() {
                 lint,
             )
         {
-            let mut old_symbols = symbols.lock().unwrap();
+            let mut old_symbols = symbols.lock().unwrap_or_else(|e| e.into_inner());
             (*old_symbols).merge(new_symbols);
         }
     };
@@ -372,7 +372,7 @@ fn on_request(
                 let file = kanari_move_analyzer::completion::uri_path(
                     &params.text_document_position.text_document.uri,
                 );
-                let symbols = context.symbols.lock().unwrap().clone();
+                let symbols = context.symbols.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 kanari_move_analyzer::completion::completion_items(
                     &text,
                     params.text_document_position.position,
@@ -387,19 +387,39 @@ fn on_request(
             let _ = context.connection.sender.send(lsp_server::Message::Response(response));
         }
         lsp_types::request::GotoDefinition::METHOD => {
-            symbols::on_go_to_def_request(context, request, &context.symbols.lock().unwrap());
+            symbols::on_go_to_def_request(
+                context,
+                request,
+                &context.symbols.lock().unwrap_or_else(|e| e.into_inner()),
+            );
         }
         lsp_types::request::GotoTypeDefinition::METHOD => {
-            symbols::on_go_to_type_def_request(context, request, &context.symbols.lock().unwrap());
+            symbols::on_go_to_type_def_request(
+                context,
+                request,
+                &context.symbols.lock().unwrap_or_else(|e| e.into_inner()),
+            );
         }
         lsp_types::request::References::METHOD => {
-            symbols::on_references_request(context, request, &context.symbols.lock().unwrap());
+            symbols::on_references_request(
+                context,
+                request,
+                &context.symbols.lock().unwrap_or_else(|e| e.into_inner()),
+            );
         }
         lsp_types::request::HoverRequest::METHOD => {
-            symbols::on_hover_request(context, request, &context.symbols.lock().unwrap());
+            symbols::on_hover_request(
+                context,
+                request,
+                &context.symbols.lock().unwrap_or_else(|e| e.into_inner()),
+            );
         }
         lsp_types::request::DocumentSymbolRequest::METHOD => {
-            symbols::on_document_symbol_request(context, request, &context.symbols.lock().unwrap());
+            symbols::on_document_symbol_request(
+                context,
+                request,
+                &context.symbols.lock().unwrap_or_else(|e| e.into_inner()),
+            );
         }
         lsp_types::request::CodeActionRequest::METHOD => {
             let params: lsp_types::CodeActionParams =
@@ -447,7 +467,7 @@ fn on_request(
             let text = read_uri_text(&ide_files_root, &params.text_document.uri);
             let file = kanari_move_analyzer::completion::uri_path(&params.text_document.uri);
             let hints = {
-                let symbols = context.symbols.lock().unwrap().clone();
+                let symbols = context.symbols.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 file.map(|f| kanari_move_analyzer::completion::inlay_hints(&text, &f, &symbols))
                     .unwrap_or_default()
             };
