@@ -91,7 +91,8 @@ impl Session {
             private_key,
             curve_type,
             created_at: now,
-            expires_at: now + chrono::Duration::from_std(actual_timeout).unwrap(),
+            expires_at: now
+                + chrono::Duration::from_std(actual_timeout).unwrap_or(chrono::Duration::weeks(52)),
             last_activity: now,
             is_valid: true,
         }
