@@ -1,9 +1,11 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::keys::{
-    KANAHYBRID_PREFIX, KANAMLDSA_PREFIX, KANAMLKEM_PREFIX, KANAPQC_PREFIX, KANARI_KEY_PREFIX,
-    KANASLHDSA_PREFIX,
+use laza_crypto::keys::{
+    LAZA_KEY_PREFIX, LAZAFN_DSA_PREFIX, LAZAHYBRID_PREFIX, LAZAMLDSA_PREFIX, LAZAMLKEM_PREFIX,
+    LAZAPQC_PREFIX, LAZASLHDSA_PREFIX, LEGACY_FN_DSA_PREFIX, LEGACY_HYBRID_PREFIX,
+    LEGACY_KEY_PREFIX, LEGACY_MLDSA_PREFIX, LEGACY_MLKEM_PREFIX, LEGACY_PQC_PREFIX,
+    LEGACY_SLHDSA_PREFIX,
 };
 
 use super::WalletError;
@@ -44,15 +46,28 @@ pub(super) fn validate_storage_password(password: &str) -> Result<(), WalletErro
 }
 
 pub(super) fn format_wallet_private_key(private_key: &str) -> String {
-    if private_key.starts_with(KANARI_KEY_PREFIX)
-        || private_key.starts_with(KANAMLDSA_PREFIX)
-        || private_key.starts_with(KANAMLKEM_PREFIX)
-        || private_key.starts_with(KANASLHDSA_PREFIX)
-        || private_key.starts_with(KANAPQC_PREFIX)
-        || private_key.starts_with(KANAHYBRID_PREFIX)
-    {
+    // Already formatted (current LAZA or pre-rename LEGACY prefix): keep
+    // as-is so stored keys round-trip unchanged. Bare keys get the
+    // current LAZA prefix, matching laza-crypto's own formatting.
+    const KNOWN_PREFIXES: &[&str] = &[
+        LAZAFN_DSA_PREFIX,
+        LAZAHYBRID_PREFIX,
+        LAZAMLDSA_PREFIX,
+        LAZAMLKEM_PREFIX,
+        LAZAPQC_PREFIX,
+        LAZA_KEY_PREFIX,
+        LAZASLHDSA_PREFIX,
+        LEGACY_FN_DSA_PREFIX,
+        LEGACY_HYBRID_PREFIX,
+        LEGACY_KEY_PREFIX,
+        LEGACY_MLDSA_PREFIX,
+        LEGACY_MLKEM_PREFIX,
+        LEGACY_PQC_PREFIX,
+        LEGACY_SLHDSA_PREFIX,
+    ];
+    if KNOWN_PREFIXES.iter().any(|prefix| private_key.starts_with(prefix)) {
         private_key.to_string()
     } else {
-        format!("{}{}", KANARI_KEY_PREFIX, private_key)
+        format!("{}{}", LAZA_KEY_PREFIX, private_key)
     }
 }

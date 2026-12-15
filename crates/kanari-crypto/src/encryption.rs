@@ -48,13 +48,6 @@ impl EncryptionScheme {
             EncryptionScheme::Aes256Gcm => 4,
         }
     }
-
-    /// Check if this scheme is available (compile-time feature check)
-    pub fn is_available(&self) -> bool {
-        match self {
-            EncryptionScheme::Aes256Gcm => true,
-        }
-    }
 }
 
 /// Error types for encryption operations
@@ -82,20 +75,12 @@ pub enum EncryptionError {
     FeatureNotAvailable(String),
 }
 
-/// Structure representing encrypted data
+/// Structure representing encrypted data (v2+ only; legacy formats rejected).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncryptedData {
     #[serde(default)]
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    ciphertext_array: Vec<u8>,
-
-    #[serde(default)]
     #[serde(skip_serializing_if = "String::is_empty")]
     ciphertext: String,
-
-    #[serde(default)]
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    nonce_array: Vec<u8>,
 
     #[serde(default)]
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -125,7 +110,7 @@ pub(super) const STREAM_FRAME_AAD_LEN: usize =
     STREAM_ENCRYPTION_ALGORITHM.len() + STREAM_NONCE_PREFIX_LEN + 8 + 1 + 4;
 
 impl EncryptedData {
-    /// Get the ciphertext bytes (STANDARD base64 only, no legacy fallback)
+    /// Get the ciphertext bytes (STANDARD base64 only; legacy formats rejected).
     pub fn get_ciphertext(&self) -> Result<Vec<u8>, EncryptionError> {
         if self.ciphertext.is_empty() {
             return Err(EncryptionError::InvalidFormat("Empty ciphertext".to_string()));
@@ -135,7 +120,7 @@ impl EncryptedData {
         })
     }
 
-    /// Get the nonce bytes (STANDARD base64 only, no legacy fallback)
+    /// Get the nonce bytes (STANDARD base64 only; legacy formats rejected).
     pub fn get_nonce(&self) -> Result<Vec<u8>, EncryptionError> {
         if self.nonce.is_empty() {
             return Err(EncryptionError::InvalidFormat("Empty nonce".to_string()));
@@ -198,14 +183,7 @@ pub fn encrypt_data(data: &[u8], password: &str) -> Result<EncryptedData, Encryp
     // Zeroize intermediate derived key material as soon as possible (cipher holds expanded key until drop)
     drop(key_bytes_vec);
 
-    Ok(EncryptedData {
-        ciphertext_array: Vec::new(),
-        ciphertext: ciphertext_b64,
-        nonce_array: Vec::new(),
-        nonce: nonce_b64,
-        salt: salt_b64,
-        version,
-    })
+    Ok(EncryptedData { ciphertext: ciphertext_b64, nonce: nonce_b64, salt: salt_b64, version })
 }
 
 /// Decrypt data with a password
@@ -247,20 +225,29 @@ pub fn decrypt_data(encrypted: &EncryptedData, password: &str) -> Result<Vec<u8>
     // Zeroize intermediate derived key material before decryption (cipher holds expanded key)
     drop(key_bytes_vec);
 
-    // Decrypt with AAD for v2, legacy v1 without AAD (strict per version)
-    if version >= 2 {
-        let aad = encryption_aad(&encrypted.salt, version);
-        cipher
-            .decrypt(&nonce, Payload { msg: &ciphertext, aad: &aad })
-            .map_err(|_| EncryptionError::DecryptionError)
-    } else {
-        cipher.decrypt(&nonce, ciphertext.as_ref()).map_err(|_| EncryptionError::DecryptionError)
+    // Decrypt with AAD binding salt+version (v2+ only; legacy formats rejected).
+    if version < 2 {
+        return Err(EncryptionError::InvalidFormat(
+            "Unsupported legacy encryption format version".to_string(),
+        ));
     }
+    let aad = encryption_aad(&encrypted.salt, version);
+    cipher
+        .decrypt(&nonce, Payload { msg: &ciphertext, aad: &aad })
+        .map_err(|_| EncryptionError::DecryptionError)
 }
+
+const MIN_PASSWORD_LEN: usize = 8;
 
 fn validate_password(password: &str) -> Result<(), EncryptionError> {
     if password.is_empty() {
         return Err(EncryptionError::InvalidInput("Password cannot be empty".to_string()));
+    }
+    if password.len() < MIN_PASSWORD_LEN {
+        return Err(EncryptionError::InvalidInput(format!(
+            "Password must be at least {} bytes",
+            MIN_PASSWORD_LEN
+        )));
     }
     if password.len() > crate::MAX_PASSWORD_LEN {
         return Err(EncryptionError::InvalidInput(format!(
@@ -275,17 +262,8 @@ const MIN_SALT_LEN: usize = 16;
 const MAX_SALT_LEN: usize = 64;
 
 fn decode_salt(salt_b64: &str) -> Result<Vec<u8>, EncryptionError> {
-    // STRICT แต่ต้องรองรับ legacy SaltString (B64Unpadded 22 อักขระ) ไม่งั้น wallet เก่าถอดไม่ได้ -> Invalid password
     let bytes = general_purpose::STANDARD
         .decode(salt_b64)
-        .or_else(|_| {
-            let mut s = salt_b64.to_string();
-            let rem = s.len() % 4;
-            if rem != 0 {
-                s.extend(std::iter::repeat_n('=', 4 - rem));
-            }
-            general_purpose::STANDARD.decode(&s)
-        })
         .map_err(|_| EncryptionError::InvalidFormat("Invalid salt format".to_string()))?;
     if bytes.len() < MIN_SALT_LEN {
         return Err(EncryptionError::InvalidFormat(format!(
@@ -310,10 +288,10 @@ pub(super) fn derive_key_for_version(
     version: u32,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>, EncryptionError> {
     let password_zero = zeroize::Zeroizing::new(password.as_bytes().to_vec());
-    let params = crate::hashs::argon2::argon2_params_for_version(version).map_err(|e| {
+    let params = laza_crypto::hashs::argon2::argon2_params_for_version(version).map_err(|e| {
         EncryptionError::KeyDerivationError(format!("Invalid Argon2 parameters: {e}"))
     })?;
-    crate::hashs::argon2::derive_key_argon2id(&password_zero, salt, params)
+    laza_crypto::hashs::argon2::derive_key_argon2id(&password_zero, salt, params)
         .map_err(|e| EncryptionError::KeyDerivationError(e.to_string()))
 }
 
@@ -343,22 +321,6 @@ fn encryption_error_to_io(error: EncryptionError) -> io::Error {
         _ => ErrorKind::Other,
     };
     io::Error::new(kind, error)
-}
-
-/// Upgrade legacy encrypted data to new base64 format (explicit migration only, no implicit fallback in decrypt)
-pub fn upgrade_encrypted_data(old_data: EncryptedData) -> EncryptedData {
-    if !old_data.ciphertext_array.is_empty() && old_data.ciphertext.is_empty() {
-        EncryptedData {
-            ciphertext: general_purpose::STANDARD.encode(&old_data.ciphertext_array),
-            ciphertext_array: Vec::new(),
-            nonce: general_purpose::STANDARD.encode(&old_data.nonce_array),
-            nonce_array: Vec::new(),
-            salt: old_data.salt,
-            version: old_data.version,
-        }
-    } else {
-        old_data
-    }
 }
 
 /// Encrypt a string with a password

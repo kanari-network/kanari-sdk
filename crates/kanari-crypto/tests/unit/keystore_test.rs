@@ -93,12 +93,12 @@ fn test_keystore_remove_wallet() {
     let address = "0xtest";
     let encrypted_data = create_test_encrypted_data();
 
-    keystore.keys.insert(address.to_string(), encrypted_data);
+    keystore.add_wallet(address, encrypted_data).unwrap();
     assert!(keystore.wallet_exists(address));
 
     keystore.remove_wallet(address).unwrap();
 
-    // Should be removed from memory even if save fails
+    // Removed from the persisted keystore state returned by atomic transact.
     assert!(!keystore.keys.contains_key(address));
 }
 
@@ -184,22 +184,6 @@ fn test_keystore_remove_mnemonic() {
 }
 
 #[test]
-fn test_keystore_statistics() {
-    let mut keystore = Keystore::new();
-
-    keystore.keys.insert("0x1".to_string(), create_test_encrypted_data());
-    keystore.keys.insert("0x2".to_string(), create_test_encrypted_data());
-    keystore.mnemonic.mnemonic_phrase_encryption = Some(create_test_encrypted_data());
-    keystore.mnemonic.addresses = vec!["0x1".to_string()];
-
-    let stats = keystore.statistics();
-
-    assert_eq!(stats.total_keys, 2);
-    assert!(stats.has_mnemonic);
-    assert_eq!(stats.mnemonic_addresses, 1);
-}
-
-#[test]
 fn test_keystore_version() {
     let _keystore = Keystore::new();
     // When created via default(), version may be empty string
@@ -279,4 +263,63 @@ fn test_validate_detects_corrupted_entry_via_helper() {
     keystore.keys.insert("0xdeadbeef".to_string(), invalid);
     let res = keystore.validate();
     assert!(res.is_err());
+}
+
+#[test]
+fn test_keystore_transact_prevents_lost_updates_and_keeps_lock_file() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path().join("kanari.keystore");
+
+    // Initialize the keystore file once.
+    Keystore::transact(&path, |_ks| Ok(())).unwrap();
+
+    let threads = 4usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::new();
+    for i in 0..threads {
+        let path = path.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            // Encrypt BEFORE taking the keystore lock: Argon2 takes seconds
+            // under load, and doing it inside the transaction would hold
+            // the exclusive lock long enough to starve sibling threads.
+            let encrypted = create_test_encrypted_data();
+            Keystore::transact(&path, |ks| {
+                let addr = format!("0x{i:04x}");
+                ks.keys.insert(addr, encrypted.clone());
+                Ok(())
+            })
+            .unwrap();
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let loaded = Keystore::load_from_path(&path).unwrap();
+    assert_eq!(loaded.keys.len(), threads);
+
+    // H-1: lock file must remain on disk (never unlinked) so concurrent
+    // lockers always coordinate on the same inode.
+    assert!(path.with_extension("lock").exists());
+}
+
+#[test]
+fn test_load_does_not_rewrite_unchanged_keystore() {
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path().join("kanari.keystore");
+
+    let mut ks = Keystore::load_from_path(&path).unwrap();
+    ks.add_wallet("0xabc", create_test_encrypted_data()).unwrap();
+    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+    // A read-only load of an already-upgraded keystore must not rewrite it.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let _loaded = Keystore::load_from_path(&path).unwrap();
+    let after = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(before, after, "load_from_path must not rewrite unchanged keystore");
 }

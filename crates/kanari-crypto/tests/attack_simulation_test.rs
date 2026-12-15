@@ -3,12 +3,15 @@
 
 use base64::{Engine as _, engine::general_purpose};
 use kanari_crypto::{
-    CurveType, MAX_PASSWORD_LEN, RateLimiter, SignatureError, StreamEncryptionHeader, decrypt_data,
-    decrypt_stream, encrypt_data, encrypt_stream, generate_keypair,
+    MAX_PASSWORD_LEN, StreamEncryptionHeader, decrypt_data, decrypt_stream, encrypt_data,
+    encrypt_stream,
     hd_wallet::{HdError, derive_multiple_addresses},
     is_password_strong,
-    keys::{KeyError, generate_mnemonic, keypair_from_private_key},
     keystore::{Keystore, KeystoreError},
+};
+use laza_crypto::{
+    CurveType, SignatureError, generate_keypair,
+    keys::{KeyError, generate_mnemonic, keypair_from_private_key},
     signatures::{sign_message, verify_signature_with_curve},
     verify_signature,
 };
@@ -440,17 +443,4 @@ fn attack_simulation_password_policy_and_lockout_behave_defensively() {
     let alphabet = b"abcdefghijABCDEFGHIJ0123456789!@#";
     let oversized: String = (0..1500).map(|i| alphabet[i % alphabet.len()] as char).collect();
     assert!(!is_password_strong(&oversized));
-
-    let mut limiter = RateLimiter::new(3, 60);
-    let actor = "attacker-ip:203.0.113.7";
-    assert!(limiter.check_allowed(actor));
-    limiter.record_failure(actor);
-    assert!(limiter.check_allowed(actor), "below max_attempts must not lock");
-    limiter.record_failure(actor);
-    assert!(limiter.check_allowed(actor), "below max_attempts must not lock");
-    limiter.record_failure(actor);
-    assert!(!limiter.check_allowed(actor), "reaching max_attempts must lock");
-    assert!(limiter.get_lockout_remaining(actor).is_some());
-    limiter.record_success(actor);
-    assert!(limiter.check_allowed(actor));
 }

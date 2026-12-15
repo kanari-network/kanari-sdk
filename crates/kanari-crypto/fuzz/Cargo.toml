@@ -12,9 +12,11 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
+serde_json = "1.0.157"
 
 [dependencies.kanari-crypto]
 path = ".."
+
 
 [[bin]]
 name = "fuzz-target-1"
@@ -61,6 +63,13 @@ bench = false
 [[bin]]
 name = "zklogin-bundle"
 path = "fuzz_targets/zklogin_bundle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "malformed-parsers"
+path = "fuzz_targets/malformed_parsers.rs"
 test = false
 doc = false
 bench = false

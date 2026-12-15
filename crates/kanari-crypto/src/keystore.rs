@@ -17,10 +17,8 @@ const MAX_KEYSTORE_KEYS: usize = 10_000;
 use crate::encryption::EncryptedData;
 
 mod path;
-mod statistics;
 mod storage;
 pub use path::{get_keystore_path, keystore_exists};
-pub use statistics::KeystoreStatistics;
 
 /// Errors related to keystore operations
 #[derive(Error, Debug)]
@@ -54,6 +52,9 @@ pub enum KeystoreError {
 
     #[error("Invalid path: {0}")]
     InvalidPath(String),
+
+    #[error("Insecure keystore permissions at {path}: {reason}")]
+    InsecurePermissions { path: String, reason: String },
 }
 
 /// Structure representing the keystore file
@@ -134,27 +135,67 @@ impl Keystore {
             return Ok(Self::with_storage_path(Some(keystore_path)));
         }
 
-        let guard = storage::acquire_shared_lock(&keystore_path)?;
+        // Refuse to read credentials from a file other local users can
+        // read or write. This runs before any decryption attempt.
+        storage::verify_secure_permissions(&keystore_path)?;
 
-        // Load the keystore data
-        let keystore_data = storage::read_to_string(&keystore_path)?;
-        let mut keystore: Keystore = serde_json::from_str(&keystore_data)?;
+        // Fast path: shared lock, read-only. A load that needs no format
+        // migration never rewrites the file (or its mtime).
+        let keystore = {
+            let _guard = storage::acquire_shared_lock(&keystore_path)?;
+            let keystore_data = storage::read_to_string(&keystore_path)?;
+            serde_json::from_str::<Keystore>(&keystore_data)?
+        };
+
+        let mut keystore = keystore;
         keystore.storage_path = Some(keystore_path);
-
-        // Upgrade any keys that might be using the old format
-        for encrypted_data in keystore.keys.values_mut() {
-            *encrypted_data = crate::encryption::upgrade_encrypted_data(encrypted_data.clone());
-        }
-
-        // Save if any changes were made (conversion from array to base64)
-        drop(guard); // Release read lock before attempting write
-        keystore.save()?;
-
         Ok(keystore)
     }
 
-    /// Save keystore to disk with atomic write
+    /// Atomically load, mutate, and save a keystore under one exclusive lock.
+    ///
+    /// This is the safe path for read-modify-write updates: it prevents lost
+    /// updates when multiple processes/threads mutate the same keystore file.
+    /// The closure must mutate the keystore in memory only; do not call
+    /// [`Self::save`] from inside the closure.
+    pub fn transact(
+        keystore_path: impl Into<PathBuf>,
+        f: impl FnOnce(&mut Keystore) -> Result<(), KeystoreError>,
+    ) -> Result<Keystore, KeystoreError> {
+        let keystore_path = keystore_path.into();
+        storage::ensure_parent_dir(&keystore_path)?;
+        let _guard = storage::acquire_exclusive_lock(&keystore_path)?;
+
+        let mut keystore = if keystore_path.exists() {
+            storage::verify_secure_permissions(&keystore_path)?;
+            let data = storage::read_to_string(&keystore_path)?;
+            serde_json::from_str::<Keystore>(&data)?
+        } else {
+            Keystore::with_storage_path(Some(keystore_path.clone()))
+        };
+        keystore.storage_path = Some(keystore_path.clone());
+
+        f(&mut keystore)?;
+        keystore.write_locked()?;
+        Ok(keystore)
+    }
+
+    /// Save keystore to disk with atomic write.
     pub fn save(&mut self) -> Result<(), KeystoreError> {
+        let keystore_path = self.storage_path.clone().unwrap_or_else(get_keystore_path);
+        storage::ensure_parent_dir(&keystore_path)?;
+
+        let _guard = storage::acquire_exclusive_lock(&keystore_path)?;
+        self.write_locked()?;
+
+        // Lock is released when `_guard` is dropped at function exit
+
+        Ok(())
+    }
+
+    /// Serialize and atomically publish the keystore while the caller holds
+    /// the exclusive keystore lock. Never call this without that lock.
+    fn write_locked(&mut self) -> Result<(), KeystoreError> {
         let keystore_path = self.storage_path.clone().unwrap_or_else(get_keystore_path);
         storage::ensure_parent_dir(&keystore_path)?;
 
@@ -167,26 +208,26 @@ impl Keystore {
         );
 
         let keystore_data = serde_json::to_string_pretty(self)?;
-        let _guard = storage::acquire_exclusive_lock(&keystore_path)?;
-        storage::atomic_write_string(&keystore_path, &keystore_data)?;
-
-        // Lock is released when `_guard` is dropped at function exit
-
-        Ok(())
+        storage::atomic_write_string(&keystore_path, &keystore_data)
     }
 
-    /// Add a wallet to the keystore
+    /// Add a wallet to the keystore (atomic load-mutate-save).
     pub fn add_wallet(
         &mut self,
         address: &str,
         encrypted_data: EncryptedData,
     ) -> Result<(), KeystoreError> {
-        // Prevent DoS via excessive key count
-        if !self.keys.contains_key(address) && self.keys.len() >= MAX_KEYSTORE_KEYS {
-            return Err(KeystoreError::InvalidFormat);
-        }
-        self.keys.insert(address.to_string(), encrypted_data);
-        self.save()?;
+        let path = self.storage_path.clone().unwrap_or_else(get_keystore_path);
+        let address = address.to_string();
+        let encrypted_data = encrypted_data.clone();
+        let updated = Keystore::transact(path, |ks| {
+            if !ks.keys.contains_key(&address) && ks.keys.len() >= MAX_KEYSTORE_KEYS {
+                return Err(KeystoreError::InvalidFormat);
+            }
+            ks.keys.insert(address.clone(), encrypted_data.clone());
+            Ok(())
+        })?;
+        *self = updated;
         Ok(())
     }
 
@@ -195,16 +236,19 @@ impl Keystore {
         self.keys.get(address)
     }
 
-    /// Remove a wallet from the keystore
+    /// Remove a wallet from the keystore (atomic load-mutate-save).
     pub fn remove_wallet(&mut self, address: &str) -> Result<(), KeystoreError> {
-        if self.keys.remove(address).is_none() {
-            return Err(KeystoreError::KeyNotFound(address.to_string()));
-        }
-
-        // Also remove from mnemonic addresses if present
-        self.mnemonic.addresses.retain(|addr| addr != address);
-
-        self.save()?;
+        let path = self.storage_path.clone().unwrap_or_else(get_keystore_path);
+        let address = address.to_string();
+        let updated = Keystore::transact(path, |ks| {
+            if ks.keys.remove(&address).is_none() {
+                return Err(KeystoreError::KeyNotFound(address.clone()));
+            }
+            // Also remove from mnemonic addresses if present
+            ks.mnemonic.addresses.retain(|addr| addr != &address);
+            Ok(())
+        })?;
+        *self = updated;
         Ok(())
     }
 
@@ -218,15 +262,21 @@ impl Keystore {
         self.keys.keys().cloned().collect()
     }
 
-    /// Set encrypted mnemonic phrase
+    /// Set encrypted mnemonic phrase (atomic load-mutate-save).
     pub fn set_mnemonic(
         &mut self,
         encrypted_mnemonic: EncryptedData,
         addresses: Vec<String>,
     ) -> Result<(), KeystoreError> {
-        self.mnemonic.mnemonic_phrase_encryption = Some(encrypted_mnemonic);
-        self.mnemonic.addresses = addresses;
-        self.save()?;
+        let path = self.storage_path.clone().unwrap_or_else(get_keystore_path);
+        let encrypted_mnemonic = encrypted_mnemonic.clone();
+        let addresses = addresses.clone();
+        let updated = Keystore::transact(path, |ks| {
+            ks.mnemonic.mnemonic_phrase_encryption = Some(encrypted_mnemonic.clone());
+            ks.mnemonic.addresses = addresses.clone();
+            Ok(())
+        })?;
+        *self = updated;
         Ok(())
     }
 
@@ -240,20 +290,15 @@ impl Keystore {
         &self.mnemonic.addresses
     }
 
-    /// Add address to mnemonic-derived addresses
-    pub fn add_mnemonic_address(&mut self, address: &str) -> Result<(), KeystoreError> {
-        if !self.mnemonic.addresses.contains(&address.to_string()) {
-            self.mnemonic.addresses.push(address.to_string());
-            self.save()?;
-        }
-        Ok(())
-    }
-
-    /// Remove mnemonic and all associated data
+    /// Remove mnemonic and all associated data (atomic load-mutate-save).
     pub fn remove_mnemonic(&mut self) -> Result<(), KeystoreError> {
-        self.mnemonic.mnemonic_phrase_encryption = None;
-        self.mnemonic.addresses.clear();
-        self.save()?;
+        let path = self.storage_path.clone().unwrap_or_else(get_keystore_path);
+        let updated = Keystore::transact(path, |ks| {
+            ks.mnemonic.mnemonic_phrase_encryption = None;
+            ks.mnemonic.addresses.clear();
+            Ok(())
+        })?;
+        *self = updated;
         Ok(())
     }
 
@@ -317,17 +362,6 @@ impl Keystore {
         }
 
         Ok(())
-    }
-
-    /// Get keystore statistics
-    pub fn statistics(&self) -> KeystoreStatistics {
-        KeystoreStatistics {
-            total_keys: self.keys.len(),
-            has_mnemonic: self.has_mnemonic(),
-            mnemonic_addresses: self.mnemonic.addresses.len(),
-            version: self.version.clone(),
-            last_modified: self.last_modified,
-        }
     }
 }
 

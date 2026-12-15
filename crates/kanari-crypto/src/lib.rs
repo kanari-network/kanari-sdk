@@ -51,7 +51,7 @@
 //!
 //! ## Generate Keys
 //! ```rust
-//! use kanari_crypto::{generate_keypair, CurveType};
+//! use laza_crypto::{generate_keypair, CurveType};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! // Classical ECC
@@ -69,8 +69,8 @@
 //!
 //! ## Sign Messages
 //! ```rust
-//! use kanari_crypto::{generate_keypair, CurveType};
-//! use kanari_crypto::signatures::sign_message;
+//! use laza_crypto::{generate_keypair, CurveType};
+//! use laza_crypto::signatures::sign_message;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let keypair = generate_keypair(CurveType::Dilithium3)?;
@@ -82,8 +82,8 @@
 //!
 //! ## Verify Signatures (Recommended: Use Tagged Addresses)
 //! ```rust
-//! use kanari_crypto::{generate_keypair, verify_signature, CurveType};
-//! use kanari_crypto::signatures::sign_message;
+//! use laza_crypto::{generate_keypair, verify_signature, CurveType};
+//! use laza_crypto::signatures::sign_message;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let keypair = generate_keypair(CurveType::Dilithium3)?;
@@ -129,24 +129,43 @@
 //! | **Hybrid** | Applies per-curve | Mixed | Partial |
 //!
 
-pub mod audit;
-pub mod backup;
 pub mod compression;
 pub mod encryption;
-pub mod hashs;
 pub mod hd_wallet;
-pub mod key_rotation;
-pub mod keys;
 pub mod keystore;
 pub mod security;
-pub mod signatures;
-pub mod traits;
 pub mod wallet;
+
+/// Primitives live in the separate `mika-crypto` crate; kanari-crypto is
+/// the only direct consumer and re-exports them for downstream crates.
+pub use laza_crypto::{hashs, keys, signatures};
 
 // Re-export signature functionality
 pub use signatures::{
     BatchVerificationItem, SignatureError, verify_batch_tagged, verify_batch_with_curve,
     verify_signature,
+};
+
+// Re-export key generation functions
+pub use keys::{
+    AlgorithmFamily, AlgorithmMetadata, CurveType, EncapsulationResult, KemKeyPair, KeyError,
+    KeyPair, MlKemLevel, UsageProfile, decapsulate, decapsulate_with_level, encapsulate,
+    encapsulate_signed, encapsulate_with_level, generate_hybrid_ed25519_dilithium3_keypair,
+    generate_hybrid_k256_dilithium3_keypair, generate_keypair, generate_keypair_with_level,
+    generate_mlkem_keypair, keypair_from_mnemonic, keypair_from_private_key, keypair_from_seed,
+    keypair_from_seed_with_level, mlkem_keypair_from_seed, verify_encapsulation,
+};
+
+// Re-export hash functionality
+pub use hashs as hash;
+pub use hashs::{
+    HashAlgorithm, HmacError, hash_data, hash_data_blake3, hash_data_blake3_array,
+    hash_data_blake3_chunks, hash_data_blake3_chunks_array, hash_data_sha2_256,
+    hash_data_sha2_256_chunks, hash_data_sha2_512, hash_data_sha2_512_chunks,
+    hash_data_sha3_256_chunks, hash_data_sha3_512, hash_data_sha3_512_chunks, hash_data_shake256,
+    hash_data_shake256_chunks, hash_data_shake256_custom, hash_data_shake256_custom_chunks,
+    hash_data_with_algorithm, hash_data_with_algorithm_chunks, hkdf, hkdf_expand, hkdf_extract,
+    hmac_with_algorithm,
 };
 
 // Re-export encryption functionality - now using actual functions from the module
@@ -166,52 +185,7 @@ pub use wallet::{
 // Re-export keystore functionality
 pub use keystore::{Keystore, get_keystore_path, keystore_exists};
 
-// Re-export compression functionality
-pub use compression::{compress_data, decompress_data};
-
-// Re-export key generation functions
-pub use keys::{
-    AlgorithmFamily, AlgorithmMetadata, CurveType, EncapsulationResult, KemKeyPair, KeyError,
-    KeyPair, MlKemLevel, UsageProfile, decapsulate, decapsulate_with_level, encapsulate,
-    encapsulate_signed, encapsulate_with_level, generate_hybrid_ed25519_dilithium3_keypair,
-    generate_hybrid_k256_dilithium3_keypair, generate_keypair, generate_keypair_with_level,
-    generate_mlkem_keypair, keypair_from_mnemonic, keypair_from_private_key, keypair_from_seed,
-    keypair_from_seed_with_level, mlkem_keypair_from_seed, verify_encapsulation,
-};
-
-// Re-export primitive trait layer
-pub use traits::{
-    CryptoSigner, CryptoVerifier, PublicKeyVerifier, TaggedAddressVerifier, all_algorithm_metadata,
-    recommended_curves_for_usage,
-};
-
 // Re-export security policy helpers
 pub use security::{
-    MAX_PASSWORD_LEN, MIN_RECOMMENDED_PASSWORD_LENGTH, RateLimiter, SECURITY_LEVEL,
-    get_current_timestamp, is_password_strong, security_info, version,
-};
-
-// Re-export key rotation functionality
-pub use key_rotation::{
-    KeyMetadata, KeyRotationError, KeyRotationManager, KeyRotationPolicy, RotationStatistics,
-};
-
-// Re-export audit functionality
-pub use audit::{
-    AuditEntry, AuditError, AuditLogger, EventSeverity, SecurityEvent, create_default_logger,
-    get_default_audit_log_path,
-};
-
-// Re-export backup functionality
-pub use backup::{BackupError, BackupInfo, BackupManager, BackupMetadata, EncryptedBackup};
-
-// Re-export hash functionality
-pub use hashs as hash;
-pub use hashs::{
-    HashAlgorithm, hash_data, hash_data_blake3, hash_data_blake3_array, hash_data_blake3_chunks,
-    hash_data_blake3_chunks_array, hash_data_sha2_256, hash_data_sha2_256_chunks,
-    hash_data_sha2_512, hash_data_sha2_512_chunks, hash_data_sha3_256_chunks, hash_data_sha3_512,
-    hash_data_sha3_512_chunks, hash_data_shake256, hash_data_shake256_chunks,
-    hash_data_shake256_custom, hash_data_shake256_custom_chunks, hash_data_with_algorithm,
-    hash_data_with_algorithm_chunks,
+    MAX_PASSWORD_LEN, MIN_RECOMMENDED_PASSWORD_LENGTH, get_current_timestamp, is_password_strong,
 };

@@ -3,9 +3,9 @@
 
 #![no_main]
 
+use kanari_crypto::is_password_strong;
 use kanari_crypto::{
-    HashAlgorithm, hash_data, hash_data_with_algorithm, is_password_strong,
-    signatures::secure_clear,
+    HashAlgorithm, hash_data, hash_data_with_algorithm, signatures::secure_clear,
 };
 use libfuzzer_sys::fuzz_target;
 

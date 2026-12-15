@@ -8,9 +8,9 @@
 //! `Kanari-HD-v2` SHAKE256 domain with a per-curve label, so one path never
 //! reuses scalar material across curves and no legacy derivation remains.
 
-use crate::keys::keypair_from_seed;
-use crate::keys::{CurveType, KeyPair};
 use bip39::{Language, Mnemonic};
+use laza_crypto::keys::keypair_from_seed;
+use laza_crypto::keys::{CurveType, KeyPair};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use thiserror::Error;
@@ -83,7 +83,7 @@ pub fn derive_keypair_from_path(
     let seed = Zeroizing::new(mnemonic.to_seed(password));
     let curve_label = curve.to_string();
 
-    let material = Zeroizing::new(crate::hashs::hash_data_shake256_custom_chunks(
+    let material = Zeroizing::new(laza_crypto::hashs::hash_data_shake256_custom_chunks(
         &[
             HD_DOMAIN.as_bytes(),
             &[0u8],
