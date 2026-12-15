@@ -22,9 +22,9 @@ mod hash;
 mod sparse_merkle;
 pub use sparse_merkle::SmtNodeOverlay;
 pub use sparse_merkle::SparseMerkleTree;
-pub use sparse_merkle::compute_sparse_root;
 pub use sparse_merkle::default_hashes;
 pub use sparse_merkle::verify_proof;
+pub use sparse_merkle::{compute_sparse_root, compute_sparse_root_refs};
 
 pub use hash::*;
 mod merkle;

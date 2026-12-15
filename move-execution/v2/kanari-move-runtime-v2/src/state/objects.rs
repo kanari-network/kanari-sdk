@@ -108,13 +108,13 @@ impl StateManager {
     /// `module:` writes that bypassed the apply path have no `Package`
     /// object and stay excluded. A present `module_index` entry is still
     /// BCS-validated so a corrupt canonical index fails closed.
-    fn canonical_module_keep_keys(items: &[(&Vec<u8>, &Vec<u8>)]) -> Result<CanonicalModuleKeys> {
+    fn canonical_module_keep_keys(items: &[(&[u8], &[u8])]) -> Result<CanonicalModuleKeys> {
         use kanari_types::package::{Package, PackageModule};
         use rayon::prelude::*;
         let mut object_items = Vec::with_capacity(items.len());
-        let mut present_module_keys: Vec<&Vec<u8>> = Vec::new();
+        let mut present_module_keys: Vec<&[u8]> = Vec::new();
         for (key, value) in items.iter().copied() {
-            if key.as_slice() == MODULE_INDEX_KEY {
+            if key == MODULE_INDEX_KEY {
                 bcs::from_bytes::<Vec<String>>(value)
                     .context("Malformed canonical module index")?;
             } else if key.starts_with(b"module:") {
@@ -166,9 +166,7 @@ impl StateManager {
         // surface loudly instead of vanishing silently. Warn once per key:
         // this runs on every root computation and must not spam per checkpoint.
         for key in present_module_keys {
-            if !canonical_module_keys.contains(key.as_slice())
-                && Self::warn_once_uncovered_module_key(key)
-            {
+            if !canonical_module_keys.contains(key) && Self::warn_once_uncovered_module_key(key) {
                 log::warn!(
                     "[StateManager] module key without Package coverage excluded from state root: {}",
                     String::from_utf8_lossy(key)
@@ -181,21 +179,22 @@ impl StateManager {
     pub(crate) fn retain_canonical_state_root_entries(
         entries: &mut BTreeMap<Vec<u8>, Vec<u8>>,
     ) -> Result<()> {
-        let items: Vec<(&Vec<u8>, &Vec<u8>)> = entries.iter().collect();
-        let canonical_module_keys = Self::canonical_module_keep_keys(&items)?;
-        entries.retain(|key, _| {
-            Self::is_canonical_state_root_key(key) || canonical_module_keys.contains(key.as_slice())
-        });
+        let mut refs: Vec<(&[u8], &[u8])> =
+            entries.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+        Self::retain_canonical_state_root_entries_refs(&mut refs)?;
+        let kept: ahash::AHashSet<Vec<u8>> = refs.iter().map(|(k, _)| (*k).to_vec()).collect();
+        entries.retain(|key, _| kept.contains(key.as_slice()));
         Ok(())
     }
 
-    pub(crate) fn retain_canonical_state_root_entries_vec(
-        entries: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    /// Borrowed-entry retain for callers merging borrowed store/overlay
+    /// views without cloning every value.
+    pub(crate) fn retain_canonical_state_root_entries_refs(
+        entries: &mut Vec<(&[u8], &[u8])>,
     ) -> Result<()> {
-        let items: Vec<(&Vec<u8>, &Vec<u8>)> = entries.iter().map(|(k, v)| (k, v)).collect();
-        let canonical_module_keys = Self::canonical_module_keep_keys(&items)?;
+        let canonical_module_keys = Self::canonical_module_keep_keys(entries)?;
         entries.retain(|(key, _)| {
-            Self::is_canonical_state_root_key(key) || canonical_module_keys.contains(key.as_slice())
+            Self::is_canonical_state_root_key(key) || canonical_module_keys.contains(*key)
         });
         Ok(())
     }

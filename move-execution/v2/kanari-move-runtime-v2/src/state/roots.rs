@@ -66,18 +66,20 @@ impl StateManager {
         let profile = kanari_types::env::env_flag("KANARI_STATE_ROOT_PROFILE");
         let profile_started_at = std::time::Instant::now();
         if self.overlay.is_empty() {
-            let mut entries = self
+            let entries = self
                 .store
                 .logical_entries_filtered(root_collect_key)
                 .context("Failed to read canonical state entries")?;
             let collected_at = std::time::Instant::now();
-            Self::retain_canonical_state_root_entries_vec(&mut entries)?;
+            let mut refs: Vec<(&[u8], &[u8])> =
+                entries.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+            Self::retain_canonical_state_root_entries_refs(&mut refs)?;
             let retained_at = std::time::Instant::now();
-            let root = smt::compute_sparse_root(&entries).to_vec();
+            let root = smt::compute_sparse_root_refs(&refs).to_vec();
             if profile {
                 eprintln!(
                     "state root profile: entries={} collect={:.6}s retain={:.6}s sparse={:.6}s total={:.6}s",
-                    entries.len(),
+                    refs.len(),
                     collected_at.duration_since(profile_started_at).as_secs_f64(),
                     retained_at.duration_since(collected_at).as_secs_f64(),
                     std::time::Instant::now().duration_since(retained_at).as_secs_f64(),
@@ -88,22 +90,25 @@ impl StateManager {
         }
 
         // `logical_entries` is key-sorted and `overlay` is a BTreeMap, so merge
-        // the two sorted streams directly instead of rebuilding a BTreeMap
-        // (and re-cloning every overlay value through map insertion).
+        // the two sorted streams directly instead of rebuilding a BTreeMap.
+        // Entries are borrowed from the store snapshot and the overlay
+        // (no per-entry value clones); retention and hashing read through
+        // the same slices the owned merge used to materialize.
         let base_entries = self
             .store
             .logical_entries_filtered(root_collect_key)
             .context("Failed to read canonical state entries")?;
-        let mut entries: Vec<(Vec<u8>, Vec<u8>)> =
+        let mut refs: Vec<(&[u8], &[u8])> =
             Vec::with_capacity(base_entries.len() + self.overlay.len());
-        let mut base_iter = base_entries.into_iter().peekable();
+        let mut base_iter = base_entries.iter().peekable();
         for (key, val_opt) in self.overlay.iter() {
             if !root_collect_key(key) {
                 continue;
             }
             while let Some((base_key, _)) = base_iter.peek() {
                 if base_key.as_slice() < key.as_slice() {
-                    entries.push(base_iter.next().expect("peeked entry"));
+                    let (base_key, base_val) = base_iter.next().expect("peeked entry");
+                    refs.push((base_key.as_slice(), base_val.as_slice()));
                 } else {
                     break;
                 }
@@ -112,25 +117,25 @@ impl StateManager {
                 Some((base_key, _)) if base_key.as_slice() == key.as_slice() => {
                     base_iter.next();
                     if let Some(val) = val_opt {
-                        entries.push((key.clone(), val.clone()));
+                        refs.push((key.as_slice(), val.as_slice()));
                     }
                 }
                 _ => {
                     if let Some(val) = val_opt {
-                        entries.push((key.clone(), val.clone()));
+                        refs.push((key.as_slice(), val.as_slice()));
                     }
                 }
             }
         }
-        entries.extend(base_iter);
+        refs.extend(base_iter.map(|(k, v)| (k.as_slice(), v.as_slice())));
         let merged_at = std::time::Instant::now();
-        Self::retain_canonical_state_root_entries_vec(&mut entries)?;
+        Self::retain_canonical_state_root_entries_refs(&mut refs)?;
         let retained_at = std::time::Instant::now();
-        let root = smt::compute_sparse_root(&entries).to_vec();
+        let root = smt::compute_sparse_root_refs(&refs).to_vec();
         if profile {
             eprintln!(
                 "state root profile: entries={} collect_merge={:.6}s retain={:.6}s sparse={:.6}s total={:.6}s",
-                entries.len(),
+                refs.len(),
                 merged_at.duration_since(profile_started_at).as_secs_f64(),
                 retained_at.duration_since(merged_at).as_secs_f64(),
                 std::time::Instant::now().duration_since(retained_at).as_secs_f64(),

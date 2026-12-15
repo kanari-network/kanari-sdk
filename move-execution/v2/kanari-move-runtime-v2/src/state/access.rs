@@ -114,9 +114,6 @@ impl StateManager {
         I: IntoIterator<Item = Vec<u8>>,
     {
         let mut batch_keys: Vec<Vec<u8>> = keys.into_iter().collect();
-        if batch_keys.is_empty() {
-            return Ok(());
-        }
         // Deterministic application order for the counters below. The
         // comparator is a total order over keys, so parallel sorting
         // yields the identical sequence (duplicates are adjacent either
@@ -125,11 +122,27 @@ impl StateManager {
         batch_keys.par_sort_unstable_by(|a, b| kanari_types::bcs_codec::serialized_key_cmp(a, b));
         batch_keys.dedup();
 
+        self.advance_access_versions_for_unique_keys(batch_keys)
+    }
+
+    /// Bump version counters for keys the caller has already proven unique
+    /// within this batch (for example behind the owned fast paths' duplicate
+    /// check). Skips the sort/dedup pass of
+    /// [`Self::advance_access_versions_for_keys`]; per-key increments are
+    /// independent, so application order cannot change the resulting
+    /// counters.
+    pub(crate) fn advance_access_versions_for_unique_keys(
+        &mut self,
+        keys: Vec<Vec<u8>>,
+    ) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
         let epoch = self.access_epoch.checked_add(1).context("State access epoch overflow")?;
         self.access_epoch = epoch;
 
         let versions = std::sync::Arc::make_mut(&mut self.access_versions);
-        for key in batch_keys {
+        for key in keys {
             if let Some(slot) = versions.get_mut(key.as_slice()) {
                 *slot = slot.checked_add(1).context("State access version overflow")?;
             } else {
