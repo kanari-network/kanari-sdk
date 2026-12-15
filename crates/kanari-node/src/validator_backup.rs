@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::BTreeMap,
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -11,15 +10,12 @@ use std::{
 
 use anyhow::{Context, Result};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
-use kanari_core::{
-    BlockchainEngine, engine::StateSnapshot, read_json_file, write_json_pretty_atomically,
-};
+use kanari_core::{BlockchainEngine, engine::StateSnapshot, read_json_file};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 use tracing::info;
 use zeroize::Zeroizing;
 
-const BACKUP_FORMAT_VERSION: u32 = 1;
 const BACKUP_FORMAT_VERSION_V2: u32 = 2;
 const BACKUP_PASSWORD_ENV: &str = "KANARI_VALIDATOR_BACKUP_PASSWORD";
 const BACKUP_V2_MAGIC: &[u8] = b"KANARI_VALIDATOR_BACKUP_V2\n";
@@ -28,22 +24,6 @@ const BACKUP_COPY_BUFFER_SIZE: usize = 128 * 1024;
 const MAX_BACKUP_V2_COMPRESSED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_BACKUP_V2_ENTRY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_BACKUP_V2_RECORDS: usize = 100_000;
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ValidatorBackupPayload {
-    format_version: u32,
-    network: String,
-    created_unix_seconds: u64,
-    state_snapshot: Vec<u8>,
-    files: BTreeMap<String, Vec<u8>>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct EncryptedValidatorBackup {
-    format_version: u32,
-    payload_sha3_256: String,
-    encrypted_payload: kanari_crypto::EncryptedData,
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct EncryptedValidatorBackupV2Header {
@@ -93,17 +73,6 @@ fn backup_password() -> Result<Zeroizing<String>> {
         anyhow::bail!("{BACKUP_PASSWORD_ENV} must contain at least 12 characters");
     }
     Ok(password)
-}
-
-fn add_required_file(
-    files: &mut BTreeMap<String, Vec<u8>>,
-    archive_name: &str,
-    source: &Path,
-) -> Result<()> {
-    let bytes = fs::read(source)
-        .with_context(|| format!("Failed to read required backup file {}", source.display()))?;
-    files.insert(archive_name.to_string(), bytes);
-    Ok(())
 }
 
 struct HashingWriter<W: Write> {
@@ -244,45 +213,6 @@ pub fn export_validator_backup(
     })
 }
 
-#[allow(dead_code)]
-fn export_validator_backup_v1(
-    network: &str,
-    output: &Path,
-    password: &str,
-    _snapshot: &StateSnapshot,
-    snapshot_path: &Path,
-    files: &[(String, PathBuf)],
-) -> Result<()> {
-    let state_snapshot = fs::read(snapshot_path)?;
-    let mut payload_files = BTreeMap::new();
-    for (archive_name, source) in files {
-        add_required_file(&mut payload_files, archive_name, source)?;
-    }
-
-    let payload = ValidatorBackupPayload {
-        format_version: BACKUP_FORMAT_VERSION,
-        network: network.to_string(),
-        created_unix_seconds: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-        state_snapshot,
-        files: payload_files,
-    };
-    let encoded = bincode::serde::encode_to_vec(&payload, bincode::config::standard())?;
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&encoded)?;
-    let compressed = Zeroizing::new(encoder.finish()?);
-    let payload_sha3_256 = hex::encode(Sha3_256::digest(&compressed));
-    let encrypted_payload = kanari_crypto::encrypt_data(&compressed, password)
-        .map_err(|error| anyhow::anyhow!("Failed to encrypt validator backup: {error}"))?;
-    let archive = EncryptedValidatorBackup {
-        format_version: BACKUP_FORMAT_VERSION,
-        payload_sha3_256,
-        encrypted_payload,
-    };
-
-    write_json_pretty_atomically(output, &archive)?;
-    Ok(())
-}
-
 fn export_validator_backup_v2(
     network: &str,
     output: &Path,
@@ -333,26 +263,6 @@ fn export_validator_backup_v2(
         "Exported streaming validator backup v2"
     );
     Ok(())
-}
-
-fn safe_restore_file(base: &Path, relative_name: &str, bytes: &[u8]) -> Result<PathBuf> {
-    let relative = Path::new(relative_name);
-    if relative.is_absolute()
-        || relative
-            .components()
-            .any(|component| !matches!(component, std::path::Component::Normal(_)))
-    {
-        anyhow::bail!("Unsafe validator backup path: {relative_name}");
-    }
-    let target = base.join(relative);
-    if target.exists() {
-        anyhow::bail!("Restore target already exists: {}", target.display());
-    }
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&target, bytes)?;
-    Ok(target)
 }
 
 fn safe_restore_stream<R: Read>(
@@ -630,100 +540,19 @@ pub fn import_validator_backup(
     let password = backup_password()?;
     let mut reader = BufReader::new(File::open(backup)?);
     let mut magic = vec![0u8; BACKUP_V2_MAGIC.len()];
-    match reader.read_exact(&mut magic) {
-        Ok(()) if magic == BACKUP_V2_MAGIC => import_validator_backup_v2_reader(
-            reader,
-            expected_network,
-            data_dir,
-            recovery_dir,
-            password.as_str(),
-        ),
-        Ok(()) | Err(_) => import_validator_backup_v1(
-            backup,
-            expected_network,
-            data_dir,
-            recovery_dir,
-            password.as_str(),
-        ),
-    }
-}
-
-fn import_validator_backup_v1(
-    backup: &Path,
-    expected_network: &str,
-    data_dir: &Path,
-    recovery_dir: &Path,
-    password: &str,
-) -> Result<ValidatorBackupSummary> {
-    let archive: EncryptedValidatorBackup = read_json_file(backup)?;
-    if archive.format_version != BACKUP_FORMAT_VERSION {
-        anyhow::bail!("Unsupported validator backup format {}", archive.format_version);
-    }
-    let compressed = Zeroizing::new(
-        kanari_crypto::decrypt_data(&archive.encrypted_payload, password)
-            .map_err(|error| anyhow::anyhow!("Failed to decrypt validator backup: {error}"))?,
-    );
-    let actual_hash = hex::encode(Sha3_256::digest(&compressed));
-    if actual_hash != archive.payload_sha3_256 {
-        anyhow::bail!("Validator backup integrity checksum mismatch");
-    }
-
-    let mut decoder = GzDecoder::new(compressed.as_slice());
-    let mut decoded = Zeroizing::new(Vec::new());
-    decoder.read_to_end(&mut decoded)?;
-    let (payload, consumed): (ValidatorBackupPayload, usize) =
-        bincode::serde::decode_from_slice(&decoded, bincode::config::standard())?;
-    if consumed != decoded.len() {
-        anyhow::bail!("Validator backup payload contains trailing data");
-    }
-    if payload.format_version != BACKUP_FORMAT_VERSION {
-        anyhow::bail!("Unsupported validator payload format {}", payload.format_version);
-    }
-    if payload.network != expected_network {
+    reader.read_exact(&mut magic)?;
+    if magic != BACKUP_V2_MAGIC {
         anyhow::bail!(
-            "Validator backup network mismatch: expected {}, got {}",
-            expected_network,
-            payload.network
+            "Unsupported validator backup format: only v2 backups are supported (legacy v1 backups are rejected)"
         );
     }
-
-    fs::create_dir_all(data_dir)?;
-    fs::create_dir_all(recovery_dir)?;
-    let temp_dir = tempfile::tempdir()?;
-    let snapshot_path = temp_dir.path().join("state-snapshot.json");
-    fs::write(&snapshot_path, &payload.state_snapshot)?;
-    let snapshot: StateSnapshot = serde_json::from_slice(&payload.state_snapshot)?;
-    let imported = BlockchainEngine::import_trusted_state_snapshot(
-        &snapshot_path,
-        data_dir,
+    import_validator_backup_v2_reader(
+        reader,
         expected_network,
-    )?;
-
-    for (name, bytes) in &payload.files {
-        if let Some(wal_name) = name.strip_prefix("wal/") {
-            safe_restore_file(data_dir, wal_name, bytes)?;
-        } else if name == "identity/p2p-identity.key" {
-            safe_restore_file(data_dir, "p2p-identity.key", bytes)?;
-        } else if let Some(recovery_name) = name.strip_prefix("consensus/") {
-            safe_restore_file(recovery_dir, recovery_name, bytes)?;
-        } else if name == "network/genesis.json" {
-            safe_restore_file(recovery_dir, "genesis.json", bytes)?;
-        } else {
-            anyhow::bail!("Unknown validator backup entry: {name}");
-        }
-    }
-
-    if imported.checkpoint_height != snapshot.checkpoint_height
-        || imported.state_root != snapshot.state_root
-    {
-        anyhow::bail!("Restored validator state does not match backup manifest");
-    }
-
-    Ok(ValidatorBackupSummary {
-        checkpoint_height: imported.checkpoint_height,
-        state_root: imported.state_root,
-        included_files: payload.files.len(),
-    })
+        data_dir,
+        recovery_dir,
+        password.as_str(),
+    )
 }
 
 fn import_validator_backup_v2_reader<R: Read>(
