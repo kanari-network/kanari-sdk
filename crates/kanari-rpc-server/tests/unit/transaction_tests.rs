@@ -13,7 +13,7 @@ use crate::RpcServerState;
 use crate::transaction::gas_selection::{
     select_gas_payment_with_table, select_token_transfer_gas_payment,
 };
-use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
+use kanari_adapter::changeset::{ChangeSet, CreatedObject};
 use kanari_rpc_api::TransactionErrorReason;
 use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::GAS_COIN;

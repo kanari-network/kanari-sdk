@@ -431,7 +431,7 @@ impl BlockchainEngine {
         // module caches are execution-local accelerators and must not be
         // consulted here — they miss modules published before this
         // process started or through other runtime instances.
-        let key = kanari_move_runtime_v2::storage::keys::module_key(&addr, module_name);
+        let key = kanari_adapter::storage::keys::module_key(&addr, module_name);
         self.state_read().load_internal::<Vec<u8>>(key.as_bytes()).ok().flatten()
     }
 

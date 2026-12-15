@@ -92,9 +92,9 @@ impl super::BlockchainEngine {
             tx.gas_limit(),
             MAX_TRANSACTION_GAS_LIMIT
         );
-        let gas_coin = Self::tx_gas_coin_type(tx);
+        let gas_coin = kanari_adapter::tx_gas_coin_type(tx);
         ensure!(
-            Self::is_supported_gas_coin_type(&gas_coin),
+            kanari_adapter::is_supported_gas_coin_type(&gas_coin),
             "Unsupported gas coin type: {gas_coin}"
         );
         // Backend fast-path transfers/burns must move a non-zero amount,

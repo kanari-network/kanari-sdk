@@ -3427,6 +3427,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanari-adapter"
+version = "0.4.2"
+dependencies = [
+ "anyhow",
+ "bcs",
+ "kanari-move-runtime-v2",
+ "kanari-types",
+ "log",
+ "move-core-types",
+ "proptest",
+]
+
+[[package]]
 name = "kanari-auth"
 version = "0.4.2"
 dependencies = [
@@ -3490,9 +3503,9 @@ dependencies = [
  "fs2",
  "hex",
  "jsonwebtoken",
+ "kanari-adapter",
  "kanari-common",
  "kanari-crypto",
- "kanari-move-runtime-v2",
  "kanari-rpc-api",
  "kanari-types",
  "log",
@@ -3547,6 +3560,7 @@ version = "0.4.2"
 dependencies = [
  "anyhow",
  "bcs",
+ "kanari-adapter",
  "kanari-auth",
  "kanari-common",
  "kanari-core",
@@ -3554,7 +3568,6 @@ dependencies = [
  "kanari-faucet",
  "kanari-frameworks",
  "kanari-indexer",
- "kanari-move-runtime-v2",
  "kanari-open-rpc",
  "kanari-open-rpc-spec",
  "kanari-open-rpc-spec-builder",
@@ -3837,9 +3850,9 @@ dependencies = [
  "bcs",
  "blake3",
  "hex",
+ "kanari-adapter",
  "kanari-core",
  "kanari-crypto",
- "kanari-move-runtime-v2",
  "kanari-rpc-api",
  "kanari-types",
  "move-binary-format",

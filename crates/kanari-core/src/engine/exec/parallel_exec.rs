@@ -66,7 +66,7 @@ impl super::BlockchainEngine {
                     false,
                     timestamp,
                     persist_objects,
-                    kanari_move_runtime_v2::overlay_view(state_overlay.clone()),
+                    kanari_adapter::overlay_view(state_overlay.clone()),
                     0,
                 )
             })
@@ -110,8 +110,7 @@ impl super::BlockchainEngine {
                     persist_objects,
                 );
             }
-            let sets =
-                kanari_move_runtime_v2::changeset::deterministic_access_sets(changesets.iter());
+            let sets = kanari_adapter::changeset::deterministic_access_sets(changesets.iter());
             if Self::access_sets_conflict(&sets) {
                 return self.execute_tx_waves_deterministic_parallel_with_effects(
                     transactions.to_vec(),

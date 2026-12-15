@@ -7,8 +7,8 @@ use crate::{
 };
 
 use super::{RpcError, RpcRequest, RpcResponse, RpcServerState};
+use kanari_adapter::changeset::ChangeSet;
 use kanari_core::engine::{PendingTransactionMetadata, PendingTransactionRecord};
-use kanari_move_runtime_v2::changeset::ChangeSet;
 use kanari_rpc_api::{
     BuildCallFunctionRequest, BuildKrc1155TransferRequest, BuildNativeCoinConsolidationRequest,
     BuildNativeTransferRequest, BuildNftTransferRequest, BuildProgrammableTransactionRequest,

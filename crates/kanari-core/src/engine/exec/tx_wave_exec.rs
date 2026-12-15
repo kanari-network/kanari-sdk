@@ -29,7 +29,7 @@ impl super::BlockchainEngine {
         let has_module_publish = Self::transactions_include_module_publish(&transactions);
         if serial_execution
             || has_module_publish
-            || kanari_move_runtime_v2::TransactionScheduler::requires_serial_execution()
+            || kanari_adapter::TransactionScheduler::requires_serial_execution()
         {
             if has_module_publish {
                 self.runtime_pool[0].reload_vm_cache()?;
@@ -62,7 +62,8 @@ impl super::BlockchainEngine {
                     }
                     Err(error) => {
                         log::warn!("Serial execution failed: {error}");
-                        let failed = self.failed_changeset_for_error(
+                        let failed = kanari_adapter::failed_changeset_for_error(
+                            self.genesis_addresses.dao(),
                             &signed_tx.transaction,
                             state_arc,
                             &error,
@@ -114,7 +115,7 @@ impl super::BlockchainEngine {
             return Ok((executed_count, failed_count, transaction_effects));
         }
 
-        let waves = kanari_move_runtime_v2::TransactionScheduler::schedule(transactions);
+        let waves = kanari_adapter::TransactionScheduler::schedule(transactions);
         let wave_count = waves.len();
         let mut speculative_committed_waves = 0usize;
         let mut speculative_committed_txs = 0usize;
@@ -161,65 +162,62 @@ impl super::BlockchainEngine {
             // slot with the exact post-apply delta at commit and
             // invalidates incarnations whose recorded read versions went
             // stale (see blockstm.rs).
-            let mv_state = kanari_move_runtime_v2::MultiVersionState::new(wave_overlay);
-            let first_pass: Vec<(
-                Result<ChangeSet>,
-                Option<kanari_move_runtime_v2::ReadVersionLog>,
-            )> = if has_module_publish {
-                wave.iter()
-                    .enumerate()
-                    .map(|(i, signed_tx)| {
-                        let read_log = kanari_move_runtime_v2::MultiVersionState::new_read_log();
-                        let result = self.execute_transaction_with_runtime_overlay(
-                            &signed_tx.transaction,
-                            signed_tx.transaction_hash(),
-                            &self.runtime_pool[0],
-                            state_arc,
-                            false,
-                            timestamp,
-                            false,
-                            Some(mv_state.view_at_tracked(i as u64, read_log.clone())),
-                            0,
-                        );
-                        // Module publishes keep the historical
-                        // no-speculative-publish behavior: module-cache
-                        // state is runtime-local and remains serialized
-                        // on runtime_pool[0].
-                        (result, Some(read_log))
-                    })
-                    .collect()
-            } else {
-                wave.par_iter()
-                    .enumerate()
-                    .map(|(i, signed_tx)| {
-                        let runtime = &self.runtime_pool[i % self.runtime_pool.len()];
-                        let read_log = kanari_move_runtime_v2::MultiVersionState::new_read_log();
-                        let result = self.execute_transaction_with_runtime_overlay(
-                            &signed_tx.transaction,
-                            signed_tx.transaction_hash(),
-                            runtime,
-                            state_arc,
-                            false,
-                            timestamp,
-                            false,
-                            Some(mv_state.view_at_tracked(i as u64, read_log.clone())),
-                            0,
-                        );
-                        if let Ok(cs) = &result {
-                            mv_state.install(i as u64, cs.speculative_version_delta());
-                        }
-                        (result, Some(read_log))
-                    })
-                    .collect()
-            };
+            let mv_state = kanari_adapter::MultiVersionState::new(wave_overlay);
+            let first_pass: Vec<(Result<ChangeSet>, Option<kanari_adapter::ReadVersionLog>)> =
+                if has_module_publish {
+                    wave.iter()
+                        .enumerate()
+                        .map(|(i, signed_tx)| {
+                            let read_log = kanari_adapter::MultiVersionState::new_read_log();
+                            let result = self.execute_transaction_with_runtime_overlay(
+                                &signed_tx.transaction,
+                                signed_tx.transaction_hash(),
+                                &self.runtime_pool[0],
+                                state_arc,
+                                false,
+                                timestamp,
+                                false,
+                                Some(mv_state.view_at_tracked(i as u64, read_log.clone())),
+                                0,
+                            );
+                            // Module publishes keep the historical
+                            // no-speculative-publish behavior: module-cache
+                            // state is runtime-local and remains serialized
+                            // on runtime_pool[0].
+                            (result, Some(read_log))
+                        })
+                        .collect()
+                } else {
+                    wave.par_iter()
+                        .enumerate()
+                        .map(|(i, signed_tx)| {
+                            let runtime = &self.runtime_pool[i % self.runtime_pool.len()];
+                            let read_log = kanari_adapter::MultiVersionState::new_read_log();
+                            let result = self.execute_transaction_with_runtime_overlay(
+                                &signed_tx.transaction,
+                                signed_tx.transaction_hash(),
+                                runtime,
+                                state_arc,
+                                false,
+                                timestamp,
+                                false,
+                                Some(mv_state.view_at_tracked(i as u64, read_log.clone())),
+                                0,
+                            );
+                            if let Ok(cs) = &result {
+                                mv_state.install(i as u64, cs.speculative_version_delta());
+                            }
+                            (result, Some(read_log))
+                        })
+                        .collect()
+                };
             let (results, first_read_logs): (Vec<_>, Vec<_>) = first_pass.into_iter().unzip();
             let results_at = std::time::Instant::now();
             result_secs += results_at.duration_since(wave_started_at).as_secs_f64();
 
             let ok_changesets =
                 results.iter().filter_map(|result| result.as_ref().ok()).collect::<Vec<_>>();
-            let access_sets =
-                kanari_move_runtime_v2::changeset::deterministic_access_sets(ok_changesets);
+            let access_sets = kanari_adapter::changeset::deterministic_access_sets(ok_changesets);
             let mut retry_reason = results.iter().any(Result::is_err).then_some("execution_error");
             let mut retry_serial = retry_reason.is_some();
             for i in 0..access_sets.len() {

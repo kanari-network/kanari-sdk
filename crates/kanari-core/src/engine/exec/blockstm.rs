@@ -62,8 +62,8 @@ use super::{
     Arc, ChangeSet, Context, IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator,
     Result, RwLock, SignedTransaction, StateManager, TransactionEffects, error,
 };
-use kanari_move_runtime_v2::changeset::StateAccessSet;
-use kanari_move_runtime_v2::{MultiVersionState, ReadVersionLog, StateOverlay};
+use kanari_adapter::changeset::StateAccessSet;
+use kanari_adapter::{MultiVersionState, ReadVersionLog, StateOverlay};
 
 /// Outcome counters for one wave's Block-STM commit loop.
 pub(super) struct BlockStmWaveOutcome {
@@ -148,13 +148,13 @@ fn install_committed_version(
     before: &StateOverlay,
     after: &StateOverlay,
 ) {
-    let mut delta = kanari_move_runtime_v2::overlay_diff(before, after);
+    let mut delta = kanari_adapter::overlay_diff(before, after);
     delta.retain(|key, _| !key.starts_with(b"runtime:"));
     mv_state.install(tx_index, delta);
 }
 
 fn deterministic_access_of(cs: &ChangeSet) -> Option<StateAccessSet> {
-    kanari_move_runtime_v2::changeset::deterministic_access_sets(std::slice::from_ref(cs))
+    kanari_adapter::changeset::deterministic_access_sets(std::slice::from_ref(cs))
         .into_iter()
         .next()
 }
@@ -279,7 +279,8 @@ impl super::BlockchainEngine {
                             });
                         }
                         Err(error) => {
-                            let failed = self.failed_changeset_for_error(
+                            let failed = kanari_adapter::failed_changeset_for_error(
+                                self.genesis_addresses.dao(),
                                 &signed_tx.transaction,
                                 state_arc,
                                 &error,
@@ -449,7 +450,7 @@ mod tests {
         // Predecessor published a speculative version of k and committed;
         // successor read k from that version and writes k based on it.
         let mv_state = MultiVersionState::new(None);
-        let mut delta = kanari_move_runtime_v2::VersionDelta::new();
+        let mut delta = kanari_adapter::VersionDelta::new();
         delta.insert(b"k".to_vec(), Some(Some(vec![1u8])));
         mv_state.install(0, delta);
         let mut validator = IncarnationValidator::new();

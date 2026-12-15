@@ -146,7 +146,7 @@ fn parse_single_string_param(
 }
 
 fn parse_collection_fields(
-    obj: &kanari_move_runtime_v2::changeset::CreatedObject,
+    obj: &kanari_adapter::changeset::CreatedObject,
 ) -> (String, String, String, String, u64) {
     let mut name = "Unknown Collection".to_string();
     let mut description = String::new();

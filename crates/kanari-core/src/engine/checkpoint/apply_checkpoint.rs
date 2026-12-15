@@ -10,7 +10,7 @@
 use super::BlockchainEngine;
 use crate::consensus::Checkpoint;
 use anyhow::{Context, Result, bail};
-use kanari_move_runtime_v2::state::{PrecomputedSmtChanges, StateManager};
+use kanari_adapter::state::{PrecomputedSmtChanges, StateManager};
 use kanari_types::transaction::SignedTransaction;
 use log::info;
 use std::sync::{Arc, RwLock};

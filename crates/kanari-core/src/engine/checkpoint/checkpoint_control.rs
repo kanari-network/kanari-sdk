@@ -5,8 +5,8 @@
 //! This module contains the logic for producing checkpoints, verifying state roots, and managing DAG consensus.
 //! It is used by the blockchain engine to coordinate checkpoint production and validation across authorities in the network.
 use super::{
-    AccountAddress, Arc, BTreeMap, ChangeSet, Checkpoint, CheckpointInfo, CheckpointProductionInfo,
-    Context, DagProductionPolicy, DagVertex, Ordering, Result, RwLock, SignedTransaction, ensure,
+    Arc, BTreeMap, Checkpoint, CheckpointInfo, CheckpointProductionInfo, Context,
+    DagProductionPolicy, DagVertex, Ordering, Result, RwLock, SignedTransaction, ensure,
     normalize_consensus_authority_id,
 };
 use kanari_types::epoch_state::{EpochCommittee, committee_for_epoch};
@@ -30,26 +30,6 @@ impl super::BlockchainEngine {
         }
 
         Ok(false)
-    }
-
-    pub(super) fn apply_gas_and_sequence(
-        &self,
-        changeset: &mut ChangeSet,
-        _sender: AccountAddress,
-        gas_cost: u64,
-        gas_used: u64,
-        gas_coin: &str,
-        tx_hash: &[u8],
-    ) -> Result<()> {
-        // Every fee is a real DAO-owned `Coin<T>` object. The state layer only
-        // reads that object to debit the declared gas coin; there is no fee
-        // amount, recipient or settlement-coin metadata on the changeset.
-        if gas_cost > 0 {
-            let dao_addr = self.genesis_addresses.dao();
-            changeset.add_gas_fee_coin_object(dao_addr, gas_coin, gas_cost, tx_hash);
-        }
-        changeset.set_gas_used(gas_used);
-        Ok(())
     }
 
     /// Multi-authority requirement gate (pure predicate for testability):

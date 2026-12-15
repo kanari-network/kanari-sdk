@@ -6,8 +6,8 @@
 //! different sender when the Move module performs its own authorization.
 
 use super::BlockchainEngine;
+use kanari_adapter::changeset::{ChangeSet, CreatedObject};
 use kanari_crypto::keys::{CurveType, generate_keypair};
-use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
 use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::GAS_COIN;
 use kanari_types::transaction::{
@@ -238,7 +238,7 @@ fn gas_overlap_cannot_bypass_engine_validation_with_padded_object_id() {
     let state = engine.state.read().unwrap_or_else(|error| error.into_inner());
     let sender_addr = AccountAddress::from_hex_literal(&sender.address).unwrap();
 
-    let error = BlockchainEngine::validate_transaction_object_access(&state, &tx, sender_addr)
+    let error = kanari_adapter::validate_transaction_object_access(&state, &tx, sender_addr)
         .expect_err("canonical-equivalent gas and mutable refs must be handled fail-closed");
     assert!(
         error.to_string().contains("cannot overlap with a mutable object input")
@@ -285,7 +285,7 @@ fn explicit_mutable_application_object_for_foreign_address_owner_is_rejected() {
 
     let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
     let sender_addr = AccountAddress::from_hex_literal(&sender.address).unwrap();
-    let err = BlockchainEngine::validate_transaction_object_access(&state, &tx, sender_addr)
+    let err = kanari_adapter::validate_transaction_object_access(&state, &tx, sender_addr)
         .expect_err("address-owned application objects must remain sender-only");
     assert!(err.to_string().contains("not the sender"));
 }
@@ -341,7 +341,7 @@ fn object_owned_input_without_parent_is_rejected() {
     let tx = object_owned_child_tx(&engine, &sender, false);
     let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
     let sender_addr = AccountAddress::from_hex_literal(&sender.address).unwrap();
-    let err = BlockchainEngine::validate_transaction_object_access(&state, &tx, sender_addr)
+    let err = kanari_adapter::validate_transaction_object_access(&state, &tx, sender_addr)
         .expect_err("child input without its parent must be rejected");
     assert!(
         err.to_string().contains("cannot be a top-level transaction input"),
@@ -359,7 +359,7 @@ fn object_owned_input_with_parent_is_still_rejected() {
     let tx = object_owned_child_tx(&engine, &sender, true);
     let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
     let sender_addr = AccountAddress::from_hex_literal(&sender.address).unwrap();
-    let err = BlockchainEngine::validate_transaction_object_access(&state, &tx, sender_addr)
+    let err = kanari_adapter::validate_transaction_object_access(&state, &tx, sender_addr)
         .expect_err("closed ownership rejects child inputs even with the parent present");
     assert!(
         err.to_string().contains("cannot be a top-level transaction input"),

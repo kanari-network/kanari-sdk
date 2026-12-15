@@ -17,7 +17,7 @@ use crate::engine::test_support::{
     CommittedCheckExt, fund_sender_with_native_coin, signed_transfer_with_dummy_digest,
     signed_transfer_with_refs_zero_uid,
 };
-use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
+use kanari_adapter::storage::persistent_store::PersistentStore;
 use std::collections::BTreeMap;
 
 /// A checkpoint whose state root is tampered after its signed DAG evidence was

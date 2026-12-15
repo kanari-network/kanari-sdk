@@ -7,7 +7,7 @@
 //! This module only defines kanari-specific types such as [`Checkpoint`].
 
 use anyhow::Result;
-use kanari_move_runtime_v2::state::StateManager;
+use kanari_adapter::state::StateManager;
 use kanari_types::address::GenesisAddresses;
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::transaction::{
