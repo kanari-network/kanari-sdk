@@ -75,6 +75,14 @@ jobs:
         working-directory: crates/kanari-crypto
         run: cargo +nightly fuzz run password-hash -- -max_total_time=${FUZZ_SECONDS}
 
+      - name: Fuzz zkLogin bundle verification
+        working-directory: crates/kanari-crypto
+        run: cargo +nightly fuzz run zklogin-bundle -- -max_total_time=${FUZZ_SECONDS}
+
+      - name: Fuzz malformed JWT/JWKS/encrypted/audit parsers
+        working-directory: crates/kanari-crypto
+        run: cargo +nightly fuzz run malformed-parsers -- -max_total_time=${FUZZ_SECONDS}
+
       - name: Upload fuzz artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v4
