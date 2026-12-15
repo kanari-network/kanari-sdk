@@ -462,7 +462,7 @@ impl super::BlockchainEngine {
                     burned_coin_balance,
                     &gas_object.type_,
                 )?,
-                version: gas_object.version,
+                version: gas_object.version.saturating_add(1),
             };
             let next_ref = created.object_ref(object_id);
             object_changes.push(ObjectChange {
@@ -810,7 +810,7 @@ impl super::BlockchainEngine {
                     id: transfer_object.id,
                     type_: coin_type.clone(),
                     data,
-                    version: transfer_object.version,
+                    version: transfer_object.version.saturating_add(1),
                 },
             ));
             for (index, part) in parts.iter().enumerate().skip(1) {
@@ -844,7 +844,7 @@ impl super::BlockchainEngine {
                         remaining,
                         &coin_type,
                     )?,
-                    version: transfer_object.version,
+                    version: transfer_object.version.saturating_add(1),
                 },
             ));
             for (index, part) in parts.iter().enumerate() {

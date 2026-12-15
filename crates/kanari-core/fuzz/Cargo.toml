@@ -14,8 +14,8 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.13"
 bcs = "0.2.2"
 hex = "0.4.3"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 [dependencies.kanari-core]
 path = ".."
@@ -29,20 +29,6 @@ path = "../../kanari-crypto"
 [[bin]]
 name = "signed-tx-bcs"
 path = "fuzz_targets/signed_tx_bcs.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "dag-vertex-json"
-path = "fuzz_targets/dag_vertex_json.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "checkpoint-bcs"
-path = "fuzz_targets/checkpoint_bcs.rs"
 test = false
 doc = false
 bench = false

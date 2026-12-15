@@ -75,16 +75,7 @@ impl super::BlockchainEngine {
             .and_then(|(_, _, _, effect)| effect.cloned())
     }
 
-    /// Checks whether a transaction has been committed, returning an error on index failure.
-    /// Delegates to the batch form so both paths share identical fail-closed logic.
-    /// Production call sites use the batch form; this single-hash entry point is
-    /// retained for the integration test suite.
-    #[allow(dead_code)]
-    pub(crate) fn try_is_transaction_committed(&self, tx_hash: &[u8]) -> Result<bool> {
-        Ok(self.try_are_transactions_committed(&[tx_hash.to_vec()])?[0])
-    }
-
-    /// Batch form of [`Self::try_is_transaction_committed`]. The blockchain read
+    /// Batch committed-check. The blockchain read
     /// lock is acquired once for the whole batch instead of once per hash; the
     /// persistent index lookups use one `multi_get` with the same fail-closed
     /// error handling. Result order matches the input slice.
