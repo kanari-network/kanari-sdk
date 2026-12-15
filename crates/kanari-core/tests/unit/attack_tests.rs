@@ -16,7 +16,7 @@ use super::BlockchainEngine;
 use super::runtime_guards::strict_guard_required;
 use crate::consensus::Checkpoint;
 use crate::engine::test_support::{
-    fund_sender_with_coin_type_untracked, fund_sender_with_coin_untracked,
+    CommittedCheckExt, fund_sender_with_coin_type_untracked, fund_sender_with_coin_untracked,
     native_coin_object_ref_legacy, signed_transfer_from_legacy, signed_transfer_with_refs,
 };
 use crate::engine::{MAX_PENDING_PER_PRIMARY_ACCESS_LANE, MAX_PENDING_PER_SENDER};

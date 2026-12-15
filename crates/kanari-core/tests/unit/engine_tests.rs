@@ -6,9 +6,10 @@ use super::BlockchainEngine;
 use super::runtime_guards::strict_guard_required;
 use crate::consensus::Checkpoint;
 use crate::engine::test_support::{
-    fund_sender_with_coin, fund_sender_with_coin_type, native_coin_data, native_coin_object_ref,
-    native_coin_object_ref_legacy, ptb_sign, sender_account, signed_native_burn_with_gas_object,
-    signed_transfer_from, signed_transfer_with_refs, snapshot_preview, transaction_coin_balance,
+    CommittedCheckExt, fund_sender_with_coin, fund_sender_with_coin_type, native_coin_data,
+    native_coin_object_ref, native_coin_object_ref_legacy, ptb_sign, sender_account,
+    signed_native_burn_with_gas_object, signed_transfer_from, signed_transfer_with_refs,
+    snapshot_preview, transaction_coin_balance,
 };
 use crate::engine::{
     MAX_PENDING_PER_PRIMARY_ACCESS_LANE, MAX_PENDING_PER_SENDER, MAX_TRANSACTION_OBJECTS,

@@ -481,3 +481,18 @@ pub(crate) fn fund_account_with_coin(
     ));
     state.apply_changeset_without_supply_validation(&update_cap).unwrap();
 }
+
+/// Single-hash committed check for tests, delegating to the batch form.
+///
+/// This used to be a `#[allow(dead_code)]` inherent method on the engine
+/// (`history.rs`), retained only for this test suite. It lives here now
+/// so production code carries no test-only surface.
+pub(crate) trait CommittedCheckExt {
+    fn try_is_transaction_committed(&self, tx_hash: &[u8]) -> anyhow::Result<bool>;
+}
+
+impl CommittedCheckExt for BlockchainEngine {
+    fn try_is_transaction_committed(&self, tx_hash: &[u8]) -> anyhow::Result<bool> {
+        Ok(self.try_are_transactions_committed(&[tx_hash.to_vec()])?[0])
+    }
+}

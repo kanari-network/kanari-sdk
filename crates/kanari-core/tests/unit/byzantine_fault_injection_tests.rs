@@ -14,7 +14,7 @@
 use super::*;
 use crate::CheckpointSyncData;
 use crate::engine::test_support::{
-    fund_sender_with_native_coin, signed_transfer_with_dummy_digest,
+    CommittedCheckExt, fund_sender_with_native_coin, signed_transfer_with_dummy_digest,
     signed_transfer_with_refs_zero_uid,
 };
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
