@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use kanari_core::{decode_hex_exact, write_file_atomically, write_json_pretty_atomically};
-use kanari_crypto::keys::{CurveType, KANARI_KEY_PREFIX, generate_keypair};
+use kanari_crypto::keys::{CurveType, LAZA_KEY_PREFIX, generate_keypair};
 use kanari_types::encoding::normalize_0x_prefixed_id;
 use kanari_types::error::{KanariError, KanariUnwrapExt};
 use libp2p_core::PeerId;
@@ -362,7 +362,7 @@ fn write_consensus_key_files(
         let private_seed = Zeroizing::new(
             keypair
                 .private_key
-                .strip_prefix(KANARI_KEY_PREFIX)
+                .strip_prefix(LAZA_KEY_PREFIX)
                 .require("Generated private key has unexpected format")?
                 .to_string(),
         );

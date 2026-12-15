@@ -4,7 +4,7 @@ use kanari_core::BlockchainEngine;
 
 use super::{
     BACKUP_V2_MAGIC, EncryptedValidatorBackupV2Header, export_validator_backup,
-    export_validator_backup_v1, import_validator_backup, safe_restore_file, validate_archive_name,
+    import_validator_backup, validate_archive_name,
 };
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -33,9 +33,6 @@ impl Drop for BackupPasswordEnvGuard {
 
 #[test]
 fn restore_rejects_path_traversal() {
-    let temp = tempfile::tempdir().unwrap();
-    assert!(safe_restore_file(temp.path(), "../secret", b"no").is_err());
-    assert!(safe_restore_file(temp.path(), "/absolute", b"no").is_err());
     assert!(validate_archive_name("../secret").is_err());
     assert!(validate_archive_name("wal/../secret").is_err());
     assert!(validate_archive_name("wal\\secret").is_err());
@@ -194,39 +191,24 @@ fn validator_backup_hash_mismatch_does_not_promote_restore() {
 }
 
 #[test]
-fn legacy_v1_validator_backup_still_imports() {
+fn legacy_v1_validator_backup_is_rejected() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let _env = BackupPasswordEnvGuard::set();
 
+    // A pre-v2 (JSON/bincode) backup has no v2 magic header and must be
+    // rejected outright instead of falling back to the removed v1 path.
     let source = tempfile::tempdir().unwrap();
-    let (private_key, public_keys, genesis) = write_backup_sources(source.path());
     let backup = source.path().join("validator-backup-v1.json");
-    let engine = BlockchainEngine::new_in_memory().unwrap();
-    let temp = tempfile::tempdir().unwrap();
-    let snapshot_path = temp.path().join("state-snapshot.json");
-    let snapshot = engine.export_state_snapshot(&snapshot_path, "devnet").unwrap();
-    let files =
-        super::required_backup_files(source.path(), &private_key, &public_keys, &genesis).unwrap();
-    export_validator_backup_v1(
-        "devnet",
-        &backup,
-        "backup password for regression test",
-        &snapshot,
-        &snapshot_path,
-        &files,
-    )
-    .unwrap();
+    std::fs::write(&backup, br#"{"format_version":1,"payload_sha3_256":"x"}"#).unwrap();
 
     let restored_data = tempfile::tempdir().unwrap();
     let restored_recovery = tempfile::tempdir().unwrap();
-    let imported =
+    let err =
         import_validator_backup(&backup, "devnet", restored_data.path(), restored_recovery.path())
-            .unwrap();
-
-    assert_eq!(snapshot.checkpoint_height, imported.checkpoint_height);
-    assert_eq!(std::fs::read(restored_recovery.path().join("genesis.json")).unwrap(), b"genesis");
+            .unwrap_err()
+            .to_string();
+    assert!(err.contains("Unsupported validator backup format"), "unexpected error: {err}");
 }
-
 fn write_backup_sources(
     source: &std::path::Path,
 ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
