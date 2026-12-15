@@ -8,8 +8,8 @@ use crate::consensus::Checkpoint;
 use crate::engine::test_support::{
     CommittedCheckExt, fund_sender_with_coin, fund_sender_with_coin_type, native_coin_data,
     native_coin_object_ref, native_coin_object_ref_legacy, ptb_sign, sender_account,
-    signed_native_burn_with_gas_object, signed_transfer_from, signed_transfer_with_refs,
-    snapshot_preview, transaction_coin_balance,
+    signed_native_burn_with_gas_object, signed_transfer_from, signed_transfer_with_explicit_ref,
+    signed_transfer_with_refs, snapshot_preview, transaction_coin_balance,
 };
 use crate::engine::{
     MAX_PENDING_PER_PRIMARY_ACCESS_LANE, MAX_PENDING_PER_SENDER, MAX_TRANSACTION_OBJECTS,
@@ -3170,7 +3170,7 @@ fn mvcc_lite_intra_group_created_object_dependency_replays_to_strict_serial() {
     // changing which objects tx_create creates and thus the created id —
     // the dependent spend then failed in BOTH paths while they still
     // agreed with each other. Same-engine clone discovery cannot drift.
-    let created_coin_id = {
+    let (created_coin_id, discovered_ref) = {
         let discovery_state = Arc::new(RwLock::new(engine.state_read().clone()));
         let changeset = engine
             .execute_transaction_with_runtime_internal(
@@ -3184,7 +3184,7 @@ fn mvcc_lite_intra_group_created_object_dependency_replays_to_strict_serial() {
             )
             .unwrap();
         let middle_addr = AccountAddress::from_hex_literal(&middle.address).unwrap();
-        let created = changeset
+        let (created_raw, created_obj) = changeset
             .created_objects
             .iter()
             .find(|(_, created)| {
@@ -3193,16 +3193,18 @@ fn mvcc_lite_intra_group_created_object_dependency_replays_to_strict_serial() {
                     && transaction_coin_balance(&created.data) == 1
             })
             .expect("tx_create must mint a 1-unit coin to middle")
-            .0
             .clone();
-        kanari_types::object::canonical_object_id(&created).unwrap_or_else(|| created.to_string())
+        let created = created_raw;
+        let discovered_ref = created_obj.object_ref(&created);
+        let canonical = kanari_types::object::canonical_object_id(&created)
+            .unwrap_or_else(|| created.to_string());
+        (canonical, discovered_ref)
     };
 
-    let tx_spend = signed_transfer_with_refs(
+    let tx_spend = signed_transfer_with_explicit_ref(
         &middle,
         &final_recipient.address,
-        &created_coin_id,
-        1,
+        discovered_ref,
         gas_middle,
         1_000_000,
     );

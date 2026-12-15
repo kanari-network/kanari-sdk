@@ -43,7 +43,7 @@ pub fn prepare_engine(use_persistent_state: bool) -> Result<PreparedEngine> {
     };
 
     let keypair = kanari_crypto::keys::generate_keypair(CurveType::Ed25519)?;
-    let hex_part = keypair.private_key.as_str().trim_start_matches("kanari");
+    let hex_part = kanari_crypto::keys::extract_raw_key(keypair.private_key.as_str());
     let signing_key_bytes_vec =
         hex::decode(hex_part).context("Failed to decode private key hex")?;
     let signing_key_bytes: [u8; 32] = signing_key_bytes_vec
