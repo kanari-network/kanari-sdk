@@ -64,8 +64,7 @@ impl Coverage {
                 let source_coverage = SourceCoverageBuilder::new(module, &coverage_map, source_map);
                 source_coverage
                     .compute_source_coverage(source_path)
-                    .output_source_coverage(&mut std::io::stdout())
-                    .unwrap();
+                    .output_source_coverage(&mut std::io::stdout())?;
             }
             CoverageSummaryOptions::Summary { functions, output_csv, .. } => {
                 let coverage_map = coverage_map.to_unified_exec_map();
