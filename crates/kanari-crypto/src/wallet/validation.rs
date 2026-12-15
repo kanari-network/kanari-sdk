@@ -3,9 +3,7 @@
 
 use laza_crypto::keys::{
     LAZA_KEY_PREFIX, LAZAFN_DSA_PREFIX, LAZAHYBRID_PREFIX, LAZAMLDSA_PREFIX, LAZAMLKEM_PREFIX,
-    LAZAPQC_PREFIX, LAZASLHDSA_PREFIX, LEGACY_FN_DSA_PREFIX, LEGACY_HYBRID_PREFIX,
-    LEGACY_KEY_PREFIX, LEGACY_MLDSA_PREFIX, LEGACY_MLKEM_PREFIX, LEGACY_PQC_PREFIX,
-    LEGACY_SLHDSA_PREFIX,
+    LAZAPQC_PREFIX, LAZASLHDSA_PREFIX,
 };
 
 use super::WalletError;
@@ -46,9 +44,9 @@ pub(super) fn validate_storage_password(password: &str) -> Result<(), WalletErro
 }
 
 pub(super) fn format_wallet_private_key(private_key: &str) -> String {
-    // Already formatted (current LAZA or pre-rename LEGACY prefix): keep
-    // as-is so stored keys round-trip unchanged. Bare keys get the
-    // current LAZA prefix, matching laza-crypto's own formatting.
+    // Already formatted (LAZA prefix): keep as-is so stored keys
+    // round-trip unchanged. Bare keys get the LAZA prefix, matching
+    // laza-crypto's own formatting.
     const KNOWN_PREFIXES: &[&str] = &[
         LAZAFN_DSA_PREFIX,
         LAZAHYBRID_PREFIX,
@@ -57,13 +55,6 @@ pub(super) fn format_wallet_private_key(private_key: &str) -> String {
         LAZAPQC_PREFIX,
         LAZA_KEY_PREFIX,
         LAZASLHDSA_PREFIX,
-        LEGACY_FN_DSA_PREFIX,
-        LEGACY_HYBRID_PREFIX,
-        LEGACY_KEY_PREFIX,
-        LEGACY_MLDSA_PREFIX,
-        LEGACY_MLKEM_PREFIX,
-        LEGACY_PQC_PREFIX,
-        LEGACY_SLHDSA_PREFIX,
     ];
     if KNOWN_PREFIXES.iter().any(|prefix| private_key.starts_with(prefix)) {
         private_key.to_string()

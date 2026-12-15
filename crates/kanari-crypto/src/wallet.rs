@@ -8,9 +8,7 @@
 
 use laza_crypto::keys::{
     CurveType, LAZA_KEY_PREFIX, LAZAFN_DSA_PREFIX, LAZAHYBRID_PREFIX, LAZAMLDSA_PREFIX,
-    LAZAMLKEM_PREFIX, LAZAPQC_PREFIX, LAZASLHDSA_PREFIX, LEGACY_FN_DSA_PREFIX,
-    LEGACY_HYBRID_PREFIX, LEGACY_KEY_PREFIX, LEGACY_MLDSA_PREFIX, LEGACY_MLKEM_PREFIX,
-    LEGACY_PQC_PREFIX, LEGACY_SLHDSA_PREFIX, keypair_from_private_key,
+    LAZAMLKEM_PREFIX, LAZAPQC_PREFIX, LAZASLHDSA_PREFIX, keypair_from_private_key,
 };
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -290,37 +288,30 @@ fn account_address_matches(derived_address: &str, wallet_address: &AccountAddres
 }
 
 fn candidate_curves_for_private_key(private_key: &str) -> Vec<CurveType> {
-    // Both the current LAZA prefixes and the pre-rename LEGACY (kana*)
-    // prefixes are accepted so wallets stored before the rename keep
-    // working; specific families are checked before the generic prefix.
-    if private_key.starts_with(LAZAHYBRID_PREFIX) || private_key.starts_with(LEGACY_HYBRID_PREFIX) {
+    // LAZA prefixes only (lazacrypto v0.1.0 standard). Specific families
+    // are checked before the generic LAZA_KEY_PREFIX, which is itself a
+    // prefix of every other LAZA_* constant.
+    if private_key.starts_with(LAZAHYBRID_PREFIX) {
         return vec![CurveType::Ed25519Dilithium3, CurveType::K256Dilithium3];
     }
 
-    if private_key.starts_with(LAZAMLDSA_PREFIX)
-        || private_key.starts_with(LEGACY_MLDSA_PREFIX)
-        || private_key.starts_with(LAZAPQC_PREFIX)
-        || private_key.starts_with(LEGACY_PQC_PREFIX)
-    {
+    if private_key.starts_with(LAZAMLDSA_PREFIX) || private_key.starts_with(LAZAPQC_PREFIX) {
         return vec![CurveType::Dilithium2, CurveType::Dilithium3, CurveType::Dilithium5];
     }
 
-    if private_key.starts_with(LAZASLHDSA_PREFIX) || private_key.starts_with(LEGACY_SLHDSA_PREFIX) {
+    if private_key.starts_with(LAZASLHDSA_PREFIX) {
         return vec![CurveType::SphincsPlusSha256Robust];
     }
 
-    if private_key.starts_with(LAZAFN_DSA_PREFIX) || private_key.starts_with(LEGACY_FN_DSA_PREFIX) {
+    if private_key.starts_with(LAZAFN_DSA_PREFIX) {
         return vec![CurveType::FnDsa512, CurveType::FnDsa1024];
     }
 
-    if private_key.starts_with(LAZAMLKEM_PREFIX) || private_key.starts_with(LEGACY_MLKEM_PREFIX) {
+    if private_key.starts_with(LAZAMLKEM_PREFIX) {
         return vec![CurveType::MlKem512, CurveType::MlKem768, CurveType::MlKem1024];
     }
 
-    if private_key.starts_with(LAZA_KEY_PREFIX)
-        || private_key.starts_with(LEGACY_KEY_PREFIX)
-        || !private_key.contains(':')
-    {
+    if private_key.starts_with(LAZA_KEY_PREFIX) || !private_key.contains(':') {
         return vec![
             CurveType::K256,
             CurveType::P256,
