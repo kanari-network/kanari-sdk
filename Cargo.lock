@@ -3961,8 +3961,8 @@ checksum = "a4933f3f57a8e9d9da04db23fb153356ecaf00cbd14aee46279c33dc80925c37"
 
 [[package]]
 name = "laza-crypto"
-version = "0.1.0"
-source = "git+https://github.com/kanari-network/lazacrypto.git?tag=v0.1.1#7a02b66e56242206f88c003fa45428c5e275965a"
+version = "0.1.2"
+source = "git+https://github.com/kanari-network/lazacrypto.git?tag=v0.1.2#40607e1febe47bfe29a317c21c78e9828c251b17"
 dependencies = [
  "argon2",
  "ark-bn254",
@@ -3980,7 +3980,6 @@ dependencies = [
  "blake3",
  "ed25519-dalek",
  "fn-dsa",
- "getrandom 0.2.17",
  "getrandom 0.4.4",
  "hex",
  "jsonwebtoken",
@@ -4009,8 +4008,8 @@ dependencies = [
 
 [[package]]
 name = "lazacrypto-derive"
-version = "0.1.0"
-source = "git+https://github.com/kanari-network/lazacrypto.git?tag=v0.1.1#7a02b66e56242206f88c003fa45428c5e275965a"
+version = "0.1.2"
+source = "git+https://github.com/kanari-network/lazacrypto.git?tag=v0.1.2#40607e1febe47bfe29a317c21c78e9828c251b17"
 dependencies = [
  "shake",
  "zeroize",

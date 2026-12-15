@@ -500,6 +500,146 @@ fn move_writes_commit_with_canonical_state_and_update_module_index() -> Result<(
 }
 
 #[test]
+fn expected_object_indexes_for_keys_matches_full_for_requested_keys() -> Result<()> {
+    let mut state = StateManager::new_in_memory();
+    let owner_a = AccountAddress::from_hex_literal(
+        "0x00000000000000000000000000000000000000000000000000000000000000aa",
+    )
+    .invariant("test owner A must parse");
+    let owner_b = AccountAddress::from_hex_literal(
+        "0x00000000000000000000000000000000000000000000000000000000000000bb",
+    )
+    .invariant("test owner B must parse");
+    let owner_empty = AccountAddress::from_hex_literal(
+        "0x00000000000000000000000000000000000000000000000000000000000000cc",
+    )
+    .invariant("test owner C must parse");
+
+    // A published Package object (PACKAGE/MODULE index contributions) plus a
+    // plain object for a second owner, on top of the genesis objects.
+    state.apply_changeset(&package_object_changeset(owner_a, "mymod"))?;
+    let b_id = format!("0x{}", hex::encode([0xbb_u8; 32]));
+    state.save_internal(
+        &object_key(&b_id),
+        &StoredObject {
+            id: b_id,
+            owner: owner_b,
+            owner_kind: address_owner(owner_b),
+            type_name: "0x42::test::Thing".to_string(),
+            data: vec![1, 2, 3],
+            version: 1,
+        },
+    )?;
+
+    // Overlay update over a store object plus an overlay tombstone over
+    // another, so the merge paths (not just pure inserts) are exercised.
+    let genesis_ids: Vec<String> =
+        state.query_objects(None, None, None, None, None)?.into_iter().map(|(id, _)| id).collect();
+    assert!(genesis_ids.len() >= 2, "genesis state must provide update/tombstone targets");
+    let updated_id = genesis_ids[0].clone();
+    let mut updated =
+        state.read_stored_object(&updated_id)?.expect("genesis object must be readable");
+    updated.version = updated.version.saturating_add(1);
+    state.save_internal(&object_key(&updated_id), &updated)?;
+    Arc::make_mut(&mut state.overlay).insert(object_key(&genesis_ids[1]), None);
+
+    let full = state.expected_object_indexes_for_keys(None)?;
+    let wanted: ahash::AHashSet<Vec<u8>> = [
+        b"object_index".to_vec(),
+        b"owner_index".to_vec(),
+        b"package_index".to_vec(),
+        b"module_index".to_vec(),
+        crate::common::keys::owned_objects_key(&owner_a),
+        crate::common::keys::owned_objects_key(&owner_empty),
+    ]
+    .into_iter()
+    .collect();
+    let filtered = state.expected_object_indexes_for_keys(Some(&wanted))?;
+    for key in &wanted {
+        assert_eq!(filtered.get(key), full.get(key), "filtered/full mismatch for key");
+    }
+    assert!(filtered.keys().all(|key| wanted.contains(key)));
+
+    // Every key the full scan produces (including genesis-derived ones) must
+    // be reproduced exactly by a single-key filtered scan.
+    for key in full.keys() {
+        let single: ahash::AHashSet<Vec<u8>> = [key.clone()].into_iter().collect();
+        let one = state.expected_object_indexes_for_keys(Some(&single))?;
+        assert_eq!(one.get(key), full.get(key));
+    }
+
+    // The vector collector behind the expected indexes must enumerate
+    // exactly the same live objects as the shared storage enumeration
+    // (genesis store objects plus this test's overlay writes).
+    let view: crate::StateViewRef =
+        std::sync::Arc::new(crate::OverlayStateView::new(state.overlay.clone()));
+    let live = crate::storage::state_view::live_objects(&state.store, Some(&view))?;
+    let collected: BTreeMap<_, _> = state.collect_live_objects_vec()?.into_iter().collect();
+    assert_eq!(collected.len(), live.len());
+    for (id, object) in &collected {
+        let live_object = live.get(id).expect("collected id must exist in live objects");
+        assert_eq!(object.id, live_object.id);
+        assert_eq!(object.owner, live_object.owner);
+        assert_eq!(object.owner_kind, live_object.owner_kind);
+        assert_eq!(object.type_name, live_object.type_name);
+        assert_eq!(object.data, live_object.data);
+        assert_eq!(object.version, live_object.version);
+    }
+    Ok(())
+}
+
+#[test]
+fn collect_live_objects_vec_keeps_last_raw_key_per_canonical_id() -> Result<()> {
+    let mut state = StateManager::new_in_memory();
+    let owner = AccountAddress::from_hex_literal(
+        "0x00000000000000000000000000000000000000000000000000000000000000dd",
+    )
+    .invariant("test owner must parse");
+    let canonical_id = format!("0x{}abc", "0".repeat(61));
+    let short_id = "0xabc";
+    assert_eq!(
+        kanari_types::object::canonical_object_id(short_id).as_deref(),
+        Some(canonical_id.as_str())
+    );
+
+    let object = |version: u64, data: Vec<u8>| StoredObject {
+        id: canonical_id.clone(),
+        owner,
+        owner_kind: address_owner(owner),
+        type_name: "0x42::test::Thing".to_string(),
+        data,
+        version,
+    };
+    // Raw-key order: the padded canonical key sorts before the short key,
+    // so the short-key entry is applied last and must win, exactly like
+    // sequential BTreeMap insertion in the shared storage enumeration.
+    let overlay = std::sync::Arc::make_mut(&mut state.overlay);
+    overlay.insert(
+        format!("object:{canonical_id}").into_bytes(),
+        Some(bcs::to_bytes(&object(1, vec![1]))?),
+    );
+    overlay.insert(
+        format!("object:{short_id}").into_bytes(),
+        Some(bcs::to_bytes(&object(2, vec![2]))?),
+    );
+
+    let collected = state.collect_live_objects_vec()?;
+    assert_eq!(collected.iter().filter(|(id, _)| id == &canonical_id).count(), 1);
+    let found = collected
+        .iter()
+        .find(|(id, _)| id == &canonical_id)
+        .expect("canonical id must be collected");
+    assert_eq!(found.1.version, 2);
+    assert_eq!(found.1.data, vec![2]);
+
+    let view: crate::StateViewRef =
+        std::sync::Arc::new(crate::OverlayStateView::new(state.overlay.clone()));
+    let live = crate::storage::state_view::live_objects(&state.store, Some(&view))?;
+    assert_eq!(live.get(&canonical_id).expect("live map must contain canonical id").version, 2);
+    Ok(())
+}
+
+#[test]
 fn smt_diagnostics_are_read_only_and_full_audit_is_explicit() -> Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let store = Arc::new(PersistentStore::open_with_path(Some(temp_dir.path().join("state")))?);
@@ -1604,9 +1744,11 @@ fn compute_state_root_no_overlay_path_matches_canonical_entries() -> Result<()> 
     assert!(state.overlay.is_empty());
 
     let root = state.try_compute_state_root()?;
-    let mut entries = state.store.logical_entries()?;
-    StateManager::retain_canonical_state_root_entries_vec(&mut entries)?;
-    let expected = smt::compute_sparse_root(&entries).to_vec();
+    let entries = state.store.logical_entries()?;
+    let mut refs: Vec<(&[u8], &[u8])> =
+        entries.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+    StateManager::retain_canonical_state_root_entries_refs(&mut refs)?;
+    let expected = smt::compute_sparse_root_refs(&refs).to_vec();
     assert_eq!(root, expected);
     Ok(())
 }

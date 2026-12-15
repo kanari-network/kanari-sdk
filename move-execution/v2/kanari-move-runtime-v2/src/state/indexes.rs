@@ -14,7 +14,7 @@
 use super::{
     BTreeMap, BTreeSet, Context, MODULE_INDEX_KEY, NFT_COLLECTION_INDEX_KEY, OBJECT_INDEX_KEY,
     OWNER_INDEX_KEY, ObjectOwnerKind, PACKAGE_INDEX_KEY, Result, StateManager, StoredObject,
-    collection_members_key, ensure, owned_index_key,
+    collection_members_key, ensure, object_owned_objects_key, owned_objects_key,
 };
 use crate::common::keys::{
     COLLECTION_MEMBERS_PREFIX, OWNED_BY_OBJECT_PREFIX, OWNED_OBJECTS_PREFIX,
@@ -24,6 +24,50 @@ use kanari_types::krc_721::Krc721Module;
 use kanari_types::layout::MOVE_UID_BYTES;
 use move_core_types::account_address::AccountAddress;
 use rayon::prelude::*;
+
+/// Decode one `object:` entry into `(canonical_id, value)` where a `None`
+/// value is an overlay tombstone. Store entries pass `strict_utf8 = true`
+/// (non-UTF-8 ids fail closed); overlay entries skip them, matching
+/// `storage::state_view::live_objects`.
+fn decode_live_object_entry(
+    key: &[u8],
+    value: Option<&[u8]>,
+    strict_utf8: bool,
+) -> Result<Option<(String, Option<StoredObject>)>> {
+    let Some(raw_id) = key.strip_prefix(b"object:") else {
+        return Ok(None);
+    };
+    let raw_id = match (std::str::from_utf8(raw_id), strict_utf8) {
+        (Ok(raw_id), _) => raw_id,
+        (Err(error), true) => {
+            return Err(error).context("Canonical object key contains a non-UTF-8 id");
+        }
+        (Err(_), false) => return Ok(None),
+    };
+    let Some(id) = kanari_types::object::canonical_object_id(raw_id) else {
+        return Ok(None);
+    };
+    let object = match value {
+        Some(bytes) => {
+            Some(bcs::from_bytes(bytes).with_context(|| format!("Malformed object record {id}"))?)
+        }
+        None => None,
+    };
+    Ok(Some((id, object)))
+}
+
+/// Owner addresses named by `prefix || owner[32]` keys in `wanted`.
+fn wanted_owner_addresses(
+    wanted: &ahash::AHashSet<Vec<u8>>,
+    prefix: &[u8],
+) -> ahash::AHashSet<AccountAddress> {
+    wanted
+        .iter()
+        .filter_map(|key| key.strip_prefix(prefix))
+        .filter_map(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .filter_map(|bytes| AccountAddress::from_bytes(bytes).ok())
+        .collect()
+}
 
 impl StateManager {
     /// Remove `object_index` entries that no longer have a backing object record.
@@ -72,7 +116,8 @@ impl StateManager {
         if Self::is_object_derived_index_key(key) {
             // Derived indexes have no persisted authority: recompute from
             // live canonical objects instead of reading any stored list.
-            let expected = self.expected_object_indexes()?;
+            let wanted: ahash::AHashSet<Vec<u8>> = [key.to_vec()].into_iter().collect();
+            let expected = self.expected_object_indexes_for_keys(Some(&wanted))?;
             return Ok(expected.get(key).cloned().unwrap_or_default().into_iter().collect());
         }
         Ok(self.load_internal(key)?.unwrap_or_default())
@@ -122,7 +167,7 @@ impl StateManager {
             if Self::is_object_derived_index_key(key) {
                 // Populate every derived index from live objects in one
                 // scan; the persistent store is never consulted for these.
-                let expected = self.expected_object_indexes()?;
+                let expected = self.expected_object_indexes_for_keys(None)?;
                 let cache = std::sync::Arc::make_mut(&mut self.index_cache);
                 for (expected_key, set) in expected {
                     // Never snapshot collection keys into the cache from a
@@ -264,24 +309,111 @@ impl StateManager {
             || key.starts_with(COLLECTION_MEMBERS_PREFIX)
     }
 
-    /// Live object set from the persistent store, with overlay writes and
-    /// deletions applied. Delegates to the shared storage enumeration so
-    /// every derived view walks exactly the same object set.
-    fn collect_live_objects(&self) -> Result<BTreeMap<String, StoredObject>> {
-        let view: crate::StateViewRef =
-            std::sync::Arc::new(crate::OverlayStateView::new(self.overlay.clone()));
-        crate::storage::state_view::live_objects(&self.store, Some(&view))
-            .context("Failed to read state entries while rebuilding object indexes")
+    /// Live objects from the persistent store, with overlay writes and
+    /// deletions applied, as a vector sorted by canonical id.
+    ///
+    /// Semantics match `storage::state_view::live_objects` exactly (same
+    /// skip/error rules, last write per canonical id wins), but decoding is
+    /// parallel and the overlay merge is a linear two-pointer pass instead
+    /// of cloning the whole overlay and re-inserting every object into a
+    /// `BTreeMap` serially; both dominated index rebuilds on large states.
+    pub(crate) fn collect_live_objects_vec(&self) -> Result<Vec<(String, StoredObject)>> {
+        let store_entries =
+            self.store.logical_entries_filtered(|key| key.starts_with(b"object:"))?;
+        let decoded_store: Vec<Option<(String, Option<StoredObject>)>> = store_entries
+            .par_iter()
+            .map(|(key, value)| decode_live_object_entry(key, Some(value), true))
+            .collect::<Result<Vec<_>>>()?;
+        let store_objects = Self::sort_unique_by_object_id(
+            decoded_store
+                .into_iter()
+                .flatten()
+                .filter_map(|(id, object)| object.map(|object| (id, object)))
+                .collect::<Vec<_>>(),
+        );
+
+        let overlay_refs: Vec<(&Vec<u8>, &Option<Vec<u8>>)> =
+            self.overlay.iter().filter(|(key, _)| key.starts_with(b"object:")).collect();
+        let decoded_overlay: Vec<Option<(String, Option<StoredObject>)>> = overlay_refs
+            .par_iter()
+            .map(|(key, value)| decode_live_object_entry(key, value.as_deref(), false))
+            .collect::<Result<Vec<_>>>()?;
+        let overlay_objects = Self::sort_unique_by_object_id(
+            decoded_overlay.into_iter().flatten().collect::<Vec<_>>(),
+        );
+
+        let mut merged = Vec::with_capacity(store_objects.len() + overlay_objects.len());
+        let mut store_iter = store_objects.into_iter().peekable();
+        let mut overlay_iter = overlay_objects.into_iter().peekable();
+        loop {
+            match (store_iter.peek(), overlay_iter.peek()) {
+                (Some((store_id, _)), Some((overlay_id, _))) => {
+                    if overlay_id.as_str() < store_id.as_str() {
+                        let (id, object) = overlay_iter.next().expect("peeked overlay entry");
+                        if let Some(object) = object {
+                            merged.push((id, object));
+                        }
+                    } else if store_id.as_str() < overlay_id.as_str() {
+                        merged.push(store_iter.next().expect("peeked store entry"));
+                    } else {
+                        store_iter.next();
+                        let (id, object) = overlay_iter.next().expect("peeked overlay entry");
+                        if let Some(object) = object {
+                            merged.push((id, object));
+                        }
+                    }
+                }
+                (Some(_), None) => {
+                    merged.extend(store_iter);
+                    break;
+                }
+                (None, Some(_)) => {
+                    for (id, object) in overlay_iter {
+                        if let Some(object) = object {
+                            merged.push((id, object));
+                        }
+                    }
+                    break;
+                }
+                (None, None) => break,
+            }
+        }
+        Ok(merged)
     }
 
-    /// Complete object-derived index contents computed from live objects only.
-    pub(crate) fn expected_object_indexes(&self) -> Result<BTreeMap<Vec<u8>, BTreeSet<String>>> {
+    /// Stable-sort by canonical id and keep the last entry per id, matching
+    /// sequential `BTreeMap` insertion order for duplicate canonical ids.
+    fn sort_unique_by_object_id<T: Send + Sync>(mut entries: Vec<(String, T)>) -> Vec<(String, T)> {
+        entries.par_sort_by(|left, right| left.0.cmp(&right.0));
+        entries.reverse();
+        entries.dedup_by(|left, right| left.0 == right.0);
+        entries.reverse();
+        entries
+    }
+
+    /// Object-derived index contents computed from live objects only,
+    /// restricted to `wanted` keys (`None` means every key). Membership
+    /// derivations and fail-closed payload decoding still run for every
+    /// live object; only set insertions for unwanted keys are skipped, so
+    /// callers that need a handful of keys from a large state do not pay to
+    /// materialize (and then discard) every other owner's set.
+    pub(crate) fn expected_object_indexes_for_keys(
+        &self,
+        wanted: Option<&ahash::AHashSet<Vec<u8>>>,
+    ) -> Result<BTreeMap<Vec<u8>, BTreeSet<String>>> {
+        let wanted_key = |key: &[u8]| wanted.is_none_or(|set| set.contains(key));
         let mut indexes: BTreeMap<Vec<u8>, BTreeSet<String>> = BTreeMap::new();
-        indexes.insert(OBJECT_INDEX_KEY.to_vec(), BTreeSet::new());
-        indexes.insert(OWNER_INDEX_KEY.to_vec(), BTreeSet::new());
-        indexes.insert(PACKAGE_INDEX_KEY.to_vec(), BTreeSet::new());
-        indexes.insert(NFT_COLLECTION_INDEX_KEY.to_vec(), BTreeSet::new());
-        indexes.insert(MODULE_INDEX_KEY.to_vec(), BTreeSet::new());
+        for global_key in [
+            OBJECT_INDEX_KEY,
+            OWNER_INDEX_KEY,
+            PACKAGE_INDEX_KEY,
+            NFT_COLLECTION_INDEX_KEY,
+            MODULE_INDEX_KEY,
+        ] {
+            if wanted_key(global_key) {
+                indexes.insert(global_key.to_vec(), BTreeSet::new());
+            }
+        }
 
         // Per-object membership derivations are independent, so compute
         // them in parallel and merge serially into the index sets. Error
@@ -290,30 +422,64 @@ impl StateManager {
         // + module names), exactly like the state-root keep-set: stray
         // `module:` writes without a Package object never enter either
         // derived view.
-        let objects = self.collect_live_objects()?;
+        // Owner membership is tested against the owner address directly so
+        // the per-object scan does not allocate (and hash) the owned-objects
+        // key for objects whose owner was not requested.
+        let wanted_owners = wanted.map(|set| wanted_owner_addresses(set, OWNED_OBJECTS_PREFIX));
+        let wanted_object_owners =
+            wanted.map(|set| wanted_owner_addresses(set, OWNED_BY_OBJECT_PREFIX));
+        let objects = self
+            .collect_live_objects_vec()
+            .context("Failed to read state entries while rebuilding object indexes")?;
         let contributions: Vec<Vec<(Vec<u8>, String)>> = objects
             .par_iter()
             .map(|(id, object)| -> Result<Vec<(Vec<u8>, String)>> {
                 let mut out = Vec::with_capacity(4);
-                out.push((OBJECT_INDEX_KEY.to_vec(), id.clone()));
-                if let Some(key) = owned_index_key(&object.owner, &object.owner_kind) {
-                    out.push((key, id.clone()));
+                if wanted_key(OBJECT_INDEX_KEY) {
+                    out.push((OBJECT_INDEX_KEY.to_vec(), id.clone()));
                 }
-                if matches!(object.owner_kind, ObjectOwnerKind::AddressOwner(_)) {
+                match object.owner_kind {
+                    ObjectOwnerKind::AddressOwner(_) | ObjectOwnerKind::Immutable => {
+                        if wanted_owners
+                            .as_ref()
+                            .is_none_or(|owners| owners.contains(&object.owner))
+                        {
+                            out.push((owned_objects_key(&object.owner), id.clone()));
+                        }
+                    }
+                    ObjectOwnerKind::ObjectOwner(_) => {
+                        if wanted_object_owners
+                            .as_ref()
+                            .is_none_or(|owners| owners.contains(&object.owner))
+                        {
+                            out.push((object_owned_objects_key(&object.owner), id.clone()));
+                        }
+                    }
+                    ObjectOwnerKind::Shared { .. } => {}
+                }
+                if matches!(object.owner_kind, ObjectOwnerKind::AddressOwner(_))
+                    && wanted_key(OWNER_INDEX_KEY)
+                {
                     out.push((OWNER_INDEX_KEY.to_vec(), object.owner.to_hex_literal()));
                 }
                 if kanari_types::package::PackageModule::is_package_type(&object.type_name) {
-                    out.push((PACKAGE_INDEX_KEY.to_vec(), id.clone()));
+                    if wanted_key(PACKAGE_INDEX_KEY) {
+                        out.push((PACKAGE_INDEX_KEY.to_vec(), id.clone()));
+                    }
                     let package = bcs::from_bytes::<kanari_types::package::Package>(&object.data)
                         .with_context(|| format!("Malformed Package object {id}"))?;
-                    for name in &package.modules {
-                        out.push((
-                            MODULE_INDEX_KEY.to_vec(),
-                            crate::common::keys::module_key(&package.publisher, name),
-                        ));
+                    if wanted_key(MODULE_INDEX_KEY) {
+                        for name in &package.modules {
+                            out.push((
+                                MODULE_INDEX_KEY.to_vec(),
+                                crate::common::keys::module_key(&package.publisher, name),
+                            ));
+                        }
                     }
                 }
-                if CollectionModule::is_collection_type(&object.type_name) {
+                if CollectionModule::is_collection_type(&object.type_name)
+                    && wanted_key(NFT_COLLECTION_INDEX_KEY)
+                {
                     out.push((NFT_COLLECTION_INDEX_KEY.to_vec(), id.clone()));
                 }
                 if Krc721Module::is_nft_object_type(&object.type_name) {
@@ -344,7 +510,9 @@ impl StateManager {
                         let coll_key = collection_members_key(
                             &crate::common::ids::object_id_for_address(&coll_addr),
                         );
-                        out.push((coll_key, id.clone()));
+                        if wanted_key(&coll_key) {
+                            out.push((coll_key, id.clone()));
+                        }
                     }
                 }
                 Ok(out)
@@ -364,7 +532,7 @@ impl StateManager {
     /// repair path for a crashed or partially migrated index. Stale
     /// persisted index keys from older schemas are dropped in the sweep.
     pub fn rebuild_indexes_from_objects(&mut self) -> Result<()> {
-        let expected = self.expected_object_indexes()?;
+        let expected = self.expected_object_indexes_for_keys(None)?;
 
         // Drop every existing object-derived index key (store + overlay) so
         // memberships that no longer exist cannot linger.
@@ -400,7 +568,7 @@ impl StateManager {
     /// Returns an error naming the first missing/unexpected membership so a
     /// failed audit is actionable. Intended for startup and post-apply checks.
     pub fn verify_indexes(&self) -> Result<()> {
-        let expected = self.expected_object_indexes()?;
+        let expected = self.expected_object_indexes_for_keys(None)?;
 
         let mut keys: BTreeSet<Vec<u8>> = BTreeSet::new();
         for (key, _) in self

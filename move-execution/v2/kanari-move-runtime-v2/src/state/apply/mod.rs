@@ -905,7 +905,7 @@ impl StateManager {
         }
         // The rewritten coin objects are the canonical balance; holder lookups
         // are derived from those objects on demand.
-        self.advance_access_versions_for_keys(written_keys)?;
+        self.advance_access_versions_for_unique_keys(written_keys)?;
         Ok(true)
     }
 
@@ -1307,12 +1307,14 @@ impl StateManager {
             let to_load: Vec<Vec<u8>> =
                 index_keys.into_iter().filter(|key| !self.index_cache.contains_key(key)).collect();
             if !to_load.is_empty() {
-                let expected = self.expected_object_indexes()?;
+                // Compute only the missing keys: building every owner's set
+                // and linearly scanning `to_load` for each one made this
+                // preload quadratic in the batch's owner count.
+                let wanted: ahash::AHashSet<Vec<u8>> = to_load.iter().cloned().collect();
+                let expected = self.expected_object_indexes_for_keys(Some(&wanted))?;
                 let cache = std::sync::Arc::make_mut(&mut self.index_cache);
                 for (key, set) in expected {
-                    if to_load.contains(&key) {
-                        cache.entry(key).or_insert_with(|| set.into_iter().collect());
-                    }
+                    cache.entry(key).or_insert_with(|| set.into_iter().collect());
                 }
                 for key in to_load {
                     cache.entry(key).or_default();
@@ -1338,7 +1340,7 @@ impl StateManager {
         // The duplicate-check set already holds every canonical object key in
         // this batch, so it feeds the version bump directly.
         let indexed_at = std::time::Instant::now();
-        self.advance_access_versions_for_keys(written_keys)?;
+        self.advance_access_versions_for_unique_keys(written_keys)?;
         if profile {
             eprintln!(
                 "pay-split apply profile: txs={} read_existing={:.6}s prepare={:.6}s overlay_insert={:.6}s preload={:.6}s index_finish={:.6}s overlay_index={:.6}s access_versions={:.6}s total={:.6}s",

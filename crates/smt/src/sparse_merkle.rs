@@ -722,6 +722,15 @@ pub fn default_hashes() -> &'static [[u8; 32]] {
 }
 
 pub fn compute_sparse_root(entries: &[(Vec<u8>, Vec<u8>)]) -> [u8; 32] {
+    let refs: Vec<(&[u8], &[u8])> =
+        entries.iter().map(|(key, value)| (key.as_slice(), value.as_slice())).collect();
+    compute_sparse_root_refs(&refs)
+}
+
+/// Borrowed-entry variant of [`compute_sparse_root`] with identical output:
+/// callers that already hold key/value buffers (for example a borrowed
+/// store+overlay merge) avoid cloning every entry just to hash it.
+pub fn compute_sparse_root_refs(entries: &[(&[u8], &[u8])]) -> [u8; 32] {
     if entries.is_empty() {
         return DEFAULT_HASHES[0];
     }
@@ -734,13 +743,13 @@ pub fn compute_sparse_root(entries: &[(Vec<u8>, Vec<u8>)]) -> [u8; 32] {
     // Rayon's collect on an indexed iterator preserves input order, so the
     // stable sort below sees the same digest/value pairs and the root is unchanged.
     let mut hashed =
-        entries.par_iter().map(|(key, value)| (digest(key), value)).collect::<Vec<_>>();
+        entries.par_iter().map(|(key, value)| (digest(key), *value)).collect::<Vec<_>>();
     hashed.par_sort_by_key(|entry| entry.0);
     compute_sparse_subtree_root_parallel(&hashed, 0)
 }
 
 fn compute_sparse_subtree_root_parallel(
-    entries: &[([u8; 32], &Vec<u8>)],
+    entries: &[([u8; 32], &[u8])],
     subtree_depth: usize,
 ) -> [u8; 32] {
     if entries.is_empty() {
@@ -798,7 +807,7 @@ fn compute_sparse_root_legacy_reference(entries: &[(Vec<u8>, Vec<u8>)]) -> [u8; 
         return compute_sparse_root_parallel_byte_legacy(entries);
     }
     compute_sparse_subtree_root(
-        &entries.iter().map(|(key, value)| (digest(key), value)).collect::<Vec<_>>(),
+        &entries.iter().map(|(key, value)| (digest(key), value.as_slice())).collect::<Vec<_>>(),
         0,
     )
 }
@@ -810,7 +819,7 @@ fn compute_sparse_root_parallel_byte_legacy(entries: &[(Vec<u8>, Vec<u8>)]) -> [
         (0..(1usize << PARALLEL_BUCKET_DEPTH)).map(|_| Vec::new()).collect::<Vec<_>>();
     for (key, value) in entries {
         let key_hash = digest(key);
-        buckets[top_bits(&key_hash, PARALLEL_BUCKET_DEPTH)].push((key_hash, value));
+        buckets[top_bits(&key_hash, PARALLEL_BUCKET_DEPTH)].push((key_hash, value.as_slice()));
     }
 
     let mut roots = buckets
@@ -827,7 +836,7 @@ fn compute_sparse_root_parallel_byte_legacy(entries: &[(Vec<u8>, Vec<u8>)]) -> [
 }
 
 #[cfg(test)]
-fn compute_sparse_subtree_root(entries: &[([u8; 32], &Vec<u8>)], subtree_depth: usize) -> [u8; 32] {
+fn compute_sparse_subtree_root(entries: &[([u8; 32], &[u8])], subtree_depth: usize) -> [u8; 32] {
     if entries.is_empty() {
         return DEFAULT_HASHES[subtree_depth];
     }
@@ -842,7 +851,7 @@ fn compute_sparse_subtree_root(entries: &[([u8; 32], &Vec<u8>)], subtree_depth: 
 
 #[cfg(test)]
 fn compute_sparse_subtree_root_sorted(
-    entries: &[([u8; 32], &Vec<u8>)],
+    entries: &[([u8; 32], &[u8])],
     subtree_depth: usize,
 ) -> [u8; 32] {
     debug_assert!(!entries.is_empty());
@@ -943,6 +952,13 @@ mod tests {
                 compute_sparse_root(&entries),
                 compute_sparse_root_legacy_reference(&entries),
                 "root changed for {len} entries"
+            );
+            let refs: Vec<(&[u8], &[u8])> =
+                entries.iter().map(|(key, value)| (key.as_slice(), value.as_slice())).collect();
+            assert_eq!(
+                compute_sparse_root_refs(&refs),
+                compute_sparse_root(&entries),
+                "borrowed-entries root diverged for {len} entries"
             );
         }
     }
