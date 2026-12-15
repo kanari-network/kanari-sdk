@@ -195,7 +195,52 @@ pub(crate) fn enrich_transfer_from_effect(
         {
             continue;
         }
-        push_transfer_entry(details, entry);
+        // Split-coin dedup: an arg-parsed entry keys on the source coin
+        // passed in the PTB args, while the effect entry keys on the
+        // freshly split coin the recipient now holds (created entries
+        // carry previous_owner=None). Same economic transfer, different
+        // object ids: merge them (adopting the effect coin id) instead
+        // of reporting the transfer twice. Same-id entries are left to
+        // push_transfer_entry's by-id merge. An arg entry that was
+        // already effect-merged (previous_owner now set) is skipped so
+        // two same-amount transfers to one recipient stay distinct.
+        let mut split_merged = false;
+        if entry.transfer_amount.is_some()
+            && let Some(transfers) = details.transfers.as_mut()
+            && let Some(existing) = transfers.iter_mut().find(|e| {
+                e.previous_owner.is_none()
+                    && e.coin_object_id.is_some()
+                    && entry.coin_object_id.is_some()
+                    && e.coin_object_id != entry.coin_object_id
+                    && e.transfer_amount == entry.transfer_amount
+                    && same_addr(e.recipient.as_deref(), entry.recipient.as_deref().unwrap_or(""))
+                    && e.transfer_token_type.is_some()
+                    && entry.transfer_token_type.is_some()
+                    && CoinModule::normalize_token_type(e.transfer_token_type.as_deref().unwrap())
+                        == CoinModule::normalize_token_type(
+                            entry.transfer_token_type.as_deref().unwrap(),
+                        )
+            })
+        {
+            if existing.transfer_token_type.is_none() {
+                existing.transfer_token_type = entry.transfer_token_type.clone();
+            }
+            if existing.transfer_decimals.is_none() {
+                existing.transfer_decimals = entry.transfer_decimals;
+            }
+            if existing.previous_owner.is_none() {
+                // The arg source coin belonged to the sender; recording
+                // that also marks this entry as already effect-merged.
+                existing.previous_owner = Some(sender.clone());
+            }
+            if entry.coin_object_id.is_some() {
+                existing.coin_object_id = entry.coin_object_id.clone();
+            }
+            split_merged = true;
+        }
+        if !split_merged {
+            push_transfer_entry(details, entry);
+        }
     }
     // Backfill decimals for arg-parsed entries whose token type was known
     // but whose metadata lookup was deferred.

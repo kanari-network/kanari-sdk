@@ -1098,6 +1098,16 @@ async fn post_json_request(app: Router, uri: &str, body: serde_json::Value) -> R
 #[tokio::test]
 async fn zklogin_salt_endpoint_fails_closed_when_unconfigured() {
     let _guard = test_guard().await;
+    // This test must start from "no salt service configured" even on a
+    // developer machine where the operator env vars are set (they make
+    // RpcServerState auto-load a salt service, yielding 503 not 404).
+    let prev_passphrase = std::env::var("KANARI_ZKLOGIN_SALT_PASSPHRASE").ok();
+    let prev_passphrase_file = std::env::var("KANARI_ZKLOGIN_SALT_PASSPHRASE_FILE").ok();
+    // SAFETY: test_guard serializes every env-mutating test in this file.
+    unsafe {
+        std::env::remove_var("KANARI_ZKLOGIN_SALT_PASSPHRASE");
+        std::env::remove_var("KANARI_ZKLOGIN_SALT_PASSPHRASE_FILE");
+    }
     let route = crate::constants::RPC_ROUTE_ZKLOGIN_SALT;
     let well_formed = serde_json::json!({
         "jwt": "aaa.bbb.ccc",
@@ -1125,6 +1135,15 @@ async fn zklogin_salt_endpoint_fails_closed_when_unconfigured() {
     // rejects incomplete bodies with 422 before the handler runs.
     let response = post_json_request(app, route, serde_json::json!({})).await;
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    unsafe {
+        if let Some(v) = prev_passphrase {
+            std::env::set_var("KANARI_ZKLOGIN_SALT_PASSPHRASE", v);
+        }
+        if let Some(v) = prev_passphrase_file {
+            std::env::set_var("KANARI_ZKLOGIN_SALT_PASSPHRASE_FILE", v);
+        }
+    }
 }
 
 #[test]
