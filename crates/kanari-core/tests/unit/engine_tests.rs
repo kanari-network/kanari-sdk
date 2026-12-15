@@ -13,14 +13,14 @@ use crate::engine::test_support::{
 };
 use crate::engine::{
     MAX_PENDING_PER_PRIMARY_ACCESS_LANE, MAX_PENDING_PER_SENDER, MAX_TRANSACTION_OBJECTS,
-    ObjectRaceError, PersistedTransactionLocation, decode_hex_exact,
-    normalize_consensus_authority_id,
+    PersistedTransactionLocation, decode_hex_exact, normalize_consensus_authority_id,
 };
 use crate::file_io::write_file_atomically;
 use anyhow::{Context, Result};
+use kanari_adapter::ObjectRaceError;
+use kanari_adapter::changeset::{ChangeSet, CreatedObject, deterministic_access_sets};
+use kanari_adapter::storage::persistent_store::PersistentStore;
 use kanari_crypto::keys::{CurveType, generate_keypair};
-use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject, deterministic_access_sets};
-use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::{GAS_COIN, GasModule};
@@ -925,7 +925,13 @@ fn version_conflict_failures_do_not_charge_gas() {
         },
     ] {
         let error = anyhow::Error::new(race);
-        let changeset = engine.failed_changeset_for_error(&tx, &engine.state, &error).unwrap();
+        let changeset = kanari_adapter::failed_changeset_for_error(
+            engine.genesis_addresses.dao(),
+            &tx,
+            &engine.state,
+            &error,
+        )
+        .unwrap();
         assert!(!changeset.success);
         assert_eq!(changeset.gas_fee_total(), 0, "race failures must not charge gas");
         assert!(changeset.created_objects.is_empty(), "race failures must not charge the sender");
@@ -938,8 +944,13 @@ fn version_conflict_failures_do_not_charge_gas() {
             "race failures must tell the client to retry"
         );
     }
-    let changeset =
-        engine.failed_changeset_for_error(&tx, &engine.state, &anyhow::anyhow!("boom")).unwrap();
+    let changeset = kanari_adapter::failed_changeset_for_error(
+        engine.genesis_addresses.dao(),
+        &tx,
+        &engine.state,
+        &anyhow::anyhow!("boom"),
+    )
+    .unwrap();
     assert!(changeset.gas_fee_total() > 0, "genuine failures still charge the sender gas");
 }
 
@@ -1572,7 +1583,7 @@ fn startup_refuses_fresh_genesis_over_non_genesis_persistent_state() {
         );
         let mut data = vec![0u8; 40];
         data[32..40].copy_from_slice(&123_456u64.to_le_bytes());
-        let stored = kanari_move_runtime_v2::storage::object_storage::StoredObject {
+        let stored = kanari_adapter::storage::object_storage::StoredObject {
             id: coin_id.clone(),
             owner,
             owner_kind: ObjectOwnerKind::address_owner(&owner),
@@ -1580,7 +1591,7 @@ fn startup_refuses_fresh_genesis_over_non_genesis_persistent_state() {
             data,
             version: 1,
         };
-        store.save(&kanari_move_runtime_v2::storage::keys::object_key(&coin_id), &stored).unwrap();
+        store.save(&kanari_adapter::storage::keys::object_key(&coin_id), &stored).unwrap();
         // Matching TreasuryCap so the seeded state is supply-consistent:
         // startup must reach the fresh-genesis guard (root mismatch),
         // not fail earlier on supply validation inside the probe.
@@ -1589,7 +1600,7 @@ fn startup_refuses_fresh_genesis_over_non_genesis_persistent_state() {
         );
         let mut cap_data = vec![0u8; 40];
         cap_data[32..40].copy_from_slice(&123_456u64.to_le_bytes());
-        let cap = kanari_move_runtime_v2::storage::object_storage::StoredObject {
+        let cap = kanari_adapter::storage::object_storage::StoredObject {
             id: cap_id.clone(),
             owner,
             owner_kind: ObjectOwnerKind::address_owner(&owner),
@@ -1597,7 +1608,7 @@ fn startup_refuses_fresh_genesis_over_non_genesis_persistent_state() {
             data: cap_data,
             version: 1,
         };
-        store.save(&kanari_move_runtime_v2::storage::keys::object_key(&cap_id), &cap).unwrap();
+        store.save(&kanari_adapter::storage::keys::object_key(&cap_id), &cap).unwrap();
         store.save(b"object_index", &vec![coin_id, cap_id]).unwrap();
     }
 
@@ -2543,7 +2554,7 @@ fn gas_application_creates_dao_coin_object_without_ledger_credit() {
         gas_price: 1,
     };
 
-    let mut state = kanari_move_runtime_v2::state::StateManager::new_in_memory();
+    let mut state = kanari_adapter::state::StateManager::new_in_memory();
     let coin_id = state.create_coin_object(sender, GAS_COIN, 10).unwrap();
     changeset.set_transaction_context(
         Vec::new(),
@@ -2558,16 +2569,15 @@ fn gas_application_creates_dao_coin_object_without_ledger_credit() {
     );
 
     let engine = BlockchainEngine::new_in_memory().unwrap();
-    engine
-        .apply_gas_and_sequence(
-            &mut changeset,
-            sender,
-            10,
-            10,
-            kanari_types::gas_coin::GAS_COIN,
-            &tx.hash(),
-        )
-        .unwrap();
+    kanari_adapter::apply_gas_settlement(
+        engine.genesis_addresses.dao(),
+        &mut changeset,
+        10,
+        10,
+        kanari_types::gas_coin::GAS_COIN,
+        &tx.hash(),
+    )
+    .unwrap();
 
     let dao = AccountAddress::from_hex_literal(KanariAddress::DAO_ADDRESS).unwrap();
     assert_eq!(changeset.gas_fee_total(), 10);
@@ -3390,7 +3400,7 @@ fn ptb_transfer_command(
 fn ptb_run_both(
     engine: &BlockchainEngine,
     txs: Vec<SignedTransaction>,
-) -> (usize, usize, Arc<RwLock<kanari_move_runtime_v2::state::StateManager>>) {
+) -> (usize, usize, Arc<RwLock<kanari_adapter::state::StateManager>>) {
     engine.state.write().unwrap_or_else(|e| e.into_inner()).commit().unwrap();
     let base_state = engine.state_read().clone();
     let strict_state = Arc::new(RwLock::new(base_state.clone()));
@@ -6244,7 +6254,7 @@ fn shared_object_ref_rejects_stale_digest_after_mutation() {
     let sender_addr = AccountAddress::from_hex_literal(&sender.address).unwrap();
     let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
 
-    let err = BlockchainEngine::validate_transaction_object_access(
+    let err = kanari_adapter::validate_transaction_object_access(
         &state,
         &make_tx(stale_digest),
         sender_addr,
@@ -6252,7 +6262,7 @@ fn shared_object_ref_rejects_stale_digest_after_mutation() {
     .expect_err("stale shared digest must be rejected");
     assert!(err.to_string().contains("digest mismatch"), "unexpected error: {err}");
 
-    BlockchainEngine::validate_transaction_object_access(
+    kanari_adapter::validate_transaction_object_access(
         &state,
         &make_tx(current_digest),
         sender_addr,

@@ -20,8 +20,8 @@
 //! Do not add new per-file copies: extend this module instead.
 
 use crate::engine::BlockchainEngine;
+use kanari_adapter::changeset::{ChangeSet, CreatedObject};
 use kanari_crypto::keys::{CurveType, KeyPair, generate_keypair};
-use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
 use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::GAS_COIN;
 use kanari_types::transaction::{

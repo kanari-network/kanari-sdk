@@ -12,9 +12,6 @@
 //! `NftCap`, `Collection`, `Package`, `Clock`). Derived indexes and runtime-local
 //! bookkeeping are never a second source of truth.
 
-pub mod scheduler;
-pub use scheduler::TransactionScheduler;
-
 pub mod changeset;
 mod common;
 mod dynamic_object;

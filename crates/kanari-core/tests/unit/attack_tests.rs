@@ -706,11 +706,10 @@ fn attack_persistent_engine_refuses_fresh_genesis_over_existing_state() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().to_path_buf();
     {
-        let store =
-            kanari_move_runtime_v2::storage::persistent_store::PersistentStore::open_with_path(
-                Some(data_dir.clone()),
-            )
-            .unwrap();
+        let store = kanari_adapter::storage::persistent_store::PersistentStore::open_with_path(
+            Some(data_dir.clone()),
+        )
+        .unwrap();
         store.save(b"module:0x2:dummy".as_slice(), &vec![1u8]).unwrap();
         store.flush().unwrap();
     }
@@ -736,8 +735,7 @@ fn attack_required_persistent_engine_never_falls_back_to_memory() {
 #[test]
 fn attack_corrupt_recent_transaction_index_rejected() {
     let store =
-        kanari_move_runtime_v2::storage::persistent_store::PersistentStore::open_in_memory()
-            .unwrap();
+        kanari_adapter::storage::persistent_store::PersistentStore::open_in_memory().unwrap();
     store.save(BlockchainEngine::recent_transaction_hashes_key(), &vec![vec![1u8, 2, 3]]).unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
     let tx = signed_transfer_from_legacy(&sender);
@@ -773,10 +771,10 @@ fn attack_stale_object_version_tx_fails_at_execution() {
     {
         let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
         let object = state.get_object("0xaaaa").unwrap().unwrap();
-        let mut updated = kanari_move_runtime_v2::changeset::ChangeSet::new();
+        let mut updated = kanari_adapter::changeset::ChangeSet::new();
         updated.created_objects.push((
             "0xaaaa".to_string(),
-            kanari_move_runtime_v2::changeset::CreatedObject {
+            kanari_adapter::changeset::CreatedObject {
                 owner: object.owner,
                 owner_kind: object.owner_kind,
                 uid: None,

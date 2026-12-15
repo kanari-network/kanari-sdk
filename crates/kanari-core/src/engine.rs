@@ -9,11 +9,10 @@ use crate::consensus::Checkpoint;
 use crate::file_io::{read_json_file, write_json_pretty_atomically};
 use ahash::AHashMap;
 use anyhow::{Context, Result, ensure};
-use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject, StateAccessSet};
-use kanari_move_runtime_v2::move_runtime::{EntryFunctionObjectContext, MoveRuntime};
-use kanari_move_runtime_v2::state::StateManager;
-use kanari_move_runtime_v2::storage::object_storage::StoredObject;
-use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
+use kanari_adapter::changeset::{ChangeSet, CreatedObject, StateAccessSet};
+use kanari_adapter::move_runtime::MoveRuntime;
+use kanari_adapter::state::StateManager;
+use kanari_adapter::storage::persistent_store::PersistentStore;
 use kanari_rpc_api::ObjectInfo;
 use kanari_types::address::{Address as KanariAddress, GenesisAddresses};
 use kanari_types::coin::CoinModule;
@@ -25,21 +24,14 @@ use kanari_types::env::{
 use kanari_types::epoch_state::EpochCommittee;
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::gas_coin::GAS_COIN;
-use kanari_types::object::object_id_for_address;
-
+use kanari_types::gas_price_is_valid;
 use kanari_types::transaction::{
-    ObjectChange, ObjectChangeKind, ObjectInput, ObjectOwnerKind, ObjectRef, SignedTransaction,
-    Transaction, TransactionEffects,
+    ObjectOwnerKind, SignedTransaction, Transaction, TransactionEffects,
 };
-use kanari_types::{GasMeter, GasOperation, effective_gas_price, gas_price_is_valid};
 use log::{error, info};
-use std::str::FromStr;
 
 use lru::LruCache;
-use move_core_types::{
-    account_address::AccountAddress,
-    language_storage::{ModuleId, StructTag, TypeTag},
-};
+use move_core_types::{account_address::AccountAddress, language_storage::TypeTag};
 use num_cpus;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
@@ -164,14 +156,10 @@ mod admission;
 mod blockstm;
 #[path = "engine/exec/execution.rs"]
 mod execution;
-#[path = "engine/exec/failed_changeset.rs"]
-mod failed_changeset;
 #[path = "engine/exec/object_access.rs"]
 mod object_access;
 #[path = "engine/exec/parallel_exec.rs"]
 mod parallel_exec;
-#[path = "engine/exec/programmable.rs"]
-mod programmable;
 #[path = "engine/exec/scheduling.rs"]
 mod scheduling;
 #[path = "engine/exec/tx_wave_exec.rs"]
@@ -241,29 +229,6 @@ pub struct PendingTransactionRecord {
     size_bytes: usize,
 }
 
-/// A referenced object changed between submit and execute. This is a protocol
-/// race, not a sender fault: the transaction is retried with fresh refs and
-/// pays no gas. It is a typed error so classification never depends on scanning
-/// error messages.
-#[derive(Debug)]
-pub(crate) struct ObjectRaceError {
-    pub(crate) object_id: String,
-    pub(crate) detail: String,
-}
-
-impl std::fmt::Display for ObjectRaceError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Object {} {}", self.object_id, self.detail)
-    }
-}
-
-impl std::error::Error for ObjectRaceError {}
-
-/// Returns true only for typed stale-object-reference errors.
-pub(crate) fn is_object_race(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| cause.downcast_ref::<ObjectRaceError>().is_some())
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct MempoolState {
     pending_txs: Vec<PendingTransactionRecord>,
@@ -291,7 +256,7 @@ pub struct BlockchainEngine {
     /// persistent engines; canonical for in-memory engines.
     pub(crate) genesis_addresses: GenesisAddresses,
     // Reusable pool of MoveRuntime instances for parallel execution
-    pub runtime_pool: Vec<kanari_move_runtime_v2::move_runtime::MoveRuntime>,
+    pub runtime_pool: Vec<kanari_adapter::move_runtime::MoveRuntime>,
     // LRU cache for frequently requested merkle proofs
     // Cache key: (block_height, tx_index), Value: (tx_hash, proof)
     pub proof_cache: Arc<RwLock<ProofCache>>,

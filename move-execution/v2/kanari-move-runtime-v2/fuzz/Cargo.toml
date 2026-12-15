@@ -78,3 +78,6 @@ opt-level = 3
 debug = false
 lto = false
 debug-assertions = false
+
+[dependencies.kanari-adapter]
+path = "../../kanari-adapter"

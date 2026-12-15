@@ -51,10 +51,7 @@ fn extract_module_dependencies(bytecode: &[u8]) -> Vec<String> {
     dependencies
 }
 
-fn build_object_info(
-    id: String,
-    obj: kanari_move_runtime_v2::changeset::CreatedObject,
-) -> ObjectInfo {
+fn build_object_info(id: String, obj: kanari_adapter::changeset::CreatedObject) -> ObjectInfo {
     // Digest must be the canonical object_digest_v1 (same value
     // `get_object_by_ref` and runtime ref checks compare against);
     // hashing raw data bytes here produced refs no validator accepts.
@@ -408,7 +405,7 @@ pub async fn handle_get_account_packages(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kanari_move_runtime_v2::changeset::CreatedObject;
+    use kanari_adapter::changeset::CreatedObject;
     use kanari_types::transaction::ObjectOwnerKind;
     use move_core_types::account_address::AccountAddress;
 

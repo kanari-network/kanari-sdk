@@ -147,8 +147,7 @@ impl super::BlockchainEngine {
         let access_sets = if let Some(sets) = precomputed_access_sets {
             sets
         } else {
-            computed_sets =
-                kanari_move_runtime_v2::changeset::deterministic_access_sets(changesets.iter());
+            computed_sets = kanari_adapter::changeset::deterministic_access_sets(changesets.iter());
             &computed_sets
         };
 
@@ -252,7 +251,7 @@ impl super::BlockchainEngine {
 
 #[cfg(test)]
 mod tests {
-    use kanari_move_runtime_v2::changeset::StateAccessSet;
+    use kanari_adapter::changeset::StateAccessSet;
     use std::collections::BTreeSet;
 
     #[test]

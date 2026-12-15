@@ -6,7 +6,7 @@
 use arbitrary::Unstructured;
 use kanari_move_runtime_v2::move_runtime::MoveRuntime;
 use kanari_move_runtime_v2::state::StateManager;
-use kanari_move_runtime_v2::TransactionScheduler;
+use kanari_adapter::TransactionScheduler;
 use kanari_types::transaction::{
     ObjectInput, ObjectOwnerKind, ObjectRef, SignedTransaction, Transaction,
 };
