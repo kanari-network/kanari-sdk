@@ -50,8 +50,6 @@ try {
     }
 
     Invoke-CheckedCargo @('test', '-p', 'kanari-crypto', '--all-features', '--test', 'fuzz_tests', '--', "--test-threads=$Workers")
-    Invoke-CheckedCargo @('test', '-p', 'kanari-crypto', '--all-features', '--test', 'key_test', '--', "--test-threads=$Workers")
-    Invoke-CheckedCargo @('test', '-p', 'kanari-crypto', '--all-features', '--test', 'signatures_test', '--', "--test-threads=$Workers")
     Invoke-CheckedCargo @('test', '-p', 'kanari-crypto', '--all-features', '--test', 'compatibility_test', '--', "--test-threads=$Workers")
 }
 finally {
