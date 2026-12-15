@@ -11,6 +11,7 @@ use super::{
 };
 
 mod supply_balances;
+mod supply_decode;
 mod supply_holders;
 mod supply_meta;
 mod supply_store;
