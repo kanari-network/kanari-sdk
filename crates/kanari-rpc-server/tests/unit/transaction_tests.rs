@@ -1148,6 +1148,48 @@ fn effect_carried_amount_flows_into_transfer() {
 }
 
 #[test]
+fn enrich_merges_split_coin_effect_into_arg_entry() {
+    // Arg entry keys on the source coin (0xaaa); the split result is a
+    // fresh coin (0xccc) in effects with previous_owner=None. They are
+    // one economic transfer and must merge into a single entry that
+    // adopts the created coin id.
+    let mut details = base_transaction_details(
+        "0xhash".to_string(),
+        "pending".to_string(),
+        None,
+        "transfer",
+        "0xsender".to_string(),
+        "0xsender".to_string(),
+        100_000,
+        1,
+    );
+    push_transfer_entry(
+        &mut details,
+        kanari_rpc_api::TransferEntry {
+            recipient: Some("0xbbb".to_string()),
+            transfer_amount: Some(77),
+            transfer_token_type: Some("0x1::james::JAMES".to_string()),
+            transfer_decimals: None,
+            previous_owner: None,
+            coin_object_id: Some("0xaaa".to_string()),
+        },
+    );
+
+    let mut effect = empty_success_effect();
+    let mut created = coin_change("0xccc", "0xbbb", "0x1::james::JAMES");
+    created.change_type = kanari_types::transaction::ObjectChangeKind::Created;
+    created.amount = Some(77);
+    effect.created = vec![created];
+    enrich_transfer_from_effect(None, &mut details, &effect);
+
+    let transfers = details.transfers.as_ref().unwrap();
+    assert_eq!(transfers.len(), 1, "split-coin effect must merge into the arg entry");
+    assert_eq!(transfers[0].coin_object_id.as_deref(), Some("0xccc"));
+    assert_eq!(transfers[0].previous_owner.as_deref(), Some("0xsender"));
+    assert_eq!(transfers[0].transfer_token_type.as_deref(), Some("0x1::james::JAMES"));
+}
+
+#[test]
 fn enrich_merges_arg_amount_with_effect_owner_by_coin_id() {
     let mut details = base_transaction_details(
         "0xhash".to_string(),

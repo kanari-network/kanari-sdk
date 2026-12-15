@@ -106,8 +106,7 @@ fn salt_master_key_path() -> Option<std::path::PathBuf> {
 /// service-held master key (created on first start when a passphrase is
 /// configured). Fail-closed: any key error disables the endpoint
 /// instead of deriving salts from a wrong key.
-fn load_salt_service()
--> Option<Arc<std::sync::Mutex<shared_crypto::salt_service::SaltService>>> {
+fn load_salt_service() -> Option<Arc<std::sync::Mutex<shared_crypto::salt_service::SaltService>>> {
     use shared_crypto::salt_key::{self, SaltKeyError};
     use shared_crypto::salt_service::SaltService;
 

@@ -918,7 +918,18 @@ pub async fn handle_build_krc1155_transfer(
         1 => functions.transfer,
         2 => functions.transfer_two,
         3 => functions.transfer_three,
-        _ => unreachable!("at most {MAX_KRC1155_TRANSFER_OBJECTS} balance objects can be selected"),
+        // Selection above caps at MAX_KRC1155_TRANSFER_OBJECTS and errors
+        // otherwise; keep this a graceful RPC error instead of a panic
+        // if that invariant ever breaks.
+        _ => {
+            return transaction_error_response(
+                request.id,
+                format!(
+                    "KRC-1155 transfer selected {} balance objects, but at most {MAX_KRC1155_TRANSFER_OBJECTS} can be spent in one transaction",
+                    selected.len()
+                ),
+            );
+        }
     }
     .to_string();
 
