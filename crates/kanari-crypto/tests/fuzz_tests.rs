@@ -4,9 +4,9 @@
 //! Property-based fuzzing tests for kanari-crypto using proptest
 //! These tests generate random inputs to find edge cases and bugs
 
-use kanari_crypto::{
-    CurveType, decrypt_data, encrypt_data, generate_keypair, hash_data, is_password_strong,
-    keypair_from_mnemonic, keypair_from_seed,
+use kanari_crypto::{decrypt_data, encrypt_data, is_password_strong};
+use laza_crypto::{
+    CurveType, generate_keypair, hash_data, keypair_from_mnemonic, keypair_from_seed,
     signatures::{sign_message, verify_signature},
 };
 use proptest::prelude::*;
@@ -216,7 +216,7 @@ fn prop_fuzz_key_generation() {
         prop_assert!(tagged.contains(':'), "Tagged address should contain ':' separator");
 
         // Parse tagged address back
-        if let Some((parsed_curve, parsed_addr)) = kanari_crypto::keys::KeyPair::parse_tagged_address(&tagged) {
+        if let Some((parsed_curve, parsed_addr)) = laza_crypto::keys::KeyPair::parse_tagged_address(&tagged) {
             prop_assert_eq!(parsed_curve, curve_type, "Parsed curve should match");
             prop_assert!(!parsed_addr.is_empty(), "Parsed address should not be empty");
         } else {
@@ -301,7 +301,7 @@ fn prop_fuzz_pqc_mnemonic_derivation() {
 /// fallibility here is consensus-critical.
 #[test]
 fn prop_fuzz_zklogin_bundle_never_panics() {
-    use kanari_crypto::signatures::zk_authenticator::verify_zklogin_tx_signature;
+    use laza_crypto::signatures::zk_authenticator::verify_zklogin_tx_signature;
     proptest!(crypto_fuzz_config(), |(addr: Vec<u8>, msg: Vec<u8>, sig: Vec<u8>)| {
         prop_assume!(addr.len() <= 256 && msg.len() <= 1024 && sig.len() <= 70_000);
         let addr_str = String::from_utf8_lossy(&addr);
@@ -314,7 +314,7 @@ fn prop_fuzz_zklogin_bundle_never_panics() {
 /// determinism/format invariants hold whenever they return Ok.
 #[test]
 fn prop_fuzz_zklogin_claims_and_address() {
-    use kanari_crypto::signatures::zklogin::{decode_jwt_claims, derive_zklogin_address_v2};
+    use laza_crypto::signatures::zklogin::{decode_jwt_claims, derive_zklogin_address_v2};
     proptest!(crypto_fuzz_config(), |(jwt: String, iss: String, aud: String, sub: String)| {
         prop_assume!(jwt.len() <= 4096 && iss.len() <= 128 && aud.len() <= 160 && sub.len() <= 128);
         // Decode: Ok or Err, never panic.

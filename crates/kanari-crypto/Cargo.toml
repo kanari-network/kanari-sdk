@@ -13,37 +13,8 @@ description.workspace = true
 
 [dependencies]
 bip39.workspace = true
-# Core crypto libraries
-k256 = { workspace = true, features = ["ecdsa", "std"] }
-p256 = { workspace = true, features = ["ecdsa", "std"] }
-ed25519-dalek = { workspace = true, features = ["rand_core", "batch"] }
-secp256k1 = { workspace = true, features = [
-    "recovery",
-    "rand",
-    "global-context",
-] }
-rsa = { workspace = true, features = ["hazmat"] }
-sha2.workspace = true
 sha3.workspace = true
-shake.workspace = true
-# Additional quantum-resistant / commonly-needed hashes
-blake2.workspace = true
-ripemd.workspace = true
 zstd.workspace = true
-hmac.workspace = true
-rayon.workspace = true
-
-# Post-Quantum Cryptography (PQC) - NIST Standards
-ml-dsa = { workspace = true, optional = true }  # Pure Rust FIPS 204 ML-DSA provider
-slh-dsa = { workspace = true, optional = true } # Pure Rust FIPS 205 SLH-DSA provider
-ml-kem = { workspace = true, optional = true }  # Pure Rust FIPS 203 ML-KEM provider
-fn-dsa = { workspace = true, optional = true }  # Reference FN-DSA (FIPS 206) provider
-getrandom = { workspace = true, optional = true }
-
-# Blake3 is a required core hash primitive for this crate (like sha2/sha3
-# above); it is not feature-optional.
-blake3.workspace = true
-
 rand.workspace = true
 hex.workspace = true
 serde_json = { workspace = true, default-features = true }
@@ -52,50 +23,32 @@ toml.workspace = true
 log.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-argon2.workspace = true
 base64.workspace = true
 aes-gcm.workspace = true
-jsonwebtoken.workspace = true
-ark-bn254.workspace = true
-ark-groth16.workspace = true
-ark-ff.workspace = true
-ark-serialize.workspace = true
-ark-relations.workspace = true
-ark-snark.workspace = true
-ark-std.workspace = true
-ark-crypto-primitives.workspace = true
-ark-r1cs-std.workspace = true
 
 # Memory security
 zeroize.workspace = true
 fs2.workspace = true
 
-# Constant-time operations for timing attack prevention
-subtle.workspace = true
-
-# Time handling for audit logging
-chrono = { workspace = true }
+# Primitives (hashs/keys/signatures) split into laza-crypto, re-exported from lib.rs
+laza-crypto.workspace = true
 
 # Add common dependency
 kanari-common.workspace = true
 move-core-types = { workspace = true }
 
 [dev-dependencies]
-bip39.workspace = true
-hex.workspace = true
 proptest.workspace = true
 tempfile = { workspace = true }
 
-[[bench]]
-name = "signature_schemes"
-harness = false
-
 [features]
 default = ["pqc"]
-# Enable maintained PQC providers when `pqc` feature is activated
-fn-dsa = ["dep:fn-dsa", "dep:getrandom"]
-ml-kem = ["dep:ml-kem"]
-pqc = ["ml-dsa", "fn-dsa", "slh-dsa", "ml-kem"]
-experimental-slh-dsa = ["slh-dsa"]
-experimental-fn-dsa = ["fn-dsa"]
+# PQC providers now live in laza-crypto; delegate activation there.
+fn-dsa = ["laza-crypto/fn-dsa"]
+ml-dsa = ["laza-crypto/ml-dsa"]
+slh-dsa = ["laza-crypto/slh-dsa"]
+ml-kem = ["laza-crypto/ml-kem"]
+pqc = ["laza-crypto/pqc", "ml-dsa", "slh-dsa"]
+experimental-slh-dsa = ["laza-crypto/experimental-slh-dsa"]
+experimental-fn-dsa = ["laza-crypto/experimental-fn-dsa"]
 hybrid = ["pqc"]                      # Hybrid classical + PQC schemes

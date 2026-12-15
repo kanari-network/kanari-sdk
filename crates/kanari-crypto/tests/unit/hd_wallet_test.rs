@@ -1,8 +1,9 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::keys::extract_raw_key;
-use crate::{CurveType, hd_wallet};
+use crate::hd_wallet;
+use laza_crypto::CurveType;
+use laza_crypto::keys::extract_raw_key;
 
 #[test]
 fn test_derive_supports_post_quantum_curves() {

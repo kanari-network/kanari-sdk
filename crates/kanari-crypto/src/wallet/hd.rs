@@ -4,8 +4,8 @@
 //! HD-wallet and mnemonic management helpers.
 
 use super::{Wallet, WalletError, save_wallet, validation};
-use crate::keys::CurveType;
 use crate::{Keystore, compression, encryption, hd_wallet};
+use laza_crypto::keys::CurveType;
 use move_core_types::account_address::AccountAddress;
 use std::str::FromStr;
 

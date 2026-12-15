@@ -6,9 +6,11 @@
 //! This module handles wallet operations including creation, encryption,
 //! storage, and loading of cryptocurrency wallets.
 
-use crate::keys::{
-    CurveType, KANAFN_DSA_PREFIX, KANAHYBRID_PREFIX, KANAMLDSA_PREFIX, KANAMLKEM_PREFIX,
-    KANAPQC_PREFIX, KANARI_KEY_PREFIX, KANASLHDSA_PREFIX, keypair_from_private_key,
+use laza_crypto::keys::{
+    CurveType, LAZA_KEY_PREFIX, LAZAFN_DSA_PREFIX, LAZAHYBRID_PREFIX, LAZAMLDSA_PREFIX,
+    LAZAMLKEM_PREFIX, LAZAPQC_PREFIX, LAZASLHDSA_PREFIX, LEGACY_FN_DSA_PREFIX,
+    LEGACY_HYBRID_PREFIX, LEGACY_KEY_PREFIX, LEGACY_MLDSA_PREFIX, LEGACY_MLKEM_PREFIX,
+    LEGACY_PQC_PREFIX, LEGACY_SLHDSA_PREFIX, keypair_from_private_key,
 };
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -22,7 +24,7 @@ use crate::Keystore;
 use crate::compression;
 use crate::encryption;
 use crate::hd_wallet::HdError;
-use crate::signatures; // ADDED: Import hd_wallet module
+use laza_crypto::signatures; // ADDED: Import hd_wallet module
 use zeroize;
 
 mod config;
@@ -112,6 +114,10 @@ pub struct Wallet {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub derivation_path: Option<String>,
     pub curve_type: CurveType,
+    /// In-memory Argon2 password verifier. Never serialized; callers must bind
+    /// a password after loading/creating an unlocked wallet before signing.
+    #[serde(skip, default)]
+    password_verifier: Option<zeroize::Zeroizing<String>>,
 }
 
 // Manual Debug: the derived impl would print the private key and seed
@@ -124,12 +130,13 @@ impl std::fmt::Debug for Wallet {
             .field("seed_phrase", &"**REDACTED**")
             .field("derivation_path", &self.derivation_path)
             .field("curve_type", &self.curve_type)
+            .field("password_verifier", &self.password_verifier.as_ref().map(|_| "**BOUND**"))
             .finish()
     }
 }
 
 impl Wallet {
-    /// Create a new wallet instance
+    /// Create a new wallet instance (unbound; call [`Self::bind_password`] before signing).
     pub fn new(
         address: AccountAddress,
         private_key: String,
@@ -143,20 +150,64 @@ impl Wallet {
             seed_phrase: zeroize::Zeroizing::new(seed_phrase),
             derivation_path,
             curve_type,
+            password_verifier: None,
         }
     }
 
-    /// Sign a message using this wallet's private key
+    /// Bind an in-memory password verifier. Signing requires a matching password.
+    pub fn bind_password(&mut self, password: &str) -> Result<(), WalletError> {
+        if password.is_empty() {
+            return Err(WalletError::InvalidPassword);
+        }
+        let hash = laza_crypto::hashs::argon2::hash_password(password.as_bytes())
+            .map_err(|e| WalletError::EncryptionError(e.to_string()))?;
+        self.password_verifier = Some(zeroize::Zeroizing::new(hash));
+        Ok(())
+    }
+
+    /// Lock the wallet: zeroize private key, seed phrase and the bound
+    /// password verifier in memory. Signing/verification fail closed while
+    /// locked. Locking only clears this process's copy; it cannot erase
+    /// copies already made by the OS or caller — for that use an external
+    /// signer (HSM/enclave) whose key never enters this process.
+    pub fn lock(&mut self) {
+        self.private_key = zeroize::Zeroizing::new(String::new());
+        self.seed_phrase = zeroize::Zeroizing::new(String::new());
+        self.password_verifier = None;
+    }
+
+    /// Whether no private key material is currently held in memory.
+    pub fn is_locked(&self) -> bool {
+        self.private_key.is_empty()
+    }
+
+    fn verify_bound_password(&self, password: &str) -> Result<(), WalletError> {
+        if password.is_empty() {
+            return Err(WalletError::InvalidPassword);
+        }
+        let Some(verifier) = &self.password_verifier else {
+            return Err(WalletError::SigningError(
+                "Wallet password is not bound; load/unlock with password before signing"
+                    .to_string(),
+            ));
+        };
+        if !laza_crypto::hashs::argon2::verify_password(password.as_bytes(), verifier) {
+            return Err(WalletError::InvalidPassword);
+        }
+        Ok(())
+    }
+
+    /// Sign a message using this wallet's private key.
+    ///
+    /// The password is verified against the wallet's bound in-memory Argon2
+    /// verifier before any signing key use (fail-closed).
     pub fn sign(&self, message: &[u8], password: &str) -> Result<Vec<u8>, WalletError> {
         // Validate message is not empty
         if message.is_empty() {
             return Err(WalletError::SigningError("Cannot sign empty message".to_string()));
         }
 
-        // Validate password is not empty - this makes the parameter used and required
-        if password.is_empty() {
-            return Err(WalletError::InvalidPassword);
-        }
+        self.verify_bound_password(password)?;
 
         // Sign the message - use reference to avoid unnecessary clone
         // Zeroizing wrapper already protects the private_key field
@@ -239,28 +290,44 @@ fn account_address_matches(derived_address: &str, wallet_address: &AccountAddres
 }
 
 fn candidate_curves_for_private_key(private_key: &str) -> Vec<CurveType> {
-    if private_key.starts_with(KANAHYBRID_PREFIX) {
+    // Both the current LAZA prefixes and the pre-rename LEGACY (kana*)
+    // prefixes are accepted so wallets stored before the rename keep
+    // working; specific families are checked before the generic prefix.
+    if private_key.starts_with(LAZAHYBRID_PREFIX) || private_key.starts_with(LEGACY_HYBRID_PREFIX) {
         return vec![CurveType::Ed25519Dilithium3, CurveType::K256Dilithium3];
     }
 
-    if private_key.starts_with(KANAMLDSA_PREFIX) || private_key.starts_with(KANAPQC_PREFIX) {
+    if private_key.starts_with(LAZAMLDSA_PREFIX)
+        || private_key.starts_with(LEGACY_MLDSA_PREFIX)
+        || private_key.starts_with(LAZAPQC_PREFIX)
+        || private_key.starts_with(LEGACY_PQC_PREFIX)
+    {
         return vec![CurveType::Dilithium2, CurveType::Dilithium3, CurveType::Dilithium5];
     }
 
-    if private_key.starts_with(KANASLHDSA_PREFIX) {
+    if private_key.starts_with(LAZASLHDSA_PREFIX) || private_key.starts_with(LEGACY_SLHDSA_PREFIX) {
         return vec![CurveType::SphincsPlusSha256Robust];
     }
 
-    if private_key.starts_with(KANAFN_DSA_PREFIX) {
+    if private_key.starts_with(LAZAFN_DSA_PREFIX) || private_key.starts_with(LEGACY_FN_DSA_PREFIX) {
         return vec![CurveType::FnDsa512, CurveType::FnDsa1024];
     }
 
-    if private_key.starts_with(KANAMLKEM_PREFIX) {
+    if private_key.starts_with(LAZAMLKEM_PREFIX) || private_key.starts_with(LEGACY_MLKEM_PREFIX) {
         return vec![CurveType::MlKem512, CurveType::MlKem768, CurveType::MlKem1024];
     }
 
-    if private_key.starts_with(KANARI_KEY_PREFIX) || !private_key.contains(':') {
-        return vec![CurveType::K256, CurveType::P256, CurveType::Ed25519];
+    if private_key.starts_with(LAZA_KEY_PREFIX)
+        || private_key.starts_with(LEGACY_KEY_PREFIX)
+        || !private_key.contains(':')
+    {
+        return vec![
+            CurveType::K256,
+            CurveType::P256,
+            CurveType::P384,
+            CurveType::P521,
+            CurveType::Ed25519,
+        ];
     }
 
     Vec::new()
@@ -285,6 +352,7 @@ pub fn save_wallet(
         seed_phrase: zeroize::Zeroizing::new(seed_phrase.to_string()),
         derivation_path: derivation_path.map(|s| s.to_string()),
         curve_type,
+        password_verifier: None,
     };
 
     // Serialize wallet to TOML (more readable than JSON)
@@ -380,39 +448,26 @@ pub fn load_wallet(address: &str, password: &str) -> Result<Wallet, WalletError>
         ));
     };
 
-    // Decompress the decrypted data (handle both compressed and uncompressed formats)
-    let decompressed_data = match compression::decompress_data(&decrypted) {
-        Ok(data) => data,
-        Err(_e) => {
-            // If decompression fails, attempt to parse the raw decrypted bytes as TOML
-            // (compatibility with wallets created before compression was added)
-            match std::str::from_utf8(&decrypted) {
-                Ok(s) => match toml::from_str::<Wallet>(s) {
-                    Ok(_) => decrypted,
-                    Err(err) => {
-                        // Don't expose potentially sensitive data in error messages
-                        return Err(WalletError::DecryptionError(format!(
-                            "Decompression failed and parsing as TOML failed: {}. Data length: {} bytes",
-                            err,
-                            decrypted.len()
-                        )));
-                    }
-                },
-                Err(_) => {
-                    return Err(WalletError::DecryptionError(
-                        "Failed to decompress or parse wallet data: non-UTF8 content".to_string(),
-                    ));
-                }
-            }
-        }
-    };
+    // Compressed format only. The pre-compression raw-TOML fallback was a
+    // legacy format path and has been removed: anything that does not
+    // decompress is rejected fail-closed (no plaintext-guessing parse).
+    let decompressed_data = compression::decompress_data(&decrypted).map_err(|e| {
+        // Don't expose potentially sensitive data in error messages.
+        WalletError::DecryptionError(format!(
+            "Decompression failed: {e}. Data length: {} bytes",
+            decrypted.len()
+        ))
+    })?;
 
     // Parse wallet data - try TOML first
     match std::str::from_utf8(&decompressed_data) {
         Ok(decompressed_str) => {
             // Try to parse as TOML
             match toml::from_str::<Wallet>(decompressed_str) {
-                Ok(wallet_data) => Ok(wallet_data),
+                Ok(mut wallet_data) => {
+                    wallet_data.bind_password(password)?;
+                    Ok(wallet_data)
+                }
                 Err(e) => {
                     // Don't include raw data in error to prevent sensitive data leakage
                     Err(WalletError::SerializationError(format!(

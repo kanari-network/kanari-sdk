@@ -1,7 +1,8 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{MIN_RECOMMENDED_PASSWORD_LENGTH, generate_keypair};
+use crate::MIN_RECOMMENDED_PASSWORD_LENGTH;
+use laza_crypto::generate_keypair;
 
 use super::*;
 use move_core_types::account_address::AccountAddress;
@@ -17,13 +18,14 @@ fn create_test_wallet() -> (Wallet, String) {
         zk.to_string()
     };
 
-    let wallet = Wallet::new(
+    let mut wallet = Wallet::new(
         AccountAddress::from_str(&keypair.address).unwrap(),
         priv_key,
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".to_string(),
         None,
         CurveType::K256,
     );
+    wallet.bind_password(password).unwrap();
 
     (wallet, password.to_string())
 }
@@ -133,7 +135,7 @@ fn test_wallet_creation() {
     let (wallet, _) = create_test_wallet();
 
     assert!(!wallet.address.to_string().is_empty());
-    assert!(wallet.private_key.starts_with("kanari"));
+    assert!(wallet.private_key.starts_with("lazamacro"));
     assert!(!wallet.seed_phrase.is_empty());
     assert_eq!(wallet.curve_type, CurveType::K256);
 }
@@ -151,7 +153,7 @@ fn test_wallet_sign_message() {
 #[test]
 fn test_wallet_sign_repairs_stale_hybrid_curve_metadata_by_address() {
     let keypair = generate_keypair(CurveType::Ed25519Dilithium3).unwrap();
-    let wallet = Wallet::new(
+    let mut wallet = Wallet::new(
         AccountAddress::from_str(&keypair.address).unwrap(),
         keypair.private_key.to_string(),
         String::new(),
@@ -160,24 +162,26 @@ fn test_wallet_sign_repairs_stale_hybrid_curve_metadata_by_address() {
         // even though the private key is a kanahybrid key.
         CurveType::Dilithium3,
     );
+    wallet.bind_password("password123!").unwrap();
 
     assert_eq!(wallet.validated_signing_curve().unwrap(), CurveType::Ed25519Dilithium3);
-    assert!(wallet.sign(b"hybrid wallet tx", "password").is_ok());
+    assert!(wallet.sign(b"hybrid wallet tx", "password123!").is_ok());
 }
 
 #[test]
 fn test_wallet_sign_fails_closed_when_curve_and_address_do_not_match() {
     let keypair = generate_keypair(CurveType::Ed25519Dilithium3).unwrap();
     let wrong_address = generate_keypair(CurveType::K256).unwrap().address;
-    let wallet = Wallet::new(
+    let mut wallet = Wallet::new(
         AccountAddress::from_str(&wrong_address).unwrap(),
         keypair.private_key.to_string(),
         String::new(),
         None,
         CurveType::Dilithium3,
     );
+    wallet.bind_password("password123!").unwrap();
 
-    let err = wallet.sign(b"hybrid wallet tx", "password").unwrap_err();
+    let err = wallet.sign(b"hybrid wallet tx", "password123!").unwrap_err();
     assert!(matches!(err, WalletError::KeyCurveMismatch(_)));
 }
 
@@ -257,7 +261,7 @@ fn test_wallet_sign_clears_private_key_copy() {
 
     // Original wallet private key should still be intact
     assert!(!wallet.private_key.is_empty());
-    assert!(wallet.private_key.starts_with("kanari"));
+    assert!(wallet.private_key.starts_with("lazamacro"));
 }
 
 #[test]
@@ -273,7 +277,7 @@ fn test_private_key_formatting() {
         None,
         CurveType::Ed25519,
     );
-    assert!(wallet1.private_key.starts_with("kanari"));
+    assert!(wallet1.private_key.starts_with("lazamacro"));
 
     // Test without kanari prefix - save_wallet should add it
     let raw_key = keypair.private_key.trim_start_matches("kanari");
@@ -305,25 +309,26 @@ fn test_wallet_with_different_curves() {
             zk.to_string()
         };
 
-        let wallet = Wallet::new(
+        let mut wallet = Wallet::new(
             AccountAddress::from_str(&keypair.address).unwrap(),
             priv_key,
             "seed".to_string(),
             None,
             curve,
         );
+        wallet.bind_password("password123!").unwrap();
 
         assert_eq!(wallet.curve_type, curve);
 
         // Test signing with each curve
         let message = b"test";
-        let signature = wallet.sign(message, "password");
+        let signature = wallet.sign(message, "password123!");
         assert!(signature.is_ok(), "Signing should work for {:?}", curve);
     }
 }
 
 #[test]
-fn test_legacy_wallet_toml_parse_without_compression() {
+fn test_wallet_toml_parse_without_compression() {
     let keypair = generate_keypair(CurveType::K256).unwrap();
     let address = AccountAddress::from_str(&keypair.address).unwrap();
     let priv_key = {
@@ -351,4 +356,48 @@ fn wallet_debug_output_redacts_secrets() {
         !debug.contains(wallet.seed_phrase.as_str()),
         "debug output must never contain the seed phrase"
     );
+}
+
+#[test]
+fn test_wallet_lock_zeroizes_key_material() {
+    let (mut wallet, password) = create_test_wallet();
+    assert!(!wallet.is_locked());
+    wallet.lock();
+    assert!(wallet.is_locked());
+    assert!(wallet.private_key.is_empty());
+    assert!(wallet.seed_phrase.is_empty());
+    assert!(wallet.sign(b"message", &password).is_err());
+}
+
+#[test]
+fn test_wallet_signs_with_p384_and_p521() {
+    for curve in [CurveType::P384, CurveType::P521] {
+        let keypair = generate_keypair(curve).unwrap();
+        let private_key = {
+            let zk = keypair.export_private_key_secure();
+            zk.to_string()
+        };
+        let mut wallet = Wallet::new(
+            AccountAddress::from_str(&keypair.address).unwrap(),
+            private_key,
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".to_string(),
+            None,
+            curve,
+        );
+        wallet.bind_password("TestPassword123!").unwrap();
+        let sig = wallet.sign(b"p384/p521 message", "TestPassword123!").unwrap();
+        assert_eq!(wallet.verify(b"p384/p521 message", &sig).unwrap(), true);
+        assert_eq!(wallet.verify(b"wrong message", &sig).unwrap(), false);
+    }
+}
+
+#[test]
+fn test_hkdf_and_hmac_available_via_kanari_hashs() {
+    use crate::hashs::{HashAlgorithm, hkdf, hmac_with_algorithm};
+    let derived = hkdf(Some(b"salt"), b"ikm", b"info", 32, HashAlgorithm::Sha2_256).unwrap();
+    assert_eq!(derived.len(), 32);
+    let again = hkdf(Some(b"salt"), b"ikm", b"info", 32, HashAlgorithm::Sha2_256).unwrap();
+    assert_eq!(derived, again);
+    let mac = hmac_with_algorithm(b"key", b"message", HashAlgorithm::Sha2_256).unwrap();
+    assert_eq!(mac.len(), 32);
 }
