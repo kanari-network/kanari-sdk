@@ -26,9 +26,10 @@ fn main() -> Result<()> {
     // 2. Register a new user
     println!("2. Registering new user...");
     let email = "alice@example.com";
-    let password = "SecurePass123!";
+    let password = std::env::var("KANARI_EXAMPLE_PASSWORD")
+        .expect("set KANARI_EXAMPLE_PASSWORD to a demo password for this example");
 
-    let wallet = auth.register_user(email, password, Some(CurveType::Ed25519))?;
+    let wallet = auth.register_user(email, &password, Some(CurveType::Ed25519))?;
     println!("   Email: {}", email);
     println!("   Wallet Address: {}", wallet.address);
     println!("   Curve Type: {:?}", wallet.curve_type);
@@ -36,7 +37,7 @@ fn main() -> Result<()> {
 
     // 3. Login with credentials
     println!("3. Logging in...");
-    let session = auth.login(email, password, None)?;
+    let session = auth.login(email, &password, None)?;
     println!("   Session ID: {}", session.session_id);
     println!("   Email: {}", session.email);
     println!("   Wallet: {}", session.wallet_address);
@@ -94,7 +95,7 @@ fn main() -> Result<()> {
 
     // 8. Change password
     println!("8. Changing password for alice...");
-    auth.change_password(email, password, "NewSecurePass789!")?;
+    auth.change_password(email, &password, "NewSecurePass789!")?;
     println!("   ✓ Password changed successfully");
 
     // Note: change_password automatically logs out all sessions
@@ -102,7 +103,7 @@ fn main() -> Result<()> {
 
     // Old password should fail
     println!("   Testing old password (should fail)...");
-    match auth.login(email, password, None) {
+    match auth.login(email, &password, None) {
         Ok(_) => println!("   ✗ Unexpected: old password still works"),
         Err(_) => println!("   ✓ Old password correctly rejected"),
     }

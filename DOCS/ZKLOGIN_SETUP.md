@@ -16,8 +16,8 @@ Source of truth in code:
 
 | Concern                          | Location                                                                                  |
 | -------------------------------- | ----------------------------------------------------------------------------------------- |
-| Admission policy (env → policy)  | `crates/kanari-crypto/src/signatures/zk/zk_authenticator.rs`                              |
-| Salt derivation / salt service   | `crates/kanari-crypto/src/signatures/zk/salt_service.rs`                                  |
+| Admission policy (env → policy)  | `lazacrypto` repo: `lazacrypto/src/signatures/zk/zk_authenticator.rs` (git dep, re-exported via kanari-crypto)                              |
+| Salt derivation / salt service   | `crates/shared-crypto/src/salt_service.rs`                                  |
 | Node startup (policy + VK pins)  | `crates/kanari-node/src/app.rs`                                                           |
 | RPC endpoints, key file handling | `crates/kanari-rpc-server/src/lib.rs`, `.../src/rpc_server.rs`                            |
 | CLI client                       | `crates/kanari/src/command/zklogin_cli/`                                                  |
