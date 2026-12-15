@@ -279,8 +279,8 @@ fn test_private_key_formatting() {
     );
     assert!(wallet1.private_key.starts_with("lazamacro"));
 
-    // Test without kanari prefix - save_wallet should add it
-    let raw_key = keypair.private_key.trim_start_matches("kanari");
+    // Test without laza prefix - save_wallet should add it
+    let raw_key = crate::keys::extract_raw_key(&keypair.private_key);
     // Can't test save_wallet fully without filesystem mocking
     // but the logic is in save_wallet function
     assert!(!raw_key.is_empty());

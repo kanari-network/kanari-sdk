@@ -330,7 +330,7 @@ fn deterministic_sender_keypair(index: usize) -> Result<kanari_crypto::keys::Key
     seed_material.extend_from_slice(b"kanari-bench-sender");
     seed_material.extend_from_slice(&(index as u64).to_le_bytes());
     let seed = hash_data_blake3(&seed_material);
-    let private_key = format!("kanari{}", hex::encode(seed));
+    let private_key = format!("{}{}", kanari_crypto::keys::LAZA_KEY_PREFIX, hex::encode(seed));
     keypair_from_private_key(&private_key, CurveType::Ed25519)
         .map_err(|e| anyhow::anyhow!("failed to derive deterministic sender keypair: {}", e))
 }
