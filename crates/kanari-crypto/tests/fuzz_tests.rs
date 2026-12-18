@@ -329,3 +329,77 @@ fn prop_fuzz_zklogin_claims_and_address() {
         }
     });
 }
+
+/// Fuzz malformed `EncryptedData` payloads: attackers control stored
+/// ciphertext/nonce/salt fields, so deserialization + decrypt must return
+/// Ok/Err but never panic.
+#[test]
+fn prop_fuzz_encrypted_data_never_panics() {
+    use kanari_crypto::EncryptedData;
+
+    proptest!(crypto_fuzz_config(), |(ciphertext: String, nonce: String, salt: String, version: u32)| {
+        prop_assume!(ciphertext.len() <= 1024 && nonce.len() <= 256 && salt.len() <= 256);
+        let value = serde_json::json!({
+            "ciphertext": ciphertext,
+            "nonce": nonce,
+            "salt": salt,
+            "version": version,
+        });
+        if let Ok(parsed) = serde_json::from_value::<EncryptedData>(value) {
+            // Strong password so validation passes and decode/AEAD paths run.
+            let _ = decrypt_data(&parsed, "SecurePass123!xY9");
+        }
+    });
+}
+
+/// Arbitrary keystore file bytes must never panic the loader.
+#[test]
+fn prop_fuzz_keystore_load_never_panics() {
+    use kanari_crypto::keystore::Keystore;
+    proptest!(crypto_fuzz_config(), |(bytes: Vec<u8>)| {
+        prop_assume!(bytes.len() <= 16 * 1024);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fuzz.keystore");
+        std::fs::write(&path, &bytes).expect("write");
+        // Harden so Windows ACL check (if present) doesn't mask the parse path.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let _ = Keystore::load_from_path(&path);
+    });
+}
+
+/// Encrypt/decrypt roundtrip holds for arbitrary plaintext and a strong password;
+/// tampering any stored field must not decrypt to the original plaintext.
+#[test]
+fn prop_fuzz_encrypt_tamper_rejects() {
+    use kanari_crypto::EncryptedData;
+    proptest!(crypto_fuzz_config(), |(plaintext: Vec<u8>, tamper_idx: u8, tamper_byte: u8)| {
+        prop_assume!(!plaintext.is_empty() && plaintext.len() <= 512);
+        let password = "SecurePass123!xY9";
+        let encrypted = encrypt_data(&plaintext, password).expect("encrypt");
+        let decrypted = decrypt_data(&encrypted, password).expect("decrypt");
+        prop_assert_eq!(&decrypted, &plaintext);
+
+        // Tamper one field at a time.
+        let mut v = serde_json::to_value(&encrypted).unwrap();
+        let fields = ["ciphertext", "nonce", "salt"];
+        let field = fields[(tamper_idx as usize) % fields.len()];
+        let original = v[field].as_str().unwrap().to_string();
+        let mut chars: Vec<char> = original.chars().collect();
+        if chars.is_empty() { return Ok(()); }
+        let i = (tamper_idx as usize) % chars.len();
+        let new_char = if chars[i] == 'A' { 'B' } else { 'A' };
+        if new_char == chars[i] { return Ok(()); }
+        chars[i] = new_char;
+        v[field] = serde_json::json!(chars.into_iter().collect::<String>());
+        if let Ok(tampered) = serde_json::from_value::<EncryptedData>(v) {
+            // Either decrypt fails, or (astronomically unlikely) decrypts to different bytes.
+            if let Ok(out) = decrypt_data(&tampered, password) {
+                prop_assert_ne!(out, plaintext, "tampered field must not decrypt to original");
+            }
+        }
+    });
+}

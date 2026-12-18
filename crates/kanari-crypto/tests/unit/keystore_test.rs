@@ -323,3 +323,19 @@ fn test_load_does_not_rewrite_unchanged_keystore() {
     let after = std::fs::metadata(&path).unwrap().modified().unwrap();
     assert_eq!(before, after, "load_from_path must not rewrite unchanged keystore");
 }
+
+// AUDIT-ONLY probe for the Windows ACL load check (appended temporarily).
+#[cfg(windows)]
+#[test]
+fn audit_windows_loose_acl_keystore_is_rejected() {
+    use std::io::Write as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("loose.keystore");
+    {
+        let mut f = std::fs::File::create(&path).expect("create loose keystore");
+        f.write_all(b"probe").expect("write");
+    }
+    // Untouched file keeps inherited ACEs (Users can read) -> load path must fail closed.
+    let ks = crate::keystore::Keystore::load_from_path(&path);
+    assert!(ks.is_err(), "loose-ACL keystore must be rejected, got Ok");
+}

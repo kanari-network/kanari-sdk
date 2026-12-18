@@ -83,6 +83,18 @@ jobs:
         working-directory: crates/kanari-crypto
         run: cargo +nightly fuzz run malformed-parsers -- -max_total_time=${FUZZ_SECONDS}
 
+      - name: Fuzz keystore load/parser
+        working-directory: crates/kanari-crypto
+        run: cargo +nightly fuzz run fuzz_keystore_load -- -max_total_time=${FUZZ_SECONDS}
+
+      - name: Fuzz encrypted payload decrypt
+        working-directory: crates/kanari-crypto
+        run: cargo +nightly fuzz run fuzz_encrypted_payload_decrypt -- -max_total_time=${FUZZ_SECONDS}
+
+      - name: Fuzz Windows ACL parser
+        working-directory: crates/kanari-crypto
+        run: cargo +nightly fuzz run fuzz_windows_acl_parser -- -max_total_time=${FUZZ_SECONDS}
+
       - name: Upload fuzz artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v4

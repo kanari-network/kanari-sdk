@@ -82,7 +82,7 @@ await prefs.remove('wallet_address');
 
 ```dart
 const String AUTH_API_URL = 'http://localhost:3000';
-// Change this to your run-auth server URL
+// Change this to your server URL
 ```
 
 ---
@@ -326,11 +326,6 @@ flutter run
 
 **Solution:**
 
-1. Ensure `run-auth` server is running:
-
-   ```bash
-   cargo run -p run-auth
-   ```
 
 2. Check API URL in `main.dart` matches your server
 3. Verify network connectivity
@@ -424,4 +419,4 @@ Example: `SecurePass123!`
 ✅ **Flexibility** - Configurable API URL, curve type selection  
 ✅ **Production Ready** - Error handling, loading states  
 
-The `kanari_kit` Flutter SDK now provides a complete, production-ready authentication experience that seamlessly integrates with the `run-auth` API server!
+The `kanari_kit` Flutter SDK now provides a complete, production-ready authentication experience.

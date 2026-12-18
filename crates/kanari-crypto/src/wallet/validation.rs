@@ -62,3 +62,60 @@ pub(super) fn format_wallet_private_key(private_key: &str) -> String {
         format!("{}{}", LAZA_KEY_PREFIX, private_key)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_storage_password_rejects_empty() {
+        let err = validate_storage_password("").unwrap_err();
+        assert!(matches!(err, WalletError::EncryptionError(_)));
+    }
+
+    #[test]
+    fn validate_storage_password_rejects_short() {
+        let err = validate_storage_password("Ab1!short").unwrap_err();
+        assert!(matches!(err, WalletError::EncryptionError(_)));
+    }
+
+    #[test]
+    fn validate_storage_password_rejects_weak_but_long() {
+        let err = validate_storage_password("alllowercasealllowercase").unwrap_err();
+        assert!(matches!(err, WalletError::EncryptionError(_)));
+    }
+
+    #[test]
+    fn validate_storage_password_accepts_strong() {
+        assert!(validate_storage_password("ValidPass123!xY9").is_ok());
+    }
+
+    #[test]
+    fn validate_wallet_secret_inputs_rejects_empty_private_key() {
+        let err = validate_wallet_secret_inputs("", "ValidPass123!xY9").unwrap_err();
+        assert!(matches!(err, WalletError::EncryptionError(_)));
+    }
+
+    #[test]
+    fn validate_wallet_secret_inputs_rejects_bad_password() {
+        let err = validate_wallet_secret_inputs("0xdeadbeef", "short").unwrap_err();
+        assert!(matches!(err, WalletError::EncryptionError(_)));
+    }
+
+    #[test]
+    fn validate_wallet_secret_inputs_accepts_valid() {
+        assert!(validate_wallet_secret_inputs("0xdeadbeef", "ValidPass123!xY9").is_ok());
+    }
+
+    #[test]
+    fn format_wallet_private_key_preserves_known_prefixes() {
+        let bare = "abc123";
+        assert_eq!(format_wallet_private_key(bare), format!("{}{}", LAZA_KEY_PREFIX, bare));
+        let prefixed = format!("{}abc123", LAZA_KEY_PREFIX);
+        assert_eq!(format_wallet_private_key(&prefixed), prefixed);
+        let pq = format!("{}abc123", LAZAPQC_PREFIX);
+        assert_eq!(format_wallet_private_key(&pq), pq);
+        let hybrid = format!("{}abc123", LAZAHYBRID_PREFIX);
+        assert_eq!(format_wallet_private_key(&hybrid), hybrid);
+    }
+}

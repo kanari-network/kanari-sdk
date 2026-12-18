@@ -63,6 +63,17 @@ pub fn save_mnemonic(
     password: &str,
     addresses: Vec<String>,
 ) -> Result<(), WalletError> {
+    let mut keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
+    save_mnemonic_to_keystore(&mut keystore, mnemonic, password, addresses)
+}
+
+#[doc(hidden)]
+pub fn save_mnemonic_to_keystore(
+    keystore: &mut Keystore,
+    mnemonic: &str,
+    password: &str,
+    addresses: Vec<String>,
+) -> Result<(), WalletError> {
     validation::validate_storage_password(password)?;
 
     if mnemonic.is_empty() {
@@ -78,13 +89,21 @@ pub fn save_mnemonic(
         )));
     }
 
+    // Reject duplicate addresses to avoid ambiguous mnemonic metadata.
+    let mut seen = std::collections::HashSet::new();
+    for addr in &addresses {
+        if !seen.insert(addr.as_str()) {
+            return Err(WalletError::SerializationError(format!(
+                "Duplicate address in mnemonic metadata: {addr}"
+            )));
+        }
+    }
+
     let compressed_data = compression::compress_data(mnemonic.as_bytes())
         .map_err(|e| WalletError::SerializationError(format!("Compression error: {e}")))?;
 
     let encrypted_data = encryption::encrypt_data(&compressed_data, password)
         .map_err(|e| WalletError::EncryptionError(e.to_string()))?;
-
-    let mut keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
 
     keystore
         .set_mnemonic(encrypted_data, addresses)
@@ -95,11 +114,18 @@ pub fn save_mnemonic(
 
 /// Load mnemonic phrase from keystore.
 pub fn load_mnemonic(password: &str) -> Result<String, WalletError> {
+    let keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
+    load_mnemonic_from_keystore(&keystore, password)
+}
+
+#[doc(hidden)]
+pub fn load_mnemonic_from_keystore(
+    keystore: &Keystore,
+    password: &str,
+) -> Result<String, WalletError> {
     if password.is_empty() {
         return Err(WalletError::InvalidPassword);
     }
-
-    let keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
 
     let encrypted_data = keystore
         .get_mnemonic()
@@ -118,7 +144,12 @@ pub fn load_mnemonic(password: &str) -> Result<String, WalletError> {
 /// Get addresses derived from mnemonic.
 pub fn get_mnemonic_addresses() -> Result<Vec<String>, WalletError> {
     let keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
-    Ok(keystore.get_mnemonic_addresses().clone())
+    Ok(get_mnemonic_addresses_from_keystore(&keystore))
+}
+
+#[doc(hidden)]
+pub fn get_mnemonic_addresses_from_keystore(keystore: &Keystore) -> Vec<String> {
+    keystore.get_mnemonic_addresses().clone()
 }
 
 /// Check if mnemonic exists in keystore.
@@ -127,11 +158,19 @@ pub fn check_mnemonic_exists() -> bool {
     Keystore::load().is_ok_and(|keystore| keystore.has_mnemonic())
 }
 
+#[doc(hidden)]
+pub fn mnemonic_exists_in_keystore(keystore: &Keystore) -> bool {
+    keystore.has_mnemonic()
+}
+
 /// Remove mnemonic from keystore.
 pub fn remove_mnemonic() -> Result<(), WalletError> {
     let mut keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
+    remove_mnemonic_from_keystore(&mut keystore)
+}
 
+#[doc(hidden)]
+pub fn remove_mnemonic_from_keystore(keystore: &mut Keystore) -> Result<(), WalletError> {
     keystore.remove_mnemonic().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
-
     Ok(())
 }

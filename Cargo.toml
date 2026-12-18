@@ -22,7 +22,6 @@ members = [
       "crates/kanari",
       "crates/kanari-common",
       "crates/kanari-crypto", 
-      "crates/kanari-auth",
       "crates/kanari-framework-builder",
       "crates/kanari-frameworks", 
       "crates/kanari-types",
@@ -38,7 +37,6 @@ members = [
       "crates/kanari-system-natives",
       "sdk/wallet", 
       "crates/kanari-indexer", 
-      "crates/run-auth",
       "crates/kanari-open-rpc",
       "crates/kanari-open-rpc-macros",
       "crates/kanari-open-rpc-spec",
@@ -108,7 +106,6 @@ reqwest = { version = "0.13.5", features = ["json"] }
 axum = "0.8.9"
 tower-http = { version = "0.7.1", features = ["cors", "limit", "timeout"] }
 tower = { version = "0.5.3", features = ["limit", "util"] }
-axum-client-ip = "1.3.1"                                                              # IP extraction for axum
 
 # ============================================================================
 # Serialization & Data Formats
@@ -130,7 +127,7 @@ sha2 = "0.11.3"
 sha3 = "0.12.0"
 blake2 = "0.11.0"
 blake3 = { version = "1.8.9" }
-laza-crypto = { git = "https://github.com/kanari-network/lazacrypto.git", tag = "v0.1.2" }
+laza-crypto = { git = "https://github.com/kanari-network/lazacrypto.git", tag = "v0.1.4" }
 ## Elliptic Curve Cryptography (ECC)
 ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }                     # Ed25519 signatures
 rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15"] }          # RSA signature verification (0.10 moved hash algos out of features; pkcs1v15 needed for SignEngine)
@@ -139,7 +136,6 @@ rsa = { version = "0.10.0", default-features = false, features = ["std", "encodi
 aes-gcm = "0.11.1"                                                                  # Authenticated encryption
 
 ## Key Derivation & Password Hashing
-argon2 = { version = "0.6.0", default-features = true }                             # Password hashing
 bip39 = { version = "3.0.0", features = ["rand"] }                                  # Mnemonic phrases
 
 ## Encoding Utilities
@@ -153,6 +149,15 @@ ethnum = { version = "1.5.3", default-features = true }                         
 zeroize = { version = "1.9.2", features = ["derive"] }                              # Secure memory zeroing
 rpassword = "7.5.5"                                                                 # Secure password input
 fs2 = "0.4.3"                                                                       # File locking for key files
+libc = "0.2.191"                                                                    # POSIX APIs (O_NOFOLLOW, etc.)
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+    "Win32_System_Memory",
+] }                                                                                 # Windows native security/file APIs
 
 # ============================================================================
 # Database & Persistent Storage
@@ -189,7 +194,6 @@ dirs = "7.0.0"                                                                  
 tree-sitter = "0.27.3"                                                              # Incremental parsing (Move formatter)
 pretty = "0.12.5"                                                                   # Wadler-style pretty printing (Move formatter)
 num_cpus = "1.17.0"                                                                 # CPU core detection
-regex = "1.13.2"                                                                    # Regular expressions for validation
 smallvec = "1.16.6"                                                                 # Stack-allocated vectors
 lazy_static = { version = "1.5.1", default-features = true }
 once_cell = "1.21.4"
@@ -202,12 +206,6 @@ tempfile = "3.27.0"                                                             
 proptest = "1.12.0"                                                                 # Property-based testing
 arbitrary = { version = "1.5.0", features = ["derive"] }                            # Fuzzing support
 
-# ============================================================================
-# Authentication & 2FA
-# ============================================================================
-totp-rs = { version = "6.0.0", features = ["gen_secret", "otpauth"] }               # TOTP for 2FA
-qrcode = "0.15.0"                                                                   # QR code generation
-data-encoding = "2.11.1"                                                            # Data encoding utilities
 
 # ============================================================================
 # zkLogin (OIDC JWT verification, Sui-style)
@@ -218,7 +216,6 @@ ark-std = { version = "0.6.0" }                                                 
 # Time & Date Handling
 # ============================================================================
 chrono = { version = "0.4.46", features = ["serde"] }
-uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 # ============================================================================
 # Mathematics & Numerics
@@ -277,7 +274,6 @@ termcolor = "1.4.1"
 kanari-common = { path = "crates/kanari-common" }
 kanari-crypto = { path = "crates/kanari-crypto" }
 shared-crypto = { path = "crates/shared-crypto" }
-kanari-auth = { path = "crates/kanari-auth" }
 kanari-types = { path = "crates/kanari-types" }
 kanari-frameworks = { path = "crates/kanari-frameworks" }
 kanari-rpc-api = { path = "crates/kanari-rpc-api" }

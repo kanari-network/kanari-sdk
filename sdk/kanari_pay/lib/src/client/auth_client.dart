@@ -6,7 +6,7 @@ import '../models/auth_models.dart';
 /// Kanari Auth API Client for Flutter/Dart applications
 ///
 /// Provides email-based authentication and transaction signing
-/// through the run-auth REST API server.
+/// through the REST API server.
 class KanariAuthClient extends ChangeNotifier {
   final String baseUrl;
   final http.Client _client;

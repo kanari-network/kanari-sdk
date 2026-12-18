@@ -17,6 +17,7 @@ name = "kanari_kotlin"
 
 [dependencies]
 kanari-crypto.workspace = true
+zeroize.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true

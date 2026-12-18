@@ -6,7 +6,7 @@ use crate::test_support::{
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::layout::{MOVE_U64_BYTES as U64_SIZE, MOVE_UID_BYTES as UID_SIZE};
 use kanari_types::transaction::{ObjectOwnerKind, ObjectRef};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Barrier};
 
 fn address_owner(owner: AccountAddress) -> ObjectOwnerKind {
@@ -585,6 +585,119 @@ fn expected_object_indexes_for_keys_matches_full_for_requested_keys() -> Result<
         assert_eq!(object.data, live_object.data);
         assert_eq!(object.version, live_object.version);
     }
+    Ok(())
+}
+
+#[test]
+fn expected_indexes_for_keys_covers_object_owned_and_collection_members() -> Result<()> {
+    // The filtering optimization must not lose the `ObjectOwner` child
+    // index or `collection_members:` derivations: those branches build
+    // their wanted-set from owner addresses / collection keys rather than
+    // the global keys the original test exercised.
+    let parent = AccountAddress::from_hex_literal(
+        "0x00000000000000000000000000000000000000000000000000000000000000a1",
+    )
+    .invariant("parent must parse");
+    let collection_id = format!("0x{}", "ab".repeat(32));
+    let collection_addr = AccountAddress::from_hex_literal(&collection_id)?;
+    let parent_id = crate::common::ids::object_id_for_address(&parent);
+
+    let mut state = StateManager::new_in_memory();
+
+    // Child object owned by another object.
+    let child_id = format!("0x{}", "12".repeat(32));
+    state.save_internal(
+        &object_key(&child_id),
+        &StoredObject {
+            id: child_id.clone(),
+            owner: parent,
+            owner_kind: ObjectOwnerKind::ObjectOwner(parent_id.clone()),
+            type_name: "0x42::test::Child".to_string(),
+            data: vec![9],
+            version: 1,
+        },
+    )?;
+
+    // Shared object: must appear in object_index but in no owner list.
+    let shared_id = format!("0x{}", "34".repeat(32));
+    state.save_internal(
+        &object_key(&shared_id),
+        &StoredObject {
+            id: shared_id.clone(),
+            owner: parent,
+            owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
+            type_name: "0x42::test::SharedThing".to_string(),
+            data: vec![9],
+            version: 1,
+        },
+    )?;
+
+    // KRC-721 Nft in a non-zero collection: contributes a
+    // `collection_members:<id>` entry derived from the embedded address.
+    let owner = parent;
+    let nft_id = format!("0x{}", "cd".repeat(32));
+    let mut nft_data = vec![0x11u8; 32];
+    nft_data.extend_from_slice(collection_addr.as_ref());
+    nft_data.extend_from_slice(&bcs::to_bytes(&7u64)?);
+    nft_data.extend_from_slice(&bcs::to_bytes("Test NFT")?);
+    nft_data.push(0);
+    nft_data.push(0);
+    nft_data.push(0);
+    state.save_internal(
+        &object_key(&nft_id),
+        &StoredObject {
+            id: nft_id.clone(),
+            owner,
+            owner_kind: address_owner(owner),
+            type_name: "0x2::krc_721::Nft".to_string(),
+            data: nft_data,
+            version: 1,
+        },
+    )?;
+
+    let full = state.expected_object_indexes_for_keys(None)?;
+    let child_key = crate::common::keys::object_owned_objects_key(&parent);
+    let members_key = crate::common::keys::collection_members_key(&collection_id);
+    assert_eq!(
+        full.get(&child_key).expect("full scan must contain object-owned child index"),
+        &BTreeSet::from([child_id.clone()]),
+    );
+    assert_eq!(
+        full.get(&members_key).expect("full scan must contain collection members"),
+        &BTreeSet::from([nft_id.clone()]),
+    );
+    assert!(
+        full.get(b"object_index".as_slice()).expect("object index").contains(&shared_id),
+        "shared object must be in object_index"
+    );
+
+    // Single-key filtered scans for the two derived keys, plus an
+    // address-owner key that must NOT capture the child/shared objects.
+    for key in [&child_key, &members_key] {
+        let single: ahash::AHashSet<Vec<u8>> = [key.clone()].into_iter().collect();
+        let one = state.expected_object_indexes_for_keys(Some(&single))?;
+        assert_eq!(
+            one.get(key.as_slice()),
+            full.get(key.as_slice()),
+            "filtered/full mismatch for key"
+        );
+        assert!(one.keys().all(|k| *k == **key), "filtered scan leaked other keys");
+    }
+    let parent_owned: ahash::AHashSet<Vec<u8>> =
+        [crate::common::keys::owned_objects_key(&parent)].into_iter().collect();
+    let filtered = state.expected_object_indexes_for_keys(Some(&parent_owned))?;
+    let parent_owned_set = filtered
+        .get(&crate::common::keys::owned_objects_key(&parent))
+        .expect("filtered scan must contain the requested owner key");
+    assert!(parent_owned_set.contains(&nft_id), "address-owned Nft must be listed for its owner");
+    assert!(
+        !parent_owned_set.contains(&child_id),
+        "object-owned child must not leak into the address-owner list"
+    );
+    assert!(
+        !parent_owned_set.contains(&shared_id),
+        "shared object must not leak into the address-owner list"
+    );
     Ok(())
 }
 
@@ -1776,6 +1889,92 @@ fn compute_state_root_overlay_delete_and_insert_merge_matches_committed_view() -
 
     state.commit()?;
     assert_eq!(state.compute_state_root(), expected_root);
+    Ok(())
+}
+
+#[test]
+fn state_root_overlay_merge_matches_committed_view_under_random_ops() -> Result<()> {
+    // Deterministic pseudo-random churn (LCG, fixed seeds): whatever the
+    // overlay merge produces must equal the root of the same logical state
+    // committed into a fresh store. This is the property the borrowed
+    // store+overlay merge in `try_compute_state_root` must preserve.
+    for seed in [0x1234_5678_9abc_def0u64, 0xdead_beef_cafe_f00d, 42] {
+        let mut state = StateManager::new_in_memory();
+        for seq in 0..24u64 {
+            state.save_internal(
+                format!("system:seed:{seed}:{seq}").as_bytes(),
+                &vec![(seq & 0xff) as u8, 0xAB],
+            )?;
+        }
+        state.commit()?;
+
+        let mut rng = seed;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut live: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = state
+            .store
+            .logical_entries_filtered(|key| {
+                key.starts_with(b"object:")
+                    || key.starts_with(b"system:")
+                    || key.starts_with(b"module:")
+                    || key == b"module_index"
+            })?
+            .into_iter()
+            .collect();
+
+        for _ in 0..160 {
+            let key = format!("system:churn:{}", next() % 48).into_bytes();
+            if next() % 3 == 0 {
+                Arc::make_mut(&mut state.overlay).insert(key.clone(), None);
+                live.remove(&key);
+            } else {
+                let val = vec![(next() & 0xff) as u8, (next() & 0xff) as u8, 7];
+                Arc::make_mut(&mut state.overlay).insert(key.clone(), Some(val.clone()));
+                live.insert(key, val);
+            }
+        }
+        // One fresh object write through the normal save path (valid BCS
+        // StoredObject bytes), so the merge also covers an object insert.
+        let fresh_id = format!("0x{}", hex::encode([0x42u8; 32]));
+        let fresh = StoredObject {
+            id: fresh_id.clone(),
+            owner: AccountAddress::from_hex_literal(
+                "0x00000000000000000000000000000000000000000000000000000000000000e1",
+            )?,
+            owner_kind: address_owner(AccountAddress::from_hex_literal(
+                "0x00000000000000000000000000000000000000000000000000000000000000e1",
+            )?),
+            type_name: "0x42::test::Thing".to_string(),
+            data: vec![1, 2, 3],
+            version: 1,
+        };
+        let fresh_bytes = bcs::to_bytes(&fresh)?;
+        Arc::make_mut(&mut state.overlay).insert(object_key(&fresh_id), Some(fresh_bytes.clone()));
+        live.insert(object_key(&fresh_id), fresh_bytes);
+
+        let pending_root = state.try_compute_state_root()?;
+
+        let mut expected_state = StateManager::new_in_memory();
+        for (key, val) in &live {
+            // Raw bytes go straight into the overlay; `save_internal`
+            // would BCS-encode the Vec<u8> again and corrupt object records.
+            Arc::make_mut(&mut expected_state.overlay).insert(key.clone(), Some(val.clone()));
+        }
+        expected_state.commit()?;
+        let expected_root = expected_state.try_compute_state_root()?;
+        assert_eq!(pending_root, expected_root, "seed {seed:#x}: overlay root diverged");
+
+        state.commit()?;
+        assert_eq!(
+            state.try_compute_state_root()?,
+            expected_root,
+            "seed {seed:#x}: committed root diverged"
+        );
+    }
     Ok(())
 }
 

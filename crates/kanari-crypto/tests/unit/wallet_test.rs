@@ -162,10 +162,10 @@ fn test_wallet_sign_repairs_stale_hybrid_curve_metadata_by_address() {
         // even though the private key is a kanahybrid key.
         CurveType::Dilithium3,
     );
-    wallet.bind_password("password123!").unwrap();
+    wallet.bind_password("TestPassword123!").unwrap();
 
     assert_eq!(wallet.validated_signing_curve().unwrap(), CurveType::Ed25519Dilithium3);
-    assert!(wallet.sign(b"hybrid wallet tx", "password123!").is_ok());
+    assert!(wallet.sign(b"hybrid wallet tx", "TestPassword123!").is_ok());
 }
 
 #[test]
@@ -179,9 +179,9 @@ fn test_wallet_sign_fails_closed_when_curve_and_address_do_not_match() {
         None,
         CurveType::Dilithium3,
     );
-    wallet.bind_password("password123!").unwrap();
+    wallet.bind_password("TestPassword123!").unwrap();
 
-    let err = wallet.sign(b"hybrid wallet tx", "password123!").unwrap_err();
+    let err = wallet.sign(b"hybrid wallet tx", "TestPassword123!").unwrap_err();
     assert!(matches!(err, WalletError::KeyCurveMismatch(_)));
 }
 
@@ -316,13 +316,13 @@ fn test_wallet_with_different_curves() {
             None,
             curve,
         );
-        wallet.bind_password("password123!").unwrap();
+        wallet.bind_password("TestPassword123!").unwrap();
 
         assert_eq!(wallet.curve_type, curve);
 
         // Test signing with each curve
         let message = b"test";
-        let signature = wallet.sign(message, "password123!");
+        let signature = wallet.sign(message, "TestPassword123!");
         assert!(signature.is_ok(), "Signing should work for {:?}", curve);
     }
 }
@@ -336,10 +336,12 @@ fn test_wallet_toml_parse_without_compression() {
         zk.to_string()
     };
     let wallet = Wallet::new(address, priv_key, String::new(), None, CurveType::K256);
-    let toml_string = toml::to_string(&wallet).unwrap();
+    let toml_string = toml::to_string(&WalletStorageRecord::from(&wallet)).unwrap();
     let encrypted = encryption::encrypt_data(toml_string.as_bytes(), "StrongPassw0rd!").unwrap();
     let decrypted = encryption::decrypt_data(&encrypted, "StrongPassw0rd!").unwrap();
-    let parsed: Wallet = toml::from_str(std::str::from_utf8(&decrypted).unwrap()).unwrap();
+    let parsed_record: WalletStorageRecord =
+        toml::from_str(std::str::from_utf8(&decrypted).unwrap()).unwrap();
+    let parsed = Wallet::from(parsed_record);
     assert_eq!(parsed.curve_type, CurveType::K256);
 }
 
@@ -386,8 +388,8 @@ fn test_wallet_signs_with_p384_and_p521() {
         );
         wallet.bind_password("TestPassword123!").unwrap();
         let sig = wallet.sign(b"p384/p521 message", "TestPassword123!").unwrap();
-        assert_eq!(wallet.verify(b"p384/p521 message", &sig).unwrap(), true);
-        assert_eq!(wallet.verify(b"wrong message", &sig).unwrap(), false);
+        assert!(wallet.verify(b"p384/p521 message", &sig).unwrap());
+        assert!(!wallet.verify(b"wrong message", &sig).unwrap());
     }
 }
 
@@ -400,4 +402,60 @@ fn test_hkdf_and_hmac_available_via_kanari_hashs() {
     assert_eq!(derived, again);
     let mac = hmac_with_algorithm(b"key", b"message", HashAlgorithm::Sha2_256).unwrap();
     assert_eq!(mac.len(), 32);
+}
+
+#[test]
+fn test_wallet_sign_rejects_wrong_password() {
+    let (wallet, _password) = create_test_wallet();
+    let err = wallet.sign(b"message", "WrongPassword123!xY9").unwrap_err();
+    assert!(matches!(err, WalletError::InvalidPassword));
+}
+
+#[test]
+fn test_wallet_verify_rejects_tampered_signature() {
+    let (wallet, password) = create_test_wallet();
+    let mut sig = wallet.sign(b"message", &password).unwrap();
+    sig[0] ^= 0xFF;
+    // Tampered signature must not verify as valid (Err or Ok(false) are both safe).
+    assert!(!matches!(wallet.verify(b"message", &sig), Ok(true)));
+}
+
+#[test]
+fn test_wallet_bind_password_rejects_weak() {
+    let keypair = generate_keypair(CurveType::K256).unwrap();
+    let priv_key = {
+        let zk = keypair.export_private_key_secure();
+        zk.to_string()
+    };
+    let mut wallet = Wallet::new(
+        AccountAddress::from_str(&keypair.address).unwrap(),
+        priv_key,
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".to_string(),
+        None,
+        CurveType::K256,
+    );
+    let res = wallet.bind_password("short");
+    assert!(res.is_err(), "weak password should be rejected, got: {:?}", res);
+    // Binding failure must not mutate lock state / wipe key material.
+    assert!(!wallet.is_locked());
+}
+
+#[test]
+fn test_wallet_debug_redacts_secrets() {
+    let (wallet, _password) = create_test_wallet();
+    let dbg = format!("{:?}", wallet);
+    assert!(!dbg.contains("abandon abandon"), "seed leaked: {dbg}");
+    assert!(!dbg.contains(wallet.private_key.as_str()), "private key leaked: {dbg}");
+    assert!(dbg.contains("REDACTED"), "Debug must redact: {dbg}");
+}
+
+#[test]
+fn test_wallet_storage_record_roundtrip_preserves_fields() {
+    let (wallet, _password) = create_test_wallet();
+    let record = WalletStorageRecord::from(&wallet);
+    let restored = Wallet::from(record);
+    assert_eq!(restored.address, wallet.address);
+    assert_eq!(restored.curve_type, wallet.curve_type);
+    assert_eq!(restored.private_key, wallet.private_key);
+    assert_eq!(restored.seed_phrase, wallet.seed_phrase);
 }

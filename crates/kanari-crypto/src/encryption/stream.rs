@@ -22,13 +22,25 @@ pub const DEFAULT_STREAM_CHUNK_SIZE: usize = 1024 * 1024;
 pub const MAX_STREAM_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
 /// Metadata required to decrypt an AES-256-GCM STREAM payload.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct StreamEncryptionHeader {
     pub format_version: u32,
     pub algorithm: String,
     pub salt: String,
     pub nonce: String,
     pub chunk_size: u32,
+}
+
+impl std::fmt::Debug for StreamEncryptionHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamEncryptionHeader")
+            .field("format_version", &self.format_version)
+            .field("algorithm", &self.algorithm)
+            .field("salt", &"**REDACTED**")
+            .field("nonce", &"**REDACTED**")
+            .field("chunk_size", &self.chunk_size)
+            .finish()
+    }
 }
 
 /// Encrypt a reader into framed AES-256-GCM STREAM ciphertext.

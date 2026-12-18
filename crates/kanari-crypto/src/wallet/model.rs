@@ -1,121 +1,101 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Wallet management functionality
-//!
-//! This module handles wallet operations including creation, encryption,
-//! storage, and loading of cryptocurrency wallets.
-
 use laza_crypto::keys::{
     CurveType, LAZA_KEY_PREFIX, LAZAFN_DSA_PREFIX, LAZAHYBRID_PREFIX, LAZAMLDSA_PREFIX,
     LAZAMLKEM_PREFIX, LAZAPQC_PREFIX, LAZASLHDSA_PREFIX, keypair_from_private_key,
 };
 use serde::{Deserialize, Serialize};
-use std::io;
 use std::str::FromStr;
-use thiserror::Error;
 
 use move_core_types::account_address::AccountAddress;
-use toml; // Ensure toml is imported for serialization/deserialization
 
 use crate::Keystore;
 use crate::compression;
 use crate::encryption;
-use crate::hd_wallet::HdError;
-use laza_crypto::signatures; // ADDED: Import hd_wallet module
+use laza_crypto::signatures;
 use zeroize;
 
-mod config;
-mod hd;
-mod serde_zeroizing;
-mod validation;
-
-pub use config::{
-    check_wallet_exists, get_selected_wallet, list_wallet_files, set_selected_wallet,
-};
-pub use hd::{
-    check_mnemonic_exists, create_hd_wallet, create_wallet_from_hd, get_mnemonic_addresses,
-    load_mnemonic, remove_mnemonic, save_hd_wallet, save_mnemonic,
-};
-
-/// Errors that can occur during wallet operations
-#[derive(Error, Debug)]
-pub enum WalletError {
-    #[error("Encryption error: {0}")]
-    EncryptionError(String),
-
-    #[error("Decryption error: {0}")]
-    DecryptionError(String),
-
-    #[error("IO error: {0}")]
-    IoError(#[from] io::Error),
-
-    #[error("Serialization error: {0}")]
-    SerializationError(String),
-
-    #[error("Wallet not found: {0}")]
-    NotFound(String),
-
-    #[error("Invalid password")]
-    InvalidPassword,
-
-    #[error("Signing error: {0}")]
-    SigningError(String),
-
-    #[error("Keystore error: {0}")]
-    KeystoreError(String),
-
-    #[error("HD Wallet error: {0}")]
-    HdWalletError(#[from] HdError),
-
-    #[error("Wallet already exists: {0}")]
-    AlreadyExists(String),
-
-    #[error("Invalid wallet format: {0}")]
-    InvalidFormat(String),
-
-    #[error("Wallet is locked")]
-    Locked,
-
-    #[error("Access denied: {0}")]
-    AccessDenied(String),
-
-    #[error("Verification error: {0}")]
-    VerificationError(String),
-
-    #[error("Wallet key/curve mismatch: {0}")]
-    KeyCurveMismatch(String),
-}
-
+use super::config::set_selected_wallet;
+use super::error::WalletError;
+use super::serde_zeroizing;
+use super::validation;
 /// Structure representing a wallet with private key and address
 /// Private key and seed phrase are sensitive and should be handled carefully
 /// Clone is intentionally not derived to avoid duplicating Zeroizing secrets in memory.
-/// Use `Wallet::new` with explicit field copies where duplication is required.
-#[derive(Serialize, Deserialize)]
+/// Use Wallet::new with explicit field copies where duplication is required.
+///
+/// Deliberately not `Serialize`/`Deserialize`: the on-disk form is the
+/// private [`WalletStorageRecord`] below, which is only ever serialized
+/// inside the compressed+encrypted save/load path. This prevents accidental
+/// plaintext serialization of a live wallet by downstream callers.
 pub struct Wallet {
     pub address: AccountAddress,
     /// Private key wrapped in Zeroizing to clear memory on drop
+    pub private_key: zeroize::Zeroizing<String>,
+    /// Seed phrase wrapped in Zeroizing to clear memory on drop
+    pub seed_phrase: zeroize::Zeroizing<String>,
+    /// Optional derivation path (e.g. "m/44'/637'/0'/0/0") for HD wallets
+    pub derivation_path: Option<String>,
+    pub curve_type: CurveType,
+    /// In-memory Argon2 password verifier. Never serialized; callers must bind
+    /// a password after loading/creating an unlocked wallet before signing.
+    password_verifier: Option<zeroize::Zeroizing<String>>,
+    /// Cached validated signing curve to avoid repeated key derivation on every sign/verify.
+    /// Invalidated on lock/key changes.
+    validated_curve_cache: std::sync::Mutex<Option<CurveType>>,
+}
+
+/// On-disk TOML record for a wallet. Field names/serde attributes are
+/// identical to the former `Wallet` serialization, so existing encrypted
+/// wallet blobs remain loadable. Only used inside save/load (compressed +
+/// encrypted before it reaches the keystore).
+/// Hidden from docs: this is the storage/migration format, not a live wallet.
+#[doc(hidden)]
+#[derive(Serialize, Deserialize)]
+pub struct WalletStorageRecord {
+    pub address: AccountAddress,
     #[serde(skip_serializing_if = "String::is_empty", default)]
     #[serde(
         serialize_with = "serde_zeroizing::serialize",
         deserialize_with = "serde_zeroizing::deserialize"
     )]
     pub private_key: zeroize::Zeroizing<String>,
-    /// Seed phrase wrapped in Zeroizing to clear memory on drop
     #[serde(skip_serializing_if = "String::is_empty", default)]
     #[serde(
         serialize_with = "serde_zeroizing::serialize",
         deserialize_with = "serde_zeroizing::deserialize"
     )]
     pub seed_phrase: zeroize::Zeroizing<String>,
-    /// Optional derivation path (e.g. "m/44'/637'/0'/0/0") for HD wallets
     #[serde(skip_serializing_if = "Option::is_none")]
     pub derivation_path: Option<String>,
     pub curve_type: CurveType,
-    /// In-memory Argon2 password verifier. Never serialized; callers must bind
-    /// a password after loading/creating an unlocked wallet before signing.
-    #[serde(skip, default)]
-    password_verifier: Option<zeroize::Zeroizing<String>>,
+}
+
+impl From<&Wallet> for WalletStorageRecord {
+    fn from(wallet: &Wallet) -> Self {
+        Self {
+            address: wallet.address,
+            private_key: zeroize::Zeroizing::new(wallet.private_key.as_str().to_string()),
+            seed_phrase: zeroize::Zeroizing::new(wallet.seed_phrase.as_str().to_string()),
+            derivation_path: wallet.derivation_path.clone(),
+            curve_type: wallet.curve_type,
+        }
+    }
+}
+
+impl From<WalletStorageRecord> for Wallet {
+    fn from(record: WalletStorageRecord) -> Self {
+        Self {
+            address: record.address,
+            private_key: record.private_key,
+            seed_phrase: record.seed_phrase,
+            derivation_path: record.derivation_path,
+            curve_type: record.curve_type,
+            password_verifier: None,
+            validated_curve_cache: std::sync::Mutex::new(None),
+        }
+    }
 }
 
 // Manual Debug: the derived impl would print the private key and seed
@@ -149,14 +129,13 @@ impl Wallet {
             derivation_path,
             curve_type,
             password_verifier: None,
+            validated_curve_cache: std::sync::Mutex::new(None),
         }
     }
 
     /// Bind an in-memory password verifier. Signing requires a matching password.
     pub fn bind_password(&mut self, password: &str) -> Result<(), WalletError> {
-        if password.is_empty() {
-            return Err(WalletError::InvalidPassword);
-        }
+        super::validation::validate_storage_password(password)?;
         let hash = laza_crypto::hashs::argon2::hash_password(password.as_bytes())
             .map_err(|e| WalletError::EncryptionError(e.to_string()))?;
         self.password_verifier = Some(zeroize::Zeroizing::new(hash));
@@ -166,12 +145,15 @@ impl Wallet {
     /// Lock the wallet: zeroize private key, seed phrase and the bound
     /// password verifier in memory. Signing/verification fail closed while
     /// locked. Locking only clears this process's copy; it cannot erase
-    /// copies already made by the OS or caller — for that use an external
+    /// copies already made by the OS or caller - for that use an external
     /// signer (HSM/enclave) whose key never enters this process.
     pub fn lock(&mut self) {
         self.private_key = zeroize::Zeroizing::new(String::new());
         self.seed_phrase = zeroize::Zeroizing::new(String::new());
         self.password_verifier = None;
+        if let Ok(mut guard) = self.validated_curve_cache.lock() {
+            *guard = None;
+        }
     }
 
     /// Whether no private key material is currently held in memory.
@@ -248,27 +230,46 @@ impl Wallet {
             return Err(WalletError::KeyCurveMismatch("wallet has no private key".to_string()));
         }
 
-        if keypair_matches_wallet(&self.private_key, self.curve_type, &self.address) {
-            return Ok(self.curve_type);
+        if let Ok(guard) = self.validated_curve_cache.lock()
+            && let Some(curve) = *guard
+        {
+            return Ok(curve);
         }
 
-        let matching_curves: Vec<CurveType> = candidate_curves_for_private_key(&self.private_key)
-            .into_iter()
-            .filter(|curve| *curve != self.curve_type)
-            .filter(|curve| keypair_matches_wallet(&self.private_key, *curve, &self.address))
-            .collect();
+        let resolved = if keypair_matches_wallet(&self.private_key, self.curve_type, &self.address)
+        {
+            self.curve_type
+        } else {
+            let matching_curves: Vec<CurveType> =
+                candidate_curves_for_private_key(&self.private_key)
+                    .into_iter()
+                    .filter(|curve| *curve != self.curve_type)
+                    .filter(|curve| {
+                        keypair_matches_wallet(&self.private_key, *curve, &self.address)
+                    })
+                    .collect();
 
-        match matching_curves.as_slice() {
-            [curve] => Ok(*curve),
-            [] => Err(WalletError::KeyCurveMismatch(format!(
-                "stored curve {} does not match the wallet private key/address",
-                self.curve_type
-            ))),
-            curves => Err(WalletError::KeyCurveMismatch(format!(
-                "private key matches multiple curves for this address: {:?}",
-                curves
-            ))),
+            match matching_curves.as_slice() {
+                [curve] => *curve,
+                [] => {
+                    return Err(WalletError::KeyCurveMismatch(format!(
+                        "stored curve {} does not match the wallet private key/address",
+                        self.curve_type
+                    )));
+                }
+                curves => {
+                    return Err(WalletError::KeyCurveMismatch(format!(
+                        "private key matches multiple curves for this address: {:?}",
+                        curves
+                    )));
+                }
+            }
+        };
+
+        if let Ok(mut guard) = self.validated_curve_cache.lock() {
+            *guard = Some(resolved);
         }
+        Ok(resolved)
     }
 }
 
@@ -333,20 +334,46 @@ pub fn save_wallet(
     password: &str,
     curve_type: CurveType,
 ) -> Result<(), WalletError> {
+    let mut keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
+    let address_str = save_wallet_to_keystore(
+        &mut keystore,
+        address,
+        private_key,
+        seed_phrase,
+        derivation_path,
+        password,
+        curve_type,
+    )?;
+    // Also update the active_address in kanari.yaml
+    set_selected_wallet(&address_str)?;
+    Ok(())
+}
+
+/// Path/keystore-injectable save helper for tests and controlled callers.
+#[doc(hidden)]
+pub fn save_wallet_to_keystore(
+    keystore: &mut Keystore,
+    address: &AccountAddress,
+    private_key: &str,
+    seed_phrase: &str,
+    derivation_path: Option<&str>,
+    password: &str,
+    curve_type: CurveType,
+) -> Result<String, WalletError> {
     validation::validate_wallet_secret_inputs(private_key, password)?;
     let formatted_private_key = validation::format_wallet_private_key(private_key);
 
-    // Create wallet object
-    let wallet_data = Wallet {
+    // Create the storage record (never serialize a live Wallet)
+    let wallet_data = WalletStorageRecord {
         address: *address,
         private_key: zeroize::Zeroizing::new(formatted_private_key),
         seed_phrase: zeroize::Zeroizing::new(seed_phrase.to_string()),
         derivation_path: derivation_path.map(|s| s.to_string()),
         curve_type,
-        password_verifier: None,
     };
 
-    // Serialize wallet to TOML (more readable than JSON)
+    // Serialize wallet record to TOML (more readable than JSON); the result
+    // is compressed and encrypted below before reaching the keystore.
     let toml_string = toml::to_string(&wallet_data)
         .map_err(|e| WalletError::SerializationError(e.to_string()))?;
 
@@ -368,9 +395,6 @@ pub fn save_wallet(
     let encrypted_data = encryption::encrypt_data(&compressed_data, password)
         .map_err(|e| WalletError::EncryptionError(e.to_string()))?;
 
-    // Load or create the keystore
-    let mut keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
-
     // Format address with 0x prefix for consistency
     let address_str = format!("0x{}", hex::encode(address.to_vec()));
 
@@ -379,14 +403,22 @@ pub fn save_wallet(
         .add_wallet(&address_str, encrypted_data)
         .map_err(|e| WalletError::KeystoreError(e.to_string()))?;
 
-    // Also update the active_address in kanari.yaml
-    set_selected_wallet(&address_str)?;
-
-    Ok(())
+    Ok(address_str)
 }
 
 /// Load a wallet from the keystore
 pub fn load_wallet(address: &str, password: &str) -> Result<Wallet, WalletError> {
+    let keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
+    load_wallet_from_keystore(&keystore, address, password)
+}
+
+/// Path/keystore-injectable load helper for tests and controlled callers.
+#[doc(hidden)]
+pub fn load_wallet_from_keystore(
+    keystore: &Keystore,
+    address: &str,
+    password: &str,
+) -> Result<Wallet, WalletError> {
     // Validate inputs
     if address.is_empty() {
         return Err(WalletError::NotFound("Empty address".to_string()));
@@ -396,11 +428,6 @@ pub fn load_wallet(address: &str, password: &str) -> Result<Wallet, WalletError>
         return Err(WalletError::InvalidPassword);
     }
 
-    // Load the keystore
-    let keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
-
-    // Normalize address: keystore may store addresses with or without `0x` prefix.
-    // Use central helper to produce candidate variants.
     fn address_variants(addr: &str) -> Vec<String> {
         if addr.starts_with("0x") {
             vec![addr.to_string(), addr.trim_start_matches("0x").to_string()]
@@ -454,8 +481,9 @@ pub fn load_wallet(address: &str, password: &str) -> Result<Wallet, WalletError>
     match std::str::from_utf8(&decompressed_data) {
         Ok(decompressed_str) => {
             // Try to parse as TOML
-            match toml::from_str::<Wallet>(decompressed_str) {
-                Ok(mut wallet_data) => {
+            match toml::from_str::<WalletStorageRecord>(decompressed_str) {
+                Ok(record) => {
+                    let mut wallet_data = Wallet::from(record);
                     wallet_data.bind_password(password)?;
                     Ok(wallet_data)
                 }
@@ -475,5 +503,5 @@ pub fn load_wallet(address: &str, password: &str) -> Result<Wallet, WalletError>
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/wallet_test.rs"]
+#[path = "../../tests/unit/wallet_test.rs"]
 mod tests;
