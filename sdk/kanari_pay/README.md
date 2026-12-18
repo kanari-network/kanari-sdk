@@ -35,7 +35,7 @@ flutter pub get
 ```dart
 import 'package:kanari_kit/kanari_kit.dart';
 
-// Connect to your run-auth API server
+// Connect to your API server
 final authClient = KanariAuthClient('http://localhost:3000');
 ```
 
@@ -370,12 +370,6 @@ await authClient.login(
 
 ### Connection refused
 
-Check that the `run-auth` API server is running:
-
-```bash
-# Start the auth server
-cargo run -p run-auth
-```
 
 ## API Reference
 
@@ -387,7 +381,6 @@ For complete API documentation, see:
 
 ## Backend Setup
 
-This SDK requires the `run-auth` API server. See [run-auth documentation](../../crates/run-auth/README.md) for setup instructions.
 
 ## Contributing
 

@@ -34,13 +34,33 @@ class MockRustApi extends RustLibApi {
 
   @override
   Future<List<CurveInfo>> crateApiListSupportedCurves() async {
-    return const [
-      CurveInfo(
-        name: 'K256',
-        isPostQuantum: false,
-        isHybrid: false,
-        securityLevel: 128,
-      ),
+    // Mirrors `kanari_crypto::SUPPORTED_CURVES` (Display spellings). The
+    // binding tests below iterate THIS list, so adding a curve upstream
+    // extends coverage automatically instead of editing a hardcode here.
+    CurveInfo info(String name, bool pq, bool hybrid, int level) => CurveInfo(
+          name: name,
+          isPostQuantum: pq,
+          isHybrid: hybrid,
+          securityLevel: level,
+        );
+    return [
+      info('K256', false, false, 3),
+      info('P256', false, false, 3),
+      info('P384', false, false, 4),
+      info('P521', false, false, 5),
+      info('Ed25519', false, false, 3),
+      info('Dilithium2', true, false, 4),
+      info('Dilithium3', true, false, 5),
+      info('Dilithium5', true, false, 5),
+      info('SphincsPlusSha256Robust', true, false, 5),
+      info('Falcon512', true, false, 1),
+      info('Falcon1024', true, false, 5),
+      info('MlKem512', true, false, 1),
+      info('MlKem768', true, false, 3),
+      info('MlKem1024', true, false, 5),
+      info('Ed25519Dilithium3', true, true, 5),
+      info('K256Dilithium3', true, true, 5),
+      info('P384r1MLKEM1024', true, true, 5),
     ];
   }
 
@@ -172,15 +192,6 @@ class MockRustApi extends RustLibApi {
   }
 
   @override
-  Future<Uint8List> crateApiZkloginDeterministicSalt({
-    required String iss,
-    required String aud,
-    required String sub,
-  }) async {
-    return Uint8List.fromList(List<int>.filled(32, 7));
-  }
-
-  @override
   Future<Uint8List> crateApiZkloginSignEphemeral({
     required List<int> secret,
     required List<int> message,
@@ -195,6 +206,49 @@ class MockRustApi extends RustLibApi {
     required List<int> signature,
   }) async {
     return signature.length == 64;
+  }
+
+  @override
+  Future<Uint8List> crateApiZkloginBuildProofBundle({
+    required List<int> vk,
+    required List<int> inputs,
+    required List<int> randomness,
+    required List<int> proof,
+    required String expectedAddress,
+    required List<int> ephemeralPubkey,
+    required List<int> ephemeralSig,
+    required BigInt maxEpoch,
+  }) async {
+    return Uint8List.fromList([
+      vk.length,
+      inputs.length,
+      maxEpoch.toInt() & 0xFF,
+    ]);
+  }
+
+  @override
+  Future<Uint8List> crateApiZkloginGenerateSalt() async {
+    return Uint8List.fromList(List<int>.filled(32, 7));
+  }
+
+  @override
+  Future<Uint8List> crateApiZkloginProve({
+    required List<int> pkBytes,
+    required String iss,
+    required String aud,
+    required List<int> salt,
+    required String sub,
+    required List<int> randomness,
+    required List<int> ephemeralPubkey,
+    required BigInt maxEpoch,
+    required List<int> address,
+    required List<int> nonce,
+  }) async {
+    return Uint8List.fromList([
+      pkBytes.length,
+      salt.length,
+      maxEpoch.toInt() & 0xFF,
+    ]);
   }
 
   @override
@@ -255,6 +309,13 @@ void main() {
     final curves = await listSupportedCurves();
     expect(curves, isNotEmpty);
     expect(curves.first.name, 'K256');
+    // KEM-only curves materialize keys but never sign; ZkLogin is a
+    // session identity with no key material and stays unlisted.
+    expect(
+      curves.map((c) => c.name),
+      containsAll(['P384', 'P521', 'MlKem768', 'P384r1MLKEM1024']),
+    );
+    expect(curves.map((c) => c.name), isNot(contains('ZkLogin')));
   });
   test('Dilithium5 keypair, sign and verify', () async {
     final kp = await generateKeypairApi(curveName: 'Dilithium5');
@@ -281,46 +342,36 @@ void main() {
     // Real cryptographic correctness is frozen by kanari-crypto KAT vectors.
     const mnemonic =
         'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
-    const pqcCurves = [
-      'Dilithium2',
-      'Dilithium3',
-      'Dilithium5',
-      'SphincsPlusSha256Robust',
-      'Falcon512',
-      'Falcon1024',
-      'Ed25519Dilithium3',
-      'K256Dilithium3',
-    ];
+    // KEM-only curves (MlKem*, P384r1MLKEM1024) encapsulate but never sign;
+    // mnemonic derivation still materializes them, so they stay in scope.
+    final pqcCurves = (await listSupportedCurves())
+        .where((c) => c.isPostQuantum)
+        .map((c) => c.name)
+        .toList();
+    expect(pqcCurves, isNotEmpty);
     for (final curve in pqcCurves) {
       final kp = await deriveKeypairFromMnemonic(
         mnemonic: mnemonic,
         curveName: curve,
       );
       expect(kp.address, startsWith('0x'));
-      expect(kp.curveType, contains(curve));
+      expect(kp.curveType, curve);
     }
   });
 
   test('seed derivation: all curves, deterministic, distinct', () async {
-    const curves = [
-      'K256',
-      'P256',
-      'Ed25519',
-      'Dilithium2',
-      'Dilithium3',
-      'Dilithium5',
-      'SphincsPlusSha256Robust',
-      'Falcon512',
-      'Falcon1024',
-      'Ed25519Dilithium3',
-      'K256Dilithium3',
-    ];
+    // Source of truth is the gateway registry via listSupportedCurves();
+    // this mock echoes the requested name back as curveType, mirroring the
+    // Rust side's Display spelling.
+    final curves =
+        (await listSupportedCurves()).map((c) => c.name).toList();
+    expect(curves, isNotEmpty);
     final seed = List<int>.generate(64, (i) => (i * 7 + 3) % 256);
     final addresses = <String>{};
     for (final curve in curves) {
       final kp = await deriveKeypairFromSeedApi(seed: seed, curveName: curve);
       expect(kp.address, startsWith('0x'));
-      expect(kp.curveType, contains(curve));
+      expect(kp.curveType, curve);
 
       // Determinism: same seed reproduces the same keypair.
       final again = await deriveKeypairFromSeedApi(
@@ -359,11 +410,7 @@ void main() {
     );
     expect(claims.sub, isNotEmpty);
 
-    final salt = await zkloginDeterministicSalt(
-      iss: claims.iss,
-      aud: claims.aud,
-      sub: claims.sub,
-    );
+    final salt = await zkloginGenerateSalt();
     expect(salt, hasLength(32));
 
     final address = await zkloginDeriveAddress(

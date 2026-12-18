@@ -1,62 +1,18 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Keystore management functionality
-//!
-//! This module handles the kanari.keystore format for secure storage of wallet information.
-
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io;
-use std::path::PathBuf;
-use thiserror::Error;
-
-/// Maximum number of keys allowed in keystore to prevent DoS
-const MAX_KEYSTORE_KEYS: usize = 10_000;
+use std::path::{Path, PathBuf};
 
 use crate::encryption::EncryptedData;
 
-mod path;
-mod storage;
-pub use path::{get_keystore_path, keystore_exists};
+use super::error::KeystoreError;
+use super::path::get_keystore_path;
+use super::storage;
 
-/// Errors related to keystore operations
-#[derive(Error, Debug)]
-pub enum KeystoreError {
-    #[error("IO error: {0}")]
-    IoError(#[from] io::Error),
-
-    #[error("JSON error: {0}")]
-    JsonError(#[from] serde_json::Error),
-
-    #[error("Key not found: {0}")]
-    KeyNotFound(String),
-
-    #[error("Invalid keystore format")]
-    InvalidFormat,
-
-    #[error("Password verification failed")]
-    PasswordVerificationFailed,
-
-    #[error("Keystore is locked")]
-    Locked,
-
-    #[error("Keystore is corrupted: {0}")]
-    Corrupted(String),
-
-    #[error("Access denied: {0}")]
-    AccessDenied(String),
-
-    #[error("Backup error: {0}")]
-    BackupError(String),
-
-    #[error("Invalid path: {0}")]
-    InvalidPath(String),
-
-    #[error("Insecure keystore permissions at {path}: {reason}")]
-    InsecurePermissions { path: String, reason: String },
-}
-
+/// Maximum number of keys allowed in keystore to prevent DoS
+const MAX_KEYSTORE_KEYS: usize = 10_000;
 /// Structure representing the keystore file
 /// Note: Default trait is derived but should not be used directly for creating keystores
 /// Always use Keystore::new() or Keystore::load() to ensure proper initialization
@@ -130,24 +86,12 @@ impl Keystore {
     /// wallet while preserving `load()` as the production convenience API.
     pub fn load_from_path(keystore_path: impl Into<PathBuf>) -> Result<Self, KeystoreError> {
         let keystore_path = keystore_path.into();
-
-        if !keystore_path.exists() {
+        if !Self::existing_regular_keystore_file(&keystore_path)? {
             return Ok(Self::with_storage_path(Some(keystore_path)));
         }
 
-        // Refuse to read credentials from a file other local users can
-        // read or write. This runs before any decryption attempt.
-        storage::verify_secure_permissions(&keystore_path)?;
-
-        // Fast path: shared lock, read-only. A load that needs no format
-        // migration never rewrites the file (or its mtime).
-        let keystore = {
-            let _guard = storage::acquire_shared_lock(&keystore_path)?;
-            let keystore_data = storage::read_to_string(&keystore_path)?;
-            serde_json::from_str::<Keystore>(&keystore_data)?
-        };
-
-        let mut keystore = keystore;
+        let _guard = storage::acquire_shared_lock(&keystore_path)?;
+        let mut keystore = Self::read_locked(&keystore_path)?;
         keystore.storage_path = Some(keystore_path);
         Ok(keystore)
     }
@@ -163,41 +107,34 @@ impl Keystore {
         f: impl FnOnce(&mut Keystore) -> Result<(), KeystoreError>,
     ) -> Result<Keystore, KeystoreError> {
         let keystore_path = keystore_path.into();
+        let exists = Self::existing_regular_keystore_file(&keystore_path)?;
         storage::ensure_parent_dir(&keystore_path)?;
         let _guard = storage::acquire_exclusive_lock(&keystore_path)?;
 
-        let mut keystore = if keystore_path.exists() {
-            storage::verify_secure_permissions(&keystore_path)?;
-            let data = storage::read_to_string(&keystore_path)?;
-            serde_json::from_str::<Keystore>(&data)?
+        let mut keystore = if exists {
+            Self::read_locked(&keystore_path)?
         } else {
             Keystore::with_storage_path(Some(keystore_path.clone()))
         };
         keystore.storage_path = Some(keystore_path.clone());
 
         f(&mut keystore)?;
-        keystore.write_locked()?;
+        keystore.write_locked(&keystore_path)?;
         Ok(keystore)
     }
 
     /// Save keystore to disk with atomic write.
     pub fn save(&mut self) -> Result<(), KeystoreError> {
-        let keystore_path = self.storage_path.clone().unwrap_or_else(get_keystore_path);
-        storage::ensure_parent_dir(&keystore_path)?;
-
+        let keystore_path = self.storage_path_or_default();
         let _guard = storage::acquire_exclusive_lock(&keystore_path)?;
-        self.write_locked()?;
-
-        // Lock is released when `_guard` is dropped at function exit
-
+        self.write_locked(&keystore_path)?;
         Ok(())
     }
 
     /// Serialize and atomically publish the keystore while the caller holds
     /// the exclusive keystore lock. Never call this without that lock.
-    fn write_locked(&mut self) -> Result<(), KeystoreError> {
-        let keystore_path = self.storage_path.clone().unwrap_or_else(get_keystore_path);
-        storage::ensure_parent_dir(&keystore_path)?;
+    fn write_locked(&mut self, keystore_path: &Path) -> Result<(), KeystoreError> {
+        storage::ensure_parent_dir(keystore_path)?;
 
         // Update last modified timestamp
         self.last_modified = Some(
@@ -208,7 +145,46 @@ impl Keystore {
         );
 
         let keystore_data = serde_json::to_string_pretty(self)?;
-        storage::atomic_write_string(&keystore_path, &keystore_data)
+        storage::atomic_write_string(keystore_path, &keystore_data)
+    }
+
+    fn read_locked(path: &Path) -> Result<Keystore, KeystoreError> {
+        let data = storage::read_to_string(path)?;
+        Ok(serde_json::from_str::<Keystore>(&data)?)
+    }
+
+    fn existing_regular_keystore_file(path: &Path) -> Result<bool, KeystoreError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(KeystoreError::InsecurePermissions {
+                        path: path.display().to_string(),
+                        reason: "keystore must not be a symlink".to_string(),
+                    });
+                }
+                if !meta.is_file() {
+                    return Err(KeystoreError::InsecurePermissions {
+                        path: path.display().to_string(),
+                        reason: "keystore must be a regular file".to_string(),
+                    });
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(KeystoreError::IoError(e)),
+        }
+    }
+    fn storage_path_or_default(&self) -> PathBuf {
+        self.storage_path.clone().unwrap_or_else(get_keystore_path)
+    }
+
+    fn mutate(
+        &mut self,
+        f: impl FnOnce(&mut Keystore) -> Result<(), KeystoreError>,
+    ) -> Result<(), KeystoreError> {
+        let updated = Keystore::transact(self.storage_path_or_default(), f)?;
+        *self = updated;
+        Ok(())
     }
 
     /// Add a wallet to the keystore (atomic load-mutate-save).
@@ -217,18 +193,15 @@ impl Keystore {
         address: &str,
         encrypted_data: EncryptedData,
     ) -> Result<(), KeystoreError> {
-        let path = self.storage_path.clone().unwrap_or_else(get_keystore_path);
         let address = address.to_string();
         let encrypted_data = encrypted_data.clone();
-        let updated = Keystore::transact(path, |ks| {
+        self.mutate(|ks| {
             if !ks.keys.contains_key(&address) && ks.keys.len() >= MAX_KEYSTORE_KEYS {
                 return Err(KeystoreError::InvalidFormat);
             }
             ks.keys.insert(address.clone(), encrypted_data.clone());
             Ok(())
-        })?;
-        *self = updated;
-        Ok(())
+        })
     }
 
     /// Get a wallet from the keystore
@@ -238,18 +211,15 @@ impl Keystore {
 
     /// Remove a wallet from the keystore (atomic load-mutate-save).
     pub fn remove_wallet(&mut self, address: &str) -> Result<(), KeystoreError> {
-        let path = self.storage_path.clone().unwrap_or_else(get_keystore_path);
         let address = address.to_string();
-        let updated = Keystore::transact(path, |ks| {
+        self.mutate(|ks| {
             if ks.keys.remove(&address).is_none() {
                 return Err(KeystoreError::KeyNotFound(address.clone()));
             }
             // Also remove from mnemonic addresses if present
             ks.mnemonic.addresses.retain(|addr| addr != &address);
             Ok(())
-        })?;
-        *self = updated;
-        Ok(())
+        })
     }
 
     /// Check if a wallet exists in the keystore
@@ -268,16 +238,13 @@ impl Keystore {
         encrypted_mnemonic: EncryptedData,
         addresses: Vec<String>,
     ) -> Result<(), KeystoreError> {
-        let path = self.storage_path.clone().unwrap_or_else(get_keystore_path);
         let encrypted_mnemonic = encrypted_mnemonic.clone();
         let addresses = addresses.clone();
-        let updated = Keystore::transact(path, |ks| {
+        self.mutate(|ks| {
             ks.mnemonic.mnemonic_phrase_encryption = Some(encrypted_mnemonic.clone());
             ks.mnemonic.addresses = addresses.clone();
             Ok(())
-        })?;
-        *self = updated;
-        Ok(())
+        })
     }
 
     /// Get encrypted mnemonic phrase
@@ -292,14 +259,11 @@ impl Keystore {
 
     /// Remove mnemonic and all associated data (atomic load-mutate-save).
     pub fn remove_mnemonic(&mut self) -> Result<(), KeystoreError> {
-        let path = self.storage_path.clone().unwrap_or_else(get_keystore_path);
-        let updated = Keystore::transact(path, |ks| {
+        self.mutate(|ks| {
             ks.mnemonic.mnemonic_phrase_encryption = None;
             ks.mnemonic.addresses.clear();
             Ok(())
-        })?;
-        *self = updated;
-        Ok(())
+        })
     }
 
     /// Check if mnemonic exists
@@ -361,6 +325,36 @@ impl Keystore {
             }
         }
 
+        // Validate mnemonic if present.
+        if let Some(mnemonic_enc) = &self.mnemonic.mnemonic_phrase_encryption {
+            match mnemonic_enc.get_ciphertext() {
+                Ok(ciphertext) if ciphertext.is_empty() => {
+                    return Err(KeystoreError::Corrupted(
+                        "Empty ciphertext for mnemonic".to_string(),
+                    ));
+                }
+                Err(e) => {
+                    return Err(KeystoreError::Corrupted(format!(
+                        "Invalid ciphertext for mnemonic: {}",
+                        e
+                    )));
+                }
+                _ => {}
+            }
+            match mnemonic_enc.get_nonce() {
+                Ok(nonce) if nonce.is_empty() => {
+                    return Err(KeystoreError::Corrupted("Empty nonce for mnemonic".to_string()));
+                }
+                Err(e) => {
+                    return Err(KeystoreError::Corrupted(format!(
+                        "Invalid nonce for mnemonic: {}",
+                        e
+                    )));
+                }
+                _ => {}
+            }
+        }
+
         Ok(())
     }
 }
@@ -372,5 +366,5 @@ impl Default for Keystore {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/keystore_test.rs"]
+#[path = "../../tests/unit/keystore_test.rs"]
 mod tests;

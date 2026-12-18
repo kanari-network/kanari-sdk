@@ -76,7 +76,7 @@ pub enum EncryptionError {
 }
 
 /// Structure representing encrypted data (v2+ only; legacy formats rejected).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct EncryptedData {
     #[serde(default)]
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -91,6 +91,17 @@ pub struct EncryptedData {
     #[serde(default = "default_encryption_version")]
     #[serde(skip_serializing_if = "is_default_encryption_version")]
     pub version: u32,
+}
+
+impl std::fmt::Debug for EncryptedData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptedData")
+            .field("ciphertext", &"**REDACTED**")
+            .field("nonce", &"**REDACTED**")
+            .field("salt", &"**REDACTED**")
+            .field("version", &self.version)
+            .finish()
+    }
 }
 
 fn default_encryption_version() -> u32 {
@@ -342,3 +353,7 @@ pub fn decrypt_string(
 pub fn secure_erase(data: &mut [u8]) {
     data.zeroize();
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/encryption_test.rs"]
+mod tests;

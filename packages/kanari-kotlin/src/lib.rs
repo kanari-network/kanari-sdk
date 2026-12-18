@@ -1,6 +1,11 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::str::FromStr;
+
+use zeroize::Zeroizing;
+
+use kanari_crypto::SUPPORTED_CURVES;
 use kanari_crypto::keys::{
     CurveType, KeyPair, generate_keypair, keypair_from_mnemonic, keypair_from_private_key,
     keypair_from_seed,
@@ -20,15 +25,30 @@ pub struct CurveInfo {
     pub security_level: u8,
 }
 
-/// KeyPair data structure safe for FFI transfer
-#[derive(Serialize, Deserialize, Debug, Clone, uniffi::Record)]
+/// KeyPair data structure safe for FFI transfer. `Debug` is manual and
+/// redacts the private key: a derived impl would print the secret if this
+/// struct is ever logged with `{:?}` (mirrors `kanari_crypto::Wallet`).
+#[derive(Serialize, Deserialize, Clone, uniffi::Record)]
 pub struct KeyPairData {
-    pub private_key: String, // format "kanari...", "kanapqc...", "kanahybrid..."
+    pub private_key: String, // format "kanari...", "kanapqc...", "kanahybrid..." // format "kanari...", "kanapqc...", "kanahybrid..."
     pub public_key: String,  // hex
     pub address: String,     // 0x...
     pub tagged_address: String, // Curve:0x...
     pub raw_public_key: Vec<u8>, // raw bytes of public key (for PQC verification)
     pub curve_type: String,  // e.g., "K256", "Ed25519Dilithium3"
+}
+
+impl std::fmt::Debug for KeyPairData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyPairData")
+            .field("private_key", &"**REDACTED**")
+            .field("public_key", &self.public_key)
+            .field("address", &self.address)
+            .field("tagged_address", &self.tagged_address)
+            .field("raw_public_key", &self.raw_public_key)
+            .field("curve_type", &self.curve_type)
+            .finish()
+    }
 }
 
 /// Generate a keypair for the specified curve type
@@ -53,6 +73,9 @@ pub fn derive_keypair_from_mnemonic(
     mnemonic: String,
     curve_name: String,
 ) -> Result<KeyPairData, String> {
+    // Take ownership into a zeroizing wrapper immediately: the mnemonic
+    // must not linger in this frame's plain String allocation after return.
+    let mnemonic = Zeroizing::new(mnemonic);
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
@@ -76,6 +99,8 @@ pub fn derive_keypair_from_seed_api(
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
+    // Same boundary rule as the mnemonic path: seal the seed at once.
+    let seed = Zeroizing::new(seed);
     let kp =
         keypair_from_seed(&seed, curve).map_err(|e| format!("Seed derivation failed: {}", e))?;
 
@@ -91,6 +116,7 @@ pub fn import_keypair_from_private_key(
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
+    let private_key = Zeroizing::new(private_key);
     let kp = keypair_from_private_key(&private_key, curve)
         .map_err(|e| format!("Private key import failed: {}", e))?;
 
@@ -107,6 +133,7 @@ pub fn sign_message_api(
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
+    let private_key = Zeroizing::new(private_key);
     sign_message(&private_key, &message, curve).map_err(|e| format!("Signing failed: {}", e))
 }
 
@@ -199,13 +226,27 @@ pub struct ZkLoginClaimsData {
 /// NOTE: no salt here — the address-salt is random per-account secret
 /// material from the wallet salt store (`zklogin_generate_salt`, loaded
 /// or created after the JWT is known and persisted by the caller).
-#[derive(Serialize, Deserialize, Debug, Clone, uniffi::Record)]
+#[derive(Serialize, Deserialize, Clone, uniffi::Record)]
 pub struct ZkLoginNonceData {
     pub ephemeral_pubkey: Vec<u8>,
     pub ephemeral_secret: Vec<u8>,
     pub randomness: Vec<u8>,
     pub max_epoch: u64,
     pub nonce: String,
+}
+
+// Manual Debug: `ephemeral_secret` is signing key material; a derived impl
+// would print it if this struct is ever logged.
+impl std::fmt::Debug for ZkLoginNonceData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZkLoginNonceData")
+            .field("ephemeral_pubkey", &self.ephemeral_pubkey)
+            .field("ephemeral_secret", &"**REDACTED**")
+            .field("randomness", &self.randomness)
+            .field("max_epoch", &self.max_epoch)
+            .field("nonce", &self.nonce)
+            .finish()
+    }
 }
 
 /// Generate ephemeral keypair + randomness and bind them into a nonce.
@@ -269,6 +310,7 @@ pub fn zklogin_derive_address(
     sub: String,
     salt: Vec<u8>,
 ) -> Result<String, String> {
+    let salt = Zeroizing::new(salt);
     use kanari_crypto::signatures::zklogin::derive_zklogin_address_v2;
     derive_zklogin_address_v2(&iss, &aud, &sub, &salt)
         .map_err(|e| format!("address derivation failed: {e:?}"))
@@ -289,13 +331,15 @@ pub fn zklogin_build_bundle(
     ephemeral_sig: Vec<u8>,
     max_epoch: u64,
 ) -> Result<Vec<u8>, String> {
+    let salt = Zeroizing::new(salt);
     use kanari_crypto::signatures::zk_authenticator::{
         JwtAuth, ZkAuthKind, ZkLoginAuthenticator, encode_zklogin_tx_signature,
     };
     use kanari_crypto::signatures::zklogin::JwksDocument;
     let jwks: JwksDocument =
         serde_json::from_str(&jwks_json).map_err(|e| format!("bad JWKS JSON: {e}"))?;
-    let salt_arr: [u8; 32] = salt.try_into().map_err(|_| "salt must be 32 bytes".to_string())?;
+    let salt_arr: [u8; 32] =
+        salt.as_slice().try_into().map_err(|_| "salt must be 32 bytes".to_string())?;
     let rand_arr: [u8; 32] =
         randomness.try_into().map_err(|_| "randomness must be 32 bytes".to_string())?;
     let auth = ZkLoginAuthenticator {
@@ -387,6 +431,7 @@ pub fn zklogin_prove(
     address: Vec<u8>,
     nonce: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
+    let salt = Zeroizing::new(salt);
     kanari_crypto::signatures::zklogin_circuit::prove_zklogin_binding(
         &pk_bytes,
         iss.as_bytes(),
@@ -414,25 +459,10 @@ pub fn zklogin_generate_salt() -> Result<Vec<u8>, String> {
 /// List all supported curves
 #[uniffi::export]
 pub fn list_supported_curves() -> Vec<CurveInfo> {
-    use CurveType::*;
-    let curves = [
-        K256,
-        P256,
-        Ed25519,
-        Dilithium2,
-        Dilithium3,
-        Dilithium5,
-        SphincsPlusSha256Robust,
-        FnDsa512,
-        FnDsa1024,
-        Ed25519Dilithium3,
-        K256Dilithium3,
-    ];
-
-    curves
+    SUPPORTED_CURVES
         .iter()
         .map(|&c| CurveInfo {
-            name: format!("{:?}", c),
+            name: c.to_string(),
             is_post_quantum: c.is_post_quantum(),
             is_hybrid: c.is_hybrid(),
             security_level: c.security_level(),
@@ -453,25 +483,12 @@ fn to_keypair_data(kp: &KeyPair, curve: CurveType) -> KeyPairData {
         address: kp.address.clone(),
         tagged_address: kp.tagged_address(),
         raw_public_key,
-        curve_type: format!("{:?}", curve),
+        curve_type: curve.to_string(),
     }
 }
 
 fn parse_curve_type(name: &str) -> Option<CurveType> {
-    match name {
-        "K256" => Some(CurveType::K256),
-        "P256" => Some(CurveType::P256),
-        "Ed25519" => Some(CurveType::Ed25519),
-        "Dilithium2" => Some(CurveType::Dilithium2),
-        "Dilithium3" => Some(CurveType::Dilithium3),
-        "Dilithium5" => Some(CurveType::Dilithium5),
-        "SphincsPlusSha256Robust" => Some(CurveType::SphincsPlusSha256Robust),
-        "Falcon512" | "FnDsa512" | "FN-DSA-512" => Some(CurveType::FnDsa512),
-        "Falcon1024" | "FnDsa1024" | "FN-DSA-1024" => Some(CurveType::FnDsa1024),
-        "Ed25519Dilithium3" => Some(CurveType::Ed25519Dilithium3),
-        "K256Dilithium3" => Some(CurveType::K256Dilithium3),
-        _ => None,
-    }
+    CurveType::from_str(name).ok()
 }
 
 #[cfg(test)]
@@ -555,5 +572,49 @@ mod zklogin_ffi_tests {
         assert!(
             zklogin_verify_jwt("bad".into(), "{}".into(), "i".into(), "a".into(), None, 0).is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod keypair_data_debug_tests {
+    use super::*;
+
+    #[test]
+    fn keypair_data_debug_never_prints_private_key() {
+        let data = KeyPairData {
+            private_key: "SECRET-KEY-MATERIAL-DO-NOT-LOG".to_string(),
+            public_key: "pub-hex".to_string(),
+            address: "0xabc".to_string(),
+            tagged_address: "K256:0xabc".to_string(),
+            raw_public_key: vec![1, 2, 3],
+            curve_type: "K256".to_string(),
+        };
+        let rendered = format!("{data:?}");
+        assert!(
+            !rendered.contains("SECRET-KEY-MATERIAL-DO-NOT-LOG"),
+            "Debug leaked secret: {rendered}"
+        );
+        assert!(rendered.contains("**REDACTED**"), "Debug must redact: {rendered}");
+        assert!(rendered.contains("pub-hex"), "non-secret fields still print: {rendered}");
+    }
+}
+
+#[cfg(test)]
+mod zklogin_nonce_debug_tests {
+    use super::*;
+
+    #[test]
+    fn zklogin_nonce_debug_never_prints_ephemeral_secret() {
+        let data = ZkLoginNonceData {
+            ephemeral_pubkey: vec![1, 2, 3],
+            ephemeral_secret: vec![0xEE; 32],
+            randomness: vec![9; 16],
+            max_epoch: 42,
+            nonce: "nonce-xyz".to_string(),
+        };
+        let rendered = format!("{data:?}");
+        assert!(!rendered.contains("238"), "Debug leaked secret bytes: {rendered}");
+        assert!(rendered.contains("**REDACTED**"), "Debug must redact: {rendered}");
+        assert!(rendered.contains("nonce-xyz"), "non-secret fields still print: {rendered}");
     }
 }

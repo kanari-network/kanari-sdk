@@ -315,7 +315,6 @@ erDiagram
 
 - `crates/kanari-types`: transactions, blocks, addresses, events, gas types
 - `crates/kanari-crypto`: keys, signatures, hashing, wallet cryptography
-- `crates/kanari-auth`: authentication support
 - `sdk/kanari_pay`: Kanari Pay Dart SDK and backend examples
 - `sdk/wallet`: wallet SDK
 - `packages/kanari_flutter`: Flutter integration

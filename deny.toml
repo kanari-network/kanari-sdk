@@ -45,7 +45,7 @@ ignore = [
     # chrono 0.4.45 is unmaintained (RUSTSEC-2026-0543); all versions affected.
     # The advisory recommends migrating to `jiff` or `time`, but there is no
     # drop-in replacement: chrono backs `DateTime<Utc>` serde fields across
-    # kanari-auth/kanari-indexer/kanari-crypto/run-auth, rusqlite's `chrono`
+    # kanari-indexer/kanari-crypto and rusqlite's `chrono`
     # feature, and RFC3339 timestamp formatting. Migrating to `time` is a
     # large, breaking refactor across multiple crates and is tracked separately.
     # No safe upgrade is available per the advisory.
