@@ -60,10 +60,11 @@
 
 use super::{
     Arc, ChangeSet, Context, IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator,
-    Result, RwLock, SignedTransaction, StateManager, TransactionEffects, error,
+    Result, RwLock, SignedTransaction, StateManager, TransactionEffects,
 };
 use kanari_adapter::changeset::StateAccessSet;
 use kanari_adapter::{MultiVersionState, ReadVersionLog, StateOverlay};
+use kanari_types::error::KanariUnwrapExt;
 
 /// Outcome counters for one wave's Block-STM commit loop.
 pub(super) struct BlockStmWaveOutcome {
@@ -128,7 +129,7 @@ fn incarnation_valid(
     if !mv_state.read_versions_valid(index, read_log) {
         return false;
     }
-    let observed = read_log.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let observed = read_log.read().invariant("blockstm read-log lock poisoned");
     access.writes.iter().all(|key| match mv_state.latest_writer(index, key) {
         None => true,
         Some(writer) => {
@@ -214,12 +215,7 @@ impl super::BlockchainEngine {
                     let Some(cs) = incarnations[index].as_ref() else {
                         continue;
                     };
-                    let mut state_write = state_arc.write().unwrap_or_else(|poisoned| {
-                        error!(
-                            "State lock poisoned during ordered speculative commit; recovering..."
-                        );
-                        poisoned.into_inner()
-                    });
+                    let mut state_write = state_arc.write().invariant("lock poisoned");
                     if state_write.access_epoch() == access_epoch {
                         let pre_overlay = state_write.overlay.clone();
                         let mut candidate = state_write.clone();
@@ -285,10 +281,7 @@ impl super::BlockchainEngine {
                                 state_arc,
                                 &error,
                             )?;
-                            let mut state_write = state_arc.write().unwrap_or_else(|poisoned| {
-                                error!("State lock poisoned while applying deterministic failure changeset; recovering...");
-                                poisoned.into_inner()
-                            });
+                            let mut state_write = state_arc.write().invariant("lock poisoned");
                             let pre_overlay = state_write.overlay.clone();
                             if let Err(apply_error) = state_write.apply_changeset(&failed) {
                                 return Err(apply_error).context(
@@ -309,7 +302,7 @@ impl super::BlockchainEngine {
                         }
                     };
                     let mut state_write =
-                        state_arc.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        state_arc.write().invariant("state lock poisoned during blockstm commit");
                     let pre_overlay = state_write.overlay.clone();
                     match state_write.apply_changeset(&cs) {
                         Ok(()) => {
@@ -355,12 +348,7 @@ impl super::BlockchainEngine {
                 attempts += 1;
                 mv_state.truncate_from(index as u64);
                 let live_epoch = {
-                    let state = state_arc.read().unwrap_or_else(|poisoned| {
-                        error!(
-                            "State lock poisoned while checking re-execution epoch; recovering..."
-                        );
-                        poisoned.into_inner()
-                    });
+                    let state = state_arc.read().invariant("lock poisoned");
                     state.access_epoch()
                 };
                 if live_epoch != access_epoch {

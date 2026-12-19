@@ -84,7 +84,7 @@ fn mnemonic_keystore_helpers_roundtrip_and_fail_closed() {
     assert_eq!(get_mnemonic_addresses_from_keystore(&keystore), vec!["0xabc".to_string()]);
 
     let loaded = load_mnemonic_from_keystore(&keystore, password).expect("load mnemonic");
-    assert_eq!(loaded, mnemonic);
+    assert_eq!(loaded.as_str(), mnemonic);
 
     // wrong password / bad inputs
     assert!(load_mnemonic_from_keystore(&keystore, "WrongPass123!xY9").is_err());

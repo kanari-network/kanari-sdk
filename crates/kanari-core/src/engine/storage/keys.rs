@@ -55,12 +55,6 @@ impl super::BlockchainEngine {
         b"epoch_state:v2"
     }
 
-    /// Pre-duration epoch-state key `(epoch, epoch_start_ms)`, read once
-    /// at bootstrap migration.
-    pub(super) const fn epoch_state_v1_key() -> &'static [u8] {
-        b"epoch_state:v1"
-    }
-
     pub(super) fn history_retention_checkpoints() -> Option<u64> {
         env_u64_positive_opt("KANARI_HISTORY_RETENTION_CHECKPOINTS")
     }

@@ -9,7 +9,7 @@ use super::{
     CHECKPOINT_METADATA_JSON_KEY_PREFIX, CHECKPOINT_METADATA_KEY_PREFIX,
     CHECKPOINT_TRANSACTIONS_KEY_PREFIX, Context, GENESIS_MANIFEST_FORMAT_VERSION, GenesisManifest,
     PersistentStore, Result, STATE_SCHEMA_VERSION, STATE_SNAPSHOT_FORMAT_VERSION, SnapshotEntry,
-    StateSnapshot, compatible_protocol_version, ensure, env, error, read_json_file,
+    StateSnapshot, compatible_protocol_version, ensure, env, read_json_file,
     write_json_pretty_atomically,
 };
 
@@ -151,10 +151,7 @@ impl super::BlockchainEngine {
         let verify_import = || -> Result<()> {
             let imported =
                 Self::new_dir(target_dir.to_str().context("Invalid target data directory")?)?;
-            let chain = imported.blockchain.read().unwrap_or_else(|poisoned| {
-                error!("Blockchain lock poisoned while importing chain state; recovering...");
-                poisoned.into_inner()
-            });
+            let chain = imported.blockchain_read();
             let checkpoint = chain.latest_checkpoint();
             ensure!(
                 checkpoint.sequence == snapshot.checkpoint_height,

@@ -47,5 +47,4 @@ pub use gas::{
 // Re-export Move stdlib bindings at crate root for easier access and to align
 // Rust API names with Move module names.
 pub mod stdlib;
-pub mod sync;
 pub use stdlib::*;

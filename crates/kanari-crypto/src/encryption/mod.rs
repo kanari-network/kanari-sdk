@@ -348,6 +348,27 @@ pub fn decrypt_string(
     String::from_utf8(bytes).map_err(|e| EncryptionError::InvalidFormat(e.to_string()))
 }
 
+/// Decrypt data with a password, returning a zeroizing buffer.
+pub fn decrypt_data_zeroizing(
+    encrypted: &EncryptedData,
+    password: &str,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, EncryptionError> {
+    Ok(zeroize::Zeroizing::new(decrypt_data(encrypted, password)?))
+}
+
+/// Decrypt a string with a password, returning a zeroizing string.
+pub fn decrypt_string_zeroizing(
+    encrypted: &EncryptedData,
+    password: &str,
+) -> Result<zeroize::Zeroizing<String>, EncryptionError> {
+    let mut bytes = decrypt_data(encrypted, password)?;
+    let s = std::str::from_utf8(&bytes)
+        .map_err(|e| EncryptionError::InvalidFormat(e.to_string()))?
+        .to_owned();
+    bytes.zeroize();
+    Ok(zeroize::Zeroizing::new(s))
+}
+
 /// Securely erase sensitive data from memory
 /// Uses zeroize crate for secure memory clearing
 pub fn secure_erase(data: &mut [u8]) {

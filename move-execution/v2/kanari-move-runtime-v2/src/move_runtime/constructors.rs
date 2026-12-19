@@ -11,11 +11,11 @@ use crate::common::keys::MODULE_INDEX_KEY;
 
 impl MoveRuntime {
     pub(super) fn read_vm(&self) -> RwLockReadGuard<'_, MoveVM> {
-        kanari_types::sync::rw_read_or_recover(&self.vm)
+        kanari_storage::sync::rw_read_or_recover(&self.vm)
     }
 
     pub(super) fn write_vm(&self) -> RwLockWriteGuard<'_, MoveVM> {
-        kanari_types::sync::rw_write_or_recover(&self.vm)
+        kanari_storage::sync::rw_write_or_recover(&self.vm)
     }
 
     /// Create a new runtime with custom native functions and default storage.
@@ -417,7 +417,7 @@ impl MoveRuntime {
     /// Refresh module identity and VM caches after canonical state has committed.
     pub fn refresh_committed_modules(&self) -> Result<()> {
         let module_ids = self.state.get_all_module_ids()?;
-        *kanari_types::sync::rw_write_or_recover(&self.published_modules) =
+        *kanari_storage::sync::rw_write_or_recover(&self.published_modules) =
             module_ids.into_iter().collect();
         // Committed module blobs arrive via the chain-state apply path,
         // bypassing `save_module`'s invalidation; drop cached entries so
@@ -438,7 +438,7 @@ impl MoveRuntime {
 
         // Read the published module set from the runtime index.
         let module_ids: Vec<ModuleId> =
-            kanari_types::sync::rw_read_or_recover(&self.published_modules)
+            kanari_storage::sync::rw_read_or_recover(&self.published_modules)
                 .iter()
                 .cloned()
                 .collect();
@@ -508,7 +508,7 @@ impl MoveRuntime {
         cache_invalidate_keys.push(MODULE_INDEX_KEY.to_vec());
         self.state.invalidate_read_cache_keys(cache_invalidate_keys);
 
-        let mut modules = kanari_types::sync::rw_write_or_recover(&self.published_modules);
+        let mut modules = kanari_storage::sync::rw_write_or_recover(&self.published_modules);
         modules.extend(published_module_updates);
         for module_id in published_module_deletes {
             modules.remove(&module_id);

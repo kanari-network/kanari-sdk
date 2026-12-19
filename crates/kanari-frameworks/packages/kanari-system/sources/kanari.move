@@ -25,7 +25,6 @@ module kanari_system::kanari {
 
     /// The total supply of Kanari denominated in Mist (11 Million * 10^9)
     const TOTAL_SUPPLY_MIST: u64 = 11_000_000_000_000_000;
-    const DEV_GAS_RESERVE_MIST: u64 = 1_000_000_000;
 
     /// Name of the coin
     struct KANARI has drop {}
@@ -57,20 +56,13 @@ module kanari_system::kanari {
         // make a mutable binding for minting (use a different name than the original)
         let treasury_cap = treasury;
 
-        // Mint the initial supply into two coin objects so the dev wallet has
-        // a dedicated gas coin from genesis onward. The recipient is the
-        // genesis sender placeholder (`0x2` during genesis init); Rust
-        // genesis retargets ownership to the configured dev wallet before
-        // the genesis state is committed.
+        // Mint the full initial supply as a single coin object.
+        // Recipient is the genesis sender placeholder (`0x2` during genesis
+        // init); Rust genesis retargets ownership to the configured dev
+        // wallet before the genesis state is committed.
         let dev_address: address = tx_context::sender(ctx);
-        let primary_coin: Coin<KANARI> = coin::mint(
-            &mut treasury_cap,
-            TOTAL_SUPPLY_MIST - DEV_GAS_RESERVE_MIST,
-            ctx
-        );
-        let gas_coin: Coin<KANARI> = coin::mint(&mut treasury_cap, DEV_GAS_RESERVE_MIST, ctx);
-        transfer::public_transfer(primary_coin, dev_address);
-        transfer::public_transfer(gas_coin, dev_address);
+        let supply_coin: Coin<KANARI> = coin::mint(&mut treasury_cap, TOTAL_SUPPLY_MIST, ctx);
+        transfer::public_transfer(supply_coin, dev_address);
 
         // Transfer the treasury cap to the same genesis recipient; Rust
         // genesis retargets it to the dev wallet (deployer/admin) so that

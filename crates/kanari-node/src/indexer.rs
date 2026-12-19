@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result};
 use kanari_indexer::Indexer;
-use kanari_types::error::KanariError;
+use kanari_types::error::KanariUnwrapExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tracing::info;
@@ -43,13 +43,9 @@ impl NodeIndexer {
     }
 
     fn lock_indexer(&self) -> Result<std::sync::MutexGuard<'_, Indexer>> {
-        self.indexer.lock().map_err(|e| {
-            KanariError::OperationFailed {
-                context: "Failed to acquire indexer lock",
-                details: e.to_string(),
-            }
-            .into()
-        })
+        // PoisonError carries a borrowed guard (not 'static), so it goes
+        // through typed(), which preserves its message as the source node.
+        Ok(self.indexer.lock().typed("Failed to acquire indexer lock")?)
     }
 
     /// Get reference to the underlying indexer

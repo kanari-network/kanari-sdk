@@ -8,10 +8,12 @@
 use super::{BlockchainEngine, DEFAULT_NETWORK, Result, StateManager, env};
 
 pub fn strict_guard_required(network: &str, override_value: Option<&str>) -> bool {
-    override_value.map_or_else(
-        || !(network.eq_ignore_ascii_case("local") || network.eq_ignore_ascii_case("test")),
-        kanari_types::env::flag_enabled_loose,
-    )
+    match override_value {
+        None => !(network.eq_ignore_ascii_case("local") || network.eq_ignore_ascii_case("test")),
+        Some(value) => kanari_types::env::parse_bool_flag(value).unwrap_or_else(|| {
+            panic!("Invalid boolean env override '{value}' (expected 1/0/true/false/yes/no/on/off)")
+        }),
+    }
 }
 
 /// Configuration flags controlling production runtime safety guards.
@@ -86,13 +88,8 @@ impl BlockchainEngine {
     /// Generates a health report including supply invariant validation.
     #[must_use]
     pub fn runtime_health_report(&self) -> RuntimeHealthReport {
-        let supply_invariant_error = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .validate_supply_invariants()
-            .err()
-            .map(|e| e.to_string());
+        let supply_invariant_error =
+            self.state_read().validate_supply_invariants().err().map(|e| e.to_string());
 
         RuntimeHealthReport {
             guards: self.runtime_guard_config(),
@@ -114,5 +111,29 @@ impl BlockchainEngine {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strict_guard_required;
+
+    #[test]
+    fn strict_guard_required_defaults_by_network() {
+        assert!(!strict_guard_required("local", None));
+        assert!(!strict_guard_required("test", None));
+        assert!(strict_guard_required("mainnet", None));
+    }
+
+    #[test]
+    fn strict_guard_required_parses_explicit_values() {
+        assert!(strict_guard_required("local", Some("true")));
+        assert!(!strict_guard_required("mainnet", Some("0")));
+    }
+
+    #[test]
+    fn strict_guard_required_rejects_invalid_value() {
+        let err = std::panic::catch_unwind(|| strict_guard_required("mainnet", Some("maybe")));
+        assert!(err.is_err());
     }
 }

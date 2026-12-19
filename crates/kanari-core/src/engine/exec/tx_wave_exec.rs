@@ -8,8 +8,9 @@
 //! The wave-based execution model allows for efficient parallel processing of transactions while maintaining the correctness and integrity of the blockchain state.  
 use super::{
     Arc, ChangeSet, Context, IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator,
-    Result, RwLock, SignedTransaction, StateManager, TransactionEffects, error,
+    Result, RwLock, SignedTransaction, StateManager, TransactionEffects,
 };
+use kanari_types::error::KanariUnwrapExt;
 
 impl super::BlockchainEngine {
     pub(super) fn execute_tx_waves_parallel_inner(
@@ -68,10 +69,7 @@ impl super::BlockchainEngine {
                             state_arc,
                             &error,
                         )?;
-                        let mut state_write = state_arc.write().unwrap_or_else(|poisoned| {
-                            error!("State lock poisoned while applying deterministic failure changeset; recovering...");
-                            poisoned.into_inner()
-                        });
+                        let mut state_write = state_arc.write().invariant("lock poisoned");
                         if let Err(apply_error) = state_write.apply_changeset(&failed) {
                             return Err(apply_error)
                                 .context("Failed to apply deterministic failure gas changeset");
@@ -83,13 +81,8 @@ impl super::BlockchainEngine {
                     }
                 };
 
-                let mut state_write = match state_arc.write() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => {
-                        log::error!("State lock poisoned during strict execution, recovering...");
-                        poisoned.into_inner()
-                    }
-                };
+                let mut state_write =
+                    state_arc.write().invariant("state lock poisoned during strict execution");
 
                 match state_write.apply_changeset(&changeset) {
                     Ok(()) => {
@@ -140,18 +133,10 @@ impl super::BlockchainEngine {
 
         for wave in waves {
             let wave_started_at = std::time::Instant::now();
-            let (access_epoch, wave_overlay) = match state_arc.read() {
-                Ok(state) => (
-                    state.access_epoch(),
-                    (!state.overlay.is_empty()).then(|| state.overlay.clone()),
-                ),
-                Err(poisoned) => {
-                    let state = poisoned.into_inner();
-                    (
-                        state.access_epoch(),
-                        (!state.overlay.is_empty()).then(|| state.overlay.clone()),
-                    )
-                }
+            let (access_epoch, wave_overlay) = {
+                let state =
+                    state_arc.read().invariant("state lock poisoned while snapshotting wave state");
+                (state.access_epoch(), (!state.overlay.is_empty()).then(|| state.overlay.clone()))
             };
             // Multi-version store for this wave (full Block-STM): first
             // incarnations execute in parallel through reader-pinned,
@@ -234,10 +219,8 @@ impl super::BlockchainEngine {
             let mut committed_wave_changesets: Option<Vec<ChangeSet>> = None;
 
             if !retry_serial {
-                let mut state_write = match state_arc.write() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
+                let mut state_write =
+                    state_arc.write().invariant("state lock poisoned during wave commit");
                 if state_write.access_epoch() != access_epoch {
                     retry_reason = Some("epoch_changed");
                     retry_serial = true;

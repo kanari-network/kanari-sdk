@@ -10,6 +10,7 @@
 use super::{
     Arc, ChangeSet, Context, KanariAddress, Result, RwLock, StateManager, Transaction, ensure,
 };
+use kanari_types::error::KanariUnwrapExt;
 
 impl super::BlockchainEngine {
     pub(super) fn execute_transaction_with_runtime(
@@ -43,10 +44,7 @@ impl super::BlockchainEngine {
         persist_runtime_state: bool,
     ) -> Result<ChangeSet> {
         let state_view = {
-            let state = match state_arc.read() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let state = state_arc.read().invariant("state lock poisoned during execution");
             kanari_adapter::overlay_view((!state.overlay.is_empty()).then(|| state.overlay.clone()))
         };
         self.execute_transaction_with_runtime_overlay(

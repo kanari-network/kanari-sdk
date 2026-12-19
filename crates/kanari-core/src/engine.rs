@@ -28,7 +28,7 @@ use kanari_types::gas_price_is_valid;
 use kanari_types::transaction::{
     ObjectOwnerKind, SignedTransaction, Transaction, TransactionEffects,
 };
-use log::{error, info};
+use log::info;
 
 use lru::LruCache;
 use move_core_types::{account_address::AccountAddress, language_storage::TypeTag};

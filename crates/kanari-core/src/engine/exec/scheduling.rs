@@ -16,6 +16,7 @@ use super::{
     ParallelIterator, PendingTransactionRecord, Result, SignedTransaction, StateManager,
     Transaction, env_flag_default_true, env_u64_interval, env_u64_positive, env_usize_positive,
 };
+use kanari_types::error::KanariUnwrapExt;
 
 impl super::BlockchainEngine {
     #[must_use]
@@ -338,13 +339,11 @@ impl super::BlockchainEngine {
         if observed == 0 {
             return false;
         }
-        let local = match self.blockchain.read() {
-            Ok(chain) => chain.height(),
-            Err(poisoned) => {
-                log::error!("Blockchain lock poisoned in sync admission check, recovering...");
-                poisoned.into_inner().height()
-            }
-        };
+        let local = self
+            .blockchain
+            .read()
+            .invariant("blockchain lock poisoned in sync admission check")
+            .height();
         let lag = Self::sync_admission_lag_threshold();
         observed > local.saturating_add(lag)
     }

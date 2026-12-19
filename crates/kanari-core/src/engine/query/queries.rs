@@ -257,13 +257,7 @@ impl BlockchainEngine {
     /// Attempts to return full blockchain statistics, propagating any errors.
     pub fn try_get_stats(&self) -> Result<BlockchainStats> {
         let state = self.state_read();
-        let chain = match self.blockchain.read() {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                log::error!("Blockchain lock poisoned in get_stats, recovering...");
-                poisoned.into_inner()
-            }
-        };
+        let chain = self.blockchain_read();
         let pending_transactions = self.pending_transaction_len();
 
         // Stored epoch state, advanced at checkpoint commit — the same
@@ -432,7 +426,9 @@ impl BlockchainEngine {
         // consulted here — they miss modules published before this
         // process started or through other runtime instances.
         let key = kanari_adapter::storage::keys::module_key(&addr, module_name);
-        self.state_read().load_internal::<Vec<u8>>(key.as_bytes()).ok().flatten()
+        self.state_read()
+            .load_internal::<Vec<u8>>(key.as_bytes())
+            .invariant(format!("failed to load module bytecode for {address}::{module_name}"))
     }
 
     /// Lists all deployed modules as (address, `module_name`) pairs.

@@ -354,11 +354,8 @@ fn write_consensus_key_files(
 
     let mut public_keys = BTreeMap::new();
     for node_id in 1..=node_count {
-        let keypair =
-            generate_keypair(CurveType::Ed25519).map_err(|e| KanariError::OperationFailed {
-                context: "Failed to generate consensus key",
-                details: e.to_string(),
-            })?;
+        let keypair = generate_keypair(CurveType::Ed25519)
+            .map_err(|e| KanariError::operation_failed("Failed to generate consensus key", e))?;
         let private_seed = Zeroizing::new(
             keypair
                 .private_key

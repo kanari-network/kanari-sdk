@@ -75,7 +75,10 @@ pub(crate) struct RateWindow {
 impl RpcRateLimiter {
     pub(crate) fn allow(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
-        let mut windows = self.windows.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut windows = self
+            .windows
+            .lock()
+            .unwrap_or_else(|e| panic!("invariant violated: rpc rate limiter lock poisoned: {e}"));
         if windows.len() >= RPC_RATE_LIMITER_MAX_TRACKED_IPS && !windows.contains_key(&ip) {
             // Opportunistically drop expired windows so a long-lived public
             // node does not accumulate one entry per source address forever.
@@ -108,9 +111,8 @@ impl RpcRateLimiter {
 }
 
 /// Reject requests from a single source that exceed the per-window budget.
-/// Falls back to a loopback identity when the server is not served with
-/// [`SocketAddr`] connect info (e.g. in unit tests), which still rate-limits
-/// but cannot attribute requests per source.
+/// If connect info is missing (misconfigured proxy / non-SocketAddr service),
+/// requests share a single "unknown" bucket so they cannot bypass limits.
 fn jsonrpc_error_body(id: u64, code: i32, message: impl Into<String>) -> serde_json::Value {
     serde_json::json!({
         "jsonrpc": crate::constants::JSONRPC_VERSION,
@@ -119,16 +121,36 @@ fn jsonrpc_error_body(id: u64, code: i32, message: impl Into<String>) -> serde_j
     })
 }
 
+fn client_ip(request: &Request) -> IpAddr {
+    let connect_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|connect_info| connect_info.0.ip());
+    let trust_proxy = match std::env::var("KANARI_RPC_TRUST_PROXY") {
+        Ok(v) => kanari_types::env::parse_bool_flag(v.trim())
+            .unwrap_or_else(|| panic!("Invalid KANARI_RPC_TRUST_PROXY: {v}")),
+        Err(std::env::VarError::NotPresent) => false,
+        Err(e) => panic!("Invalid KANARI_RPC_TRUST_PROXY: {e}"),
+    };
+    if trust_proxy
+        && let Some(ip) = request
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.trim().parse::<IpAddr>().ok())
+    {
+        return ip;
+    }
+    connect_ip.unwrap_or_else(|| IpAddr::from([0, 0, 0, 0]))
+}
+
 async fn rate_limit_by_ip(
     State(limiter): State<RpcRateLimiter>,
     request: Request,
     next: Next,
 ) -> Response {
-    let ip = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|connect_info| connect_info.0.ip())
-        .unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]));
+    let ip = client_ip(&request);
     if !limiter.allow(ip) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -139,9 +161,32 @@ async fn rate_limit_by_ip(
     next.run(request).await
 }
 
+fn cors_layer() -> CorsLayer {
+    match std::env::var("KANARI_RPC_CORS_ORIGIN").ok().as_deref().map(str::trim) {
+        None | Some("") | Some("*") => {
+            CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any)
+        }
+        Some("none") | Some("NONE") => CorsLayer::new(),
+        Some(origin) => {
+            let value: header::HeaderValue = origin
+                .parse()
+                .unwrap_or_else(|_| panic!("Invalid KANARI_RPC_CORS_ORIGIN: {origin}"));
+            CorsLayer::new().allow_origin(value).allow_methods(Any).allow_headers(Any)
+        }
+    }
+}
+
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+    response
+}
+
 /// Create RPC server router
 pub fn create_router(state: RpcServerState) -> Router {
-    let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
+    let cors = cors_layer();
 
     Router::new()
         .route(RPC_ROUTE_ROOT, post(handle_rpc))
@@ -149,6 +194,7 @@ pub fn create_router(state: RpcServerState) -> Router {
         .route(RPC_ROUTE_METRICS, get(handle_metrics))
         .route(RPC_ROUTE_ZKLOGIN_PK, get(handle_zklogin_pk))
         .route(RPC_ROUTE_ZKLOGIN_SALT, post(handle_zklogin_salt))
+        .layer(middleware::from_fn(security_headers))
         .layer(RequestBodyLimitLayer::new(MAX_RPC_BODY_BYTES))
         .layer(tower::limit::ConcurrencyLimitLayer::new(RPC_CONCURRENCY_LIMIT))
         .layer(TimeoutLayer::with_status_code(
@@ -562,10 +608,31 @@ async fn handle_metrics(State(state): State<RpcServerState>) -> Response {
     }
 }
 
+fn ensure_rpc_bind_safe(addr: &str) -> Result<()> {
+    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
+    let auth_configured =
+        std::env::var("KANARI_RPC_AUTH_TOKEN").ok().is_some_and(|v| !v.trim().is_empty());
+    let allow_insecure_public = match std::env::var("KANARI_RPC_ALLOW_INSECURE_PUBLIC") {
+        Ok(v) => kanari_types::env::parse_bool_flag(v.trim())
+            .unwrap_or_else(|| panic!("Invalid KANARI_RPC_ALLOW_INSECURE_PUBLIC: {v}")),
+        Err(std::env::VarError::NotPresent) => false,
+        Err(e) => panic!("Invalid KANARI_RPC_ALLOW_INSECURE_PUBLIC: {e}"),
+    };
+    if !is_loopback && !auth_configured && !allow_insecure_public {
+        anyhow::bail!(
+            "Refusing to bind RPC to non-loopback address without KANARI_RPC_AUTH_TOKEN; set KANARI_RPC_AUTH_TOKEN or KANARI_RPC_ALLOW_INSECURE_PUBLIC=1 for an explicitly insecure deployment"
+        );
+    }
+    Ok(())
+}
+
 /// Start RPC server
 pub async fn start_server(engine: Arc<BlockchainEngine>, addr: &str) -> Result<()> {
     let state = RpcServerState::new(engine);
     let app = create_router_with_anti_spam(state);
+    ensure_rpc_bind_safe(addr)?;
 
     info!("Starting RPC server on {}", addr);
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -582,6 +649,7 @@ pub async fn start_server_with_transaction_broadcaster(
 ) -> Result<()> {
     let state = RpcServerState::with_transaction_broadcaster(engine, broadcaster);
     let app = create_router_with_anti_spam(state);
+    ensure_rpc_bind_safe(addr)?;
 
     info!("Starting RPC server on {}", addr);
     let listener = tokio::net::TcpListener::bind(addr).await?;

@@ -94,6 +94,17 @@ pub fn flag_enabled_loose(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
+/// Strict boolean parser for safety-critical overrides.
+/// Returns `None` for unrecognized values so callers can fail closed.
+#[must_use]
+pub fn parse_bool_flag(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 fn flag_default_true(value: &str) -> bool {
     !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
 }
@@ -128,6 +139,14 @@ mod tests {
         for value in ["0", "off", "", "maybe"] {
             assert!(!flag_enabled_loose(value), "expected {value} to be falsy");
         }
+    }
+
+    #[test]
+    fn parse_bool_flag_is_strict() {
+        assert_eq!(parse_bool_flag("true"), Some(true));
+        assert_eq!(parse_bool_flag(" OFF "), Some(false));
+        assert_eq!(parse_bool_flag("maybe"), None);
+        assert_eq!(parse_bool_flag(""), None);
     }
 
     #[test]
