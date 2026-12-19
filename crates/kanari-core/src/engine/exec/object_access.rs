@@ -14,7 +14,6 @@ use super::{Arc, DagEngine, KanariUnwrapExt, Result};
 #[cfg(test)]
 use kanari_types::transaction::{SignedTransaction, TransactionEffects};
 #[cfg(test)]
-use log::error;
 #[cfg(test)]
 use std::sync::RwLock;
 
@@ -89,10 +88,7 @@ impl super::BlockchainEngine {
             };
             effects.push(changeset.effects(signed_tx.transaction.gas_payment()));
 
-            let mut state_write = state_arc.write().unwrap_or_else(|poisoned| {
-                error!("State lock poisoned while applying owned fast-path batch; recovering...");
-                poisoned.into_inner()
-            });
+            let mut state_write = state_arc.write().invariant("lock poisoned");
             state_write.apply_changeset(&changeset)?;
         }
 
@@ -100,13 +96,8 @@ impl super::BlockchainEngine {
     }
 
     pub(super) fn dag_engine_instance(&self) -> Result<DagEngine> {
-        let mut dag_engine_guard = match self.dag_engine.write() {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                log::error!("DAG engine lock poisoned while initializing, recovering...");
-                poisoned.into_inner()
-            }
-        };
+        let mut dag_engine_guard =
+            self.dag_engine.write().invariant("DAG engine lock poisoned while initializing");
         if dag_engine_guard.is_none() {
             let signing_key = self.consensus_signing_key.clone().ok_or_else(|| {
                 anyhow::anyhow!(

@@ -117,7 +117,13 @@ impl BlockchainEngine {
                         )
                     })
                     .collect::<Vec<_>>();
-                verify_batch_with_curve(&items, CurveType::Ed25519).unwrap_or(false)
+                match verify_batch_with_curve(&items, CurveType::Ed25519) {
+                    Ok(ok) => ok,
+                    Err(e) => {
+                        log::warn!("Ed25519 batch verify unavailable, falling back to per-tx: {e}");
+                        false
+                    }
+                }
             })
         };
         if batch_ok {

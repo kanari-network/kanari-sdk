@@ -228,7 +228,7 @@ impl ObjectStorage {
         let transaction_guard = self.persistent.as_ref().map(|store| store.transaction_guard());
 
         {
-            let state = kanari_types::sync::rw_read_or_recover(&self.state);
+            let state = crate::sync::rw_read_or_recover(&self.state);
             if let Some(existing) = state.objects.get(&id) {
                 old_owner = Some(existing.current_address_owner().unwrap_or(existing.owner));
                 old_owner_kind = Some(existing.owner_kind.clone());
@@ -274,7 +274,7 @@ impl ObjectStorage {
         }
 
         // Publish to the live cache only after every persistent write succeeded.
-        kanari_types::sync::rw_write_or_recover(&self.state).objects.insert(id, obj);
+        crate::sync::rw_write_or_recover(&self.state).objects.insert(id, obj);
 
         drop(transaction_guard);
         Ok(())
@@ -286,7 +286,7 @@ impl ObjectStorage {
     fn refresh_cached_object(&self, mut obj: StoredObject) {
         obj.normalize_owner();
         let id = obj.id.clone();
-        kanari_types::sync::rw_write_or_recover(&self.state).objects.insert(id, obj);
+        crate::sync::rw_write_or_recover(&self.state).objects.insert(id, obj);
     }
 
     fn get_object(&self, id: &str) -> Result<Option<StoredObject>, ObjectStorageError> {
@@ -296,7 +296,7 @@ impl ObjectStorage {
             return Ok(None);
         };
         {
-            let state = kanari_types::sync::rw_read_or_recover(&self.state);
+            let state = crate::sync::rw_read_or_recover(&self.state);
             if let Some(obj) = state.objects.get(&canonical_id) {
                 let mut obj = obj.clone();
                 obj.normalize_owner();
@@ -309,7 +309,7 @@ impl ObjectStorage {
                 store.load::<StoredObject>(&crate::keys::object_key(&canonical_id))?
         {
             obj.normalize_owner();
-            let mut write_state = kanari_types::sync::rw_write_or_recover(&self.state);
+            let mut write_state = crate::sync::rw_write_or_recover(&self.state);
             write_state.objects.insert(canonical_id, obj.clone());
             return Ok(Some(obj));
         }
@@ -330,7 +330,7 @@ impl ObjectStorage {
             return results;
         }
 
-        let state = kanari_types::sync::rw_read_or_recover(&self.state);
+        let state = crate::sync::rw_read_or_recover(&self.state);
         let mut results: Vec<_> = state
             .objects
             .values()
@@ -349,7 +349,7 @@ impl ObjectStorage {
         let transaction_guard = self.persistent.as_ref().map(|store| store.transaction_guard());
 
         {
-            let state = kanari_types::sync::rw_read_or_recover(&self.state);
+            let state = crate::sync::rw_read_or_recover(&self.state);
             if let Some(obj) = state.objects.get(id) {
                 old_object = Some(obj.clone());
             }
@@ -380,18 +380,18 @@ impl ObjectStorage {
         }
 
         // Keep the old cache entry available if persistence failed above.
-        kanari_types::sync::rw_write_or_recover(&self.state).objects.remove(id);
+        crate::sync::rw_write_or_recover(&self.state).objects.remove(id);
 
         drop(transaction_guard);
         Ok(())
     }
 
     fn count(&self) -> usize {
-        kanari_types::sync::rw_read_or_recover(&self.state).objects.len()
+        crate::sync::rw_read_or_recover(&self.state).objects.len()
     }
 
     fn clear(&self) -> Result<(), ObjectStorageError> {
-        let mut state = kanari_types::sync::rw_write_or_recover(&self.state);
+        let mut state = crate::sync::rw_write_or_recover(&self.state);
         state.objects.clear();
         Ok(())
     }

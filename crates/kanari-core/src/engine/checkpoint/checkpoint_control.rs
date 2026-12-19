@@ -10,6 +10,7 @@ use super::{
     normalize_consensus_authority_id,
 };
 use kanari_types::epoch_state::{EpochCommittee, committee_for_epoch};
+use kanari_types::error::KanariUnwrapExt;
 
 impl super::BlockchainEngine {
     /// Verifies whether a computed state root matches the checkpoint's root.
@@ -311,13 +312,7 @@ impl super::BlockchainEngine {
         self.authorities = authorities.into_iter().map(normalize_consensus_authority_id).collect();
         self.consensus_signing_key = None;
         self.consensus_public_keys.clear();
-        match self.dag_engine.write() {
-            Ok(mut guard) => *guard = None,
-            Err(poisoned) => {
-                log::error!("DAG engine lock poisoned in set_authorities, recovering...");
-                *poisoned.into_inner() = None;
-            }
-        }
+        self.clear_dag_engine_cache();
     }
 
     /// Returns this node's consensus authority ID.
@@ -376,13 +371,7 @@ impl super::BlockchainEngine {
 
         self.consensus_signing_key = Some(local_signing_key);
         self.consensus_public_keys = authority_public_keys;
-        match self.dag_engine.write() {
-            Ok(mut guard) => *guard = None,
-            Err(poisoned) => {
-                log::error!("DAG engine lock poisoned while replacing consensus key");
-                *poisoned.into_inner() = None;
-            }
-        }
+        self.clear_dag_engine_cache();
 
         Ok(())
     }
@@ -413,36 +402,31 @@ impl super::BlockchainEngine {
             previous_epoch = Some(roster.epoch);
             normalized.push(roster);
         }
-        match self.epoch_committees.write() {
-            Ok(mut guard) => *guard = normalized,
-            Err(poisoned) => {
-                log::error!("Epoch committee lock poisoned in set_epoch_committees, recovering...");
-                *poisoned.into_inner() = normalized;
-            }
-        }
+        *self
+            .epoch_committees
+            .write()
+            .invariant("epoch committee lock poisoned in set_epoch_committees") = normalized;
         self.clear_dag_engine_cache();
         Ok(())
     }
 
     /// Scheduled roster in effect at `epoch`, if a schedule is installed.
     pub(super) fn scheduled_committee(&self, epoch: u64) -> Option<EpochCommittee> {
-        let guard = match self.epoch_committees.read() {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                log::error!("Epoch committee lock poisoned in scheduled_committee, recovering...");
-                poisoned.into_inner()
-            }
-        };
+        let guard = self
+            .epoch_committees
+            .read()
+            .invariant("epoch committee lock poisoned in scheduled_committee");
         committee_for_epoch(&guard, epoch).cloned()
     }
 
     /// Whether an epoch committee schedule is installed.
     #[must_use]
     pub fn epoch_committees_active(&self) -> bool {
-        match self.epoch_committees.read() {
-            Ok(guard) => !guard.is_empty(),
-            Err(poisoned) => !poisoned.into_inner().is_empty(),
-        }
+        !self
+            .epoch_committees
+            .read()
+            .invariant("epoch committee lock poisoned in epoch_committees_active")
+            .is_empty()
     }
 
     /// Effective `(authorities, public_keys)` for `epoch`: the scheduled
@@ -467,13 +451,7 @@ impl super::BlockchainEngine {
     }
 
     fn clear_dag_engine_cache(&self) {
-        match self.dag_engine.write() {
-            Ok(mut guard) => *guard = None,
-            Err(poisoned) => {
-                log::error!("DAG engine lock poisoned while clearing cache, recovering...");
-                *poisoned.into_inner() = None;
-            }
-        }
+        *self.dag_engine.write().invariant("dag engine lock poisoned while clearing cache") = None;
     }
 
     /// Epoch-boundary committee rotation, called after a checkpoint
@@ -507,13 +485,10 @@ impl super::BlockchainEngine {
     /// Exports consensus metrics in Prometheus text format.
     pub fn export_consensus_metrics_prometheus(&self) -> Result<String> {
         let invalid_pending_drop_count = self.invalid_pending_drop_count.load(Ordering::Relaxed);
-        let dag_engine_guard = match self.dag_engine.read() {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                log::error!("DAG engine lock poisoned in export_consensus_metrics_prometheus");
-                poisoned.into_inner()
-            }
-        };
+        let dag_engine_guard = self
+            .dag_engine
+            .read()
+            .invariant("DAG engine lock poisoned in export_consensus_metrics_prometheus");
 
         if let Some(dag_engine) = dag_engine_guard.as_ref() {
             return Ok(format!(

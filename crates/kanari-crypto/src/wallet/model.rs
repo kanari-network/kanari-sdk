@@ -450,7 +450,7 @@ pub fn load_wallet_from_keystore(
         encrypted_data_opt.ok_or_else(|| WalletError::NotFound(address.to_string()))?;
 
     // Decrypt wallet data
-    let decrypted = encryption::decrypt_data(encrypted_data_ref, password)
+    let decrypted = encryption::decrypt_data_zeroizing(encrypted_data_ref, password)
         .map_err(|_| WalletError::InvalidPassword)?;
 
     // Validate decrypted data integrity - should be valid UTF-8 or compressed data
@@ -469,13 +469,14 @@ pub fn load_wallet_from_keystore(
     // Compressed format only. The pre-compression raw-TOML fallback was a
     // legacy format path and has been removed: anything that does not
     // decompress is rejected fail-closed (no plaintext-guessing parse).
-    let decompressed_data = compression::decompress_data(&decrypted).map_err(|e| {
+    let mut decompressed_data = compression::decompress_data(&decrypted).map_err(|e| {
         // Don't expose potentially sensitive data in error messages.
         WalletError::DecryptionError(format!(
             "Decompression failed: {e}. Data length: {} bytes",
             decrypted.len()
         ))
     })?;
+    drop(decrypted);
 
     // Parse wallet data - try TOML first
     match std::str::from_utf8(&decompressed_data) {
@@ -483,11 +484,13 @@ pub fn load_wallet_from_keystore(
             // Try to parse as TOML
             match toml::from_str::<WalletStorageRecord>(decompressed_str) {
                 Ok(record) => {
+                    zeroize::Zeroize::zeroize(&mut decompressed_data);
                     let mut wallet_data = Wallet::from(record);
                     wallet_data.bind_password(password)?;
                     Ok(wallet_data)
                 }
                 Err(e) => {
+                    zeroize::Zeroize::zeroize(&mut decompressed_data);
                     // Don't include raw data in error to prevent sensitive data leakage
                     Err(WalletError::SerializationError(format!(
                         "Failed to parse wallet data as TOML: {}",
@@ -497,6 +500,7 @@ pub fn load_wallet_from_keystore(
             }
         }
         Err(e) => {
+            zeroize::Zeroize::zeroize(&mut decompressed_data);
             Err(WalletError::DecryptionError(format!("Decrypted data is not valid UTF-8: {}", e)))
         }
     }

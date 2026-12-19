@@ -8,8 +8,9 @@
 //! The wave-based execution model allows for efficient parallel processing of transactions while maintaining the correctness and integrity of the blockchain state.
 use super::{
     Arc, Context, IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
-    ParallelIterator, Result, RwLock, SignedTransaction, StateManager, TransactionEffects, error,
+    ParallelIterator, Result, RwLock, SignedTransaction, StateManager, TransactionEffects,
 };
+use kanari_types::error::KanariUnwrapExt;
 
 impl super::BlockchainEngine {
     /// Executes transactions in deterministic parallel waves and returns their effects.
@@ -47,10 +48,7 @@ impl super::BlockchainEngine {
             return Ok((0, 0, Vec::new()));
         }
         let (access_epoch, state_overlay) = {
-            let state = state_arc.read().unwrap_or_else(|poisoned| {
-                error!("State lock poisoned while snapshotting execution overlay; recovering...");
-                poisoned.into_inner()
-            });
+            let state = state_arc.read().invariant("lock poisoned");
             (state.access_epoch(), (!state.overlay.is_empty()).then(|| state.overlay.clone()))
         };
         let results = transactions
@@ -125,10 +123,7 @@ impl super::BlockchainEngine {
 
         let apply_started_at = std::time::Instant::now();
         let mut candidate = {
-            let state_read = state_arc.read().unwrap_or_else(|poisoned| {
-                error!("State lock poisoned while snapshotting conflict-free batch; recovering...");
-                poisoned.into_inner()
-            });
+            let state_read = state_arc.read().invariant("lock poisoned");
             if state_read.access_epoch() != access_epoch {
                 return self.execute_tx_waves_deterministic_parallel_with_effects(
                     transactions.to_vec(),
@@ -193,10 +188,7 @@ impl super::BlockchainEngine {
                 persist_objects,
             );
         }
-        let mut state_write = state_arc.write().unwrap_or_else(|poisoned| {
-            error!("State lock poisoned while applying conflict-free batch; recovering...");
-            poisoned.into_inner()
-        });
+        let mut state_write = state_arc.write().invariant("lock poisoned");
         if state_write.access_epoch() != access_epoch {
             drop(state_write);
             return self.execute_tx_waves_deterministic_parallel_with_effects(

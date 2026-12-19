@@ -42,16 +42,12 @@ impl super::BlockchainEngine {
 
     /// Load the stored epoch state
     /// `(epoch, epoch_start_timestamp_ms, epoch_duration_ms)` persisted
-    /// atomically with checkpoint commits. Falls back to the
-    /// pre-duration v1 key (duration = protocol constant). `None` on
-    /// stores written before stored epochs existed (bootstrap migrates).
-    pub(super) fn load_epoch_state(store: &PersistentStore) -> Option<(u64, u64, u64)> {
-        if let Ok(Some(state)) = store.load::<(u64, u64, u64)>(Self::epoch_state_key()) {
-            return Some(state);
-        }
-        store.load::<(u64, u64)>(Self::epoch_state_v1_key()).ok().flatten().map(
-            |(epoch, epoch_start)| (epoch, epoch_start, kanari_types::protocol::EPOCH_DURATION_MS),
-        )
+    /// atomically with checkpoint commits. `None` on stores without
+    /// stored epoch state (bootstrap migrates).
+    pub(super) fn load_epoch_state(store: &PersistentStore) -> Result<Option<(u64, u64, u64)>> {
+        store
+            .load::<(u64, u64, u64)>(Self::epoch_state_key())
+            .context("Failed to load persisted epoch state")
     }
 
     /// Computes the raw key-value changes needed to persist a checkpoint.
@@ -159,87 +155,59 @@ impl super::BlockchainEngine {
     pub(super) fn load_checkpoint_metadata(
         store: &PersistentStore,
         sequence: u64,
-    ) -> Option<Checkpoint> {
-        if let Ok(Some(json)) = store.load::<Vec<u8>>(&Self::checkpoint_metadata_json_key(sequence))
+    ) -> Result<Option<Checkpoint>> {
+        // Legacy JSON metadata, when present, must decode; a corrupt entry
+        // is an error, never a silent skip to another source.
+        if let Some(json) = store
+            .load::<Vec<u8>>(&Self::checkpoint_metadata_json_key(sequence))
+            .with_context(|| format!("Failed to load JSON checkpoint metadata {sequence}"))?
         {
-            match serde_json::from_slice::<Checkpoint>(&json) {
-                Ok(checkpoint) => return Some(checkpoint),
-                Err(error) => tracing::warn!(
-                    checkpoint = sequence,
-                    "Failed to decode JSON checkpoint metadata: {}",
-                    error
-                ),
-            }
+            let checkpoint = serde_json::from_slice::<Checkpoint>(&json)
+                .with_context(|| format!("Failed to decode JSON checkpoint metadata {sequence}"))?;
+            return Ok(Some(checkpoint));
         }
 
         let key = Self::checkpoint_metadata_key(sequence);
-        match store.load::<Checkpoint>(&key) {
-            Ok(checkpoint) => checkpoint,
-            Err(error) => {
-                tracing::warn!(
-                    checkpoint = sequence,
-                    "Failed to decode checkpoint metadata: {}",
-                    error
-                );
-                None
-            }
-        }
+        store
+            .load::<Checkpoint>(&key)
+            .with_context(|| format!("Failed to load checkpoint metadata {sequence}"))
     }
 
     pub(super) fn load_checkpoint_transactions(
         store: &PersistentStore,
         sequence: u64,
-    ) -> Option<Arc<[SignedTransaction]>> {
+    ) -> Result<Option<Arc<[SignedTransaction]>>> {
         store
             .load(&Self::checkpoint_transactions_key(sequence))
-            .map_err(|e| {
-                tracing::warn!(
-                    checkpoint = sequence,
-                    "Failed to load checkpoint transaction payload: {}",
-                    e
-                );
-                e
-            })
-            .ok()
-            .flatten()
+            .with_context(|| format!("Failed to load checkpoint transactions {sequence}"))
     }
 
     pub(super) fn load_transaction_by_hash_from_index(
         store: &PersistentStore,
         tx_hash: &[u8],
-    ) -> Option<(SignedTransaction, PersistedTransactionLocation)> {
-        let location = store
+    ) -> Result<Option<(SignedTransaction, PersistedTransactionLocation)>> {
+        let Some(location) = store
             .load::<PersistedTransactionLocation>(&Self::transaction_index_key(tx_hash))
-            .map_err(|e| {
-                tracing::warn!(
-                    tx_hash = %hex::encode(tx_hash),
-                    "Failed to load transaction index: {}",
-                    e
-                );
-                e
-            })
-            .ok()
-            .flatten()?;
-        let tx = store
-            .load::<SignedTransaction>(&Self::transaction_payload_key(tx_hash))
-            .map_err(|e| {
-                tracing::warn!(
-                    tx_hash = %hex::encode(tx_hash),
-                    "Failed to load transaction payload: {}",
-                    e
-                );
-                e
-            })
-            .ok()
-            .flatten()
-            .or_else(|| {
-                Self::load_checkpoint_transactions(store, location.checkpoint_sequence).and_then(
-                    |transactions| {
-                        transactions.iter().find(|tx| tx.transaction_hash() == tx_hash).cloned()
-                    },
-                )
-            })?;
-        Some((tx, location))
+            .with_context(|| {
+                format!("Failed to load transaction index for {}", hex::encode(tx_hash))
+            })?
+        else {
+            return Ok(None);
+        };
+        let payload =
+            store.load::<SignedTransaction>(&Self::transaction_payload_key(tx_hash)).with_context(
+                || format!("Failed to load transaction payload for {}", hex::encode(tx_hash)),
+            )?;
+        // Payload pruned by retention: the checkpoint batch is the other
+        // authoritative copy. Absent in both means genuinely not found.
+        let tx = match payload {
+            Some(tx) => Some(tx),
+            None => Self::load_checkpoint_transactions(store, location.checkpoint_sequence)?
+                .and_then(|transactions| {
+                    transactions.iter().find(|tx| tx.transaction_hash() == tx_hash).cloned()
+                }),
+        };
+        Ok(tx.map(|tx| (tx, location)))
     }
 
     pub(super) fn persist_blockchain_snapshot_to_store(
@@ -298,7 +266,7 @@ impl super::BlockchainEngine {
 
         let mut pruned_hashes = HashSet::new();
         for sequence in previous.saturating_add(1)..=through {
-            if let Some(transactions) = Self::load_checkpoint_transactions(store, sequence) {
+            if let Some(transactions) = Self::load_checkpoint_transactions(store, sequence)? {
                 for tx in transactions.iter() {
                     let hash = tx.transaction_hash().to_vec();
                     store.delete(&Self::transaction_payload_key(&hash))?;
@@ -327,16 +295,20 @@ impl super::BlockchainEngine {
         Self::persist_blockchain_snapshot_to_store(store, chain)
     }
 
-    pub(super) fn hydrate_blockchain_transactions(store: &PersistentStore, chain: &mut Blockchain) {
+    pub(super) fn hydrate_blockchain_transactions(
+        store: &PersistentStore,
+        chain: &mut Blockchain,
+    ) -> Result<()> {
         for checkpoint in &mut chain.dag_checkpoints {
             if !checkpoint.transactions.is_empty() || checkpoint.sequence == 0 {
                 continue;
             }
             if let Some(transactions) =
-                Self::load_checkpoint_transactions(store, checkpoint.sequence)
+                Self::load_checkpoint_transactions(store, checkpoint.sequence)?
             {
                 checkpoint.transactions = transactions;
             }
         }
+        Ok(())
     }
 }

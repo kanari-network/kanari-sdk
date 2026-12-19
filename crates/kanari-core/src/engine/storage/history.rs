@@ -5,6 +5,8 @@
 //! This module provides helper functions for accessing and querying the history of committed transactions in the blockchain engine.
 //! It includes functions for retrieving committed transactions, their effects, and for listing transactions with filtering and pagination.
 //! These helpers are used to facilitate efficient access to historical transaction data while ensuring consistency and correctness in the presence of committed transactions across the blockchain and persistent storage.        
+use kanari_types::error::KanariUnwrapExt;
+
 use super::{
     Context, DEFAULT_MAX_SNAPSHOT_ENTRIES, HashSet, IntoParallelRefIterator, ParallelIterator,
     PersistedTransactionLocation, Result, SignedTransaction, Transaction, ensure,
@@ -17,19 +19,24 @@ impl super::BlockchainEngine {
         tx_hash: &[u8],
     ) -> Option<(SignedTransaction, u64, Vec<u8>)> {
         let store = self.persistent_store.as_ref()?;
-        if let Some((tx, location)) = Self::load_transaction_by_hash_from_index(store, tx_hash) {
+        if let Some((tx, location)) = Self::load_transaction_by_hash_from_index(store, tx_hash)
+            .invariant("failed to load committed transaction from index")
+        {
             return Some((tx, location.checkpoint_sequence, location.state_root));
         }
 
         let height = self.get_stats().height;
 
         for sequence in (1..=height).rev() {
-            let Some(transactions) = Self::load_checkpoint_transactions(store, sequence) else {
+            let Some(transactions) = Self::load_checkpoint_transactions(store, sequence)
+                .invariant("failed to load checkpoint transactions")
+            else {
                 continue;
             };
             for tx in transactions.iter().rev() {
                 if tx.transaction_hash() == tx_hash {
                     let state_root = Self::load_checkpoint_metadata(store, sequence)
+                        .invariant("failed to load checkpoint metadata")
                         .map_or_default(|checkpoint| checkpoint.state_root);
                     return Some((tx.clone(), sequence, state_root));
                 }
@@ -59,11 +66,14 @@ impl super::BlockchainEngine {
     ) -> Option<kanari_types::transaction::TransactionEffects> {
         if let Some(store) = self.persistent_store.as_ref()
             && let Some((_, location)) = Self::load_transaction_by_hash_from_index(store, tx_hash)
+                .invariant("failed to load committed transaction from index")
             && let Some(transactions) =
                 Self::load_checkpoint_transactions(store, location.checkpoint_sequence)
+                    .invariant("failed to load checkpoint transactions")
             && let Some(index) = transactions.iter().position(|tx| tx.transaction_hash() == tx_hash)
             && let Some(checkpoint) =
                 Self::load_checkpoint_metadata(store, location.checkpoint_sequence)
+                    .invariant("failed to load checkpoint metadata")
             && let Some(effect) = checkpoint.transaction_effects.get(index)
         {
             return Some(effect.clone());
@@ -152,9 +162,10 @@ impl super::BlockchainEngine {
         let mut seen_hashes = HashSet::new();
         let mut cursor_passed = cursor_hash.is_none();
 
-        if let Ok(Some(recent_hashes)) =
-            store.load::<Vec<Vec<u8>>>(Self::recent_transaction_hashes_key())
-        {
+        let recent_hashes = store
+            .load::<Vec<Vec<u8>>>(Self::recent_transaction_hashes_key())
+            .invariant("failed to load recent transaction hashes");
+        if let Some(recent_hashes) = recent_hashes {
             for tx_hash in recent_hashes.iter().rev() {
                 if results.len() >= limit {
                     break;
@@ -171,6 +182,7 @@ impl super::BlockchainEngine {
                 }
                 let Some((tx, location)) =
                     Self::load_transaction_by_hash_from_index(store, tx_hash)
+                        .invariant("failed to load committed transaction from index")
                 else {
                     continue;
                 };
@@ -194,10 +206,13 @@ impl super::BlockchainEngine {
                 break;
             }
 
-            let Some(transactions) = Self::load_checkpoint_transactions(store, sequence) else {
+            let Some(transactions) = Self::load_checkpoint_transactions(store, sequence)
+                .invariant("failed to load checkpoint transactions")
+            else {
                 continue;
             };
             let state_root = Self::load_checkpoint_metadata(store, sequence)
+                .invariant("failed to load checkpoint metadata")
                 .map_or_default(|checkpoint| checkpoint.state_root);
 
             for tx in transactions.iter().rev() {

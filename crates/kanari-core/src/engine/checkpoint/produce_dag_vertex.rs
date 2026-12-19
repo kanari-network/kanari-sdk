@@ -9,6 +9,7 @@
 //! directly — no custom DAG wrappers.
 
 use anyhow::{Context, Result};
+use kanari_types::error::{KanariUnwrapExt, RwLockExt};
 use log::info;
 use mysticeti_consensus::{
     committer::Committer as MysticetiCommitter,
@@ -796,8 +797,7 @@ impl DagEngine {
     }
 
     fn finalize_ready_commits(&self) -> Result<Option<CheckpointInfo>> {
-        let _finalization_guard =
-            self.finalization_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _finalization_guard = self.finalization_lock.lock().invariant("lock poisoned");
         let committed_batches = {
             let mut state = lock_write(&self.state);
             state.mysticeti.try_committed_batches()?
@@ -1266,19 +1266,15 @@ impl DagEngine {
 }
 
 // ---------------------------------------------------------------------------
-// Lock helpers with poison recovery
+// Lock helpers (fail-closed on poison)
 // ---------------------------------------------------------------------------
 
 fn lock_read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    kanari_types::sync::rw_read_or_recover_with(lock, || {
-        log::error!("RwLock poisoned, recovering");
-    })
+    lock.read_invariant("rwlock poisoned (read)")
 }
 
 fn lock_write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    kanari_types::sync::rw_write_or_recover_with(lock, || {
-        log::error!("RwLock poisoned, recovering");
-    })
+    lock.write_invariant("rwlock poisoned (write)")
 }
 
 #[cfg(test)]

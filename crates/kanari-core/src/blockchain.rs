@@ -129,9 +129,7 @@ impl Blockchain {
     /// retained, so this is stable for the life of the chain.
     #[must_use]
     pub fn genesis_timestamp(&self) -> u64 {
-        self.get_checkpoint(0)
-            .map(|c| c.timestamp)
-            .unwrap_or_else(|| self.dag_checkpoints.front().map_or(0, |c| c.timestamp))
+        self.get_checkpoint(0).expect("invariant violated: genesis checkpoint missing").timestamp
     }
 
     /// Adopt the manifest-pinned genesis timestamp on a fresh chain

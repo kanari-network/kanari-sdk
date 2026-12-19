@@ -103,8 +103,9 @@ pub use hashs::{
 // Re-export encryption functionality
 pub use encryption::{
     DEFAULT_STREAM_CHUNK_SIZE, EncryptedData, EncryptionError, StreamDecryptingReader,
-    StreamEncryptingWriter, StreamEncryptionHeader, decrypt_data, decrypt_stream, decrypt_string,
-    encrypt_data, encrypt_stream, encrypt_string, secure_erase, stream_encrypting_writer,
+    StreamEncryptingWriter, StreamEncryptionHeader, decrypt_data, decrypt_data_zeroizing,
+    decrypt_stream, decrypt_string, decrypt_string_zeroizing, encrypt_data, encrypt_stream,
+    encrypt_string, secure_erase, stream_encrypting_writer,
 };
 
 // Re-export wallet functionality
@@ -125,5 +126,5 @@ pub use security::{
     MAX_PASSWORD_LEN, MIN_RECOMMENDED_PASSWORD_LENGTH, get_current_timestamp, is_password_strong,
 };
 
-// Curve registry for frontends / FFI.
-pub use supported_curves::{SUPPORTED_CURVES, SUPPORTED_KEM_CURVES};
+// Curve registry for frontends / FFI (signing curves only).
+pub use supported_curves::SUPPORTED_CURVES;

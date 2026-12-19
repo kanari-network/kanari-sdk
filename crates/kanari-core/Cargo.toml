@@ -20,7 +20,6 @@ kanari-adapter = { workspace = true }
 kanari-types = { workspace = true }
 kanari-rpc-api = { workspace = true }
 kanari-crypto = { workspace = true }
-kanari-common = { workspace = true }
 anyhow = { workspace = true }
 bcs = { workspace = true }
 num_cpus = { workspace = true }

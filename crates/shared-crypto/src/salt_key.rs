@@ -276,8 +276,11 @@ fn encrypt_master_key(key: &[u8; 32], passphrase: &str) -> Result<String, SaltKe
 fn decrypt_master_key(text: &str, passphrase: &str) -> Result<[u8; 32], SaltKeyError> {
     let encrypted: EncryptedData =
         serde_json::from_str(text.trim()).map_err(|_| SaltKeyError::WrongPassphrase)?;
-    let bytes = decrypt_data(&encrypted, passphrase).map_err(|_| SaltKeyError::WrongPassphrase)?;
-    bytes.try_into().map_err(|_| SaltKeyError::WrongLength)
+    let mut bytes =
+        decrypt_data(&encrypted, passphrase).map_err(|_| SaltKeyError::WrongPassphrase)?;
+    let out: [u8; 32] = bytes.as_slice().try_into().map_err(|_| SaltKeyError::WrongLength)?;
+    zeroize::Zeroize::zeroize(&mut bytes);
+    Ok(out)
 }
 
 /// Write the encrypted document atomically with hardened permissions.

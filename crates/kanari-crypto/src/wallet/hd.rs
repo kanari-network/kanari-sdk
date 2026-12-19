@@ -113,7 +113,7 @@ pub fn save_mnemonic_to_keystore(
 }
 
 /// Load mnemonic phrase from keystore.
-pub fn load_mnemonic(password: &str) -> Result<String, WalletError> {
+pub fn load_mnemonic(password: &str) -> Result<zeroize::Zeroizing<String>, WalletError> {
     let keystore = Keystore::load().map_err(|e| WalletError::KeystoreError(e.to_string()))?;
     load_mnemonic_from_keystore(&keystore, password)
 }
@@ -122,7 +122,7 @@ pub fn load_mnemonic(password: &str) -> Result<String, WalletError> {
 pub fn load_mnemonic_from_keystore(
     keystore: &Keystore,
     password: &str,
-) -> Result<String, WalletError> {
+) -> Result<zeroize::Zeroizing<String>, WalletError> {
     if password.is_empty() {
         return Err(WalletError::InvalidPassword);
     }
@@ -131,14 +131,16 @@ pub fn load_mnemonic_from_keystore(
         .get_mnemonic()
         .ok_or_else(|| WalletError::NotFound("Mnemonic not found".to_string()))?;
 
-    let decrypted = encryption::decrypt_data(encrypted_data, password)
+    let decrypted = encryption::decrypt_data_zeroizing(encrypted_data, password)
         .map_err(|_| WalletError::InvalidPassword)?;
 
-    let decompressed_data = compression::decompress_data(&decrypted)
+    let mut decompressed_data = compression::decompress_data(&decrypted)
         .map_err(|e| WalletError::DecryptionError(format!("Failed to decompress mnemonic: {e}")))?;
 
-    String::from_utf8(decompressed_data)
-        .map_err(|e| WalletError::DecryptionError(format!("Invalid UTF-8 in mnemonic: {e}")))
+    let mnemonic = String::from_utf8(decompressed_data.clone())
+        .map_err(|e| WalletError::DecryptionError(format!("Invalid UTF-8 in mnemonic: {e}")))?;
+    zeroize::Zeroize::zeroize(&mut decompressed_data);
+    Ok(zeroize::Zeroizing::new(mnemonic))
 }
 
 /// Get addresses derived from mnemonic.

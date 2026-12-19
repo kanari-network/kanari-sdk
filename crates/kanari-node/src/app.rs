@@ -310,10 +310,8 @@ pub fn configure_consensus_signing_key(
                     private_key_path.display()
                 )
             })?);
-        Zeroizing::new(
-            kanari_crypto::decrypt_string(&encrypted, &password)
-                .map_err(|error| anyhow::anyhow!("Failed to decrypt consensus key: {error}"))?,
-        )
+        kanari_crypto::decrypt_string_zeroizing(&encrypted, &password)
+            .map_err(|error| anyhow::anyhow!("Failed to decrypt consensus key: {error}"))?
     } else {
         if BlockchainEngine::network_name().eq_ignore_ascii_case("mainnet") {
             anyhow::bail!(
@@ -327,13 +325,14 @@ pub fn configure_consensus_signing_key(
         );
         Zeroizing::new(trimmed.to_string())
     };
-    let private_key =
-        Zeroizing::new(decode_hex_exact("consensus private key seed", &private_key_hex, 32)?);
-    let private_key: [u8; 32] = private_key
+    let mut private_key_bytes =
+        decode_hex_exact("consensus private key seed", &private_key_hex, 32)?;
+    let private_key_arr: [u8; 32] = private_key_bytes
         .as_slice()
         .try_into()
         .map_err(|_| anyhow::anyhow!("Invalid consensus private key seed length"))?;
-    let private_key = Zeroizing::new(private_key);
+    zeroize::Zeroize::zeroize(&mut private_key_bytes);
+    let private_key = Zeroizing::new(private_key_arr);
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&private_key);
 
     let public_key_hex_by_authority: BTreeMap<String, String> = read_json_file(public_keys_path)
@@ -432,10 +431,8 @@ pub fn load_or_create_p2p_identity(data_dir: &std::path::Path, network: &str) ->
                     path.display()
                 )
             })?;
-            Zeroizing::new(
-                kanari_crypto::decrypt_data(&encrypted, password.as_str())
-                    .map_err(|error| anyhow::anyhow!("Failed to decrypt P2P identity: {error}"))?,
-            )
+            kanari_crypto::decrypt_data_zeroizing(&encrypted, password.as_str())
+                .map_err(|error| anyhow::anyhow!("Failed to decrypt P2P identity: {error}"))?
         } else {
             if mainnet {
                 anyhow::bail!(
@@ -778,6 +775,20 @@ pub async fn run_node(
     }
 
     let bind_addr = format!("{}:{}", rpc_host, rpc_port);
+    let is_loopback_host = matches!(rpc_host.as_str(), "127.0.0.1" | "localhost" | "::1");
+    let auth_configured =
+        std::env::var("KANARI_RPC_AUTH_TOKEN").ok().is_some_and(|v| !v.trim().is_empty());
+    let allow_insecure_public = match std::env::var("KANARI_RPC_ALLOW_INSECURE_PUBLIC") {
+        Ok(v) => kanari_types::env::parse_bool_flag(v.trim())
+            .unwrap_or_else(|| panic!("Invalid KANARI_RPC_ALLOW_INSECURE_PUBLIC: {v}")),
+        Err(std::env::VarError::NotPresent) => false,
+        Err(e) => panic!("Invalid KANARI_RPC_ALLOW_INSECURE_PUBLIC: {e}"),
+    };
+    if !is_loopback_host && !auth_configured && !allow_insecure_public {
+        anyhow::bail!(
+            "Refusing to bind RPC to non-loopback address without KANARI_RPC_AUTH_TOKEN; set KANARI_RPC_AUTH_TOKEN or KANARI_RPC_ALLOW_INSECURE_PUBLIC=1 for an explicitly insecure deployment"
+        );
+    }
 
     let display_ip = if rpc_host == "0.0.0.0" {
         detect_local_ip().unwrap_or_else(|| "127.0.0.1".to_string())

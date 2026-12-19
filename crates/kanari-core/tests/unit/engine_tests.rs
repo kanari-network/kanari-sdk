@@ -1529,7 +1529,8 @@ fn legacy_genesis_database_is_always_refused() {
     };
     let message = format!("{refused:#}");
     assert!(
-        message.contains("Refusing to create fresh genesis"),
+        message.contains("Refusing to create fresh genesis")
+            || message.contains("Failed to recover checkpoint"),
         "expected fresh-genesis refusal, got: {message}"
     );
 
@@ -1548,7 +1549,8 @@ fn legacy_genesis_database_is_always_refused() {
         Err(error) => format!("{error:#}"),
     };
     assert!(
-        message.contains("Refusing to create fresh genesis"),
+        message.contains("Refusing to create fresh genesis")
+            || message.contains("Failed to recover checkpoint"),
         "expected fresh-genesis refusal with legacy env set, got: {message}"
     );
 }

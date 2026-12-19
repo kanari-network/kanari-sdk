@@ -11,6 +11,7 @@ use super::BlockchainEngine;
 use crate::consensus::Checkpoint;
 use anyhow::{Context, Result, bail};
 use kanari_adapter::state::{PrecomputedSmtChanges, StateManager};
+use kanari_types::error::KanariUnwrapExt;
 use kanari_types::transaction::SignedTransaction;
 use log::info;
 use std::sync::{Arc, RwLock};
@@ -90,7 +91,7 @@ impl BlockchainEngine {
         persist_objects: bool,
     ) -> Result<()> {
         let runtime = &self.runtime_pool[0];
-        let mut state_write = state_arc.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state_write = state_arc.write().invariant("state lock poisoned in system prologue");
         let clock_id = runtime.ensure_system_clock(&mut state_write)?;
         let changeset = runtime.build_native_clock_consensus_commit_prologue(
             &state_write,
@@ -235,7 +236,7 @@ impl BlockchainEngine {
 
         {
             let mut state_write =
-                state_arc.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                state_arc.write().invariant("state lock poisoned after checkpoint execution");
             state_write
                 .validate_no_lost_tokens_cached()
                 .context("Supply invariant check failed after checkpoint state execution")?;
@@ -246,8 +247,12 @@ impl BlockchainEngine {
         // instead of cloning the full overlay/access-version maps on the
         // checkpoint hot path.
         let verified_state = match Arc::try_unwrap(state_arc) {
-            Ok(lock) => lock.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner),
-            Err(arc) => arc.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
+            Ok(lock) => {
+                lock.into_inner().invariant("state lock poisoned while taking verified state")
+            }
+            Err(arc) => {
+                arc.read().invariant("state lock poisoned while cloning verified state").clone()
+            }
         };
         let (computed_root, smt_changes) =
             verified_state.try_compute_state_root_with_smt_changes()?;

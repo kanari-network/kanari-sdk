@@ -3436,7 +3436,6 @@ dependencies = [
  "hex",
  "jsonwebtoken",
  "kanari-adapter",
- "kanari-common",
  "kanari-crypto",
  "kanari-rpc-api",
  "kanari-types",
