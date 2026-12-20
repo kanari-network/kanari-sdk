@@ -99,7 +99,6 @@ const MIRRORED: &[(&str, &[(&str, u64)])] = &[
             ("MIST_PER_KANARI", GasModule::MIST_PER_GAS),
             ("TOTAL_SUPPLY_KANARI", GasModule::TOTAL_SUPPLY_GAS),
             ("TOTAL_SUPPLY_MIST", GasModule::TOTAL_SUPPLY_MIST),
-            ("DEV_GAS_RESERVE_MIST", GasModule::DEV_GAS_RESERVE_MIST),
         ],
     ),
     (

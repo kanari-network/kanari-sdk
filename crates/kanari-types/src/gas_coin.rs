@@ -34,10 +34,6 @@ impl GasModule {
     /// The total supply of Kanari denominated in Mist (11 Million * 10^9)
     pub const TOTAL_SUPPLY_MIST: u64 = 11_000_000_000_000_000;
 
-    /// Move name of the same constant: mist reserved for the dev wallet at
-    /// genesis (`DEV_GAS_RESERVE_MIST` in `kanari.move`).
-    pub const DEV_GAS_RESERVE_MIST: u64 = 1_000_000_000;
-
     /// Get the module ID for kanari_system::kanari
     pub fn get_module_id() -> Result<ModuleId> {
         let address = AccountAddress::from_hex_literal(Address::KANARI_SYSTEM_ADDRESS)

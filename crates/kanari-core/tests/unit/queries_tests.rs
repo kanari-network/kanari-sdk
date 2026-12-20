@@ -14,16 +14,16 @@ use kanari_types::transaction::{
 use std::path::PathBuf;
 
 #[test]
-fn fresh_engine_owner_query_exposes_separate_genesis_native_gas_coin() {
+fn fresh_engine_owner_query_exposes_single_genesis_native_gas_coin() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
-    assert_fresh_engine_exposes_separate_genesis_native_gas_coin(&engine);
+    assert_fresh_engine_exposes_single_genesis_native_gas_coin(&engine);
 }
 
 #[test]
-fn fresh_persistent_engine_owner_query_exposes_separate_genesis_native_gas_coin() {
+fn fresh_persistent_engine_owner_query_exposes_single_genesis_native_gas_coin() {
     let temp_dir = tempfile::tempdir().unwrap();
     let engine = BlockchainEngine::new_dir(temp_dir.path().to_str().unwrap()).unwrap();
-    assert_fresh_engine_exposes_separate_genesis_native_gas_coin(&engine);
+    assert_fresh_engine_exposes_single_genesis_native_gas_coin(&engine);
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn pinned_genesis_manifests_use_canonical_object_root() {
         // requires a deliberate genesis rebuild + DB reset decision.
         assert_eq!(
             manifest.genesis_state_root,
-            "16b51652c366d4168344f3cf048eb144247becbfd81a19d3440350026370997e",
+            "99a9d767e389b293402b8259841edf8499ab2349c1bf5bd16978fddcbe0fa7a2",
             "{network}: genesis root must stay pinned for DB continuity"
         );
         assert!(
@@ -239,7 +239,7 @@ fn state_snapshot_failed_post_write_verification_cleans_target_dir() {
     assert_eq!(imported.checkpoint_hash, exported.checkpoint_hash);
 }
 
-fn assert_fresh_engine_exposes_separate_genesis_native_gas_coin(engine: &BlockchainEngine) {
+fn assert_fresh_engine_exposes_single_genesis_native_gas_coin(engine: &BlockchainEngine) {
     let owner = KanariAddress::DEV_ADDRESS;
     let native_coin_type = CoinModule::coin_type(GAS_COIN);
 
@@ -251,9 +251,10 @@ fn assert_fresh_engine_exposes_separate_genesis_native_gas_coin(engine: &Blockch
         .map(|object| object.id)
         .collect();
 
-    assert!(
-        native_coin_ids.len() >= 2,
-        "fresh engine query must expose separate native transfer and gas coin objects, found {:?}",
+    assert_eq!(
+        native_coin_ids.len(),
+        1,
+        "fresh engine query must expose a single native genesis coin object, found {:?}",
         native_coin_ids
     );
 }
