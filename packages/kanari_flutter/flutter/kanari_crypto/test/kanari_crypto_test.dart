@@ -11,7 +11,7 @@ class MockRustApi extends RustLibApi {
     required String curveName,
   }) async {
     return KeyPairData(
-      privateKey: 'priv_$curveName',
+      privateKey: Uint8List.fromList('priv_$curveName'.codeUnits),
       publicKey: 'pub_$curveName',
       address: '0x_addr_$curveName',
       taggedAddress: 'tagged_$curveName',
@@ -26,10 +26,10 @@ class MockRustApi extends RustLibApi {
   }
 
   @override
-  Future<String> crateApiGenerateMnemonicApi({
+  Future<Uint8List> crateApiGenerateMnemonicApi({
     required BigInt wordCount,
   }) async {
-    return 'alpha beta gamma';
+    return Uint8List.fromList('alpha beta gamma'.codeUnits);
   }
 
   @override
@@ -66,7 +66,7 @@ class MockRustApi extends RustLibApi {
 
   @override
   Future<Uint8List> crateApiSignMessageApi({
-    required String privateKey,
+    required List<int> privateKey,
     required List<int> message,
     required String curveName,
   }) async {
@@ -85,7 +85,7 @@ class MockRustApi extends RustLibApi {
 
   @override
   Future<KeyPairData> crateApiDeriveKeypairFromMnemonic({
-    required String mnemonic,
+    required List<int> mnemonic,
     required String curveName,
   }) async {
     return crateApiGenerateKeypairApi(curveName: curveName);
@@ -93,7 +93,7 @@ class MockRustApi extends RustLibApi {
 
   @override
   Future<KeyPairData> crateApiImportKeypairFromPrivateKey({
-    required String privateKey,
+    required List<int> privateKey,
     required String curveName,
   }) async {
     return crateApiGenerateKeypairApi(curveName: curveName);
@@ -118,7 +118,7 @@ class MockRustApi extends RustLibApi {
     }
     final hexTag = tag.toRadixString(16).padLeft(8, '0');
     return KeyPairData(
-      privateKey: 'seedpriv_${curveName}_$hexTag',
+      privateKey: Uint8List.fromList('seedpriv_${curveName}_$hexTag'.codeUnits),
       publicKey: 'seedpub_${curveName}_$hexTag',
       address: '0x_seed_${curveName}_$hexTag',
       taggedAddress: 'tagged_${curveName}_$hexTag',
@@ -129,7 +129,7 @@ class MockRustApi extends RustLibApi {
 
   @override
   Future<KeyPairData> crateApiDeriveKeypairFromPathApi({
-    required String mnemonic,
+    required List<int> mnemonic,
     required String derivationPath,
     required String curveName,
   }) async {
@@ -138,7 +138,7 @@ class MockRustApi extends RustLibApi {
 
   @override
   Future<List<KeyPairData>> crateApiDeriveMultipleAddressesApi({
-    required String mnemonic,
+    required List<int> mnemonic,
     required String pathTemplate,
     required String curveName,
     required BigInt count,
@@ -165,7 +165,7 @@ class MockRustApi extends RustLibApi {
 
   @override
   Future<ZkLoginClaimsData> crateApiZkloginVerifyJwt({
-    required String jwt,
+    required List<int> jwt,
     required String jwksJson,
     required String expectedIss,
     required String expectedAud,
@@ -253,7 +253,7 @@ class MockRustApi extends RustLibApi {
 
   @override
   Future<Uint8List> crateApiZkloginBuildBundle({
-    required String jwt,
+    required List<int> jwt,
     required String jwksJson,
     required String iss,
     required String aud,
@@ -340,8 +340,8 @@ void main() {
   test('PQC mnemonic derivation works for all post-quantum curves', () async {
     // NOTE: these run against MockRustApi (binding surface only).
     // Real cryptographic correctness is frozen by kanari-crypto KAT vectors.
-    const mnemonic =
-        'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+    final mnemonic = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
+        .codeUnits;
     // KEM-only curves (MlKem*, P384r1MLKEM1024) encapsulate but never sign;
     // mnemonic derivation still materializes them, so they stay in scope.
     final pqcCurves = (await listSupportedCurves())
@@ -402,7 +402,7 @@ void main() {
     expect(prepared.nonce, isNotEmpty);
 
     final claims = await zkloginVerifyJwt(
-      jwt: 'mock.jwt.token',
+      jwt: 'mock.jwt.token'.codeUnits,
       jwksJson: '{}',
       expectedIss: 'https://accounts.google.com',
       expectedAud: 'mock-aud',
@@ -435,7 +435,7 @@ void main() {
     );
 
     final bundle = await zkloginBuildBundle(
-      jwt: 'mock.jwt.token',
+      jwt: 'mock.jwt.token'.codeUnits,
       jwksJson: '{}',
       iss: claims.iss,
       aud: claims.aud,

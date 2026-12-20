@@ -202,7 +202,7 @@ fun KeyGenerationScreen(
                 )
 
                 WalletAddressCard(
-                    address = pair.privateKey,
+                    address = pair.privateKey.decodeToString(),
                     label = "Private Key (Hex)",
                     onCopied = {
                         scope.launch {

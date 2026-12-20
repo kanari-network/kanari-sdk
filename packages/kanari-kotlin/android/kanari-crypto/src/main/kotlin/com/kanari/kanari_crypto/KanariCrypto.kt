@@ -39,14 +39,14 @@ object KanariCrypto {
         require(wordCount == 12 || wordCount == 24) {
             "Only 12 or 24-word mnemonics are supported"
         }
-        generateMnemonicApi(wordCount.toUInt())
+        generateMnemonicApi(wordCount.toUInt()).toByteArray().decodeToString()
     }
 
     suspend fun deriveKeypairFromMnemonic(
         mnemonic: String,
         curveName: String = DEFAULT_CURVE,
     ): KeyPairModel = calculateWithLargeStack {
-        ffiDeriveKeypairFromMnemonic(mnemonic, curveName).toModel()
+        ffiDeriveKeypairFromMnemonic(mnemonic.toUByteList(), curveName).toModel()
     }
 
     suspend fun deriveKeypairFromPath(
@@ -54,7 +54,7 @@ object KanariCrypto {
         derivationPath: String,
         curveName: String = DEFAULT_CURVE,
     ): KeyPairModel = calculateWithLargeStack {
-        deriveKeypairFromPathApi(mnemonic, derivationPath, curveName).toModel()
+        deriveKeypairFromPathApi(mnemonic.toUByteList(), derivationPath, curveName).toModel()
     }
 
     /**
@@ -76,23 +76,23 @@ object KanariCrypto {
         curveName: String = DEFAULT_CURVE,
         count: Int,
     ): List<KeyPairModel> = calculateWithLargeStack {
-        deriveMultipleAddressesApi(mnemonic, pathTemplate, curveName, count.toUInt())
+        deriveMultipleAddressesApi(mnemonic.toUByteList(), pathTemplate, curveName, count.toUInt())
             .map { it.toModel() }
     }
 
     suspend fun importKeypairFromPrivateKey(
-        privateKey: String,
+        privateKey: ByteArray,
         curveName: String = DEFAULT_CURVE,
     ): KeyPairModel = calculateWithLargeStack {
-        ffiImportKeypairFromPrivateKey(privateKey, curveName).toModel()
+        ffiImportKeypairFromPrivateKey(privateKey.toUByteList(), curveName).toModel()
     }
 
     suspend fun signMessage(
-        privateKey: String,
+        privateKey: ByteArray,
         message: ByteArray,
         curveName: String = DEFAULT_CURVE,
     ): ByteArray = calculateWithLargeStack {
-        signMessageApi(privateKey, message.toUByteList(), curveName).toByteArray()
+        signMessageApi(privateKey.toUByteList(), message.toUByteList(), curveName).toByteArray()
     }
 
     suspend fun verifySignature(
@@ -132,7 +132,7 @@ object KanariCrypto {
         nowSecs: Long,
     ): ZkLoginClaimsModel = calculateWithLargeStack {
         uniffi.kanari_kotlin.zkloginVerifyJwt(
-            jwt, jwksJson, expectedIss, expectedAud, expectedNonce, nowSecs.toULong()
+            jwt.toUByteList(), jwksJson, expectedIss, expectedAud, expectedNonce, nowSecs.toULong()
         ).toModel()
     }
 
@@ -214,7 +214,7 @@ object KanariCrypto {
         require(ephemeralPubkey.size == 1984) { "ephemeral pubkey must be 1984 bytes" }
         require(ephemeralSig.size == 3375) { "ephemeral sig must be 3375 bytes" }
         uniffi.kanari_kotlin.zkloginBuildBundle(
-            jwt, jwksJson, iss, aud,
+            jwt.toUByteList(), jwksJson, iss, aud,
             salt.toUByteList(), randomness.toUByteList(),
             ephemeralPubkey.toUByteList(), ephemeralSig.toUByteList(),
             maxEpoch.toULong()
@@ -263,7 +263,7 @@ object KanariCrypto {
 
 private fun KeyPairData.toModel(): KeyPairModel =
     KeyPairModel(
-        privateKey = privateKey,
+        privateKey = privateKey.toByteArray(),
         publicKey = publicKey,
         address = address,
         taggedAddress = taggedAddress,
@@ -298,5 +298,7 @@ private fun CurveInfo.toModel(): CurveInfoModel =
     )
 
 private fun ByteArray.toUByteList(): List<UByte> = map { it.toUByte() }
+
+private fun String.toUByteList(): List<UByte> = encodeToByteArray().map { it.toUByte() }
 
 private fun List<UByte>.toByteArray(): ByteArray = map { it.toByte() }.toByteArray()

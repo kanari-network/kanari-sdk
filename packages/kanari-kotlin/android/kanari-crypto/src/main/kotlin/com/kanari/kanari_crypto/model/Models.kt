@@ -1,7 +1,7 @@
 package com.kanari.kanari_crypto.model
 
 data class KeyPairModel(
-    val privateKey: String,
+    val privateKey: ByteArray,
     val publicKey: String,
     val address: String,
     val taggedAddress: String,
@@ -11,7 +11,7 @@ data class KeyPairModel(
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is KeyPairModel) return false
-        return privateKey == other.privateKey &&
+        return privateKey.contentEquals(other.privateKey) &&
             publicKey == other.publicKey &&
             address == other.address &&
             taggedAddress == other.taggedAddress &&
@@ -20,7 +20,7 @@ data class KeyPairModel(
     }
 
     override fun hashCode(): Int {
-        var result = privateKey.hashCode()
+        var result = privateKey.contentHashCode()
         result = 31 * result + publicKey.hashCode()
         result = 31 * result + address.hashCode()
         result = 31 * result + taggedAddress.hashCode()

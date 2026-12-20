@@ -891,37 +891,37 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_kanari_kotlin_checksum_func_blake3_hash_api() and 0xFFFF) != 40879) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_kanari_kotlin_checksum_func_derive_keypair_from_mnemonic() and 0xFFFF) != 64620) {
+    if ((lib.uniffi_kanari_kotlin_checksum_func_derive_keypair_from_mnemonic() and 0xFFFF) != 34865) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_kanari_kotlin_checksum_func_derive_keypair_from_path_api() and 0xFFFF) != 58579) {
+    if ((lib.uniffi_kanari_kotlin_checksum_func_derive_keypair_from_path_api() and 0xFFFF) != 24835) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_kanari_kotlin_checksum_func_derive_keypair_from_seed_api() and 0xFFFF) != 26953) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_kanari_kotlin_checksum_func_derive_multiple_addresses_api() and 0xFFFF) != 5280) {
+    if ((lib.uniffi_kanari_kotlin_checksum_func_derive_multiple_addresses_api() and 0xFFFF) != 13042) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_kanari_kotlin_checksum_func_generate_keypair_api() and 0xFFFF) != 14350) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_kanari_kotlin_checksum_func_generate_mnemonic_api() and 0xFFFF) != 55169) {
+    if ((lib.uniffi_kanari_kotlin_checksum_func_generate_mnemonic_api() and 0xFFFF) != 42733) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_kanari_kotlin_checksum_func_import_keypair_from_private_key() and 0xFFFF) != 40818) {
+    if ((lib.uniffi_kanari_kotlin_checksum_func_import_keypair_from_private_key() and 0xFFFF) != 43534) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_kanari_kotlin_checksum_func_list_supported_curves() and 0xFFFF) != 8770) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_kanari_kotlin_checksum_func_sign_message_api() and 0xFFFF) != 38481) {
+    if ((lib.uniffi_kanari_kotlin_checksum_func_sign_message_api() and 0xFFFF) != 45368) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_kanari_kotlin_checksum_func_verify_signature_api() and 0xFFFF) != 18576) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_kanari_kotlin_checksum_func_zklogin_build_bundle() and 0xFFFF) != 56463) {
+    if ((lib.uniffi_kanari_kotlin_checksum_func_zklogin_build_bundle() and 0xFFFF) != 4959) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_kanari_kotlin_checksum_func_zklogin_build_proof_bundle() and 0xFFFF) != 32057) {
@@ -945,7 +945,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_kanari_kotlin_checksum_func_zklogin_verify_ephemeral() and 0xFFFF) != 42133) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_kanari_kotlin_checksum_func_zklogin_verify_jwt() and 0xFFFF) != 6875) {
+    if ((lib.uniffi_kanari_kotlin_checksum_func_zklogin_verify_jwt() and 0xFFFF) != 23707) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1245,7 +1245,7 @@ public object FfiConverterTypeCurveInfo: FfiConverterRustBuffer<CurveInfo> {
 
 
 data class KeyPairData (
-    var `privateKey`: kotlin.String
+    var `privateKey`: List<kotlin.UByte>
     , 
     var `publicKey`: kotlin.String
     , 
@@ -1272,7 +1272,7 @@ data class KeyPairData (
 public object FfiConverterTypeKeyPairData: FfiConverterRustBuffer<KeyPairData> {
     override fun read(buf: ByteBuffer): KeyPairData {
         return KeyPairData(
-            FfiConverterString.read(buf),
+            FfiConverterSequenceUByte.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
@@ -1282,7 +1282,7 @@ public object FfiConverterTypeKeyPairData: FfiConverterRustBuffer<KeyPairData> {
     }
 
     override fun allocationSize(value: KeyPairData) = (
-            FfiConverterString.allocationSize(value.`privateKey`) +
+            FfiConverterSequenceUByte.allocationSize(value.`privateKey`) +
             FfiConverterString.allocationSize(value.`publicKey`) +
             FfiConverterString.allocationSize(value.`address`) +
             FfiConverterString.allocationSize(value.`taggedAddress`) +
@@ -1291,7 +1291,7 @@ public object FfiConverterTypeKeyPairData: FfiConverterRustBuffer<KeyPairData> {
     )
 
     override fun write(value: KeyPairData, buf: ByteBuffer) {
-            FfiConverterString.write(value.`privateKey`, buf)
+            FfiConverterSequenceUByte.write(value.`privateKey`, buf)
             FfiConverterString.write(value.`publicKey`, buf)
             FfiConverterString.write(value.`address`, buf)
             FfiConverterString.write(value.`taggedAddress`, buf)
@@ -1563,25 +1563,25 @@ public object FfiConverterSequenceTypeKeyPairData: FfiConverterRustBuffer<List<K
     )
     }
     
- fun `deriveKeypairFromMnemonic`(`mnemonic`: kotlin.String, `curveName`: kotlin.String): KeyPairData {
+ fun `deriveKeypairFromMnemonic`(`mnemonic`: List<kotlin.UByte>, `curveName`: kotlin.String): KeyPairData {
             return FfiConverterTypeKeyPairData.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_kanari_kotlin_fn_func_derive_keypair_from_mnemonic(
     
         
-        FfiConverterString.lower(`mnemonic`),
+        FfiConverterSequenceUByte.lower(`mnemonic`),
         FfiConverterString.lower(`curveName`),_status)
 }
     )
     }
     
- fun `deriveKeypairFromPathApi`(`mnemonic`: kotlin.String, `derivationPath`: kotlin.String, `curveName`: kotlin.String): KeyPairData {
+ fun `deriveKeypairFromPathApi`(`mnemonic`: List<kotlin.UByte>, `derivationPath`: kotlin.String, `curveName`: kotlin.String): KeyPairData {
             return FfiConverterTypeKeyPairData.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_kanari_kotlin_fn_func_derive_keypair_from_path_api(
     
         
-        FfiConverterString.lower(`mnemonic`),
+        FfiConverterSequenceUByte.lower(`mnemonic`),
         FfiConverterString.lower(`derivationPath`),
         FfiConverterString.lower(`curveName`),_status)
 }
@@ -1600,13 +1600,13 @@ public object FfiConverterSequenceTypeKeyPairData: FfiConverterRustBuffer<List<K
     )
     }
     
- fun `deriveMultipleAddressesApi`(`mnemonic`: kotlin.String, `pathTemplate`: kotlin.String, `curveName`: kotlin.String, `count`: kotlin.UInt): List<KeyPairData> {
+ fun `deriveMultipleAddressesApi`(`mnemonic`: List<kotlin.UByte>, `pathTemplate`: kotlin.String, `curveName`: kotlin.String, `count`: kotlin.UInt): List<KeyPairData> {
             return FfiConverterSequenceTypeKeyPairData.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_kanari_kotlin_fn_func_derive_multiple_addresses_api(
     
         
-        FfiConverterString.lower(`mnemonic`),
+        FfiConverterSequenceUByte.lower(`mnemonic`),
         FfiConverterString.lower(`pathTemplate`),
         FfiConverterString.lower(`curveName`),
         FfiConverterUInt.lower(`count`),_status)
@@ -1625,8 +1625,8 @@ public object FfiConverterSequenceTypeKeyPairData: FfiConverterRustBuffer<List<K
     )
     }
     
- fun `generateMnemonicApi`(`wordCount`: kotlin.UInt): kotlin.String {
-            return FfiConverterString.lift(
+ fun `generateMnemonicApi`(`wordCount`: kotlin.UInt): List<kotlin.UByte> {
+            return FfiConverterSequenceUByte.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_kanari_kotlin_fn_func_generate_mnemonic_api(
     
@@ -1636,13 +1636,13 @@ public object FfiConverterSequenceTypeKeyPairData: FfiConverterRustBuffer<List<K
     )
     }
     
- fun `importKeypairFromPrivateKey`(`privateKey`: kotlin.String, `curveName`: kotlin.String): KeyPairData {
+ fun `importKeypairFromPrivateKey`(`privateKey`: List<kotlin.UByte>, `curveName`: kotlin.String): KeyPairData {
             return FfiConverterTypeKeyPairData.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_kanari_kotlin_fn_func_import_keypair_from_private_key(
     
         
-        FfiConverterString.lower(`privateKey`),
+        FfiConverterSequenceUByte.lower(`privateKey`),
         FfiConverterString.lower(`curveName`),_status)
 }
     )
@@ -1658,13 +1658,13 @@ public object FfiConverterSequenceTypeKeyPairData: FfiConverterRustBuffer<List<K
     )
     }
     
- fun `signMessageApi`(`privateKey`: kotlin.String, `message`: List<kotlin.UByte>, `curveName`: kotlin.String): List<kotlin.UByte> {
+ fun `signMessageApi`(`privateKey`: List<kotlin.UByte>, `message`: List<kotlin.UByte>, `curveName`: kotlin.String): List<kotlin.UByte> {
             return FfiConverterSequenceUByte.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_kanari_kotlin_fn_func_sign_message_api(
     
         
-        FfiConverterString.lower(`privateKey`),
+        FfiConverterSequenceUByte.lower(`privateKey`),
         FfiConverterSequenceUByte.lower(`message`),
         FfiConverterString.lower(`curveName`),_status)
 }
@@ -1685,13 +1685,13 @@ public object FfiConverterSequenceTypeKeyPairData: FfiConverterRustBuffer<List<K
     )
     }
     
- fun `zkloginBuildBundle`(`jwt`: kotlin.String, `jwksJson`: kotlin.String, `iss`: kotlin.String, `aud`: kotlin.String, `salt`: List<kotlin.UByte>, `randomness`: List<kotlin.UByte>, `ephemeralPubkey`: List<kotlin.UByte>, `ephemeralSig`: List<kotlin.UByte>, `maxEpoch`: kotlin.ULong): List<kotlin.UByte> {
+ fun `zkloginBuildBundle`(`jwt`: List<kotlin.UByte>, `jwksJson`: kotlin.String, `iss`: kotlin.String, `aud`: kotlin.String, `salt`: List<kotlin.UByte>, `randomness`: List<kotlin.UByte>, `ephemeralPubkey`: List<kotlin.UByte>, `ephemeralSig`: List<kotlin.UByte>, `maxEpoch`: kotlin.ULong): List<kotlin.UByte> {
             return FfiConverterSequenceUByte.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_kanari_kotlin_fn_func_zklogin_build_bundle(
     
         
-        FfiConverterString.lower(`jwt`),
+        FfiConverterSequenceUByte.lower(`jwt`),
         FfiConverterString.lower(`jwksJson`),
         FfiConverterString.lower(`iss`),
         FfiConverterString.lower(`aud`),
@@ -1802,13 +1802,13 @@ public object FfiConverterSequenceTypeKeyPairData: FfiConverterRustBuffer<List<K
     )
     }
     
- fun `zkloginVerifyJwt`(`jwt`: kotlin.String, `jwksJson`: kotlin.String, `expectedIss`: kotlin.String, `expectedAud`: kotlin.String, `expectedNonce`: kotlin.String?, `nowSecs`: kotlin.ULong): ZkLoginClaimsData {
+ fun `zkloginVerifyJwt`(`jwt`: List<kotlin.UByte>, `jwksJson`: kotlin.String, `expectedIss`: kotlin.String, `expectedAud`: kotlin.String, `expectedNonce`: kotlin.String?, `nowSecs`: kotlin.ULong): ZkLoginClaimsData {
             return FfiConverterTypeZkLoginClaimsData.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_kanari_kotlin_fn_func_zklogin_verify_jwt(
     
         
-        FfiConverterString.lower(`jwt`),
+        FfiConverterSequenceUByte.lower(`jwt`),
         FfiConverterString.lower(`jwksJson`),
         FfiConverterString.lower(`expectedIss`),
         FfiConverterString.lower(`expectedAud`),

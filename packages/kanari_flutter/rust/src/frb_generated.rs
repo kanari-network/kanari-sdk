@@ -102,7 +102,7 @@ fn wire__crate__api__derive_keypair_from_mnemonic_impl(
             };
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
-            let api_mnemonic = <String>::sse_decode(&mut deserializer);
+            let api_mnemonic = <Vec<u8>>::sse_decode(&mut deserializer);
             let api_curve_name = <String>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
@@ -137,7 +137,7 @@ fn wire__crate__api__derive_keypair_from_path_api_impl(
             };
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
-            let api_mnemonic = <String>::sse_decode(&mut deserializer);
+            let api_mnemonic = <Vec<u8>>::sse_decode(&mut deserializer);
             let api_derivation_path = <String>::sse_decode(&mut deserializer);
             let api_curve_name = <String>::sse_decode(&mut deserializer);
             deserializer.end();
@@ -211,7 +211,7 @@ fn wire__crate__api__derive_multiple_addresses_api_impl(
             };
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
-            let api_mnemonic = <String>::sse_decode(&mut deserializer);
+            let api_mnemonic = <Vec<u8>>::sse_decode(&mut deserializer);
             let api_path_template = <String>::sse_decode(&mut deserializer);
             let api_curve_name = <String>::sse_decode(&mut deserializer);
             let api_count = <usize>::sse_decode(&mut deserializer);
@@ -318,7 +318,7 @@ fn wire__crate__api__import_keypair_from_private_key_impl(
             };
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
-            let api_private_key = <String>::sse_decode(&mut deserializer);
+            let api_private_key = <Vec<u8>>::sse_decode(&mut deserializer);
             let api_curve_name = <String>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
@@ -387,7 +387,7 @@ fn wire__crate__api__sign_message_api_impl(
             };
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
-            let api_private_key = <String>::sse_decode(&mut deserializer);
+            let api_private_key = <Vec<u8>>::sse_decode(&mut deserializer);
             let api_message = <Vec<u8>>::sse_decode(&mut deserializer);
             let api_curve_name = <String>::sse_decode(&mut deserializer);
             deserializer.end();
@@ -464,7 +464,7 @@ fn wire__crate__api__zklogin_build_bundle_impl(
             };
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
-            let api_jwt = <String>::sse_decode(&mut deserializer);
+            let api_jwt = <Vec<u8>>::sse_decode(&mut deserializer);
             let api_jwks_json = <String>::sse_decode(&mut deserializer);
             let api_iss = <String>::sse_decode(&mut deserializer);
             let api_aud = <String>::sse_decode(&mut deserializer);
@@ -792,7 +792,7 @@ fn wire__crate__api__zklogin_verify_jwt_impl(
             };
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
-            let api_jwt = <String>::sse_decode(&mut deserializer);
+            let api_jwt = <Vec<u8>>::sse_decode(&mut deserializer);
             let api_jwks_json = <String>::sse_decode(&mut deserializer);
             let api_expected_iss = <String>::sse_decode(&mut deserializer);
             let api_expected_aud = <String>::sse_decode(&mut deserializer);
@@ -852,7 +852,7 @@ impl SseDecode for crate::api::CurveInfo {
 impl SseDecode for crate::api::KeyPairData {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
-        let mut var_privateKey = <String>::sse_decode(deserializer);
+        let mut var_privateKey = <Vec<u8>>::sse_decode(deserializer);
         let mut var_publicKey = <String>::sse_decode(deserializer);
         let mut var_address = <String>::sse_decode(deserializer);
         let mut var_taggedAddress = <String>::sse_decode(deserializer);
@@ -1158,7 +1158,7 @@ impl SseEncode for crate::api::CurveInfo {
 impl SseEncode for crate::api::KeyPairData {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
-        <String>::sse_encode(self.private_key, serializer);
+        <Vec<u8>>::sse_encode(self.private_key, serializer);
         <String>::sse_encode(self.public_key, serializer);
         <String>::sse_encode(self.address, serializer);
         <String>::sse_encode(self.tagged_address, serializer);

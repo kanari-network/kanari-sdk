@@ -4,7 +4,6 @@
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
 import 'frb_generated.dart';
-
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `parse_curve_type`, `to_keypair_data`
@@ -21,7 +20,7 @@ Future<KeyPairData> generateKeypairApi({required String curveName}) =>
 /// reuses raw seed or legacy BIP32 material across curves. Changing a domain
 /// invalidates old addresses.
 Future<KeyPairData> deriveKeypairFromMnemonic({
-  required String mnemonic,
+  required List<int> mnemonic,
   required String curveName,
 }) => RustLib.instance.api.crateApiDeriveKeypairFromMnemonic(
   mnemonic: mnemonic,
@@ -44,7 +43,7 @@ Future<KeyPairData> deriveKeypairFromSeedApi({
 
 /// Import a keypair from a provided private key
 Future<KeyPairData> importKeypairFromPrivateKey({
-  required String privateKey,
+  required List<int> privateKey,
   required String curveName,
 }) => RustLib.instance.api.crateApiImportKeypairFromPrivateKey(
   privateKey: privateKey,
@@ -53,7 +52,7 @@ Future<KeyPairData> importKeypairFromPrivateKey({
 
 /// Sign a message
 Future<Uint8List> signMessageApi({
-  required String privateKey,
+  required List<int> privateKey,
   required List<int> message,
   required String curveName,
 }) => RustLib.instance.api.crateApiSignMessageApi(
@@ -80,14 +79,14 @@ Future<bool> verifySignatureApi({
 );
 
 /// Generate a random mnemonic
-Future<String> generateMnemonicApi({required BigInt wordCount}) =>
+Future<Uint8List> generateMnemonicApi({required BigInt wordCount}) =>
     RustLib.instance.api.crateApiGenerateMnemonicApi(wordCount: wordCount);
 
 /// Derive a keypair from a mnemonic at a specific derivation path.
 /// Paths are BIP44-shaped labels bound with `Kanari-HD-v2`; no BIP32 scalar
 /// derivation is used for any curve.
 Future<KeyPairData> deriveKeypairFromPathApi({
-  required String mnemonic,
+  required List<int> mnemonic,
   required String derivationPath,
   required String curveName,
 }) => RustLib.instance.api.crateApiDeriveKeypairFromPathApi(
@@ -98,7 +97,7 @@ Future<KeyPairData> deriveKeypairFromPathApi({
 
 /// Derive multiple addresses from a mnemonic using a path template
 Future<List<KeyPairData>> deriveMultipleAddressesApi({
-  required String mnemonic,
+  required List<int> mnemonic,
   required String pathTemplate,
   required String curveName,
   required BigInt count,
@@ -115,7 +114,7 @@ Future<ZkLoginNonceData> zkloginPrepareNonce({required BigInt maxEpoch}) =>
 
 /// Verify an id_token against a provider JWKS (RS256 + iss/aud/exp + nonce).
 Future<ZkLoginClaimsData> zkloginVerifyJwt({
-  required String jwt,
+  required List<int> jwt,
   required String jwksJson,
   required String expectedIss,
   required String expectedAud,
@@ -146,7 +145,7 @@ Future<String> zkloginDeriveAddress({
 /// Build the opaque `ZkLogin:` transaction signature bundle (v2 JSON).
 /// Returns the exact bytes `encode_zklogin_tx_signature` produces.
 Future<Uint8List> zkloginBuildBundle({
-  required String jwt,
+  required List<int> jwt,
   required String jwksJson,
   required String iss,
   required String aud,
@@ -276,9 +275,11 @@ class CurveInfo {
           securityLevel == other.securityLevel;
 }
 
-/// KeyPair data structure safe for FFI transfer
+/// KeyPair data structure safe for FFI transfer. `Debug` is manual and
+/// redacts the private key: a derived impl would print the secret if this
+/// struct is ever logged with `{:?}` (mirrors `kanari_crypto::Wallet`).
 class KeyPairData {
-  final String privateKey;
+  final Uint8List privateKey;
   final String publicKey;
   final String address;
   final String taggedAddress;

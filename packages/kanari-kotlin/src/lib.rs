@@ -30,12 +30,12 @@ pub struct CurveInfo {
 /// struct is ever logged with `{:?}` (mirrors `kanari_crypto::Wallet`).
 #[derive(Serialize, Deserialize, Clone, uniffi::Record)]
 pub struct KeyPairData {
-    pub private_key: String, // format "kanari...", "kanapqc...", "kanahybrid..." // format "kanari...", "kanapqc...", "kanahybrid..."
-    pub public_key: String,  // hex
-    pub address: String,     // 0x...
+    pub private_key: Vec<u8>, // secret key bytes; callers must zeroize after use
+    pub public_key: String,   // hex
+    pub address: String,      // 0x...
     pub tagged_address: String, // Curve:0x...
     pub raw_public_key: Vec<u8>, // raw bytes of public key (for PQC verification)
-    pub curve_type: String,  // e.g., "K256", "Ed25519Dilithium3"
+    pub curve_type: String,   // e.g., "K256", "Ed25519Dilithium3"
 }
 
 impl std::fmt::Debug for KeyPairData {
@@ -70,12 +70,13 @@ pub fn generate_keypair_api(curve_name: String) -> Result<KeyPairData, String> {
 /// invalidates old addresses.
 #[uniffi::export]
 pub fn derive_keypair_from_mnemonic(
-    mnemonic: String,
+    mnemonic: Vec<u8>,
     curve_name: String,
 ) -> Result<KeyPairData, String> {
-    // Take ownership into a zeroizing wrapper immediately: the mnemonic
-    // must not linger in this frame's plain String allocation after return.
-    let mnemonic = Zeroizing::new(mnemonic);
+    // Take ownership into a zeroizing wrapper immediately.
+    let mnemonic = Zeroizing::new(
+        String::from_utf8(mnemonic).map_err(|_| "Invalid UTF-8 mnemonic".to_string())?,
+    );
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
@@ -110,13 +111,15 @@ pub fn derive_keypair_from_seed_api(
 /// Import a keypair from a provided private key
 #[uniffi::export]
 pub fn import_keypair_from_private_key(
-    private_key: String,
+    private_key: Vec<u8>,
     curve_name: String,
 ) -> Result<KeyPairData, String> {
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
-    let private_key = Zeroizing::new(private_key);
+    let private_key = Zeroizing::new(
+        String::from_utf8(private_key).map_err(|_| "Invalid UTF-8 private key".to_string())?,
+    );
     let kp = keypair_from_private_key(&private_key, curve)
         .map_err(|e| format!("Private key import failed: {}", e))?;
 
@@ -126,14 +129,16 @@ pub fn import_keypair_from_private_key(
 /// Sign a message
 #[uniffi::export]
 pub fn sign_message_api(
-    private_key: String,
+    private_key: Vec<u8>,
     message: Vec<u8>,
     curve_name: String,
 ) -> Result<Vec<u8>, String> {
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
-    let private_key = Zeroizing::new(private_key);
+    let private_key = Zeroizing::new(
+        String::from_utf8(private_key).map_err(|_| "Invalid UTF-8 private key".to_string())?,
+    );
     sign_message(&private_key, &message, curve).map_err(|e| format!("Signing failed: {}", e))
 }
 
@@ -160,12 +165,13 @@ pub fn verify_signature_api(
 
 /// Generate a random mnemonic
 #[uniffi::export]
-pub fn generate_mnemonic_api(word_count: u32) -> Result<String, String> {
+pub fn generate_mnemonic_api(word_count: u32) -> Result<Vec<u8>, String> {
     if word_count != 12 && word_count != 24 {
         return Err("Only 12 or 24-word mnemonics are supported".to_string());
     }
 
     keys::generate_mnemonic(word_count as usize)
+        .map(|m| m.into_bytes())
         .map_err(|e| format!("Mnemonic generation failed: {}", e))
 }
 
@@ -174,13 +180,16 @@ pub fn generate_mnemonic_api(word_count: u32) -> Result<String, String> {
 /// derivation is used for any curve.
 #[uniffi::export]
 pub fn derive_keypair_from_path_api(
-    mnemonic: String,
+    mnemonic: Vec<u8>,
     derivation_path: String,
     curve_name: String,
 ) -> Result<KeyPairData, String> {
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
+    let mnemonic = Zeroizing::new(
+        String::from_utf8(mnemonic).map_err(|_| "Invalid UTF-8 mnemonic".to_string())?,
+    );
     let kp = hd_wallet::derive_keypair_from_path(&mnemonic, "", &derivation_path, curve)
         .map_err(|e| format!("Path derivation failed: {}", e))?;
 
@@ -190,7 +199,7 @@ pub fn derive_keypair_from_path_api(
 /// Derive multiple addresses from a mnemonic using a path template
 #[uniffi::export]
 pub fn derive_multiple_addresses_api(
-    mnemonic: String,
+    mnemonic: Vec<u8>,
     path_template: String,
     curve_name: String,
     count: u32,
@@ -198,6 +207,9 @@ pub fn derive_multiple_addresses_api(
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
+    let mnemonic = Zeroizing::new(
+        String::from_utf8(mnemonic).map_err(|_| "Invalid UTF-8 mnemonic".to_string())?,
+    );
     let keypairs =
         hd_wallet::derive_multiple_addresses(&mnemonic, "", &path_template, curve, count as usize)
             .map_err(|e| format!("HD derivation failed: {}", e))?;
@@ -273,7 +285,7 @@ pub fn zklogin_prepare_nonce(max_epoch: u64) -> Result<ZkLoginNonceData, String>
 /// Verify an id_token against a provider JWKS (RS256 + iss/aud/exp + nonce).
 #[uniffi::export]
 pub fn zklogin_verify_jwt(
-    jwt: String,
+    jwt: Vec<u8>,
     jwks_json: String,
     expected_iss: String,
     expected_aud: String,
@@ -283,6 +295,7 @@ pub fn zklogin_verify_jwt(
     use kanari_crypto::signatures::zklogin::verify_jwt_with_jwks;
     let jwks: kanari_crypto::signatures::zklogin::JwksDocument =
         serde_json::from_str(&jwks_json).map_err(|e| format!("bad JWKS JSON: {e}"))?;
+    let jwt = Zeroizing::new(String::from_utf8(jwt).map_err(|_| "Invalid UTF-8 JWT".to_string())?);
     let claims = verify_jwt_with_jwks(
         &jwt,
         &jwks,
@@ -321,7 +334,7 @@ pub fn zklogin_derive_address(
 /// just does `sign(hash)` + this call — no manual JSON.
 #[uniffi::export]
 pub fn zklogin_build_bundle(
-    jwt: String,
+    jwt: Vec<u8>,
     jwks_json: String,
     iss: String,
     aud: String,
@@ -336,6 +349,7 @@ pub fn zklogin_build_bundle(
         JwtAuth, ZkAuthKind, ZkLoginAuthenticator, encode_zklogin_tx_signature,
     };
     use kanari_crypto::signatures::zklogin::JwksDocument;
+    let jwt = Zeroizing::new(String::from_utf8(jwt).map_err(|_| "Invalid UTF-8 JWT".to_string())?);
     let jwks: JwksDocument =
         serde_json::from_str(&jwks_json).map_err(|e| format!("bad JWKS JSON: {e}"))?;
     let salt_arr: [u8; 32] =
@@ -347,7 +361,7 @@ pub fn zklogin_build_bundle(
         ephemeral_sig,
         max_epoch,
         kind: ZkAuthKind::Jwt(JwtAuth {
-            jwt,
+            jwt: jwt.to_string(),
             jwks,
             iss,
             aud,
@@ -478,7 +492,7 @@ fn to_keypair_data(kp: &KeyPair, curve: CurveType) -> KeyPairData {
             .unwrap_or_default();
 
     KeyPairData {
-        private_key: kp.private_key.to_string(),
+        private_key: kp.private_key.as_str().as_bytes().to_vec(),
         public_key,
         address: kp.address.clone(),
         tagged_address: kp.tagged_address(),
@@ -582,7 +596,7 @@ mod keypair_data_debug_tests {
     #[test]
     fn keypair_data_debug_never_prints_private_key() {
         let data = KeyPairData {
-            private_key: "SECRET-KEY-MATERIAL-DO-NOT-LOG".to_string(),
+            private_key: b"SECRET-KEY-MATERIAL-DO-NOT-LOG".to_vec(),
             public_key: "pub-hex".to_string(),
             address: "0xabc".to_string(),
             tagged_address: "K256:0xabc".to_string(),

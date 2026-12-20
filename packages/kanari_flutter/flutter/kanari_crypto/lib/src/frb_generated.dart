@@ -4,14 +4,11 @@
 // ignore_for_file: unused_import, unused_element, unnecessary_import, duplicate_ignore, invalid_use_of_internal_member, annotate_overrides, non_constant_identifier_names, curly_braces_in_flow_control_structures, prefer_const_literals_to_create_immutables, unused_field
 
 import 'api.dart';
-
 import 'dart:async';
 import 'dart:convert';
-
 import 'frb_generated.dart';
 import 'frb_generated.io.dart'
     if (dart.library.js_interop) 'frb_generated.web.dart';
-
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 /// Main entrypoint of the Rust API
@@ -82,12 +79,12 @@ abstract class RustLibApi extends BaseApi {
   Future<Uint8List> crateApiBlake3HashApi({required List<int> data});
 
   Future<KeyPairData> crateApiDeriveKeypairFromMnemonic({
-    required String mnemonic,
+    required List<int> mnemonic,
     required String curveName,
   });
 
   Future<KeyPairData> crateApiDeriveKeypairFromPathApi({
-    required String mnemonic,
+    required List<int> mnemonic,
     required String derivationPath,
     required String curveName,
   });
@@ -98,7 +95,7 @@ abstract class RustLibApi extends BaseApi {
   });
 
   Future<List<KeyPairData>> crateApiDeriveMultipleAddressesApi({
-    required String mnemonic,
+    required List<int> mnemonic,
     required String pathTemplate,
     required String curveName,
     required BigInt count,
@@ -106,17 +103,17 @@ abstract class RustLibApi extends BaseApi {
 
   Future<KeyPairData> crateApiGenerateKeypairApi({required String curveName});
 
-  Future<String> crateApiGenerateMnemonicApi({required BigInt wordCount});
+  Future<Uint8List> crateApiGenerateMnemonicApi({required BigInt wordCount});
 
   Future<KeyPairData> crateApiImportKeypairFromPrivateKey({
-    required String privateKey,
+    required List<int> privateKey,
     required String curveName,
   });
 
   Future<List<CurveInfo>> crateApiListSupportedCurves();
 
   Future<Uint8List> crateApiSignMessageApi({
-    required String privateKey,
+    required List<int> privateKey,
     required List<int> message,
     required String curveName,
   });
@@ -129,7 +126,7 @@ abstract class RustLibApi extends BaseApi {
   });
 
   Future<Uint8List> crateApiZkloginBuildBundle({
-    required String jwt,
+    required List<int> jwt,
     required String jwksJson,
     required String iss,
     required String aud,
@@ -189,7 +186,7 @@ abstract class RustLibApi extends BaseApi {
   });
 
   Future<ZkLoginClaimsData> crateApiZkloginVerifyJwt({
-    required String jwt,
+    required List<int> jwt,
     required String jwksJson,
     required String expectedIss,
     required String expectedAud,
@@ -236,14 +233,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   @override
   Future<KeyPairData> crateApiDeriveKeypairFromMnemonic({
-    required String mnemonic,
+    required List<int> mnemonic,
     required String curveName,
   }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_String(mnemonic, serializer);
+          sse_encode_list_prim_u_8_loose(mnemonic, serializer);
           sse_encode_String(curveName, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
@@ -271,7 +268,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   @override
   Future<KeyPairData> crateApiDeriveKeypairFromPathApi({
-    required String mnemonic,
+    required List<int> mnemonic,
     required String derivationPath,
     required String curveName,
   }) {
@@ -279,7 +276,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_String(mnemonic, serializer);
+          sse_encode_list_prim_u_8_loose(mnemonic, serializer);
           sse_encode_String(derivationPath, serializer);
           sse_encode_String(curveName, serializer);
           pdeCallFfi(
@@ -343,7 +340,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   @override
   Future<List<KeyPairData>> crateApiDeriveMultipleAddressesApi({
-    required String mnemonic,
+    required List<int> mnemonic,
     required String pathTemplate,
     required String curveName,
     required BigInt count,
@@ -352,7 +349,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_String(mnemonic, serializer);
+          sse_encode_list_prim_u_8_loose(mnemonic, serializer);
           sse_encode_String(pathTemplate, serializer);
           sse_encode_String(curveName, serializer);
           sse_encode_usize(count, serializer);
@@ -411,7 +408,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   );
 
   @override
-  Future<String> crateApiGenerateMnemonicApi({required BigInt wordCount}) {
+  Future<Uint8List> crateApiGenerateMnemonicApi({required BigInt wordCount}) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
@@ -425,7 +422,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
         },
         codec: SseCodec(
-          decodeSuccessData: sse_decode_String,
+          decodeSuccessData: sse_decode_list_prim_u_8_strict,
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiGenerateMnemonicApiConstMeta,
@@ -443,14 +440,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   @override
   Future<KeyPairData> crateApiImportKeypairFromPrivateKey({
-    required String privateKey,
+    required List<int> privateKey,
     required String curveName,
   }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_String(privateKey, serializer);
+          sse_encode_list_prim_u_8_loose(privateKey, serializer);
           sse_encode_String(curveName, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
@@ -505,7 +502,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   @override
   Future<Uint8List> crateApiSignMessageApi({
-    required String privateKey,
+    required List<int> privateKey,
     required List<int> message,
     required String curveName,
   }) {
@@ -513,7 +510,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_String(privateKey, serializer);
+          sse_encode_list_prim_u_8_loose(privateKey, serializer);
           sse_encode_list_prim_u_8_loose(message, serializer);
           sse_encode_String(curveName, serializer);
           pdeCallFfi(
@@ -579,7 +576,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   @override
   Future<Uint8List> crateApiZkloginBuildBundle({
-    required String jwt,
+    required List<int> jwt,
     required String jwksJson,
     required String iss,
     required String aud,
@@ -593,7 +590,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_String(jwt, serializer);
+          sse_encode_list_prim_u_8_loose(jwt, serializer);
           sse_encode_String(jwksJson, serializer);
           sse_encode_String(iss, serializer);
           sse_encode_String(aud, serializer);
@@ -955,7 +952,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   @override
   Future<ZkLoginClaimsData> crateApiZkloginVerifyJwt({
-    required String jwt,
+    required List<int> jwt,
     required String jwksJson,
     required String expectedIss,
     required String expectedAud,
@@ -966,7 +963,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_String(jwt, serializer);
+          sse_encode_list_prim_u_8_loose(jwt, serializer);
           sse_encode_String(jwksJson, serializer);
           sse_encode_String(expectedIss, serializer);
           sse_encode_String(expectedAud, serializer);
@@ -1048,7 +1045,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     if (arr.length != 6)
       throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
     return KeyPairData(
-      privateKey: dco_decode_String(arr[0]),
+      privateKey: dco_decode_list_prim_u_8_strict(arr[0]),
       publicKey: dco_decode_String(arr[1]),
       address: dco_decode_String(arr[2]),
       taggedAddress: dco_decode_String(arr[3]),
@@ -1184,7 +1181,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   @protected
   KeyPairData sse_decode_key_pair_data(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_privateKey = sse_decode_String(deserializer);
+    var var_privateKey = sse_decode_list_prim_u_8_strict(deserializer);
     var var_publicKey = sse_decode_String(deserializer);
     var var_address = sse_decode_String(deserializer);
     var var_taggedAddress = sse_decode_String(deserializer);
@@ -1359,7 +1356,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   @protected
   void sse_encode_key_pair_data(KeyPairData self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_String(self.privateKey, serializer);
+    sse_encode_list_prim_u_8_strict(self.privateKey, serializer);
     sse_encode_String(self.publicKey, serializer);
     sse_encode_String(self.address, serializer);
     sse_encode_String(self.taggedAddress, serializer);
