@@ -5,7 +5,7 @@
 
 use super::{
     AccountAddress, GAS_COIN, OWNER_INDEX_KEY, ObjectOwnerKind, Result, StateManager, ensure,
-    owned_index_key, owned_objects_key,
+    owned_index_key,
 };
 
 impl StateManager {
@@ -108,13 +108,5 @@ impl StateManager {
             )?;
         }
         self.add_owned_object_index(owner, owner_kind, object_id)
-    }
-
-    pub(crate) fn add_many_owned_object_index(
-        &mut self,
-        owner: AccountAddress,
-        object_ids: Vec<String>,
-    ) -> Result<()> {
-        self.add_many_to_index_list(&owned_objects_key(&owner), object_ids)
     }
 }

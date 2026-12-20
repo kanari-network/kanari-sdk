@@ -14,7 +14,7 @@ use super::{
     AccountAddress, BTreeMap, BTreeSet, ChangeSet, Context, FromStr, GAS_COIN, MOVE_U64_BYTES,
     OBJECT_INDEX_KEY, OWNER_INDEX_KEY, PACKAGE_INDEX_KEY, Result, StateManager, StoredObject,
     StructTag, ensure, extract_balance_from_object_bytes, is_balance_struct, object_key,
-    object_owned_objects_key, owned_index_key, owned_objects_key,
+    object_owned_objects_key, owned_index_key,
 };
 #[cfg(test)]
 use kanari_types::address::Address as KanariAddress;

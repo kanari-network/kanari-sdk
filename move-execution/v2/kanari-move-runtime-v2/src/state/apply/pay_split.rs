@@ -59,10 +59,8 @@ impl StateManager {
         use rayon::prelude::*;
 
         struct PaySplitUpdate {
-            object_ids: [String; 4],
             object_keys: [Vec<u8>; 4],
             object_bytes: [Vec<u8>; 4],
-            owner_hexes: [String; 4],
             new_owned: [(AccountAddress, String); 2],
         }
 
@@ -126,7 +124,6 @@ impl StateManager {
         let existing_read_at = std::time::Instant::now();
 
         let dao_owner = self.genesis_addresses.dao();
-        let dao_hex = dao_owner.to_hex_literal();
         let prepared = changesets
             .par_iter()
             .zip(existing_states.into_par_iter())
@@ -329,17 +326,9 @@ impl StateManager {
                 // above, and fee owner is the DAO. Re-serializing the same
                 // address four times per transaction only fed the derived owner
                 // index; clone the validated hex instead.
-                let sender_hex = payment_owner.to_hex_literal();
                 Ok(Some(PaySplitUpdate {
-                    object_ids: [source_id, recipient_id.clone(), fee_id.clone(), gas_id],
                     object_keys,
                     object_bytes,
-                    owner_hexes: [
-                        sender_hex.clone(),
-                        recipient_created.owner.to_hex_literal(),
-                        dao_hex.clone(),
-                        sender_hex,
-                    ],
                     new_owned: [
                         (recipient_created.owner, recipient_id),
                         (fee_created.owner, fee_id),
@@ -349,8 +338,6 @@ impl StateManager {
             .collect::<Vec<_>>();
         let prepared_at = std::time::Instant::now();
 
-        let mut object_index_additions = Vec::with_capacity(prepared.len() * 4);
-        let mut owner_index_additions = Vec::with_capacity(prepared.len() * 4);
         let mut owned_by_owner: ahash::AHashMap<AccountAddress, Vec<String>> =
             ahash::AHashMap::new();
         // Duplicate detection over canonical object keys: `object_key` is
@@ -391,54 +378,29 @@ impl StateManager {
                 written_keys.push(key.clone());
                 std::sync::Arc::make_mut(&mut self.overlay).insert(key, Some(bytes));
             }
-            object_index_additions.extend(update.object_ids);
-            owner_index_additions.extend(update.owner_hexes);
             for (owner, id) in update.new_owned {
                 owned_by_owner.entry(owner).or_default().push(id);
             }
         }
         let overlay_inserted_at = std::time::Instant::now();
 
-        // Preload the index sets this batch will touch (per-owner lists plus
-        // the two global indexes). Derived indexes are memory-resident and
-        // are never read from the persistent store; populate missing keys
-        // from live objects (which already include this batch's overlay
-        // writes above). Keys already cached are skipped.
+        // Derived indexes are memory-only caches: instead of materializing
+        // every touched set (a full live-object scan) and rewriting it, just
+        // invalidate the keys. Any later read recomputes them from live
+        // objects, which already include this batch's overlay writes above,
+        // so the observable index contents stay correct and complete.
         {
-            let mut index_keys: Vec<Vec<u8>> = Vec::with_capacity(owned_by_owner.len() + 2);
-            index_keys.extend(owned_by_owner.keys().map(crate::common::keys::owned_objects_key));
-            index_keys.push(OBJECT_INDEX_KEY.to_vec());
-            index_keys.push(OWNER_INDEX_KEY.to_vec());
-            let to_load: Vec<Vec<u8>> =
-                index_keys.into_iter().filter(|key| !self.index_cache.contains_key(key)).collect();
-            if !to_load.is_empty() {
-                // Compute only the missing keys: building every owner's set
-                // and linearly scanning `to_load` for each one made this
-                // preload quadratic in the batch's owner count.
-                let wanted: ahash::AHashSet<Vec<u8>> = to_load.iter().cloned().collect();
-                let expected = self.expected_object_indexes_for_keys(Some(&wanted))?;
-                let cache = std::sync::Arc::make_mut(&mut self.index_cache);
-                for (key, set) in expected {
-                    cache.entry(key).or_insert_with(|| set.into_iter().collect());
-                }
-                for key in to_load {
-                    cache.entry(key).or_default();
-                }
+            let mut touched: Vec<Vec<u8>> = Vec::with_capacity(owned_by_owner.len() + 2);
+            touched.extend(owned_by_owner.keys().map(crate::common::keys::owned_objects_key));
+            touched.push(OBJECT_INDEX_KEY.to_vec());
+            touched.push(OWNER_INDEX_KEY.to_vec());
+            let cache = std::sync::Arc::make_mut(&mut self.index_cache);
+            for key in touched {
+                cache.remove(&key);
             }
         }
 
         let preload_at = std::time::Instant::now();
-        self.begin_index_batch();
-        let index_result = (|| -> Result<()> {
-            for (owner, ids) in owned_by_owner {
-                self.add_many_owned_object_index(owner, ids)?;
-            }
-            self.add_many_to_index_list(OBJECT_INDEX_KEY, object_index_additions)?;
-            self.add_many_to_index_list(OWNER_INDEX_KEY, owner_index_additions)?;
-            Ok(())
-        })();
-        self.finish_index_batch()?;
-        index_result?;
 
         // Every canonical object write bumps access versions. One ordered delta
         // covers the whole owned batch instead of one blob per transaction.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::keys::owned_objects_key;
 use crate::state::StateManager;
 use crate::storage::object_storage::StoredObject;
 use crate::test_support::{created_coin, stored_coin, test_addr, test_object_id};

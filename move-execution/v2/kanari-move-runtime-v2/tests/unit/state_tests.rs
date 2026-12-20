@@ -860,7 +860,7 @@ fn identical_system_clock_replay_does_not_increment_object_version() -> Result<(
 }
 
 #[test]
-fn genesis_seeds_dev_wallet_with_separate_native_gas_coin() -> Result<()> {
+fn genesis_seeds_dev_wallet_with_single_native_gas_coin() -> Result<()> {
     let state = StateManager::new_in_memory();
     let dev = AccountAddress::from_hex_literal(kanari_types::address::Address::DEV_ADDRESS)?;
     let native_coin_type = kanari_types::coin::CoinModule::coin_type(GAS_COIN);
@@ -874,9 +874,10 @@ fn genesis_seeds_dev_wallet_with_separate_native_gas_coin() -> Result<()> {
         })
         .collect();
 
-    assert!(
-        native_coin_ids.len() >= 2,
-        "genesis dev wallet must have separate native transfer and gas coin objects, found {:?}",
+    assert_eq!(
+        native_coin_ids.len(),
+        1,
+        "genesis dev wallet must have a single native coin object, found {:?}",
         native_coin_ids
     );
     Ok(())
