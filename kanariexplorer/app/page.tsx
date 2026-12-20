@@ -19,7 +19,16 @@ import {
   type RpcEndpoint,
 } from "./lib/rpc";
 import { ArrowIcon } from "./components/SiteChrome";
-import { asArray, CopyButton, formatNumber, Panel, readString, SearchForm, StatCard, StatusPill } from "./components/ExplorerUI";
+import {
+  asArray,
+  CopyButton,
+  formatNumber,
+  Panel,
+  readString,
+  SearchForm,
+  StatCard,
+  StatusPill,
+} from "./components/ExplorerUI";
 
 const ROOT_SCAN_DEPTH = 8;
 const ROOT_SCAN_ENDPOINT_LIMIT = 8;
@@ -65,7 +74,10 @@ function formatDuration(ms: number | null) {
 }
 
 function maxNullable(values: Array<number | null | undefined>) {
-  const numbers = values.filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+  const numbers = values.filter(
+    (value): value is number =>
+      typeof value === "number" && Number.isFinite(value),
+  );
   return numbers.length ? Math.max(...numbers) : null;
 }
 
@@ -88,25 +100,35 @@ function readFirstString(source: unknown, ...keys: string[]) {
 }
 
 function readArrayLength(source: unknown, key: string) {
-  if (typeof source !== "object" || source === null || Array.isArray(source)) return 0;
+  if (typeof source !== "object" || source === null || Array.isArray(source))
+    return 0;
   const value = (source as Record<string, unknown>)[key];
   return Array.isArray(value) ? value.length : 0;
 }
 
 function classifySearch(query: string) {
   if (query.split("::").length >= 3) return "token";
-  if (/^0x[0-9a-f]{1,64}$/i.test(query) || query.includes(":")) return "account";
+  if (/^0x[0-9a-f]{1,64}$/i.test(query) || query.includes(":"))
+    return "account";
   if (/^(?:0x)?[0-9a-f]{64}$/i.test(query)) return "transaction";
   return "search";
 }
 
 function isLaggingAt(check: StateRootCheck, height: number | null) {
-  return check.online && height !== null && check.nodeHeight !== null && check.nodeHeight < height;
+  return (
+    check.online &&
+    height !== null &&
+    check.nodeHeight !== null &&
+    check.nodeHeight < height
+  );
 }
 
 function comparableRootChecks(checks: StateRootCheck[], height: number | null) {
   if (height === null) return [];
-  return checks.filter((check) => check.height === height && check.root && !isLaggingAt(check, height));
+  return checks.filter(
+    (check) =>
+      check.height === height && check.root && !isLaggingAt(check, height),
+  );
 }
 
 function groupRoots(checks: StateRootCheck[]) {
@@ -155,9 +177,18 @@ async function readStateRootChecksAtHeight(
       }
 
       try {
-        const checkpoint = await getFullBlock(height, endpoint.url).catch(() => getBlock(height, endpoint.url).catch(() => null));
-        const returnedHeight = readNumber(checkpoint, "height", "checkpoint_height", "block_height", "number");
-        const latestRootAtHeight = nodeHeight === height && node?.stateRoot ? node.stateRoot : null;
+        const checkpoint = await getFullBlock(height, endpoint.url).catch(() =>
+          getBlock(height, endpoint.url).catch(() => null),
+        );
+        const returnedHeight = readNumber(
+          checkpoint,
+          "height",
+          "checkpoint_height",
+          "block_height",
+          "number",
+        );
+        const latestRootAtHeight =
+          nodeHeight === height && node?.stateRoot ? node.stateRoot : null;
         if (returnedHeight !== height) {
           return {
             endpoint: endpoint.url,
@@ -174,7 +205,12 @@ async function readStateRootChecksAtHeight(
           };
         }
 
-        const root = readFirstString(checkpoint, "state_root", "stateRoot", "root");
+        const root = readFirstString(
+          checkpoint,
+          "state_root",
+          "stateRoot",
+          "root",
+        );
         return {
           endpoint: endpoint.url,
           height,
@@ -207,10 +243,18 @@ function NetworkGraphic() {
         <div className="network-orbit network-orbit--one" />
         <div className="network-orbit network-orbit--two" />
         <div className="network-orbit network-orbit--three" />
-        <span className="network-node network-node--one"><span>01</span></span>
-        <span className="network-node network-node--two"><span>K</span></span>
-        <span className="network-node network-node--three"><span>+</span></span>
-        <span className="network-node network-node--four"><span>M</span></span>
+        <span className="network-node network-node--one">
+          <span>01</span>
+        </span>
+        <span className="network-node network-node--two">
+          <span>K</span>
+        </span>
+        <span className="network-node network-node--three">
+          <span>+</span>
+        </span>
+        <span className="network-node network-node--four">
+          <span>M</span>
+        </span>
         <span className="network-spark network-spark--one" />
         <span className="network-spark network-spark--two" />
         <span className="network-spark network-spark--three" />
@@ -238,45 +282,83 @@ function ConsensusStabilityPanel({
   stateRootChecks: StateRootCheck[];
 }) {
   const onlineNodes = nodes.filter((node) => node.online);
-  const maxHeight = Math.max(0, ...nodes.map((node) => node.height ?? 0), blockHeight ?? 0);
-  const minOnlineHeight = Math.min(...onlineNodes.map((node) => node.height ?? maxHeight));
+  const maxHeight = Math.max(
+    0,
+    ...nodes.map((node) => node.height ?? 0),
+    blockHeight ?? 0,
+  );
+  const minOnlineHeight = Math.min(
+    ...onlineNodes.map((node) => node.height ?? maxHeight),
+  );
   const heightSpread = onlineNodes.length > 0 ? maxHeight - minOnlineHeight : 0;
-  const laggingNodes = onlineNodes.filter((node) => (node.height ?? 0) < maxHeight).length;
+  const laggingNodes = onlineNodes.filter(
+    (node) => (node.height ?? 0) < maxHeight,
+  ).length;
   const offlineNodes = nodes.length - onlineNodes.length;
   const missedVoteEstimate = laggingNodes + offlineNodes;
-  const comparisonHeight = stateRootChecks.find((check) => check.height !== null)?.height ?? null;
-  const comparableChecks = comparableRootChecks(stateRootChecks, comparisonHeight);
+  const comparisonHeight =
+    stateRootChecks.find((check) => check.height !== null)?.height ?? null;
+  const comparableChecks = comparableRootChecks(
+    stateRootChecks,
+    comparisonHeight,
+  );
   const roots = comparableChecks
     .map((check) => check.root)
     .filter((root): root is string => Boolean(root));
   const uniqueRootCount = new Set(roots).size;
   const forkCounter = roots.length > 1 ? Math.max(0, uniqueRootCount - 1) : 0;
-  const rootStatus = roots.length < 2 ? "Insufficient" : uniqueRootCount === 1 ? "Match" : "Diverged";
-  const partitionState = offlineNodes > 0 || heightSpread > 1 || uniqueRootCount > 1 ? "Watch" : "Clear";
+  const rootStatus =
+    roots.length < 2
+      ? "Insufficient"
+      : uniqueRootCount === 1
+        ? "Match"
+        : "Diverged";
+  const partitionState =
+    offlineNodes > 0 || heightSpread > 1 || uniqueRootCount > 1
+      ? "Watch"
+      : "Clear";
   const firstSample = samples[0];
   const lastSample = samples[samples.length - 1];
   const productionRate =
     firstSample && lastSample && lastSample.timestamp > firstSample.timestamp
-      ? ((lastSample.height - firstSample.height) / ((lastSample.timestamp - firstSample.timestamp) / 1000)) * 60
+      ? ((lastSample.height - firstSample.height) /
+          ((lastSample.timestamp - firstSample.timestamp) / 1000)) *
+        60
       : null;
   const finalityLabel =
-    pendingTransactions === 0 && partitionState === "Clear" && roots.length > 0 ? "1 poll" : pendingTransactions > 0 ? "Pending" : "Watching";
+    pendingTransactions === 0 && partitionState === "Clear" && roots.length > 0
+      ? "1 poll"
+      : pendingTransactions > 0
+        ? "Pending"
+        : "Watching";
 
   const metrics = [
     {
-      detail: finalityLabel === "1 poll" ? "observed stable in current polling window" : "needs finality timestamp RPC for exact ms",
+      detail:
+        finalityLabel === "1 poll"
+          ? "observed stable in current polling window"
+          : "needs finality timestamp RPC for exact ms",
       label: "Finality Time",
       tone: finalityLabel === "Pending" ? "warn" : "ok",
       value: finalityLabel,
     },
     {
-      detail: samples.length > 1 ? "derived from height delta over recent polls" : "waiting for more samples",
+      detail:
+        samples.length > 1
+          ? "derived from height delta over recent polls"
+          : "waiting for more samples",
       label: "Checkpoint Production Rate",
       tone: productionRate === null ? "idle" : "ok",
-      value: productionRate === null ? "Collecting" : `${productionRate.toFixed(2)} / min`,
+      value:
+        productionRate === null
+          ? "Collecting"
+          : `${productionRate.toFixed(2)} / min`,
     },
     {
-      detail: lastRecoveryMs === null ? "no offline-to-online transition observed" : "latest node recovery window",
+      detail:
+        lastRecoveryMs === null
+          ? "no offline-to-online transition observed"
+          : "latest node recovery window",
       label: "Node Recovery Time",
       tone: lastRecoveryMs === null ? "idle" : "ok",
       value: formatDuration(lastRecoveryMs),
@@ -288,7 +370,10 @@ function ConsensusStabilityPanel({
       value: formatNumber(missedVoteEstimate),
     },
     {
-      detail: roots.length > 1 ? `comparable roots checked at height ${formatNumber(comparisonHeight)}` : "requires at least two exact-height roots",
+      detail:
+        roots.length > 1
+          ? `comparable roots checked at height ${formatNumber(comparisonHeight)}`
+          : "requires at least two exact-height roots",
       label: "Fork Counter",
       tone: forkCounter > 0 ? "down" : roots.length > 1 ? "ok" : "idle",
       value: roots.length > 1 ? formatNumber(forkCounter) : "-",
@@ -307,7 +392,12 @@ function ConsensusStabilityPanel({
             ? `${uniqueRootCount} unique roots observed`
             : "waiting for exact-height checkpoint reads",
       label: "State Root Comparison",
-      tone: rootStatus === "Diverged" ? "down" : rootStatus === "Match" ? "ok" : "idle",
+      tone:
+        rootStatus === "Diverged"
+          ? "down"
+          : rootStatus === "Match"
+            ? "ok"
+            : "idle",
       value: rootStatus,
     },
   ];
@@ -317,13 +407,21 @@ function ConsensusStabilityPanel({
       <div className="panel-head">
         <div>
           <h2 className="panel-title">Consensus Stability</h2>
-          <p className="panel-subtitle">Observed health signals for Mysticeti checkpoint stability</p>
+          <p className="panel-subtitle">
+            Observed health signals for Mysticeti checkpoint stability
+          </p>
         </div>
-        <StatusPill label={partitionState === "Clear" ? "Stable" : "Watching"} state={partitionState === "Clear" ? "ok" : "warn"} />
+        <StatusPill
+          label={partitionState === "Clear" ? "Stable" : "Watching"}
+          state={partitionState === "Clear" ? "ok" : "warn"}
+        />
       </div>
       <div className="stability-grid">
         {metrics.map((metric) => (
-          <div className={`stability-card stability-card--${metric.tone}`} key={metric.label}>
+          <div
+            className={`stability-card stability-card--${metric.tone}`}
+            key={metric.label}
+          >
             <p className="tiny-label">{metric.label}</p>
             <strong className="mono">{metric.value}</strong>
             <span>{metric.detail}</span>
@@ -341,40 +439,81 @@ function StateDivergenceAudit({
   divergenceWindow: DivergenceScan[];
   stateRootChecks: StateRootCheck[];
 }) {
-  const comparisonHeight = stateRootChecks.find((check) => check.height !== null)?.height ?? null;
-  const comparableChecks = comparableRootChecks(stateRootChecks, comparisonHeight);
+  const comparisonHeight =
+    stateRootChecks.find((check) => check.height !== null)?.height ?? null;
+  const comparableChecks = comparableRootChecks(
+    stateRootChecks,
+    comparisonHeight,
+  );
   const groups = groupRoots(comparableChecks);
   const readableChecks = comparableChecks.filter((check) => check.root);
-  const onlineChecks = stateRootChecks.filter((check) => check.online && !isLaggingAt(check, comparisonHeight));
-  const quorum = onlineChecks.length > 0 ? Math.floor((onlineChecks.length * 2) / 3) + 1 : 0;
+  const onlineChecks = stateRootChecks.filter(
+    (check) => check.online && !isLaggingAt(check, comparisonHeight),
+  );
+  const quorum =
+    onlineChecks.length > 0 ? Math.floor((onlineChecks.length * 2) / 3) + 1 : 0;
   const leader = groups[0];
   const leaderCount = leader?.members.length ?? 0;
   const leadingRoot = leader?.root ?? null;
   const canonicalRoot = leader && leaderCount >= quorum ? leader.root : null;
-  const rootMode = canonicalRoot ? "Quorum" : leadingRoot ? "Leading" : "Unknown";
+  const rootMode = canonicalRoot
+    ? "Quorum"
+    : leadingRoot
+      ? "Leading"
+      : "Unknown";
   const currentSplit = groups.length > 1;
-  const auditStatus = !currentSplit ? "Aligned" : canonicalRoot ? "Outlier" : "Diverged";
-  const auditState = auditStatus === "Aligned" ? "ok" : auditStatus === "Outlier" ? "warn" : "down";
+  const auditStatus = !currentSplit
+    ? "Aligned"
+    : canonicalRoot
+      ? "Outlier"
+      : "Diverged";
+  const auditState =
+    auditStatus === "Aligned"
+      ? "ok"
+      : auditStatus === "Outlier"
+        ? "warn"
+        : "down";
   const divergingNodes =
     leadingRoot === null
       ? []
-      : comparableChecks.filter((check) => check.online && check.root && check.root !== leadingRoot);
-  const firstDivergence = divergenceWindow.find((scan) => groupRoots(comparableRootChecks(scan.checks, scan.height)).length > 1);
-  const rootSummary =
-    canonicalRoot ??
-    leadingRoot ??
-    null;
+      : comparableChecks.filter(
+          (check) => check.online && check.root && check.root !== leadingRoot,
+        );
+  const firstDivergence = divergenceWindow.find(
+    (scan) =>
+      groupRoots(comparableRootChecks(scan.checks, scan.height)).length > 1,
+  );
+  const rootSummary = canonicalRoot ?? leadingRoot ?? null;
   const suspectLabels = divergingNodes.map((check) => check.node).join(", ");
 
   const cards = [
     {
-      detail: divergingNodes.length > 0 ? suspectLabels : readableChecks.length > 1 ? "all readable roots agree" : "waiting for multiple readable nodes",
+      detail:
+        divergingNodes.length > 0
+          ? suspectLabels
+          : readableChecks.length > 1
+            ? "all readable roots agree"
+            : "waiting for multiple readable nodes",
       label: canonicalRoot ? "Root Outliers" : "Diverging Nodes",
-      tone: divergingNodes.length > 0 ? (canonicalRoot ? "warn" : "down") : readableChecks.length > 1 ? "ok" : "idle",
-      value: divergingNodes.length > 0 ? formatNumber(divergingNodes.length) : readableChecks.length > 1 ? "None" : "Collecting",
+      tone:
+        divergingNodes.length > 0
+          ? canonicalRoot
+            ? "warn"
+            : "down"
+          : readableChecks.length > 1
+            ? "ok"
+            : "idle",
+      value:
+        divergingNodes.length > 0
+          ? formatNumber(divergingNodes.length)
+          : readableChecks.length > 1
+            ? "None"
+            : "Collecting",
     },
     {
-      detail: firstDivergence ? `first observed split in last ${ROOT_SCAN_DEPTH} checked checkpoints` : "no split in recent root window",
+      detail: firstDivergence
+        ? `first observed split in last ${ROOT_SCAN_DEPTH} checked checkpoints`
+        : "no split in recent root window",
       label: "Divergence Start Checkpoint",
       tone: firstDivergence ? "down" : "ok",
       value: firstDivergence ? formatNumber(firstDivergence.height) : "None",
@@ -391,7 +530,10 @@ function StateDivergenceAudit({
       value: rootMode,
     },
     {
-      detail: divergingNodes.length > 0 ? `repair or resync: ${suspectLabels}` : "no root outliers detected",
+      detail:
+        divergingNodes.length > 0
+          ? `repair or resync: ${suspectLabels}`
+          : "no root outliers detected",
       label: "Repair Hint",
       tone: divergingNodes.length > 0 ? "warn" : "idle",
       value: divergingNodes.length > 0 ? "Resync" : "None",
@@ -403,13 +545,19 @@ function StateDivergenceAudit({
       <div className="panel-head">
         <div>
           <h2 className="panel-title">State Divergence Audit</h2>
-          <p className="panel-subtitle">Detects root split, likely canonical root, and root outlier nodes from live RPC state roots.</p>
+          <p className="panel-subtitle">
+            Detects root split, likely canonical root, and root outlier nodes
+            from live RPC state roots.
+          </p>
         </div>
         <StatusPill label={auditStatus} state={auditState} />
       </div>
       <div className="state-audit-grid">
         {cards.map((card) => (
-          <div className={`state-audit-card state-audit-card--${card.tone}`} key={card.label}>
+          <div
+            className={`state-audit-card state-audit-card--${card.tone}`}
+            key={card.label}
+          >
             <p className="tiny-label">{card.label}</p>
             <strong className="mono">{card.value}</strong>
             <span>{card.detail}</span>
@@ -421,8 +569,12 @@ function StateDivergenceAudit({
           <div>
             <p className="tiny-label">Observed Root</p>
             <span className="copy-row copy-row--inline">
-              <strong className="mono break-anywhere">{shortRoot(rootSummary)}</strong>
-              {rootSummary ? <CopyButton value={rootSummary} label="Copy observed root" /> : null}
+              <strong className="mono break-anywhere">
+                {shortRoot(rootSummary)}
+              </strong>
+              {rootSummary ? (
+                <CopyButton value={rootSummary} label="Copy observed root" />
+              ) : null}
             </span>
           </div>
           <div>
@@ -431,33 +583,69 @@ function StateDivergenceAudit({
           </div>
           <div>
             <p className="tiny-label">Quorum</p>
-            <strong className="mono">{quorum ? `${leaderCount}/${quorum}` : "-"}</strong>
+            <strong className="mono">
+              {quorum ? `${leaderCount}/${quorum}` : "-"}
+            </strong>
           </div>
         </div>
         <div className="state-root-list">
           {stateRootChecks.length === 0 ? (
             <div className="state-root-row">
-              <span className="muted-text">Waiting for state root reads...</span>
+              <span className="muted-text">
+                Waiting for state root reads...
+              </span>
             </div>
           ) : (
             stateRootChecks.map((check) => {
               const isLagging = isLaggingAt(check, comparisonHeight);
-              const isOutlier = Boolean(!isLagging && leadingRoot && check.root && check.root !== leadingRoot);
-              const signalLabel = !check.online ? "offline" : isLagging ? "lagging" : isOutlier ? "outlier" : check.root ? "aligned" : "unreadable";
-              const signalState = !check.online || isLagging || isOutlier ? "warn" : check.root ? "ok" : "warn";
+              const isOutlier = Boolean(
+                !isLagging &&
+                leadingRoot &&
+                check.root &&
+                check.root !== leadingRoot,
+              );
+              const signalLabel = !check.online
+                ? "offline"
+                : isLagging
+                  ? "lagging"
+                  : isOutlier
+                    ? "outlier"
+                    : check.root
+                      ? "aligned"
+                      : "unreadable";
+              const signalState =
+                !check.online || isLagging || isOutlier
+                  ? "warn"
+                  : check.root
+                    ? "ok"
+                    : "warn";
               return (
-                <div className={`state-root-row ${isOutlier ? "state-root-row--outlier" : ""}`} key={check.endpoint}>
+                <div
+                  className={`state-root-row ${isOutlier ? "state-root-row--outlier" : ""}`}
+                  key={check.endpoint}
+                >
                   <div>
                     <p className="tiny-label">Node</p>
                     <strong>{check.node}</strong>
-                    <div className="muted-text mono">root height {formatNumber(check.height)}</div>
-                    <div className="muted-text mono">latest {formatNumber(check.nodeHeight)}</div>
+                    <div className="muted-text mono">
+                      root height {formatNumber(check.height)}
+                    </div>
+                    <div className="muted-text mono">
+                      latest {formatNumber(check.nodeHeight)}
+                    </div>
                   </div>
                   <div>
                     <p className="tiny-label">State Root</p>
                     <span className="copy-row copy-row--inline">
-                      <span className="mono break-anywhere">{shortRoot(check.root)}</span>
-                      {check.root ? <CopyButton value={check.root} label={`Copy ${check.node} root`} /> : null}
+                      <span className="mono break-anywhere">
+                        {shortRoot(check.root)}
+                      </span>
+                      {check.root ? (
+                        <CopyButton
+                          value={check.root}
+                          label={`Copy ${check.node} root`}
+                        />
+                      ) : null}
                     </span>
                   </div>
                   <div>
@@ -494,8 +682,7 @@ function MysticetiNodeGraph({
   const visualNodes = (
     nodes.length > 0
       ? nodes
-      : configuredEndpoints.map(
-        (endpoint): NodeHealth => ({
+      : configuredEndpoints.map((endpoint): NodeHealth => ({
           endpoint,
           epoch: null,
           epochDurationMs: null,
@@ -510,8 +697,7 @@ function MysticetiNodeGraph({
           status: "loading",
           totalAccounts: null,
           totalTransactions: null,
-        }),
-      )
+        }))
   ).slice(0, 8);
   const activeHeight = maxHeight || blockHeight || 0;
   const nodeCount = Math.max(visualNodes.length, 1);
@@ -524,7 +710,11 @@ function MysticetiNodeGraph({
     const lag = maxHeight - (node.height ?? 0);
     const state = !node.online ? "down" : lag > 0 ? "warn" : "ok";
     const label = String(index + 1).padStart(2, "0");
-    const status = !node.online ? node.status : lag > 0 ? `lag ${lag}` : "synced";
+    const status = !node.online
+      ? node.status
+      : lag > 0
+        ? `lag ${lag}`
+        : "synced";
     return { label, node, state, status, x, y };
   });
 
@@ -533,9 +723,13 @@ function MysticetiNodeGraph({
       <div className="panel-head">
         <div>
           <h2 className="panel-title">Mysticeti Node Work</h2>
-          <p className="panel-subtitle">Checkpoint work map across live RPC nodes</p>
+          <p className="panel-subtitle">
+            Checkpoint work map across live RPC nodes
+          </p>
         </div>
-        <StatusPill label={`${syncedNodes}/${nodes.length || configuredEndpoints.length} synced`} />
+        <StatusPill
+          label={`${syncedNodes}/${nodes.length || configuredEndpoints.length} synced`}
+        />
       </div>
 
       <div className="centauri-graph">
@@ -545,13 +739,27 @@ function MysticetiNodeGraph({
           <span className="centauri-orbit centauri-orbit--inner" />
           <span className="centauri-packet centauri-packet--one" />
           <span className="centauri-packet centauri-packet--two" />
-          <span className="centauri-label centauri-label--proposal">Propose</span>
+          <span className="centauri-label centauri-label--proposal">
+            Propose
+          </span>
           <span className="centauri-label centauri-label--vote">Vote</span>
           <span className="centauri-label centauri-label--commit">Commit</span>
 
-          <svg className="centauri-edges" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          <svg
+            className="centauri-edges"
+            viewBox="0 0 100 100"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
             {positionedNodes.map(({ node, state, x, y }) => (
-              <line className={`centauri-edge centauri-edge--${state}`} key={node.endpoint.url} x1="50" x2={x} y1="50" y2={y} />
+              <line
+                className={`centauri-edge centauri-edge--${state}`}
+                key={node.endpoint.url}
+                x1="50"
+                x2={x}
+                y1="50"
+                y2={y}
+              />
             ))}
           </svg>
 
@@ -565,7 +773,9 @@ function MysticetiNodeGraph({
             <div
               className={`centauri-node centauri-node--${state}`}
               key={node.endpoint.url}
-              style={{ "--node-x": `${x}%`, "--node-y": `${y}%` } as CSSProperties}
+              style={
+                { "--node-x": `${x}%`, "--node-y": `${y}%` } as CSSProperties
+              }
               title={`${node.endpoint.name}: ${status}`}
             >
               <span>{label}</span>
@@ -577,7 +787,9 @@ function MysticetiNodeGraph({
         <div className="centauri-work">
           <div className="centauri-work-card">
             <p className="tiny-label">Committee</p>
-            <strong className="mono">{syncedNodes}/{nodes.length || configuredEndpoints.length}</strong>
+            <strong className="mono">
+              {syncedNodes}/{nodes.length || configuredEndpoints.length}
+            </strong>
             <span>synced authorities</span>
           </div>
           <div className="centauri-work-card">
@@ -588,7 +800,12 @@ function MysticetiNodeGraph({
           <div className="centauri-work-lanes">
             {[
               ["Propose", activeHeight ? 100 : 28],
-              ["Vote", syncedNodes && nodeCount ? Math.round((syncedNodes / nodeCount) * 100) : 12],
+              [
+                "Vote",
+                syncedNodes && nodeCount
+                  ? Math.round((syncedNodes / nodeCount) * 100)
+                  : 12,
+              ],
               ["Commit", pendingTransactions === 0 ? 100 : 64],
             ].map(([label, value]) => (
               <div className="centauri-lane" key={label}>
@@ -602,7 +819,9 @@ function MysticetiNodeGraph({
           </div>
           <div className="centauri-work-card centauri-work-card--accent">
             <p className="tiny-label centauri-work-label">Work Queue</p>
-            <strong className="mono">{formatNumber(pendingTransactions)}</strong>
+            <strong className="mono">
+              {formatNumber(pendingTransactions)}
+            </strong>
             <span>{formatNumber(totalTransactions)} committed txs</span>
           </div>
         </div>
@@ -615,14 +834,20 @@ export default function Home() {
   const [search, setSearch] = useState("");
   const [tokenCount, setTokenCount] = useState<number | null>(null);
   const [blockHeight, setBlockHeight] = useState<number | null>(null);
-  const [configuredEndpoints, setConfiguredEndpoints] = useState<RpcEndpoint[]>([]);
+  const [configuredEndpoints, setConfiguredEndpoints] = useState<RpcEndpoint[]>(
+    [],
+  );
   const [latestBlock, setLatestBlock] = useState<unknown>(null);
   const [nodes, setNodes] = useState<NodeHealth[]>([]);
   const [gasInfo, setGasInfo] = useState<GasInfo | null>(null);
   const [lastRecoveryMs, setLastRecoveryMs] = useState<number | null>(null);
   const [lastUpdated, setLastUpdated] = useState("");
-  const [divergenceWindow, setDivergenceWindow] = useState<DivergenceScan[]>([]);
-  const [stabilitySamples, setStabilitySamples] = useState<StabilitySample[]>([]);
+  const [divergenceWindow, setDivergenceWindow] = useState<DivergenceScan[]>(
+    [],
+  );
+  const [stabilitySamples, setStabilitySamples] = useState<StabilitySample[]>(
+    [],
+  );
   const [stateRootChecks, setStateRootChecks] = useState<StateRootCheck[]>([]);
   const offlineSinceRef = useRef<Map<string, number>>(new Map());
   const lastRootScanAtRef = useRef(0);
@@ -630,26 +855,51 @@ export default function Home() {
 
   const onlineNodes = nodes.filter((node) => node.online);
   const maxHeight = Math.max(0, ...nodes.map((node) => node.height ?? 0));
-  const syncedAuthorityNodes = onlineNodes.filter((node) => (node.height ?? 0) >= maxHeight);
+  const syncedAuthorityNodes = onlineNodes.filter(
+    (node) => (node.height ?? 0) >= maxHeight,
+  );
   const syncedNodes = syncedAuthorityNodes.length;
   const laggingNodes = onlineNodes.length - syncedNodes;
   const offlineNodes = nodes.length - onlineNodes.length;
-  const totalTransactions = maxNullable(nodes.map((node) => node.totalTransactions));
+  const totalTransactions = maxNullable(
+    nodes.map((node) => node.totalTransactions),
+  );
   const totalAccounts = maxNullable(nodes.map((node) => node.totalAccounts));
   const pendingTransactions =
-    maxNullable((syncedAuthorityNodes.length > 0 ? syncedAuthorityNodes : onlineNodes).map((node) => node.pendingTransactions)) ?? 0;
+    maxNullable(
+      (syncedAuthorityNodes.length > 0
+        ? syncedAuthorityNodes
+        : onlineNodes
+      ).map((node) => node.pendingTransactions),
+    ) ?? 0;
   const currentEpoch = maxNullable(nodes.map((node) => node.epoch));
-  const currentEpochStartMs = maxNullable(nodes.map((node) => node.epochStartMs));
-  const currentEpochDurationMs = maxNullable(nodes.map((node) => node.epochDurationMs));
-  const currentCommitteeCount = maxNullable(
-    nodes.map((node) => (node.committeeAuthorities ? node.committeeAuthorities.length : null)),
+  const currentEpochStartMs = maxNullable(
+    nodes.map((node) => node.epochStartMs),
   );
-  const latestCheckpointEffectCount = readArrayLength(latestBlock, "transaction_effects");
-  const latestCheckpointObjectChangeCount = readArrayLength(latestBlock, "object_changes");
-  const latestCheckpointGraphEdgeCount = readArrayLength(latestBlock, "object_graph_edges");
+  const currentEpochDurationMs = maxNullable(
+    nodes.map((node) => node.epochDurationMs),
+  );
+  const currentCommitteeCount = maxNullable(
+    nodes.map((node) =>
+      node.committeeAuthorities ? node.committeeAuthorities.length : null,
+    ),
+  );
+  const latestCheckpointEffectCount = readArrayLength(
+    latestBlock,
+    "transaction_effects",
+  );
+  const latestCheckpointObjectChangeCount = readArrayLength(
+    latestBlock,
+    "object_changes",
+  );
+  const latestCheckpointGraphEdgeCount = readArrayLength(
+    latestBlock,
+    "object_graph_edges",
+  );
   const networkStatusLabel = (() => {
     if (nodes.length === 0) return "Loading network";
-    if (onlineNodes.length === nodes.length && laggingNodes === 0) return "All nodes synced";
+    if (onlineNodes.length === nodes.length && laggingNodes === 0)
+      return "All nodes synced";
     if (onlineNodes.length === nodes.length) return "Nodes syncing";
     if (onlineNodes.length > 0) return "Partial outage";
     return "Network offline";
@@ -659,7 +909,10 @@ export default function Home() {
     async function fetchNetworkData() {
       // The selected browser RPC is the source of truth. Do not retain the
       // build-time endpoint here or the dashboard will keep polling the old node.
-      const seedEndpoint: RpcEndpoint = { name: "Selected RPC", url: getActiveRpcUrl() };
+      const seedEndpoint: RpcEndpoint = {
+        name: "Selected RPC",
+        url: getActiveRpcUrl(),
+      };
       const [tokensRes, heightRes, networkStatus, gasRes] = await Promise.all([
         getTokens().catch(() => null),
         getBlockHeight().catch(() => null),
@@ -667,22 +920,27 @@ export default function Home() {
         getGasInfo(seedEndpoint.url),
       ]);
 
-      const nextEndpoints =
-        networkStatus?.authorities?.length
-          ? deriveAuthorityRpcEndpoints(seedEndpoint.url, networkStatus)
-          : [seedEndpoint];
-      const nodeResults = await Promise.all(nextEndpoints.map((endpoint) => getNodeHealth(endpoint)));
-      const parsedHeight = typeof heightRes === "number" ? heightRes : Number(heightRes);
+      const nextEndpoints = networkStatus?.authorities?.length
+        ? deriveAuthorityRpcEndpoints(seedEndpoint.url, networkStatus)
+        : [seedEndpoint];
+      const nodeResults = await Promise.all(
+        nextEndpoints.map((endpoint) => getNodeHealth(endpoint)),
+      );
+      const parsedHeight =
+        typeof heightRes === "number" ? heightRes : Number(heightRes);
       const latestHeight = Number.isFinite(parsedHeight) ? parsedHeight : null;
       const onlineHeights = nodeResults
         .filter((node) => node.online && node.height !== null)
         .map((node) => node.height as number);
       const liveHeight = Math.max(0, latestHeight ?? 0, ...onlineHeights);
-      const commonHeight = onlineHeights.length > 0 ? Math.min(...onlineHeights) : null;
+      const commonHeight =
+        onlineHeights.length > 0 ? Math.min(...onlineHeights) : null;
       const blockRes =
         latestHeight === null
           ? null
-          : await getFullBlock(latestHeight).catch(() => getBlock(latestHeight).catch(() => null));
+          : await getFullBlock(latestHeight).catch(() =>
+              getBlock(latestHeight).catch(() => null),
+            );
       const now = Date.now();
       let nextStateRootChecks: StateRootCheck[] | null = null;
       let nextDivergenceWindow: DivergenceScan[] | null = null;
@@ -691,13 +949,26 @@ export default function Home() {
         nextDivergenceWindow = [];
         lastRootScanAtRef.current = now;
       } else if (now - lastRootScanAtRef.current >= ROOT_SCAN_INTERVAL_MS) {
-        const nodeByUrl = new Map(nodeResults.map((node) => [node.endpoint.url, node]));
-        nextStateRootChecks = await readStateRootChecksAtHeight(commonHeight, nextEndpoints, nodeByUrl);
+        const nodeByUrl = new Map(
+          nodeResults.map((node) => [node.endpoint.url, node]),
+        );
+        nextStateRootChecks = await readStateRootChecksAtHeight(
+          commonHeight,
+          nextEndpoints,
+          nodeByUrl,
+        );
         const scanEndpoints = nextEndpoints.slice(0, ROOT_SCAN_ENDPOINT_LIMIT);
         const scanStart = Math.max(0, commonHeight - ROOT_SCAN_DEPTH + 1);
         nextDivergenceWindow = await Promise.all(
-          Array.from({ length: commonHeight - scanStart + 1 }, (_, index) => scanStart + index).map(async (height) => ({
-            checks: await readStateRootChecksAtHeight(height, scanEndpoints, nodeByUrl),
+          Array.from(
+            { length: commonHeight - scanStart + 1 },
+            (_, index) => scanStart + index,
+          ).map(async (height) => ({
+            checks: await readStateRootChecksAtHeight(
+              height,
+              scanEndpoints,
+              nodeByUrl,
+            ),
             height,
           })),
         );
@@ -707,7 +978,8 @@ export default function Home() {
       nodeResults.forEach((node) => {
         const key = node.endpoint.url;
         if (!node.online) {
-          if (!offlineSinceRef.current.has(key)) offlineSinceRef.current.set(key, now);
+          if (!offlineSinceRef.current.has(key))
+            offlineSinceRef.current.set(key, now);
           return;
         }
 
@@ -724,14 +996,18 @@ export default function Home() {
       setGasInfo(gasRes);
       setConfiguredEndpoints(nextEndpoints);
       setNodes(nodeResults);
-      if (nextDivergenceWindow !== null) setDivergenceWindow(nextDivergenceWindow);
+      if (nextDivergenceWindow !== null)
+        setDivergenceWindow(nextDivergenceWindow);
       setStabilitySamples((current) =>
         [
           ...current,
           {
             height: liveHeight,
             online: nodeResults.filter((node) => node.online).length,
-            pending: nodeResults.reduce((sum, node) => sum + (node.pendingTransactions ?? 0), 0),
+            pending: nodeResults.reduce(
+              (sum, node) => sum + (node.pendingTransactions ?? 0),
+              0,
+            ),
             timestamp: now,
           },
         ].slice(-24),
@@ -741,7 +1017,10 @@ export default function Home() {
     }
 
     fetchNetworkData();
-    const interval = window.setInterval(fetchNetworkData, NETWORK_POLL_INTERVAL_MS);
+    const interval = window.setInterval(
+      fetchNetworkData,
+      NETWORK_POLL_INTERVAL_MS,
+    );
     return () => window.clearInterval(interval);
   }, []);
 
@@ -762,13 +1041,17 @@ export default function Home() {
     <div className="explorer-wrap">
       <section className="hero-section">
         <div className="hero-copy">
-          <p className="eyebrow"><span /> {networkStatusLabel}</p>
+          <p className="eyebrow">
+            <span /> {networkStatusLabel}
+          </p>
           <h1>
-            Explore<br />
+            Explore
+            <br />
             <span>Kanari.</span>
           </h1>
           <p className="hero-description">
-            Track node health, transactions, token registry, accounts, and NFT collections across the Kanari event-driven ledger.
+            Track node health, transactions, token registry, accounts, and NFT
+            collections across the Kanari event-driven ledger.
           </p>
           <div className="hero-actions">
             <Link className="button button--dark" href="/tx">
@@ -781,9 +1064,17 @@ export default function Home() {
         </div>
 
         <div className="hero-visual">
-          <div className="hero-sticker hero-sticker--top">LIVE<br />RPC</div>
+          <div className="hero-sticker hero-sticker--top">
+            LIVE
+            <br />
+            RPC
+          </div>
           <NetworkGraphic />
-          <div className="hero-sticker hero-sticker--bottom">OPEN<br />DATA</div>
+          <div className="hero-sticker hero-sticker--bottom">
+            OPEN
+            <br />
+            DATA
+          </div>
         </div>
       </section>
 
@@ -793,18 +1084,39 @@ export default function Home() {
           <h2>Explorer search.</h2>
         </div>
         <div className="explorer-search-panel__form">
-          <SearchForm value={search} onChange={setSearch} onSubmit={handleSearch} placeholder="Search address, token type, or transaction hash" />
+          <SearchForm
+            value={search}
+            onChange={setSearch}
+            onSubmit={handleSearch}
+            placeholder="Search address, token type, or transaction hash"
+          />
           {search.trim() ? (
             <div className="search-suggestions">
               <p className="search-suggestions__label">
-                {classifySearch(search.trim()) === "token" ? "Token type" : classifySearch(search.trim()) === "account" ? "Account" : "Transaction"}
+                {classifySearch(search.trim()) === "token"
+                  ? "Token type"
+                  : classifySearch(search.trim()) === "account"
+                    ? "Account"
+                    : "Transaction"}
               </p>
-              <button className="search-suggestion" type="button" onClick={handleSearch}>
-                <span className="search-suggestion__avatar" aria-hidden="true">✦</span>
+              <button
+                className="search-suggestion"
+                type="button"
+                onClick={handleSearch}
+              >
+                <span className="search-suggestion__avatar" aria-hidden="true">
+                  ✦
+                </span>
                 <strong className="mono break-anywhere">{search.trim()}</strong>
                 <span className="search-suggestion__arrow" aria-hidden="true">
                   <svg viewBox="0 0 24 24" fill="none" width="24" height="24">
-                    <path d="M19 7v6H5m0 0 4-4m-4 4 4 4" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                    <path
+                      d="M19 7v6H5m0 0 4-4m-4 4 4 4"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
                   </svg>
                 </span>
               </button>
@@ -814,15 +1126,45 @@ export default function Home() {
       </section>
 
       <section className="stat-grid explorer-stat-grid">
-        <StatCard label="Nodes" value={`${onlineNodes.length}/${nodes.length || configuredEndpoints.length}`} detail={offlineNodes ? `${offlineNodes} offline` : `${laggingNodes} lagging`} />
-        <StatCard label="Height" value={formatNumber(maxHeight || blockHeight)} detail="Highest reported checkpoint height" />
-        <StatCard label="Epoch" value={currentEpoch === null ? "-" : formatNumber(currentEpoch)} detail={currentEpochStartMs === null ? "Stored epoch state — advances at checkpoint commit" : `Starts ${new Date(currentEpochStartMs).toISOString().slice(0, 10)} · ${currentEpochDurationMs !== null && currentEpochDurationMs % 3_600_000 === 0 ? `${currentEpochDurationMs / 3_600_000}h` : `${currentEpochDurationMs ?? "-"}ms`} epochs${currentCommitteeCount === null ? "" : ` · ${currentCommitteeCount} authorities`}`} />
-        <StatCard label="Transactions" value={formatNumber(totalTransactions)} detail={`${formatNumber(pendingTransactions)} pending on synced authority`} />
-        <StatCard label="Tokens" value={formatNumber(tokenCount)} detail={`${formatNumber(totalAccounts)} accounts indexed`} />
+        <StatCard
+          label="Nodes"
+          value={`${onlineNodes.length}/${nodes.length || configuredEndpoints.length}`}
+          detail={
+            offlineNodes ? `${offlineNodes} offline` : `${laggingNodes} lagging`
+          }
+        />
+        <StatCard
+          label="Height"
+          value={formatNumber(maxHeight || blockHeight)}
+          detail="Highest reported checkpoint height"
+        />
+        <StatCard
+          label="Epoch"
+          value={currentEpoch === null ? "-" : formatNumber(currentEpoch)}
+          detail={
+            currentEpochStartMs === null
+              ? "Stored epoch state — advances at checkpoint commit"
+              : `Starts ${new Date(currentEpochStartMs).toISOString().slice(0, 10)} · ${currentEpochDurationMs !== null && currentEpochDurationMs % 3_600_000 === 0 ? `${currentEpochDurationMs / 3_600_000}h` : `${currentEpochDurationMs ?? "-"}ms`} epochs${currentCommitteeCount === null ? "" : ` · ${currentCommitteeCount} authorities`}`
+          }
+        />
+        <StatCard
+          label="Transactions"
+          value={formatNumber(totalTransactions)}
+          detail={`${formatNumber(pendingTransactions)} pending on synced authority`}
+        />
+        <StatCard
+          label="Tokens"
+          value={formatNumber(tokenCount)}
+          detail={`${formatNumber(totalAccounts)} accounts indexed`}
+        />
         <StatCard
           label="Gas Model"
           value={gasInfo?.model ?? "-"}
-          detail={gasInfo ? `${formatNumber(gasInfo.effective_gas_price)} Mist effective / unit` : "Unavailable"}
+          detail={
+            gasInfo
+              ? `${formatNumber(gasInfo.effective_gas_price)} Mist effective / unit`
+              : "Unavailable"
+          }
         />
       </section>
 
@@ -845,24 +1187,31 @@ export default function Home() {
         stateRootChecks={stateRootChecks}
       />
 
-      <StateDivergenceAudit divergenceWindow={divergenceWindow} stateRootChecks={stateRootChecks} />
+      <StateDivergenceAudit
+        divergenceWindow={divergenceWindow}
+        stateRootChecks={stateRootChecks}
+      />
 
       <section className="content-grid">
         <Panel
           title="Node Status"
           subtitle={`Refreshes every ${NETWORK_POLL_LABEL}${lastUpdated ? `, last ${lastUpdated}` : ""}`}
-          action={<StatusPill label={`${syncedNodes} synced`} state={offlineNodes ? "warn" : "ok"} />}
+          action={
+            <StatusPill
+              label={`${syncedNodes} synced`}
+              state={offlineNodes ? "warn" : "ok"}
+            />
+          }
         >
           <div className="data-list">
             {(nodes.length > 0
               ? nodes
-              : configuredEndpoints.map(
-                (endpoint): NodeHealth => ({
+              : configuredEndpoints.map((endpoint): NodeHealth => ({
                   endpoint,
                   epoch: null,
                   epochDurationMs: null,
-          committeeAuthorities: null,
-          epochStartMs: null,
+                  committeeAuthorities: null,
+                  epochStartMs: null,
                   error: undefined,
                   height: null,
                   latencyMs: null,
@@ -872,30 +1221,48 @@ export default function Home() {
                   status: "loading",
                   totalAccounts: null,
                   totalTransactions: null,
-                }),
-              )
+                }))
             ).map((node) => {
               const lag = maxHeight - (node.height ?? 0);
               return (
                 <div className="data-row" key={node.endpoint.url}>
                   <div className="primary-text">
                     <div>
-                      <span className={`dot ${node.online ? "" : "dot--down"}`} /> {node.endpoint.name}
+                      <span
+                        className={`dot ${node.online ? "" : "dot--down"}`}
+                      />{" "}
+                      {node.endpoint.name}
                     </div>
-                    <div className="muted-text mono">{shortUrl(node.endpoint.url)}</div>
+                    <div className="muted-text mono">
+                      {shortUrl(node.endpoint.url)}
+                    </div>
                   </div>
                   <div>
                     <p className="tiny-label">Status</p>
-                    <StatusPill label={!node.online ? node.status : lag > 0 ? `Lag ${lag}` : "Synced"} state={!node.online ? "down" : lag > 0 ? "warn" : "ok"} />
+                    <StatusPill
+                      label={
+                        !node.online
+                          ? node.status
+                          : lag > 0
+                            ? `Lag ${lag}`
+                            : "Synced"
+                      }
+                      state={!node.online ? "down" : lag > 0 ? "warn" : "ok"}
+                    />
                   </div>
                   <div>
                     <p className="tiny-label">Height</p>
                     <span className="mono">{formatNumber(node.height)}</span>
-                    <div className="muted-text mono">epoch {node.epoch === null ? "-" : formatNumber(node.epoch)}</div>
+                    <div className="muted-text mono">
+                      epoch{" "}
+                      {node.epoch === null ? "-" : formatNumber(node.epoch)}
+                    </div>
                   </div>
                   <div>
                     <p className="tiny-label">Latency</p>
-                    <span className="mono">{node.latencyMs === null ? "-" : `${node.latencyMs} ms`}</span>
+                    <span className="mono">
+                      {node.latencyMs === null ? "-" : `${node.latencyMs} ms`}
+                    </span>
                   </div>
                 </div>
               );
@@ -905,47 +1272,79 @@ export default function Home() {
 
         <Panel
           title="Latest Checkpoint"
-          subtitle={blockHeight === null ? "Waiting for checkpoint height" : `Height ${formatNumber(blockHeight)}${currentEpoch === null ? "" : ` · Epoch ${formatNumber(currentEpoch)}`}`}
-          action={<StatusPill label={latestBlock ? "Loaded" : "Pending"} state={latestBlock ? "ok" : "warn"} />}
+          subtitle={
+            blockHeight === null
+              ? "Waiting for checkpoint height"
+              : `Height ${formatNumber(blockHeight)}${currentEpoch === null ? "" : ` · Epoch ${formatNumber(currentEpoch)}`}`
+          }
+          action={
+            <StatusPill
+              label={latestBlock ? "Loaded" : "Pending"}
+              state={latestBlock ? "ok" : "warn"}
+            />
+          }
         >
           <div className="block-summary">
             <div className="block-summary__top">
               <div>
                 <p className="tiny-label">Height</p>
-                <strong className="mono block-summary__height">{readString(latestBlock, "height", formatNumber(blockHeight))}</strong>
+                <strong className="mono block-summary__height">
+                  {readString(latestBlock, "height", formatNumber(blockHeight))}
+                </strong>
               </div>
               <div>
                 <p className="tiny-label">Transactions</p>
                 <strong className="mono">
-                  {readString(latestBlock, "tx_count", readString(latestBlock, "transaction_count", readString(latestBlock, "transactions_len", "-")))}
+                  {readString(
+                    latestBlock,
+                    "tx_count",
+                    readString(
+                      latestBlock,
+                      "transaction_count",
+                      readString(latestBlock, "transactions_len", "-"),
+                    ),
+                  )}
                 </strong>
               </div>
             </div>
             <div className="block-summary__top">
               <div>
                 <p className="tiny-label">Effects</p>
-                <strong className="mono">{formatNumber(latestCheckpointEffectCount)}</strong>
+                <strong className="mono">
+                  {formatNumber(latestCheckpointEffectCount)}
+                </strong>
               </div>
               <div>
                 <p className="tiny-label">Object Changes</p>
-                <strong className="mono">{formatNumber(latestCheckpointObjectChangeCount)}</strong>
+                <strong className="mono">
+                  {formatNumber(latestCheckpointObjectChangeCount)}
+                </strong>
               </div>
               <div>
                 <p className="tiny-label">Graph Edges</p>
-                <strong className="mono">{formatNumber(latestCheckpointGraphEdgeCount)}</strong>
+                <strong className="mono">
+                  {formatNumber(latestCheckpointGraphEdgeCount)}
+                </strong>
               </div>
             </div>
             <div>
               <p className="tiny-label">Hash</p>
-              <p className="mono muted-text block-summary__hash">{readString(latestBlock, "hash")}</p>
+              <p className="mono muted-text block-summary__hash">
+                {readString(latestBlock, "hash")}
+              </p>
             </div>
             <div>
               <p className="tiny-label">State Root</p>
-              <p className="mono muted-text block-summary__hash">{readString(latestBlock, "state_root")}</p>
+              <p className="mono muted-text block-summary__hash">
+                {readString(latestBlock, "state_root")}
+              </p>
             </div>
           </div>
           <div className="checkpoint-card-actions">
-            <Link className="button button--ghost checkpoint-card-actions__link" href="/checkpoint-object-graph">
+            <Link
+              className="button button--ghost checkpoint-card-actions__link"
+              href="/checkpoint-object-graph"
+            >
               Checkpoint Object Graph <ArrowIcon />
             </Link>
           </div>
@@ -954,4 +1353,3 @@ export default function Home() {
     </div>
   );
 }
-

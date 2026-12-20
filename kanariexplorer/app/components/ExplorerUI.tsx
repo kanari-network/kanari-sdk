@@ -4,7 +4,9 @@ import type { MouseEvent, ReactNode } from "react";
 export type DataRecord = Record<string, unknown>;
 
 export function asRecord(value: unknown): DataRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as DataRecord) : {};
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as DataRecord)
+    : {};
 }
 
 export function asArray(value: unknown): unknown[] {
@@ -34,7 +36,12 @@ export function readBoolean(value: unknown, key: string, fallback = false) {
   return fallback;
 }
 
-export function readAddress(value: unknown, primaryKey: string, fallbackKey?: string, fallback = "-") {
+export function readAddress(
+  value: unknown,
+  primaryKey: string,
+  fallbackKey?: string,
+  fallback = "-",
+) {
   const primary = readString(value, primaryKey, "");
   if (primary) return primary;
   return fallbackKey ? readString(value, fallbackKey, fallback) : fallback;
@@ -91,7 +98,11 @@ export function formatNumber(value: unknown) {
  */
 export function formatBalance(value: unknown, decimalsValue: unknown) {
   if (value === null || value === undefined || value === "") return "-";
-  if (decimalsValue === null || decimalsValue === undefined || decimalsValue === "") {
+  if (
+    decimalsValue === null ||
+    decimalsValue === undefined ||
+    decimalsValue === ""
+  ) {
     return `${String(value)} (raw, decimals unknown)`;
   }
   const decimals = Number(decimalsValue);
@@ -112,15 +123,22 @@ export function formatBalance(value: unknown, decimalsValue: unknown) {
 
 export function formatGasFee(transaction: unknown, value: unknown) {
   if (value === null || value === undefined || value === "") return "-";
-  const tx = typeof transaction === "object" && transaction !== null && !Array.isArray(transaction)
-    ? (transaction as Record<string, unknown>)
-    : {};
-  const payment = typeof tx["gas_payment"] === "object" && tx["gas_payment"] !== null && !Array.isArray(tx["gas_payment"])
-    ? (tx["gas_payment"] as Record<string, unknown>)
-    : {};
-  const coinType = typeof payment["coin_type"] === "string" && payment["coin_type"]
-    ? payment["coin_type"]
-    : "0x2::kanari::KANARI";
+  const tx =
+    typeof transaction === "object" &&
+    transaction !== null &&
+    !Array.isArray(transaction)
+      ? (transaction as Record<string, unknown>)
+      : {};
+  const payment =
+    typeof tx["gas_payment"] === "object" &&
+    tx["gas_payment"] !== null &&
+    !Array.isArray(tx["gas_payment"])
+      ? (tx["gas_payment"] as Record<string, unknown>)
+      : {};
+  const coinType =
+    typeof payment["coin_type"] === "string" && payment["coin_type"]
+      ? payment["coin_type"]
+      : "0x2::kanari::KANARI";
   const normalizedCoinType = coinType.toLowerCase();
   const symbol = coinType.split("::").pop() || coinType;
   const decimals = normalizedCoinType.endsWith("::usd::usd")
@@ -161,7 +179,9 @@ export function PageHeader({
         ) : null}
       </h1>
       <p className="subpage-hero__description">{description}</p>
-      {children ? <div className="hero-actions explorer-page-actions">{children}</div> : null}
+      {children ? (
+        <div className="hero-actions explorer-page-actions">{children}</div>
+      ) : null}
     </section>
   );
 }
@@ -189,10 +209,19 @@ export function SearchForm({
     >
       <span className="search-icon" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="none" width="18" height="18">
-          <path d="m21 21-4.35-4.35m1.35-5.65a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+          <path
+            d="m21 21-4.35-4.35m1.35-5.65a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+          />
         </svg>
       </span>
-      <input value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} />
+      <input
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={placeholder}
+      />
       <button className="button" type="submit">
         {buttonLabel}
       </button>
@@ -200,7 +229,15 @@ export function SearchForm({
   );
 }
 
-export function StatCard({ label, value, detail }: { label: string; value: string; detail: string }) {
+export function StatCard({
+  label,
+  value,
+  detail,
+}: {
+  label: string;
+  value: string;
+  detail: string;
+}) {
   return (
     <article className="stat-card">
       <strong>{value}</strong>
@@ -235,10 +272,18 @@ export function Panel({
   );
 }
 
-export function StatusPill({ label, state = "ok" }: { label: string; state?: "ok" | "warn" | "down" }) {
+export function StatusPill({
+  label,
+  state = "ok",
+}: {
+  label: string;
+  state?: "ok" | "warn" | "down";
+}) {
   return (
     <span className="status-pill">
-      <span className={`dot ${state === "warn" ? "dot--warn" : state === "down" ? "dot--down" : ""}`} />
+      <span
+        className={`dot ${state === "warn" ? "dot--warn" : state === "down" ? "dot--down" : ""}`}
+      />
       <span className="status-pill__label">{label}</span>
     </span>
   );
@@ -254,24 +299,43 @@ export function describeTransactionLifecycle(value: unknown): {
   const success = readBoolean(
     value,
     "success",
-    ["success", "executed", "committed", "simulated_pending", "pending"].includes(status),
+    [
+      "success",
+      "executed",
+      "committed",
+      "simulated_pending",
+      "pending",
+    ].includes(status),
   );
   const previewed = readBoolean(value, "previewed", status.includes("preview"));
   const submitted = readBoolean(
     value,
     "submitted",
-    previewed || status === "pending" || status === "submitted" || status === "executed",
+    previewed ||
+      status === "pending" ||
+      status === "submitted" ||
+      status === "executed",
   );
-  const committed = readBoolean(value, "committed", status === "committed" || status === "success");
+  const committed = readBoolean(
+    value,
+    "committed",
+    status === "committed" || status === "success",
+  );
   const failed =
     !success ||
-    ["failed", "failure", "error", "rejected", "aborted"].some((token) => status.includes(token));
+    ["failed", "failure", "error", "rejected", "aborted"].some((token) =>
+      status.includes(token),
+    );
 
   let label = "Unknown";
   let state: "ok" | "warn" | "down" = "warn";
 
   if (failed) {
-    label = committed ? "Committed / Failed" : submitted ? "Submitted / Failed" : "Failed";
+    label = committed
+      ? "Committed / Failed"
+      : submitted
+        ? "Submitted / Failed"
+        : "Failed";
     state = "down";
   } else if (committed) {
     label = "Committed";
@@ -286,7 +350,9 @@ export function describeTransactionLifecycle(value: unknown): {
     label = "Pending";
     state = "warn";
   } else if (status) {
-    label = status.replace(/_/g, " ").replace(/\b\w/g, (char) => char.toUpperCase());
+    label = status
+      .replace(/_/g, " ")
+      .replace(/\b\w/g, (char) => char.toUpperCase());
   }
 
   const flags = [
@@ -304,7 +370,13 @@ export function describeTransactionLifecycle(value: unknown): {
   };
 }
 
-export function EmptyState({ loading, label }: { loading?: boolean; label: string }) {
+export function EmptyState({
+  loading,
+  label,
+}: {
+  loading?: boolean;
+  label: string;
+}) {
   return (
     <div className="empty-state">
       {loading ? <div className="spinner" /> : null}
@@ -313,7 +385,13 @@ export function EmptyState({ loading, label }: { loading?: boolean; label: strin
   );
 }
 
-export function CopyButton({ value, label = "Copy" }: { value: string; label?: string }) {
+export function CopyButton({
+  value,
+  label = "Copy",
+}: {
+  value: string;
+  label?: string;
+}) {
   async function copyValue(event: MouseEvent<HTMLButtonElement>) {
     event.preventDefault();
     event.stopPropagation();
@@ -326,7 +404,13 @@ export function CopyButton({ value, label = "Copy" }: { value: string; label?: s
   }
 
   return (
-    <button className="copy-button" type="button" onClick={copyValue} aria-label={label} title={label}>
+    <button
+      className="copy-button"
+      type="button"
+      onClick={copyValue}
+      aria-label={label}
+      title={label}
+    >
       <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <path d="M8 8h10v12H8z" />
         <path d="M6 16H4V4h12v2" />
@@ -335,11 +419,19 @@ export function CopyButton({ value, label = "Copy" }: { value: string; label?: s
   );
 }
 
-export function RawDetails({ label, value }: { label: string; value: unknown }) {
+export function RawDetails({
+  label,
+  value,
+}: {
+  label: string;
+  value: unknown;
+}) {
   return (
     <details className="raw-details">
       <summary>{label}</summary>
-      <pre className="raw-box custom-scrollbar">{JSON.stringify(value, null, 2)}</pre>
+      <pre className="raw-box custom-scrollbar">
+        {JSON.stringify(value, null, 2)}
+      </pre>
     </details>
   );
 }

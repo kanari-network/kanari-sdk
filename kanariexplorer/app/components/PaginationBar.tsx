@@ -10,7 +10,8 @@ function pageItems(current: number, last: number): PageItem[] {
   }
   const pages = new Set<number>();
   const addRange = (from: number, to: number) => {
-    for (let page = Math.max(1, from); page <= Math.min(last, to); page += 1) pages.add(page);
+    for (let page = Math.max(1, from); page <= Math.min(last, to); page += 1)
+      pages.add(page);
   };
   if (current <= 3) addRange(1, 5);
   else if (current >= last - 2) addRange(last - 4, last);
@@ -49,7 +50,11 @@ export default function PaginationBar({
   const items = pageItems(pageIndex + 1, totalPages);
   return (
     <div className="pagination-bar">
-      <div className="pagination-pages" role="navigation" aria-label="Pagination">
+      <div
+        className="pagination-pages"
+        role="navigation"
+        aria-label="Pagination"
+      >
         <button
           className="pagination-arrow"
           type="button"

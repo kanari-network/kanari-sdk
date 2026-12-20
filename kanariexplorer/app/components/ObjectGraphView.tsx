@@ -21,7 +21,9 @@ function readObjectRef(value: unknown) {
   const record = asRecord(value);
   const nested = record.object_ref;
   const source =
-    nested && typeof nested === "object" && !Array.isArray(nested) ? asRecord(nested) : record;
+    nested && typeof nested === "object" && !Array.isArray(nested)
+      ? asRecord(nested)
+      : record;
 
   return {
     digest: readString(source, "digest", ""),
@@ -49,17 +51,24 @@ function readOwnerLabel(value: unknown) {
     if ("Shared" in ownerRecord) return "shared";
     if ("Immutable" in ownerRecord) return "immutable";
     const objectOwner = ownerRecord.ObjectOwner;
-    if (typeof objectOwner === "string") return `owned by object ${shortHash(objectOwner, 10, 6)}`;
+    if (typeof objectOwner === "string")
+      return `owned by object ${shortHash(objectOwner, 10, 6)}`;
   }
 
-  if (directOwner && typeof directOwner === "object" && !Array.isArray(directOwner)) {
+  if (
+    directOwner &&
+    typeof directOwner === "object" &&
+    !Array.isArray(directOwner)
+  ) {
     const ownerRecord = asRecord(directOwner);
     const addressOwner = ownerRecord.AddressOwner;
-    if (typeof addressOwner === "string") return `owned by ${shortHash(addressOwner, 10, 6)}`;
+    if (typeof addressOwner === "string")
+      return `owned by ${shortHash(addressOwner, 10, 6)}`;
     if ("Shared" in ownerRecord) return "shared";
     if ("Immutable" in ownerRecord) return "immutable";
     const objectOwner = ownerRecord.ObjectOwner;
-    if (typeof objectOwner === "string") return `owned by object ${shortHash(objectOwner, 10, 6)}`;
+    if (typeof objectOwner === "string")
+      return `owned by object ${shortHash(objectOwner, 10, 6)}`;
   }
 
   return "";
@@ -95,35 +104,40 @@ function classifyEdge(value: unknown) {
   if (relation.startsWith("SharedInput")) {
     return {
       label: "Shared Input Dependencies",
-      summary: "Shared object inputs that drove downstream create/mutate/delete/transfer effects.",
+      summary:
+        "Shared object inputs that drove downstream create/mutate/delete/transfer effects.",
     };
   }
 
   if (relation.startsWith("ImmutableInput")) {
     return {
       label: "Immutable Input Dependencies",
-      summary: "Immutable object reads that still influenced resulting object state transitions.",
+      summary:
+        "Immutable object reads that still influenced resulting object state transitions.",
     };
   }
 
   if (relation.startsWith("Input")) {
     return {
       label: "Owned Input Dependencies",
-      summary: "Owned object inputs connected to the exact changes they caused.",
+      summary:
+        "Owned object inputs connected to the exact changes they caused.",
     };
   }
 
   if (relation.startsWith("Gas")) {
     return {
       label: "Gas Dependencies",
-      summary: "Gas payment objects and the objects they funded or mutated during execution.",
+      summary:
+        "Gas payment objects and the objects they funded or mutated during execution.",
     };
   }
 
   if (relation === "OwnershipTransfer") {
     return {
       label: "Ownership Transfers",
-      summary: "Explicit ownership moves between previous and next object states.",
+      summary:
+        "Explicit ownership moves between previous and next object states.",
     };
   }
 
@@ -181,7 +195,9 @@ function GraphRefCard({ value }: { value: unknown }) {
         v{objectRef.version || "-"}
         {objectRef.digest ? ` | ${shortHash(objectRef.digest, 8, 6)}` : ""}
       </span>
-      {tags.length > 0 ? <span className="graph-ref-card__tag">{tags.join(" | ")}</span> : null}
+      {tags.length > 0 ? (
+        <span className="graph-ref-card__tag">{tags.join(" | ")}</span>
+      ) : null}
     </article>
   );
 }
@@ -196,7 +212,9 @@ function shortMoveType(typeName: string) {
 function GraphChangeCard({ value }: { value: unknown }) {
   const record = asRecord(value);
   const nextRef = readObjectRef(record.object_ref ?? record);
-  const prevRef = record.previous_object_ref ? readObjectRef(record.previous_object_ref) : null;
+  const prevRef = record.previous_object_ref
+    ? readObjectRef(record.previous_object_ref)
+    : null;
   const owner = readOwnerLabel(record);
   const previousOwner = readOwnerLabel({ owner: record.previous_owner });
   const typeName = readString(record, "type_", readString(record, "type", ""));
@@ -209,19 +227,32 @@ function GraphChangeCard({ value }: { value: unknown }) {
       <div className="graph-change-card__top">
         <span className="graph-change-card__label">{changeType}</span>
         <span className="mono graph-change-card__version">
-          {previousVersion ? `v${previousVersion} -> ` : ""}v{nextRef.version || "-"}
+          {previousVersion ? `v${previousVersion} -> ` : ""}v
+          {nextRef.version || "-"}
         </span>
       </div>
       <strong className="mono break-anywhere">{nextRef.objectId}</strong>
-      {shortType ? <span className="graph-change-card__type break-anywhere">{shortType}</span> : null}
-      {typeName && typeName !== shortType ? <span className="graph-change-card__meta break-anywhere">{typeName}</span> : null}
+      {shortType ? (
+        <span className="graph-change-card__type break-anywhere">
+          {shortType}
+        </span>
+      ) : null}
+      {typeName && typeName !== shortType ? (
+        <span className="graph-change-card__meta break-anywhere">
+          {typeName}
+        </span>
+      ) : null}
       {prevRef ? (
         <span className="graph-change-card__meta">
           prev v{prevRef.version || "-"}
           {prevRef.digest ? ` | ${shortHash(prevRef.digest, 8, 6)}` : ""}
         </span>
       ) : null}
-      {nextRef.digest ? <span className="graph-change-card__meta">digest {shortHash(nextRef.digest, 8, 6)}</span> : null}
+      {nextRef.digest ? (
+        <span className="graph-change-card__meta">
+          digest {shortHash(nextRef.digest, 8, 6)}
+        </span>
+      ) : null}
       {owner || previousOwner ? (
         <span className="graph-change-card__owner">
           {previousOwner ? `${previousOwner} -> ` : ""}
@@ -307,7 +338,11 @@ export default function ObjectGraphView({
   const edges = asArray(graphEdges);
   const edgeGroups = buildEdgeGroups(edges);
 
-  if (lanes.length === 0 && groupedChanges.length === 0 && edgeGroups.length === 0) {
+  if (
+    lanes.length === 0 &&
+    groupedChanges.length === 0 &&
+    edgeGroups.length === 0
+  ) {
     return null;
   }
 
@@ -326,11 +361,16 @@ export default function ObjectGraphView({
             <div className="graph-lane" key={lane.label}>
               <div className="graph-lane__head">
                 <span className="graph-lane__title">{lane.label}</span>
-                <span className="graph-lane__count mono">{lane.items.length}</span>
+                <span className="graph-lane__count mono">
+                  {lane.items.length}
+                </span>
               </div>
               <div className="graph-lane__items">
                 {lane.items.map((entry, index) => (
-                  <GraphRefCard key={`${lane.label}-${index}-${readObjectRef(entry).objectId}`} value={entry} />
+                  <GraphRefCard
+                    key={`${lane.label}-${index}-${readObjectRef(entry).objectId}`}
+                    value={entry}
+                  />
                 ))}
               </div>
             </div>
@@ -344,12 +384,17 @@ export default function ObjectGraphView({
             <section className="graph-change-group" key={group.label}>
               <div className="graph-lane__head">
                 <span className="graph-lane__title">{group.label}</span>
-                <span className="graph-lane__count mono">{group.items.length}</span>
+                <span className="graph-lane__count mono">
+                  {group.items.length}
+                </span>
               </div>
               <p className="panel-subtitle">{group.summary}</p>
               <div className="graph-change-group__items">
                 {group.items.map((entry, index) => (
-                  <GraphChangeCard key={`${group.label}-${index}-${readObjectRef(entry).objectId}`} value={entry} />
+                  <GraphChangeCard
+                    key={`${group.label}-${index}-${readObjectRef(entry).objectId}`}
+                    value={entry}
+                  />
                 ))}
               </div>
             </section>
@@ -363,7 +408,9 @@ export default function ObjectGraphView({
             <section className="graph-change-group" key={group.label}>
               <div className="graph-lane__head">
                 <span className="graph-lane__title">{group.label}</span>
-                <span className="graph-lane__count mono">{group.items.length}</span>
+                <span className="graph-lane__count mono">
+                  {group.items.length}
+                </span>
               </div>
               <p className="panel-subtitle">{group.summary}</p>
               <div className="graph-edge-list__items">

@@ -12,7 +12,9 @@ export type FetchTxPage = (
   owner: string | undefined,
 ) => Promise<unknown[]>;
 
-export type FetchTxCount = (owner: string | undefined) => Promise<number | null>;
+export type FetchTxCount = (
+  owner: string | undefined,
+) => Promise<number | null>;
 
 interface TxPagerOptions {
   owner?: string;
@@ -59,10 +61,20 @@ function rowHash(row: unknown): string {
 }
 
 function emptyCache(): PagerCache {
-  return { cursors: [undefined], pages: [], endKnown: false, endPageIndex: null };
+  return {
+    cursors: [undefined],
+    pages: [],
+    endKnown: false,
+    endPageIndex: null,
+  };
 }
 
-function storePage(cache: PagerCache, index: number, rows: unknown[], pageSize: number): void {
+function storePage(
+  cache: PagerCache,
+  index: number,
+  rows: unknown[],
+  pageSize: number,
+): void {
   cache.pages[index] = rows;
   if (rows.length >= pageSize) {
     const hash = rowHash(rows[rows.length - 1]);
@@ -87,7 +99,9 @@ function storeTop(cache: PagerCache, rows: unknown[], pageSize: number): void {
     nextCursors = [undefined, hash || undefined];
   }
   const deeperValid =
-    nextCursors[1] !== undefined && nextCursors[1] === prevCursor1 && cache.pages.length > 1;
+    nextCursors[1] !== undefined &&
+    nextCursors[1] === prevCursor1 &&
+    cache.pages.length > 1;
   if (deeperValid) {
     cache.pages[0] = rows;
     return;
@@ -112,7 +126,9 @@ export function useTxPager(options: TxPagerOptions): TxPager {
 
   const [rows, setRows] = useState<unknown[]>([]);
   const [pageIndex, setPageIndex] = useState(0);
-  const [pageSize, setPageSize] = useState(options.defaultPageSize ?? TX_PAGE_SIZE_DEFAULT);
+  const [pageSize, setPageSize] = useState(
+    options.defaultPageSize ?? TX_PAGE_SIZE_DEFAULT,
+  );
   const [total, setTotal] = useState<number | null>(null);
   const [loading, setLoading] = useState(options.enabled);
   const [navigating, setNavigating] = useState(false);
@@ -125,7 +141,8 @@ export function useTxPager(options: TxPagerOptions): TxPager {
   const pageSizeRef = useRef(pageSize);
   pageSizeRef.current = pageSize;
 
-  const totalPages = total != null ? Math.max(1, Math.ceil(total / pageSize)) : null;
+  const totalPages =
+    total != null ? Math.max(1, Math.ceil(total / pageSize)) : null;
   const endPageIndex = cacheRef.current.endPageIndex;
   const endKnown = cacheRef.current.endKnown;
   const canPrev = pageIndex > 0;
@@ -223,7 +240,13 @@ export function useTxPager(options: TxPagerOptions): TxPager {
     }
     return undefined;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [options.owner, options.enabled, pageSize, options.resetToken, loadInitial]);
+  }, [
+    options.owner,
+    options.enabled,
+    pageSize,
+    options.resetToken,
+    loadInitial,
+  ]);
 
   const goToPage = useCallback(
     (index: number) => {
@@ -235,7 +258,8 @@ export function useTxPager(options: TxPagerOptions): TxPager {
       const cache = cacheRef.current;
 
       let target = Math.max(0, index);
-      const knownTotal = total != null ? Math.max(1, Math.ceil(total / currentSize)) : null;
+      const knownTotal =
+        total != null ? Math.max(1, Math.ceil(total / currentSize)) : null;
       if (knownTotal != null) target = Math.min(target, knownTotal - 1);
       if (target === pageIndexRef.current && cache.pages[target]) return;
 
@@ -251,12 +275,20 @@ export function useTxPager(options: TxPagerOptions): TxPager {
               if (i === target) chosenRows = cached;
               continue;
             }
-            if (cache.endKnown && cache.endPageIndex != null && i > cache.endPageIndex) {
+            if (
+              cache.endKnown &&
+              cache.endPageIndex != null &&
+              i > cache.endPageIndex
+            ) {
               chosenIndex = cache.endPageIndex;
               chosenRows = cache.pages[chosenIndex] ?? [];
               break;
             }
-            const pageRows = await opts.fetchPage(currentSize, cache.cursors[i], opts.owner);
+            const pageRows = await opts.fetchPage(
+              currentSize,
+              cache.cursors[i],
+              opts.owner,
+            );
             if (generation !== generationRef.current) return;
             storePage(cache, i, pageRows, currentSize);
             if (i === target) {
