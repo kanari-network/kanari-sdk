@@ -22,8 +22,8 @@ use tempfile::TempDir;
 
 pub struct PreparedEngine {
     pub engine: BlockchainEngine,
-    #[allow(dead_code)]
-    temp_dir: Option<TempDir>,
+    /// Holds the benchmark RocksDB temp dir alive for the engine's lifetime.
+    _temp_dir: Option<TempDir>,
 }
 
 pub fn prepare_engine(use_persistent_state: bool) -> Result<PreparedEngine> {
@@ -56,7 +56,7 @@ pub fn prepare_engine(use_persistent_state: bool) -> Result<PreparedEngine> {
         .insert(engine.authority_id().to_string(), signing_key.verifying_key().to_bytes().to_vec());
     engine.set_consensus_signing_key(signing_key, authority_public_keys)?;
 
-    Ok(PreparedEngine { engine, temp_dir })
+    Ok(PreparedEngine { engine, _temp_dir: temp_dir })
 }
 
 /// Build a funded owned-object workload.
