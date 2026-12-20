@@ -8,8 +8,8 @@
 
 mod config;
 mod error;
-mod hd;
-mod model;
+pub(crate) mod hd;
+pub(crate) mod model;
 mod serde_zeroizing;
 mod validation;
 

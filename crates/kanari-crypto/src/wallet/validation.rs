@@ -26,10 +26,11 @@ pub(super) fn validate_storage_password(password: &str) -> Result<(), WalletErro
         return Err(WalletError::EncryptionError("Empty password not allowed".to_string()));
     }
 
-    if password.len() < crate::MIN_RECOMMENDED_PASSWORD_LENGTH {
+    if !crate::security::recommended_password_length_ok(password.len()) {
         return Err(WalletError::EncryptionError(format!(
-            "Password must be at least {} characters long",
-            crate::MIN_RECOMMENDED_PASSWORD_LENGTH
+            "Password must be between {} and {} characters long",
+            crate::MIN_RECOMMENDED_PASSWORD_LENGTH,
+            crate::MAX_PASSWORD_LEN
         )));
     }
 

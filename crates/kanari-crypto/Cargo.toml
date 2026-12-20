@@ -13,6 +13,8 @@ description.workspace = true
 
 [dependencies]
 bip39.workspace = true
+vstd.workspace = true
+
 sha3.workspace = true
 zstd.workspace = true
 rand.workspace = true
@@ -47,8 +49,18 @@ windows-sys.workspace = true
 proptest.workspace = true
 tempfile = { workspace = true }
 
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+  'cfg(verus_only)',
+  'cfg(verus_keep_ghost)',
+] }
+
 [features]
 default = ["pqc"]
+verus = []
 # PQC providers now live in laza-crypto; delegate activation there.
 fn-dsa = ["laza-crypto/fn-dsa"]
 ml-dsa = ["laza-crypto/ml-dsa"]

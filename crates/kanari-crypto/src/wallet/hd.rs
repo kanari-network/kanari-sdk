@@ -11,6 +11,30 @@ use std::str::FromStr;
 
 /// Create a child wallet derived from the stored mnemonic at the given path.
 /// The created wallet is automatically saved to the keystore and set as active.
+#[cfg(any(feature = "verus", verus_keep_ghost))]
+pub(crate) mod verus_mnemonic_spec {
+    use vstd::prelude::*;
+    verus! {
+        pub open spec fn spec_mnemonic_size_valid(len: usize, max: usize) -> bool {
+            len > 0usize && len <= max
+        }
+        pub fn mnemonic_size_valid(len: usize, max: usize) -> (r: bool)
+            ensures r == spec_mnemonic_size_valid(len, max),
+        {
+            len > 0usize && len <= max
+        }
+    }
+}
+
+#[cfg(any(feature = "verus", verus_keep_ghost))]
+pub(crate) use verus_mnemonic_spec::mnemonic_size_valid;
+
+#[cfg(not(any(feature = "verus", verus_keep_ghost)))]
+#[inline]
+pub(crate) fn mnemonic_size_valid(len: usize, max: usize) -> bool {
+    len > 0 && len <= max
+}
+
 pub fn create_wallet_from_hd(
     password: &str,
     derivation_path: &str,
@@ -76,12 +100,11 @@ pub fn save_mnemonic_to_keystore(
 ) -> Result<(), WalletError> {
     validation::validate_storage_password(password)?;
 
-    if mnemonic.is_empty() {
-        return Err(WalletError::EncryptionError("Empty mnemonic not allowed".to_string()));
-    }
-
     const MAX_MNEMONIC_SIZE: usize = 10240;
-    if mnemonic.len() > MAX_MNEMONIC_SIZE {
+    if !mnemonic_size_valid(mnemonic.len(), MAX_MNEMONIC_SIZE) {
+        if mnemonic.is_empty() {
+            return Err(WalletError::EncryptionError("Empty mnemonic not allowed".to_string()));
+        }
         return Err(WalletError::SerializationError(format!(
             "Mnemonic data too large: {} bytes (max: {})",
             mnemonic.len(),

@@ -1,0 +1,84 @@
+name: Kanari Crypto Verus
+
+on:
+  pull_request:
+    paths:
+      - "crates/kanari-crypto/**"
+      - ".github/workflows/kanari-crypto-verus.yml"
+  push:
+    branches:
+      - "**"
+    paths:
+      - "crates/kanari-crypto/**"
+      - ".github/workflows/kanari-crypto-verus.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned to the Verus release used for local verification evidence.
+  VERUS_VERSION: "0.2026.12.13.c2ee748"
+  # Toolchain Verus is verified with (matches local evidence).
+  RUSTUP_TOOLCHAIN: "1.100.1"
+
+jobs:
+  verus-verify:
+    name: cargo verus verify (kanari-crypto)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Install Verus (pinned)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -L -o verus.zip \
+            "https://github.com/verus-lang/verus/releases/download/release%2F${VERUS_VERSION}/verus-${VERUS_VERSION}-x86-linux.zip"
+          unzip -q verus.zip
+          echo "$PWD/verus-x86-linux" >> "$GITHUB_PATH"
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-verus-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Verify kanari-crypto (Verus models/proofs)
+        run: cargo verus verify -p kanari-crypto --features verus
+
+  windows-crypto-tests:
+    # Windows-only code (keystore ACL hardening, Win32 handle checks) is
+    # compiled out on ubuntu runners; run the deterministic suite on Windows.
+    name: kanari-crypto tests (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-crypto-tests-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run kanari-crypto test suite
+        run: cargo test -p kanari-crypto

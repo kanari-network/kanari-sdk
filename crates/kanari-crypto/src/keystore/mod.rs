@@ -8,7 +8,7 @@
 mod error;
 mod path;
 mod storage;
-mod store;
+pub(crate) mod store;
 #[cfg(windows)]
 mod windows_security;
 

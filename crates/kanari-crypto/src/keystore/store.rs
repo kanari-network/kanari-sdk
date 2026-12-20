@@ -57,6 +57,45 @@ pub struct MnemonicStore {
     pub mnemonic_phrase_encryption: Option<EncryptedData>,
 }
 
+#[cfg(any(feature = "verus", verus_keep_ghost))]
+pub(crate) mod verus_keystore_spec {
+    use vstd::prelude::*;
+    verus! {
+        pub open spec fn spec_key_count_within_limit(len: usize) -> bool {
+            len <= 10_000usize
+        }
+        pub fn key_count_within_limit(len: usize) -> (r: bool)
+            ensures r == spec_key_count_within_limit(len),
+        {
+            len <= 10_000usize
+        }
+
+        pub open spec fn spec_version_non_empty(len: usize) -> bool {
+            len > 0usize
+        }
+        pub fn version_non_empty(len: usize) -> (r: bool)
+            ensures r == spec_version_non_empty(len),
+        {
+            len > 0usize
+        }
+    }
+}
+
+#[cfg(any(feature = "verus", verus_keep_ghost))]
+pub(crate) use verus_keystore_spec::{key_count_within_limit, version_non_empty};
+
+#[cfg(not(any(feature = "verus", verus_keep_ghost)))]
+#[inline]
+pub(crate) fn key_count_within_limit(len: usize) -> bool {
+    len <= Keystore::MAX_KEYS_TO_VALIDATE
+}
+
+#[cfg(not(any(feature = "verus", verus_keep_ghost)))]
+#[inline]
+pub(crate) fn version_non_empty(len: usize) -> bool {
+    len > 0
+}
+
 impl Keystore {
     /// Create a new empty keystore with proper initialization
     #[must_use]
@@ -144,11 +183,16 @@ impl Keystore {
                 .as_secs(),
         );
 
+        self.validate()?;
         let keystore_data = serde_json::to_string_pretty(self)?;
         storage::atomic_write_string(keystore_path, &keystore_data)
     }
 
     fn read_locked(path: &Path) -> Result<Keystore, KeystoreError> {
+        // NOTE: no full validate() on read: legacy keystores (e.g. array-form
+        // encrypted payloads) must stay loadable; per-use operations still
+        // fail closed (decrypt/sign reject invalid entries). validate() runs
+        // on every write so corrupt state is never persisted.
         let data = storage::read_to_string(path)?;
         Ok(serde_json::from_str::<Keystore>(&data)?)
     }
@@ -271,23 +315,63 @@ impl Keystore {
         self.mnemonic.mnemonic_phrase_encryption.is_some()
     }
 
+    /// Maximum number of key entries allowed during keystore validation.
+    pub(crate) const MAX_KEYS_TO_VALIDATE: usize = 10_000;
+
     /// Validate keystore integrity
     pub fn validate(&self) -> Result<(), KeystoreError> {
-        // Prevent DoS: limit maximum keys to validate
-        const MAX_KEYS_TO_VALIDATE: usize = 10_000;
-
         // Check version compatibility
-        if self.version.is_empty() {
+        if !version_non_empty(self.version.len()) {
             return Err(KeystoreError::InvalidFormat);
         }
 
         // Check key count limit
-        if self.keys.len() > MAX_KEYS_TO_VALIDATE {
+        if !key_count_within_limit(self.keys.len()) {
             return Err(KeystoreError::Corrupted(format!(
                 "Keystore contains too many keys: {} (max: {})",
                 self.keys.len(),
-                MAX_KEYS_TO_VALIDATE
+                Self::MAX_KEYS_TO_VALIDATE
             )));
+        }
+
+        // Validate mnemonic state (fail-closed for secret payloads; legacy
+        // keystores may carry derived-address bookkeeping without the phrase).
+        if self.mnemonic.addresses.len() > Self::MAX_KEYS_TO_VALIDATE {
+            return Err(KeystoreError::Corrupted(format!(
+                "Keystore contains too many mnemonic addresses: {} (max: {})",
+                self.mnemonic.addresses.len(),
+                Self::MAX_KEYS_TO_VALIDATE
+            )));
+        }
+        {
+            let mut seen = std::collections::HashSet::with_capacity(self.mnemonic.addresses.len());
+            for addr in &self.mnemonic.addresses {
+                if addr.trim().is_empty() {
+                    return Err(KeystoreError::Corrupted(
+                        "Empty mnemonic address entry".to_string(),
+                    ));
+                }
+                if !seen.insert(addr.as_str()) {
+                    return Err(KeystoreError::InvalidFormat);
+                }
+            }
+        }
+        if let Some(enc) = &self.mnemonic.mnemonic_phrase_encryption {
+            match enc.get_ciphertext() {
+                Ok(ciphertext) if ciphertext.is_empty() => {
+                    return Err(KeystoreError::Corrupted("Empty mnemonic ciphertext".to_string()));
+                }
+                Err(e) => {
+                    return Err(KeystoreError::Corrupted(format!(
+                        "Invalid mnemonic ciphertext: {}",
+                        e
+                    )));
+                }
+                _ => {}
+            }
+            if let Err(e) = enc.get_nonce() {
+                return Err(KeystoreError::Corrupted(format!("Invalid mnemonic nonce: {}", e)));
+            }
         }
 
         // Validate all encrypted data entries

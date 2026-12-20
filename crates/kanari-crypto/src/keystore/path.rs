@@ -91,13 +91,24 @@ pub(super) fn verify_no_symlinks_in_path(path: &Path) -> Result<(), super::Keyst
         }
     }
 
-    // Extra defense: if full path exists, canonicalized path must resolve to the
-    // same location as the non-symlink path we walked.
+    // Extra defense: if the path exists, its final component must not be a
+    // symlink/junction. Compare canonical(parent).join(file_name) with
+    // canonical(path) instead of comparing whole-path strings: ancestors may
+    // legitimately contain 8.3 short names or junctions (e.g. CI temp dirs),
+    // which canonicalize() rewrites and a string compare would misreport as a
+    // symlink at the keystore itself.
     if path.exists() {
         let canonical = fs::canonicalize(path)?;
-        let normalized_input = normalize_for_compare(path);
-        let normalized_canonical = normalize_for_compare(&canonical);
-        if normalized_input != normalized_canonical {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let canonical_parent = fs::canonicalize(parent)?;
+        let Some(file_name) = path.file_name() else {
+            return Err(super::KeystoreError::InsecurePermissions {
+                path: path.display().to_string(),
+                reason: "keystore path has no file name".to_string(),
+            });
+        };
+        let expected = canonical_parent.join(file_name);
+        if normalize_for_compare(&expected) != normalize_for_compare(&canonical) {
             return Err(super::KeystoreError::InsecurePermissions {
                 path: path.display().to_string(),
                 reason: "path resolves through a symlink or reparse point".to_string(),

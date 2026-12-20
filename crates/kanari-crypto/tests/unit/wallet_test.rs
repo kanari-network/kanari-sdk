@@ -66,11 +66,16 @@ fn test_save_wallet_rejects_short_password() {
         CurveType::K256,
     );
 
-    assert!(result.is_err(), "Password < 8 chars should be rejected");
+    assert!(result.is_err(), "Password shorter than minimum should be rejected");
     match result.unwrap_err() {
         WalletError::EncryptionError(msg) => {
             assert!(
-                msg.contains(&format!("at least {} characters", MIN_RECOMMENDED_PASSWORD_LENGTH))
+                msg.contains(&format!(
+                    "between {} and {} characters long",
+                    MIN_RECOMMENDED_PASSWORD_LENGTH,
+                    crate::MAX_PASSWORD_LEN
+                )),
+                "unexpected error message: {msg}"
             );
         }
         other => {

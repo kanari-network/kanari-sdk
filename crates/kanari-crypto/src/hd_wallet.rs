@@ -41,6 +41,8 @@ pub enum HdError {
 }
 
 const HD_DOMAIN: &str = "Kanari-HD-v2";
+/// Length of the domain-separated sub-seed material (SHAKE256 output).
+const HD_SUBSEED_LEN: usize = 64;
 
 /// Validate a BIP44-shaped path used only as a domain-separation label.
 ///
@@ -93,7 +95,7 @@ pub fn derive_keypair_from_path(
             &[0u8],
             seed.as_ref(),
         ],
-        64,
+        HD_SUBSEED_LEN,
     ));
 
     keypair_from_seed(material.as_ref(), curve)
@@ -163,7 +165,7 @@ pub fn derive_multiple_addresses(
     }
 
     // Password can be empty but validate it's valid UTF-8 by checking length
-    if password.len() > 1024 {
+    if password.len() > crate::MAX_PASSWORD_LEN {
         return Err(HdError::DerivationFailed("Password too long".to_string()));
     }
 

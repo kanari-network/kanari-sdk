@@ -3,31 +3,11 @@
 
 use kanari_crypto::keystore::{Keystore, KeystoreError};
 use std::fs;
-use std::path::Path;
 
-fn harden_test_file(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    #[cfg(windows)]
-    {
-        let user = std::env::var("USERNAME").unwrap_or_default();
-        let domain = std::env::var("USERDOMAIN").unwrap_or_default();
-        let principal = if domain.is_empty() { user } else { format!("{domain}\\{user}") };
-        let out = std::process::Command::new("icacls")
-            .arg(path)
-            .args(["/inheritance:r", "/grant:r"])
-            .arg(format!("{principal}:F"))
-            .output()
-            .expect("icacls");
-        assert!(out.status.success(), "icacls harden failed");
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-    }
+mod common;
+
+fn harden_test_file(path: &std::path::Path) {
+    common::harden_with_current_user_sid(path);
 }
 
 #[test]
@@ -356,4 +336,114 @@ fn keystore_key_limit_boundary_is_enforced() {
     assert!(matches!(ks.add_wallet("0xnew", dummy.clone()), Err(KeystoreError::InvalidFormat)));
     ks.add_wallet("0x0", dummy).expect("overwrite at limit must succeed");
     assert_eq!(Keystore::load_from_path(&path).expect("reload").keys.len(), 10_000);
+}
+
+#[test]
+fn keystore_load_state_machine_table_driven_fail_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Read path must keep legacy keystores loadable where possible; the write
+    // path re-validates and refuses to persist invalid state.
+    let d = serde_json::to_vec(&dummy_encrypted()).unwrap();
+    let djson = String::from_utf8(d).unwrap();
+    let cases: Vec<(&str, Vec<u8>, bool, bool)> = vec![
+        // name, bytes, load_ok, transact_write_ok
+        ("empty_file", vec![], false, false),
+        ("invalid_json", b"not-json".to_vec(), false, false),
+        (
+            "empty_version",
+            br#"{"keys":{},"mnemonic":{"addresses":[]},"version":""}"#.to_vec(),
+            true,
+            false,
+        ),
+        (
+            "duplicate_address",
+            format!(r#"{{"keys":{{"0x1":{djson}}},"mnemonic":{{"mnemonic_phrase_encryption":{djson},"addresses":["0x1","0x1"]}},"version":"0.4.2"}}"#).into_bytes(),
+            true,
+            false,
+        ),
+        (
+            "valid_empty",
+            br#"{"keys":{},"mnemonic":{"addresses":[]},"version":"0.4.2"}"#.to_vec(),
+            true,
+            true,
+        ),
+    ];
+
+    for (i, (name, bytes, load_ok, write_ok)) in cases.into_iter().enumerate() {
+        let path = dir.path().join(format!("case-{i}.keystore"));
+        fs::write(&path, &bytes).expect("write");
+        if load_ok {
+            harden_test_file(&path);
+            let ks = Keystore::load_from_path(&path);
+            assert!(ks.is_ok(), "case {name} should load: {:?}", ks.err());
+            let write = Keystore::transact(&path, |_| Ok(()));
+            assert_eq!(write.is_ok(), write_ok, "case {name} write outcome: {:?}", write.err());
+        } else {
+            // malformed cases may still be read; load must fail closed (no panic)
+            let res = Keystore::load_from_path(&path);
+            assert!(res.is_err(), "case {name} must fail closed");
+        }
+    }
+}
+
+#[test]
+fn keystore_transact_state_machine_commits_only_on_ok() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("tx.keystore");
+    // seed valid empty
+    fs::write(&path, br#"{"keys":{},"mnemonic":{"addresses":[]},"version":"0.4.2"}"#).unwrap();
+    harden_test_file(&path);
+
+    // fail => no mutation persisted
+    let _ = Keystore::transact(&path, |ks| {
+        ks.keys.insert("0xa".to_string(), dummy_encrypted());
+        Err::<(), _>(KeystoreError::InvalidFormat)
+    });
+    let ks = Keystore::load_from_path(&path).expect("reload");
+    assert!(ks.get_wallet("0xa").is_none());
+
+    // ok => mutation persisted
+    Keystore::transact(&path, |ks| {
+        ks.keys.insert("0xa".to_string(), dummy_encrypted());
+        Ok(())
+    })
+    .expect("commit");
+    let ks = Keystore::load_from_path(&path).expect("reload2");
+    assert!(ks.get_wallet("0xa").is_some());
+}
+
+#[test]
+fn keystore_mnemonic_state_table_driven_fail_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("mn.keystore");
+    fs::write(&path, br#"{"keys":{},"mnemonic":{"addresses":[]},"version":"0.4.2"}"#).unwrap();
+    harden_test_file(&path);
+
+    // valid set (mutate persisted state directly via transact)
+    Keystore::transact(&path, |ks| {
+        ks.mnemonic.mnemonic_phrase_encryption = Some(dummy_encrypted());
+        ks.mnemonic.addresses = vec!["0x1".to_string()];
+        Ok(())
+    })
+    .expect("set mnemonic");
+    let ks = Keystore::load_from_path(&path).expect("reload");
+    let mut addrs = ks.get_mnemonic_addresses().to_vec();
+    addrs.sort();
+    assert_eq!(addrs, vec!["0x1".to_string()]);
+    assert!(ks.get_mnemonic().is_some());
+
+    // invalid: duplicate addresses are tolerated on read (legacy compat) but
+    // the write path must refuse to persist them.
+    let bad = format!(
+        r#"{{"keys":{{}},"mnemonic":{{"mnemonic_phrase_encryption":{},"addresses":["0x1","0x1"]}},"version":"0.4.2"}}"#,
+        serde_json::to_string(&dummy_encrypted()).unwrap()
+    );
+    let bad_path = dir.path().join("badmn.keystore");
+    fs::write(&bad_path, bad).unwrap();
+    harden_test_file(&bad_path);
+    let err = match Keystore::transact(&bad_path, |_| Ok(())) {
+        Ok(_) => panic!("duplicate mnemonic addresses must fail closed on write"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, KeystoreError::InvalidFormat));
 }

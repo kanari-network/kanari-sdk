@@ -60,12 +60,21 @@
 //! # }
 //! ```
 
+#[cfg(any(feature = "verus", verus_keep_ghost))]
+#[allow(unused_imports)]
+use vstd::prelude::*;
+
+#[cfg(not(any(feature = "verus", verus_keep_ghost)))]
+extern crate vstd as _;
+
 pub mod compression;
 pub mod encryption;
 pub mod hd_wallet;
 pub mod keystore;
 pub mod security;
 pub mod supported_curves;
+#[cfg(verus_keep_ghost)]
+pub mod verus_proofs;
 pub mod wallet;
 
 /// Primitives live in the separate `laza-crypto` crate; kanari-crypto is

@@ -7,6 +7,8 @@ use kanari_crypto::wallet::{Wallet, WalletStorageRecord};
 use laza_crypto::keys::{CurveType, generate_keypair};
 use serde_json::json;
 
+mod common;
+
 const PASSWORD: &str = "StrongPassw0rd!";
 
 #[test]
@@ -43,32 +45,7 @@ fn legacy_array_encrypted_payload_is_rejected() {
     // The keystore loader rejects group/world-accessible files (Unix mode
     // bits, Windows ACL); a hand-written fixture must be owner-only so the
     // test reaches the legacy-payload rejection it actually asserts.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    #[cfg(windows)]
-    {
-        let user = format!(
-            "{}\\{}",
-            std::env::var("USERDOMAIN").unwrap_or_default(),
-            std::env::var("USERNAME").unwrap_or_default()
-        );
-        let user =
-            if user.starts_with('\\') { user.trim_start_matches('\\').to_string() } else { user };
-        let output = std::process::Command::new("icacls")
-            .arg(&path)
-            .args(["/inheritance:r", "/grant:r"])
-            .arg(format!("{user}:F"))
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "icacls harden failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    common::harden_with_current_user_sid(&path);
 
     let keystore = Keystore::load_from_path(&path).unwrap();
     let loaded = keystore.get_wallet(&keypair.address).unwrap();

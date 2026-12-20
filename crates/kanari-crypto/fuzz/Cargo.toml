@@ -19,14 +19,6 @@ kanari-crypto = { path = ".." }
 [workspace]
 members = ["."]
 
-# Existing crypto fuzz targets (migrated from crates/kanari-crypto/fuzz)
-[[bin]]
-name = "fuzz-target-1"
-path = "fuzz_targets/fuzz_target_1.rs"
-test = false
-doc = false
-bench = false
-
 [[bin]]
 name = "signature-verify"
 path = "fuzz_targets/signature_verify.rs"

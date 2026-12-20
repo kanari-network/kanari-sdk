@@ -113,6 +113,45 @@ impl std::fmt::Debug for Wallet {
     }
 }
 
+#[cfg(any(feature = "verus", verus_keep_ghost))]
+pub(crate) mod verus_wallet_lock_spec {
+    use vstd::prelude::*;
+    verus! {
+        pub open spec fn spec_wallet_lock_state_is_locked(private_key_len: usize) -> bool {
+            private_key_len == 0usize
+        }
+        pub fn wallet_lock_state_is_locked(private_key_len: usize) -> (r: bool)
+            ensures r == spec_wallet_lock_state_is_locked(private_key_len),
+        {
+            private_key_len == 0usize
+        }
+
+        pub open spec fn spec_signing_eligible(is_locked: bool, password_bound: bool) -> bool {
+            !is_locked && password_bound
+        }
+        pub fn signing_eligible(is_locked: bool, password_bound: bool) -> (r: bool)
+            ensures r == spec_signing_eligible(is_locked, password_bound),
+        {
+            !is_locked && password_bound
+        }
+    }
+}
+
+#[cfg(any(feature = "verus", verus_keep_ghost))]
+pub(crate) use verus_wallet_lock_spec::{signing_eligible, wallet_lock_state_is_locked};
+
+#[cfg(not(any(feature = "verus", verus_keep_ghost)))]
+#[inline]
+pub(crate) fn wallet_lock_state_is_locked(private_key_len: usize) -> bool {
+    private_key_len == 0
+}
+
+#[cfg(not(any(feature = "verus", verus_keep_ghost)))]
+#[inline]
+pub(crate) fn signing_eligible(is_locked: bool, password_bound: bool) -> bool {
+    !is_locked && password_bound
+}
+
 impl Wallet {
     /// Create a new wallet instance (unbound; call [`Self::bind_password`] before signing).
     pub fn new(
@@ -135,6 +174,12 @@ impl Wallet {
 
     /// Bind an in-memory password verifier. Signing requires a matching password.
     pub fn bind_password(&mut self, password: &str) -> Result<(), WalletError> {
+        if self.is_locked() {
+            return Err(WalletError::SigningError(
+                "Cannot bind password on a locked wallet (private key material is cleared)"
+                    .to_string(),
+            ));
+        }
         super::validation::validate_storage_password(password)?;
         let hash = laza_crypto::hashs::argon2::hash_password(password.as_bytes())
             .map_err(|e| WalletError::EncryptionError(e.to_string()))?;
@@ -158,7 +203,7 @@ impl Wallet {
 
     /// Whether no private key material is currently held in memory.
     pub fn is_locked(&self) -> bool {
-        self.private_key.is_empty()
+        wallet_lock_state_is_locked(self.private_key.len())
     }
 
     fn verify_bound_password(&self, password: &str) -> Result<(), WalletError> {
@@ -186,6 +231,11 @@ impl Wallet {
         if message.is_empty() {
             return Err(WalletError::SigningError("Cannot sign empty message".to_string()));
         }
+        if !signing_eligible(self.is_locked(), self.password_verifier.is_some()) {
+            return Err(WalletError::SigningError(
+                "Wallet must be unlocked and password-bound before signing".to_string(),
+            ));
+        }
 
         self.verify_bound_password(password)?;
 
@@ -205,6 +255,11 @@ impl Wallet {
 
         if signature.is_empty() {
             return Err(WalletError::SigningError("Cannot verify empty signature".to_string()));
+        }
+        if self.is_locked() {
+            return Err(WalletError::SigningError(
+                "Cannot verify with a locked wallet (private key material is cleared)".to_string(),
+            ));
         }
         // Recreate a KeyPair from the stored private key so we can use the
         // KeyPair-aware verifier which prefers the explicit `pqc_public_key`

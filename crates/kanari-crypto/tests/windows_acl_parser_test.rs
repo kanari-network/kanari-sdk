@@ -72,3 +72,20 @@ fn rejects_ace_injection_like_lines() {
     let acl = "C:\\k.keystore PC\\alice:(F)\nPC\\mallory:(F)\n";
     assert!(fuzz_eval_windows_icacls_acl(acl, user).is_err());
 }
+
+#[test]
+fn rejects_deny_and_excessive_logon_session_aces() {
+    let user = r"PC\alice";
+    let deny = "C:\\k.keystore PC\\alice:(DENY)(F)\n PC\\alice:(F)\n";
+    assert!(fuzz_eval_windows_icacls_acl(deny, user).is_err());
+
+    let bad_logon = "C:\\k.keystore PC\\alice:(F)\n NT AUTHORITY\\LOGONSESSIONId_0_123:(F)\n";
+    assert!(fuzz_eval_windows_icacls_acl(bad_logon, user).is_err());
+}
+
+#[test]
+fn accepts_owner_with_system_and_readonly_logon_session() {
+    let user = r"PC\alice";
+    let acl = "C:\\k.keystore NT AUTHORITY\\SYSTEM:(F)\n PC\\alice:(F)\n NT AUTHORITY\\LOGONSESSIONId_0_123:(RX)\n";
+    assert!(fuzz_eval_windows_icacls_acl(acl, user).is_ok());
+}

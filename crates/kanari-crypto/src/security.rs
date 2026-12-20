@@ -11,6 +11,53 @@ pub const MAX_PASSWORD_LEN: usize = 1024;
 /// Recommended minimum password length for Kanari wallets.
 pub const MIN_RECOMMENDED_PASSWORD_LENGTH: usize = 16;
 
+const _: () = {
+    assert!(MIN_RECOMMENDED_PASSWORD_LENGTH <= MAX_PASSWORD_LEN);
+};
+
+#[cfg(any(feature = "verus", verus_keep_ghost))]
+pub(crate) mod verus_password_policy_spec {
+    use vstd::prelude::*;
+
+    verus! {
+        // Verus cannot reference consts declared outside a verus! macro, so
+        // these mirror the production bounds. The compile-time assertions
+        // below fail the build if they ever drift from the real constants.
+        pub const SPEC_MIN_RECOMMENDED_PASSWORD_LEN: usize = 16;
+        pub const SPEC_MAX_PASSWORD_LEN: usize = 1024;
+
+        #[allow(clippy::manual_range_contains)]
+        pub open spec fn spec_recommended_password_length_ok(len: usize) -> bool {
+            len >= SPEC_MIN_RECOMMENDED_PASSWORD_LEN && len <= SPEC_MAX_PASSWORD_LEN
+        }
+
+        #[allow(clippy::manual_range_contains)]
+        pub fn recommended_password_length_ok(len: usize) -> (r: bool)
+            ensures r == spec_recommended_password_length_ok(len),
+        {
+            len >= SPEC_MIN_RECOMMENDED_PASSWORD_LEN && len <= SPEC_MAX_PASSWORD_LEN
+        }
+    }
+}
+
+#[cfg(any(feature = "verus", verus_keep_ghost))]
+const _: () = {
+    assert!(
+        verus_password_policy_spec::SPEC_MIN_RECOMMENDED_PASSWORD_LEN
+            == MIN_RECOMMENDED_PASSWORD_LENGTH
+    );
+    assert!(verus_password_policy_spec::SPEC_MAX_PASSWORD_LEN == MAX_PASSWORD_LEN);
+};
+
+#[cfg(any(feature = "verus", verus_keep_ghost))]
+pub(crate) use verus_password_policy_spec::recommended_password_length_ok;
+
+#[cfg(not(any(feature = "verus", verus_keep_ghost)))]
+#[inline]
+pub(crate) fn recommended_password_length_ok(len: usize) -> bool {
+    (MIN_RECOMMENDED_PASSWORD_LENGTH..=MAX_PASSWORD_LEN).contains(&len)
+}
+
 /// Common weak passwords to reject.
 const COMMON_WEAK_PASSWORDS: &[&str] = &[
     "password",
@@ -56,7 +103,7 @@ pub fn get_current_timestamp() -> u64 {
 ///   points enforce, so policy and enforcement agree)
 #[must_use]
 pub fn is_password_strong(password: &str) -> bool {
-    if password.len() < MIN_RECOMMENDED_PASSWORD_LENGTH || password.len() > MAX_PASSWORD_LEN {
+    if !recommended_password_length_ok(password.len()) {
         return false;
     }
 

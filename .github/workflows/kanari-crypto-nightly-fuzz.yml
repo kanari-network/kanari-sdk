@@ -92,6 +92,10 @@ jobs:
         run: cargo +nightly fuzz run fuzz_encrypted_payload_decrypt -- -max_total_time=${FUZZ_SECONDS}
 
       - name: Fuzz Windows ACL parser
+        # NOTE: this target is a no-op on Linux (the parser is cfg(windows)).
+        # Real Windows coverage comes from the windows-latest deterministic
+        # job in kanari-crypto-verus.yml; keep this here for corpus/tooling
+        # consistency and future Windows fuzz runners.
         working-directory: crates/kanari-crypto
         run: cargo +nightly fuzz run fuzz_windows_acl_parser -- -max_total_time=${FUZZ_SECONDS}
 

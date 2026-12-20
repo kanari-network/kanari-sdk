@@ -248,19 +248,64 @@ pub fn decrypt_data(encrypted: &EncryptedData, password: &str) -> Result<Vec<u8>
         .map_err(|_| EncryptionError::DecryptionError)
 }
 
-const MIN_PASSWORD_LEN: usize = 8;
+pub(crate) const MIN_PASSWORD_LEN: usize = 8;
+
+const _: () = {
+    assert!(MIN_PASSWORD_LEN <= crate::MAX_PASSWORD_LEN);
+};
+
+#[cfg(any(feature = "verus", verus_keep_ghost))]
+pub(crate) mod verus_password_spec {
+    use vstd::prelude::*;
+
+    verus! {
+        // Verus cannot reference consts declared outside a verus! macro, so
+        // these mirror the production bounds. The compile-time assertions
+        // below fail the build if they ever drift from MIN/MAX_PASSWORD_LEN.
+        pub const SPEC_MIN_PASSWORD_LEN: usize = 8;
+        pub const SPEC_MAX_PASSWORD_LEN: usize = 1024;
+
+        #[allow(clippy::manual_range_contains)]
+        pub open spec fn spec_password_length_valid(len: usize) -> bool {
+            len >= SPEC_MIN_PASSWORD_LEN && len <= SPEC_MAX_PASSWORD_LEN
+        }
+
+        #[allow(clippy::manual_range_contains)]
+        pub fn password_length_valid(len: usize) -> (r: bool)
+            ensures
+                r == spec_password_length_valid(len),
+        {
+            len >= SPEC_MIN_PASSWORD_LEN && len <= SPEC_MAX_PASSWORD_LEN
+        }
+    }
+}
+
+#[cfg(any(feature = "verus", verus_keep_ghost))]
+const _: () = {
+    assert!(verus_password_spec::SPEC_MIN_PASSWORD_LEN == MIN_PASSWORD_LEN);
+    assert!(verus_password_spec::SPEC_MAX_PASSWORD_LEN == crate::MAX_PASSWORD_LEN);
+};
+
+#[cfg(any(feature = "verus", verus_keep_ghost))]
+pub(crate) use verus_password_spec::password_length_valid;
+
+#[cfg(not(any(feature = "verus", verus_keep_ghost)))]
+#[inline]
+pub(crate) fn password_length_valid(len: usize) -> bool {
+    (MIN_PASSWORD_LEN..=crate::MAX_PASSWORD_LEN).contains(&len)
+}
 
 fn validate_password(password: &str) -> Result<(), EncryptionError> {
     if password.is_empty() {
         return Err(EncryptionError::InvalidInput("Password cannot be empty".to_string()));
     }
-    if password.len() < MIN_PASSWORD_LEN {
-        return Err(EncryptionError::InvalidInput(format!(
-            "Password must be at least {} bytes",
-            MIN_PASSWORD_LEN
-        )));
-    }
-    if password.len() > crate::MAX_PASSWORD_LEN {
+    if !password_length_valid(password.len()) {
+        if password.len() < MIN_PASSWORD_LEN {
+            return Err(EncryptionError::InvalidInput(format!(
+                "Password must be at least {} bytes",
+                MIN_PASSWORD_LEN
+            )));
+        }
         return Err(EncryptionError::InvalidInput(format!(
             "Password exceeds maximum length of {} bytes",
             crate::MAX_PASSWORD_LEN
