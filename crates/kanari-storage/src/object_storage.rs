@@ -3,7 +3,6 @@
 
 //! Object storage backend with persistent and in-memory implementations.
 
-use crate::keys::owned_index_key;
 use crate::persistent_store::{PersistentStore, PersistentStoreError};
 use anyhow::Result;
 use kanari_types::transaction::{ObjectOwnerKind, object_digest_v1};
@@ -118,17 +117,12 @@ pub struct ObjectStorage {
 }
 
 impl ObjectStorage {
-    const OBJECT_INDEX_KEY: &'static str = "object_index";
-
-    fn load_id_index(
-        store: &PersistentStore,
-        key: &[u8],
-    ) -> Result<Vec<String>, ObjectStorageError> {
-        let mut ids: Vec<String> = store.load(key)?.unwrap_or_default();
-        ids.sort();
-        ids.dedup();
-        Ok(ids)
-    }
+    // Persisted object-derived indexes (object_index, owned_objects:, ...)
+    // were removed from this backend: canonical `object:` records are the
+    // single authority (the v2 runtime treats them the same way). Keeping a
+    // second persisted owner of the same keys allowed cross-writer
+    // inconsistency ("object index references missing object"). The cache
+    // and owner views below are rebuilt from object records instead.
 
     fn encode_update<T: Serialize + ?Sized>(
         key: Vec<u8>,
@@ -137,34 +131,6 @@ impl ObjectStorage {
         let bytes = bcs::to_bytes(value)
             .map_err(|error| ObjectStorageError::PersistenceError(error.into()))?;
         Ok((key, bytes))
-    }
-
-    #[cfg(test)]
-    fn load_owned_object_ids(
-        store: &PersistentStore,
-        owner: &AccountAddress,
-    ) -> Result<Vec<String>, ObjectStorageError> {
-        Self::load_id_index(store, &crate::keys::owned_objects_key(owner))
-    }
-
-    fn add_index_id(ids: &mut Vec<String>, id: &str) -> bool {
-        match ids.binary_search_by(|existing| existing.as_str().cmp(id)) {
-            Ok(_) => false,
-            Err(pos) => {
-                ids.insert(pos, id.to_string());
-                true
-            }
-        }
-    }
-
-    fn remove_index_id(ids: &mut Vec<String>, id: &str) -> bool {
-        match ids.binary_search_by(|existing| existing.as_str().cmp(id)) {
-            Ok(pos) => {
-                ids.remove(pos);
-                true
-            }
-            Err(_) => false,
-        }
     }
 
     fn new() -> Self {
@@ -188,20 +154,25 @@ impl Default for ObjectStorage {
 }
 
 impl ObjectStorage {
-    /// Creates an `ObjectStorage` backed by the given persistent store, loading existing objects.
+    /// Creates an `ObjectStorage` backed by the given persistent store,
+    /// rebuilding the cache from canonical `object:` records.
+    ///
+    /// Object records are the single authority: no persisted index is read or
+    /// written. Malformed object payloads abort startup (fail-closed) so the
+    /// cache never silently diverges from what can be loaded.
     pub fn new_with_store(store: Arc<PersistentStore>) -> Result<Self> {
         let mut objects_map: BTreeMap<String, StoredObject> = BTreeMap::new();
 
-        if let Some(ids) = store.load::<Vec<String>>(Self::OBJECT_INDEX_KEY.as_bytes())? {
-            for id in ids {
-                let object_key = crate::keys::object_key(&id);
-                let mut object = store.load::<StoredObject>(&object_key)?.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "object index references missing object {id}; refusing to start with a partial object cache"
-                    )
-                })?;
-                object.normalize_owner();
-                objects_map.insert(id, object);
+        let object_prefix = crate::keys::OBJECT_KEY_PREFIX;
+        for (key, bytes) in store.logical_entries_filtered(|k| k.starts_with(object_prefix))? {
+            let id = std::str::from_utf8(&key[object_prefix.len()..])
+                .map_err(|_| anyhow::anyhow!("object key is not valid UTF-8"))?
+                .to_string();
+            let mut object: StoredObject = bcs::from_bytes(&bytes)
+                .map_err(|e| anyhow::anyhow!("failed to decode object {id}: {e}"))?;
+            object.normalize_owner();
+            if objects_map.insert(id.clone(), object).is_some() {
+                anyhow::bail!("duplicate object record for {id}");
             }
         }
 
@@ -221,59 +192,23 @@ impl ObjectStorage {
 
     fn store_object(&self, mut obj: StoredObject) -> Result<(), ObjectStorageError> {
         obj.normalize_owner();
-        let id = obj.id.clone();
-        let owner = obj.owner;
-        let mut old_owner = None;
-        let mut old_owner_kind = None;
+        // Single spelling: an id that does not canonicalize never names an object.
+        let Some(id) = crate::ids::canonical_object_id(&obj.id) else {
+            return Err(ObjectStorageError::PersistenceError(anyhow::anyhow!(
+                "invalid object id: {}",
+                obj.id
+            )));
+        };
+        obj.id = id.clone();
         let transaction_guard = self.persistent.as_ref().map(|store| store.transaction_guard());
 
-        {
-            let state = crate::sync::rw_read_or_recover(&self.state);
-            if let Some(existing) = state.objects.get(&id) {
-                old_owner = Some(existing.current_address_owner().unwrap_or(existing.owner));
-                old_owner_kind = Some(existing.owner_kind.clone());
-            }
-        }
-
-        if old_owner.is_none()
-            && let Some(store) = &self.persistent
-            && let Some(existing) = store.load::<StoredObject>(&crate::keys::object_key(&id))?
-        {
-            old_owner = Some(existing.current_address_owner().unwrap_or(existing.owner));
-            old_owner_kind = Some(existing.owner_kind);
-        }
-
         if let Some(store) = &self.persistent {
-            let mut updates = vec![Self::encode_update(crate::keys::object_key(&id), &obj)?];
-
-            let new_key = owned_index_key(&owner, &obj.owner_kind);
-            let old_key = old_owner
-                .zip(old_owner_kind.as_ref())
-                .and_then(|(old, kind)| owned_index_key(&old, kind));
-            if old_key != new_key {
-                if let Some(old_key) = old_key {
-                    let mut old_ids = Self::load_id_index(store, &old_key)?;
-                    if Self::remove_index_id(&mut old_ids, &id) {
-                        updates.push(Self::encode_update(old_key, &old_ids)?);
-                    }
-                }
-                if let Some(new_key) = new_key {
-                    let mut new_ids = Self::load_id_index(store, &new_key)?;
-                    if Self::add_index_id(&mut new_ids, &id) {
-                        updates.push(Self::encode_update(new_key, &new_ids)?);
-                    }
-                }
-            }
-
-            let mut ids = Self::load_id_index(store, Self::OBJECT_INDEX_KEY.as_bytes())?;
-            if Self::add_index_id(&mut ids, &id) {
-                updates
-                    .push(Self::encode_update(Self::OBJECT_INDEX_KEY.as_bytes().to_vec(), &ids)?);
-            }
+            // Object record is the single authority; no derived index is persisted.
+            let updates = vec![Self::encode_update(crate::keys::object_key(&id), &obj)?];
             store.apply_raw_changes(&updates, &[])?;
         }
 
-        // Publish to the live cache only after every persistent write succeeded.
+        // Publish to the live cache only after the persistent write succeeded.
         crate::sync::rw_write_or_recover(&self.state).objects.insert(id, obj);
 
         drop(transaction_guard);
@@ -310,6 +245,13 @@ impl ObjectStorage {
         {
             obj.normalize_owner();
             let mut write_state = crate::sync::rw_write_or_recover(&self.state);
+            // Double-check: another thread may have cached it while we were
+            // loading from the persistent store (IO happened outside the lock).
+            if let Some(cached) = write_state.objects.get(&canonical_id) {
+                let mut cached = cached.clone();
+                cached.normalize_owner();
+                return Ok(Some(cached));
+            }
             write_state.objects.insert(canonical_id, obj.clone());
             return Ok(Some(obj));
         }
@@ -318,18 +260,6 @@ impl ObjectStorage {
 
     #[cfg(test)]
     fn get_objects_by_owner(&self, owner: &AccountAddress) -> Vec<StoredObject> {
-        if let Some(store) = &self.persistent {
-            let ids = Self::load_owned_object_ids(store, owner).unwrap_or_default();
-            let mut results = Vec::with_capacity(ids.len());
-            for id in ids {
-                if let Ok(Some(obj)) = self.get_object(&id) {
-                    results.push(obj);
-                }
-            }
-            results.sort_by(|a, b| a.id.cmp(&b.id));
-            return results;
-        }
-
         let state = crate::sync::rw_read_or_recover(&self.state);
         let mut results: Vec<_> = state
             .objects
@@ -345,42 +275,19 @@ impl ObjectStorage {
     }
 
     fn delete_object(&self, id: &str) -> Result<(), ObjectStorageError> {
-        let mut old_object = None;
+        // Single spelling: an id that does not canonicalize never names an object.
+        let Some(id) = crate::ids::canonical_object_id(id) else {
+            return Ok(());
+        };
         let transaction_guard = self.persistent.as_ref().map(|store| store.transaction_guard());
 
-        {
-            let state = crate::sync::rw_read_or_recover(&self.state);
-            if let Some(obj) = state.objects.get(id) {
-                old_object = Some(obj.clone());
-            }
-        }
-
         if let Some(store) = &self.persistent {
-            if old_object.is_none() {
-                old_object = store.load::<StoredObject>(&crate::keys::object_key(id))?;
-            }
-            let mut updates = Vec::new();
-            let deletes = vec![crate::keys::object_key(id)];
-
-            if let Some(object) = &old_object
-                && let Some(owner_key) = owned_index_key(&object.owner, &object.owner_kind)
-            {
-                let mut ids = Self::load_id_index(store, &owner_key)?;
-                if Self::remove_index_id(&mut ids, id) {
-                    updates.push(Self::encode_update(owner_key, &ids)?);
-                }
-            }
-
-            let mut ids = Self::load_id_index(store, Self::OBJECT_INDEX_KEY.as_bytes())?;
-            if Self::remove_index_id(&mut ids, id) {
-                updates
-                    .push(Self::encode_update(Self::OBJECT_INDEX_KEY.as_bytes().to_vec(), &ids)?);
-            }
-            store.apply_raw_changes(&updates, &deletes)?;
+            // Object record is the single authority; no derived index is persisted.
+            store.apply_raw_changes(&[], &[crate::keys::object_key(&id)])?;
         }
 
         // Keep the old cache entry available if persistence failed above.
-        crate::sync::rw_write_or_recover(&self.state).objects.remove(id);
+        crate::sync::rw_write_or_recover(&self.state).objects.remove(&id);
 
         drop(transaction_guard);
         Ok(())

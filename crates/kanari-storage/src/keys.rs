@@ -6,9 +6,12 @@
 use kanari_types::transaction::ObjectOwnerKind;
 use move_core_types::account_address::AccountAddress;
 
+/// Prefix of every persisted canonical object record key.
+pub const OBJECT_KEY_PREFIX: &[u8] = b"object:";
+
 #[must_use]
 pub fn object_key(id: &str) -> Vec<u8> {
-    let mut key = b"object:".to_vec();
+    let mut key = OBJECT_KEY_PREFIX.to_vec();
     key.extend_from_slice(id.as_bytes());
     key
 }
@@ -18,6 +21,13 @@ pub fn module_key(address: &AccountAddress, module_name: &str) -> String {
     format!("module:{}:{}", address.to_hex_literal(), module_name)
 }
 
+/// Key-family prefixes for owner index lists.
+///
+/// Object-derived indexes are memory-only (objects are the single authority);
+/// persisted copies from older builds are ignored by readers.
+pub const OWNED_OBJECTS_PREFIX: &[u8] = b"owned_objects:";
+pub const OWNED_BY_OBJECT_PREFIX: &[u8] = b"owned_by_object:";
+
 /// Index of objects whose owner is an address account.
 ///
 /// Object-owned children deliberately use a different key space so an address
@@ -25,7 +35,7 @@ pub fn module_key(address: &AccountAddress, module_name: &str) -> String {
 /// 32-byte parent id.
 #[must_use]
 pub fn owned_objects_key(owner: &AccountAddress) -> Vec<u8> {
-    let mut key = b"owned_objects:".to_vec();
+    let mut key = OWNED_OBJECTS_PREFIX.to_vec();
     key.extend_from_slice(owner.as_ref());
     key
 }
@@ -33,7 +43,7 @@ pub fn owned_objects_key(owner: &AccountAddress) -> Vec<u8> {
 /// Index of objects owned by another object (`Owner::Object`).
 #[must_use]
 pub fn object_owned_objects_key(parent: &AccountAddress) -> Vec<u8> {
-    let mut key = b"owned_by_object:".to_vec();
+    let mut key = OWNED_BY_OBJECT_PREFIX.to_vec();
     key.extend_from_slice(parent.as_ref());
     key
 }

@@ -12,6 +12,7 @@ repository.workspace = true
 description.workspace = true
 
 [dependencies]
+vstd = { workspace = true }
 dirs = { workspace = true }
 once_cell = { workspace = true }
 anyhow = { workspace = true }
@@ -21,3 +22,9 @@ move-core-types = { workspace = true }
 rayon = { workspace = true }
 rocksdb = { workspace = true, features = ["lz4", "multi-threaded-cf"] }
 serde = { workspace = true }
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

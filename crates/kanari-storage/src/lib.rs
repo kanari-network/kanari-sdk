@@ -11,4 +11,7 @@ pub mod resolver;
 pub mod state_view;
 pub mod sync;
 
+#[cfg(verus_keep_ghost)]
+pub mod verus_proofs;
+
 pub type StateOverlay = std::sync::Arc<std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>>;
