@@ -1,4 +1,5 @@
 import 'package:kanari_crypto/kanari_crypto.dart';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:kanari_pay/src/kanaricurve.dart';
@@ -15,7 +16,9 @@ class KanariWallet {
   String get address => _keyPair.address;
   String get taggedAddress => _keyPair.taggedAddress;
   String get publicKey => _keyPair.publicKey;
-  String get privateKey => _keyPair.privateKey;
+  /// Secret key material as text for storage/display. The FFI boundary
+  /// itself is bytes; convert once here for the app layer.
+  String get privateKey => String.fromCharCodes(_keyPair.privateKey);
   String get curveType => _keyPair.curveType;
 
   static String normalizeDerivationPath(String? derivationPath) {
@@ -44,7 +47,7 @@ class KanariWallet {
     );
     return KanariWallet(
       keyPair,
-      mnemonic: mnemonic,
+      mnemonic: String.fromCharCodes(mnemonic),
       derivationPath: normalizedPath,
     );
   }
@@ -57,7 +60,7 @@ class KanariWallet {
   }) async {
     final normalizedPath = normalizeDerivationPath(derivationPath);
     final keyPair = await deriveKeypairFromPathApi(
-      mnemonic: mnemonic,
+      mnemonic: utf8.encode(mnemonic),
       derivationPath: normalizedPath,
       curveName: curve.name,
     );
@@ -74,7 +77,7 @@ class KanariWallet {
     required KanariCurve curve,
   }) async {
     final keyPair = await importKeypairFromPrivateKey(
-      privateKey: privateKey,
+      privateKey: utf8.encode(privateKey),
       curveName: curve.name,
     );
     return KanariWallet(keyPair);

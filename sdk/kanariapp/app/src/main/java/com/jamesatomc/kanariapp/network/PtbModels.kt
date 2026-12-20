@@ -13,7 +13,6 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -21,7 +20,7 @@ import kotlinx.serialization.json.put
  * Programmable transaction block (PTB) vocabulary mirroring
  * `kanari_types::transaction::{PtbArg, PtbCommand, PtbMoveCall}`.
  *
- * JSON encoding follows serde's externally-tagged enum representation —
+ * JSON encoding follows Serde's externally-tagged enum representation —
  * the same shapes the RPC build endpoint parses into the Rust types.
  * Object inputs reuse the `ObjectInput` model and the exact object-input
  * JSON shape built by [KanariClient.buildObjectInput].

@@ -122,7 +122,7 @@ fun KeyGenerationScreen(
                                 runCatching {
                                     val pair = keyPairs.first()
                                     val encryptedPk = walletStorage.encrypt(pair.privateKey, pin)
-                                    val encryptedMnemonic = mnemonic?.let { walletStorage.encrypt(it, pin) }
+                                    val encryptedMnemonic = mnemonic?.let { walletStorage.encrypt(it.encodeToByteArray(), pin) }
                                     val record = WalletRecord(
                                         id = java.util.UUID.randomUUID().toString(),
                                         name = walletName,
@@ -270,11 +270,11 @@ fun KeyGenerationScreen(
                                     val pair = KanariCrypto.deriveKeypairFromPath(importInput, path, currentCurve)
                                     importInput to listOf(pair)
                                 } else {
-                                    val pair = KanariCrypto.importKeypairFromPrivateKey(importInput, currentCurve)
+                                    val pair = KanariCrypto.importKeypairFromPrivateKey(importInput.encodeToByteArray(), currentCurve)
                                     null to listOf(pair)
                                 }
                             }
-                        }.onSuccess { (words, pairs) ->
+                        }.onSuccess { [words, pairs] ->
                             mnemonic = words
                             keyPairs = pairs
                             pairs.firstOrNull()?.let { onKeyPairGenerated?.invoke(it) }
@@ -353,7 +353,7 @@ fun KeyGenerationScreen(
                                 label = "Public Address",
                                 onCopied = { scope.launch { snackState.showSnackbar("Address copied") } })
                             WalletAddressCard(
-                                address = pair.privateKey,
+                                address = pair.privateKey.decodeToString(),
                                 label = "Private Key (Hex)",
                                 onCopied = { scope.launch { snackState.showSnackbar("Private key copied") } })
                         }

@@ -2,7 +2,6 @@ package com.jamesatomc.kanariapp.network
 
 import android.util.Log
 import com.jamesatomc.kanariapp.network.models.*
-import com.jamesatomc.kanariapp.network.u64ToLittleEndianBytes
 import com.jamesatomc.kanariapp.wallet.KanariWallet
 import com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginAuth
 import com.jamesatomc.kanariapp.wallet.zklogin.ZkLoginTxSigner
@@ -398,18 +397,6 @@ class KanariClient(private val environment: KanariEnvironment) {
         return response.result
     }
 
-    suspend fun dryRunProgrammableTransaction(signedBcsHex: String): TransactionResult? {
-        val request = RpcRequest(
-            method = "kanari_dryRunProgrammableTransaction",
-            params = buildJsonObject {
-                put("signed_transaction_bcs_hex", signedBcsHex)
-            },
-        )
-        val response = rpcService.dryRunProgrammableTransaction(request)
-        if (response.error != null) throw Exception(response.error.message)
-        return response.result
-    }
-
     internal class ProgrammablePrepared(
         val data: ProgrammableTransactionData,
         val hash: ByteArray,
@@ -426,36 +413,6 @@ class KanariClient(private val environment: KanariEnvironment) {
         val hash = prepared.transactionHash?.let { hexToBytes(it) }?.takeIf { it.size == 32 }
             ?: KanariCrypto.blake3Hash(txBcs)
         return ProgrammablePrepared(prepared, hash, txBcs)
-    }
-
-    internal suspend fun submitProgrammableWithWallet(
-        wallet: KanariWallet,
-        prepared: ProgrammableTransactionData,
-    ): TransactionResult? {
-        val p = prepareProgrammable(prepared)
-        return signAndSubmitWithWallet(wallet, p.hash, "Programmable") { signature ->
-            submitProgrammableTransaction(
-                assembleSignedProgrammableBcsHex(
-                    p.txBcs,
-                    signature.map { it.toByte() }.toByteArray(),
-                ),
-            )
-        }
-    }
-
-    internal suspend fun submitProgrammableWithZkLogin(
-        session: ZkLoginAuth.Session,
-        prepared: ProgrammableTransactionData,
-    ): TransactionResult? {
-        val p = prepareProgrammable(prepared)
-        return signAndSubmitWithZkLogin(session, p.hash) { signature ->
-            submitProgrammableTransaction(
-                assembleSignedProgrammableBcsHex(
-                    p.txBcs,
-                    signature.map { it.toByte() }.toByteArray(),
-                ),
-            )
-        }
     }
 
     /**

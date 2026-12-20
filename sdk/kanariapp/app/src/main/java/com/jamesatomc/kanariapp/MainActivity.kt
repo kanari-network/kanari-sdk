@@ -1,5 +1,6 @@
 package com.jamesatomc.kanariapp
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.os.SystemClock
 import android.os.Bundle
@@ -38,6 +39,7 @@ class MainActivity : FragmentActivity() {
     }
 }
 
+@SuppressLint("ContextCastToActivity")
 @Composable
 fun MainNavigation(viewModel: WalletViewModel) {
     val navController = rememberNavController()

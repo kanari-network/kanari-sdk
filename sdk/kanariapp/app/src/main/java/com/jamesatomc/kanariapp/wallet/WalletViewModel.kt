@@ -297,14 +297,14 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                     } catch (_: Exception) {
                         null
                     }
-                }?.let { walletStorage.encrypt(it, newPin) } ?: record.privateKeyEncrypted
+                }?.let { walletStorage.encrypt(it.encodeToByteArray(), newPin) } ?: record.privateKeyEncrypted
                 val newMnemonic = record.mnemonicEncrypted?.let {
                     try {
                         walletStorage.decrypt(it, oldPin)
                     } catch (_: Exception) {
                         null
                     }
-                }?.let { walletStorage.encrypt(it, newPin) } ?: record.mnemonicEncrypted
+                }?.let { walletStorage.encrypt(it.encodeToByteArray(), newPin) } ?: record.mnemonicEncrypted
                 record.copy(privateKeyEncrypted = newPrivate, mnemonicEncrypted = newMnemonic)
             }
             walletStorage.saveWallets(reEncrypted)
@@ -378,7 +378,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                     return false
                 }
                 val wallet = KanariWallet.fromPrivateKey(
-                    walletStorage.decrypt(privateKeyEncrypted, pin),
+                    walletStorage.decrypt(privateKeyEncrypted, pin).encodeToByteArray(),
                     record.curveType
                 )
                 if (assetToValidate != null && !sameAccountAddress(wallet.address, record.address)) {

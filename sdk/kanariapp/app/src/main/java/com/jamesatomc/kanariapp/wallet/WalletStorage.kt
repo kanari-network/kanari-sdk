@@ -222,17 +222,19 @@ class WalletStorage(private val context: Context) {
         return factory.generateSecret(spec).encoded
     }
 
-    suspend fun encrypt(data: String, pin: String): EncryptedData = withContext(Dispatchers.Default) {
+    suspend fun encrypt(data: ByteArray, pin: String): EncryptedData = withContext(Dispatchers.Default) {
         val salt = ByteArray(16).apply { SecureRandom().nextBytes(this) }
         val iterations = KDF_ITERATIONS
         val keyBytes = deriveKey(pin, salt, iterations)
+        // SecretKeySpec copies the bytes; wipe our copy immediately.
         val key = SecretKeySpec(keyBytes, "AES")
+        keyBytes.fill(0)
 
         val nonce = ByteArray(12).apply { SecureRandom().nextBytes(this) }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, nonce))
 
-        val encryptedBytes = cipher.doFinal(data.toByteArray())
+        val encryptedBytes = cipher.doFinal(data)
 
         val cipherText = encryptedBytes.copyOfRange(0, encryptedBytes.size - 16)
         val mac = encryptedBytes.copyOfRange(encryptedBytes.size - 16, encryptedBytes.size)
@@ -249,7 +251,9 @@ class WalletStorage(private val context: Context) {
     suspend fun decrypt(encryptedData: EncryptedData, pin: String): String = withContext(Dispatchers.Default) {
         val salt = Base64.decode(encryptedData.salt, Base64.NO_WRAP)
         val keyBytes = deriveKey(pin, salt, encryptedData.iterations)
+        // SecretKeySpec copies the bytes; wipe our copy immediately.
         val key = SecretKeySpec(keyBytes, "AES")
+        keyBytes.fill(0)
 
         val nonce = Base64.decode(encryptedData.nonce, Base64.NO_WRAP)
         val cipherText = Base64.decode(encryptedData.cipherText, Base64.NO_WRAP)

@@ -96,7 +96,7 @@ internal suspend fun WalletViewModel.submitWalletTransaction(
                 return null
             }
             val wallet = try {
-                KanariWallet.fromPrivateKey(walletStorage.decrypt(encryptedKey, pin), record.curveType)
+                KanariWallet.fromPrivateKey(walletStorage.decrypt(encryptedKey, pin).encodeToByteArray(), record.curveType)
             } catch (e: Exception) {
                 errorState.value = "Failed to unlock wallet: ${e.message}"
                 return null
@@ -122,9 +122,9 @@ internal suspend fun WalletViewModel.submitWalletTransaction(
 /**
  * PTB counterpart of [submitWalletTransaction]: the build lambda
  * returns a server-prepared programmable transaction; signing and
- * submission go through the signed-BCS endpoint. For zkLogin wallets
+ * submission go through the signed-BCS endpoint. For ZkLogin wallets
  * the build sender is the `ZkLogin:<address>` spelling so the BCS the
- * server signs over carries the zkLogin sender the verifier expects.
+ * server signs over carries the ZkLogin sender the verifier expects.
  */
 internal suspend fun WalletViewModel.submitWalletProgrammableTransaction(
     record: WalletRecord,
@@ -154,7 +154,7 @@ internal suspend fun WalletViewModel.submitWalletProgrammableTransaction(
                 return null
             }
             val wallet = try {
-                KanariWallet.fromPrivateKey(walletStorage.decrypt(encryptedKey, pin), record.curveType)
+                KanariWallet.fromPrivateKey(walletStorage.decrypt(encryptedKey, pin).encodeToByteArray(), record.curveType)
             } catch (e: Exception) {
                 errorState.value = "Failed to unlock wallet: ${e.message}"
                 return null

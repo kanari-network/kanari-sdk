@@ -13,14 +13,8 @@ data class AccountInfo(
     @SerialName("owned_objects") val ownedObjects: List<ObjectInfo>? = null
 ) {
     fun getEffectiveAddress(): String = address ?: owner ?: ""
-    fun getEffectiveBalances(): Map<String, Long> = if (balances.isNotEmpty()) balances else tokenBalances
+    fun getEffectiveBalances(): Map<String, Long> = balances.ifEmpty { tokenBalances }
 }
-
-@Serializable
-data class BalancesResponse(
-    val owner: String? = null,
-    val balances: List<TokenBalance> = emptyList()
-)
 
 // No fallback: decimals comes from API on-chain metadata only.
 // Null = unknown — UI must show raw/unknown, never assume 9/6/0.
@@ -38,20 +32,6 @@ data class TokenBalance(
     fun getEffectiveAmount(): Long = if (amount != 0L) amount else balance
 }
 
-@Serializable
-data class TokenInfo(
-    @SerialName("token_type") val tokenType: String,
-    @SerialName("total_supply") val totalSupply: Long,
-    @SerialName("wallet_visible_supply") val walletVisibleSupply: Long? = null,
-    @SerialName("circulating_supply") val circulatingSupply: Long? = null,
-    @SerialName("object_locked_supply") val objectLockedSupply: Long? = null,
-    @SerialName("accounted_supply") val accountedSupply: Long? = null,
-    val decimals: Int? = null,
-    val symbol: String = "",
-    @SerialName("icon_url") val iconUrl: String? = null,
-    val name: String? = null,
-    val description: String? = null
-)
 
 @Serializable
 data class ObjectInfo(

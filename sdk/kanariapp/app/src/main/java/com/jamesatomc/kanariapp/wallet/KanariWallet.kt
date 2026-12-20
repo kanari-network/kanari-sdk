@@ -8,13 +8,13 @@ class KanariWallet(
 ) {
     val address: String get() = keyPair.address
     val taggedAddress: String get() = keyPair.taggedAddress
-    val privateKey: String get() = keyPair.privateKey
+    val privateKey: ByteArray get() = keyPair.privateKey
     val curveType: String get() = keyPair.curveType
 
     companion object {
 
         suspend fun fromPrivateKey(
-            privateKey: String,
+            privateKey: ByteArray,
             curveName: String = KanariCrypto.DEFAULT_CURVE
         ): KanariWallet {
             val pair = KanariCrypto.importKeypairFromPrivateKey(privateKey, curveName)
