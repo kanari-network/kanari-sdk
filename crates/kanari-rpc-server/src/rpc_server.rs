@@ -26,6 +26,7 @@ use crate::constants::{
     RATE_LIMIT_ERROR_CODE, RATE_LIMIT_MESSAGE, RPC_CONCURRENCY_LIMIT, RPC_RATE_LIMIT_PER_WINDOW,
     RPC_RATE_LIMIT_WINDOW, RPC_RATE_LIMITER_MAX_TRACKED_IPS, RPC_ROUTE_METRICS, RPC_ROUTE_ROOT,
     RPC_ROUTE_RPC, RPC_ROUTE_ZKLOGIN_PK, RPC_ROUTE_ZKLOGIN_SALT, RPC_TIMEOUT_SECS,
+    UNAUTHORIZED_ERROR_CODE,
 };
 
 use crate::{
@@ -121,7 +122,12 @@ fn jsonrpc_error_body(id: u64, code: i32, message: impl Into<String>) -> serde_j
     })
 }
 
-fn client_ip(request: &Request) -> IpAddr {
+/// Client IP honoring `KANARI_RPC_TRUST_PROXY`.
+///
+/// Shared by the rate limiter and the faucet so both bucket requests
+/// identically: two different notions of "client" let a proxy collapse every
+/// user into one faucet cooldown bucket.
+fn forwarded_client_ip(request: &Request) -> Option<IpAddr> {
     let connect_ip = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -140,9 +146,13 @@ fn client_ip(request: &Request) -> IpAddr {
             .and_then(|v| v.split(',').next())
             .and_then(|v| v.trim().parse::<IpAddr>().ok())
     {
-        return ip;
+        return Some(ip);
     }
-    connect_ip.unwrap_or_else(|| IpAddr::from([0, 0, 0, 0]))
+    connect_ip
+}
+
+fn client_ip(request: &Request) -> IpAddr {
+    forwarded_client_ip(request).unwrap_or_else(|| IpAddr::from([0, 0, 0, 0]))
 }
 
 async fn rate_limit_by_ip(
@@ -163,10 +173,10 @@ async fn rate_limit_by_ip(
 
 fn cors_layer() -> CorsLayer {
     match std::env::var("KANARI_RPC_CORS_ORIGIN").ok().as_deref().map(str::trim) {
-        None | Some("") | Some("*") => {
-            CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any)
-        }
-        Some("none") | Some("NONE") => CorsLayer::new(),
+        // Closed by default: a wildcard would let any website drive a local
+        // node from a visitor's browser. Explicit opt-in only.
+        None | Some("") | Some("none") | Some("NONE") => CorsLayer::new(),
+        Some("*") => CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any),
         Some(origin) => {
             let value: header::HeaderValue = origin
                 .parse()
@@ -184,8 +194,75 @@ async fn security_headers(request: Request, next: Next) -> Response {
     response
 }
 
+/// Constant-time token comparison: a byte-by-byte early exit would leak the
+/// token prefix through response timing.
+fn tokens_equal(expected: &[u8], presented: &[u8]) -> bool {
+    if expected.len() != presented.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in expected.iter().zip(presented) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Reject requests without the configured bearer token.
+///
+/// With `KANARI_RPC_AUTH_TOKEN` unset the layer is a no-op: exposure to
+/// non-loopback interfaces is already gated by [`ensure_rpc_bind_safe`].
+async fn require_bearer_token(
+    State(expected): State<Option<std::sync::Arc<str>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(expected) = expected else {
+        return next.run(request).await;
+    };
+    let presented = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            let (scheme, token) = value.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+        });
+    match presented {
+        Some(token) if tokens_equal(expected.as_bytes(), token.as_bytes()) => {
+            next.run(request).await
+        }
+        _ => (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(jsonrpc_error_body(
+                DEFAULT_RPC_ID,
+                UNAUTHORIZED_ERROR_CODE,
+                "Unauthorized: missing or invalid bearer token",
+            )),
+        )
+            .into_response(),
+    }
+}
+
+fn rpc_auth_token_from_env() -> Option<std::sync::Arc<str>> {
+    std::env::var("KANARI_RPC_AUTH_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+        .map(std::sync::Arc::from)
+}
+
 /// Create RPC server router
 pub fn create_router(state: RpcServerState) -> Router {
+    create_router_with_auth_token(state, rpc_auth_token_from_env())
+}
+
+/// Create the router with an explicit bearer token (tests) instead of
+/// reading `KANARI_RPC_AUTH_TOKEN`.
+pub fn create_router_with_auth_token(
+    state: RpcServerState,
+    auth_token: Option<std::sync::Arc<str>>,
+) -> Router {
     let cors = cors_layer();
 
     Router::new()
@@ -195,6 +272,7 @@ pub fn create_router(state: RpcServerState) -> Router {
         .route(RPC_ROUTE_ZKLOGIN_PK, get(handle_zklogin_pk))
         .route(RPC_ROUTE_ZKLOGIN_SALT, post(handle_zklogin_salt))
         .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn_with_state(auth_token, require_bearer_token))
         .layer(RequestBodyLimitLayer::new(MAX_RPC_BODY_BYTES))
         .layer(tower::limit::ConcurrencyLimitLayer::new(RPC_CONCURRENCY_LIMIT))
         .layer(TimeoutLayer::with_status_code(
@@ -210,7 +288,15 @@ pub fn create_router(state: RpcServerState) -> Router {
 /// spam barrier, so request volume must be bounded at the network edge. Tests
 /// keep using [`create_router`] so bursty unit tests are not throttled.
 pub fn create_router_with_anti_spam(state: RpcServerState) -> Router {
-    create_router(state)
+    create_router_with_anti_spam_and_auth_token(state, rpc_auth_token_from_env())
+}
+
+/// [`create_router_with_anti_spam`] with an explicit bearer token (tests).
+pub fn create_router_with_anti_spam_and_auth_token(
+    state: RpcServerState,
+    auth_token: Option<std::sync::Arc<str>>,
+) -> Router {
+    create_router_with_auth_token(state, auth_token)
         .layer(middleware::from_fn_with_state(RpcRateLimiter::default(), rate_limit_by_ip))
 }
 
@@ -220,8 +306,7 @@ async fn handle_rpc(State(state): State<RpcServerState>, req: Request) -> impl I
     // extractors are not supported for `ConnectInfo` in axum 0.8, and a
     // required `ConnectInfo` extractor would 500 every router-level test that
     // posts without connect info.
-    let client_ip =
-        req.extensions().get::<ConnectInfo<SocketAddr>>().map(|info| info.0.ip().to_string());
+    let client_ip = forwarded_client_ip(&req).map(|ip| ip.to_string());
     let is_json =
         req.headers().get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).is_some_and(
             |value| {
@@ -276,26 +361,25 @@ async fn handle_rpc(State(state): State<RpcServerState>, req: Request) -> impl I
         };
     debug!("RPC request: method={}, id={}", request.method, request.id);
 
-    let _vm_permit = if is_vm_heavy_rpc(&request.method) {
-        match VM_RPC_PERMIT.try_acquire() {
-            Ok(permit) => Some(permit),
-            Err(_) => {
-                return (
-                    StatusCode::OK,
-                    Json(invalid_params_response(
+    let request_id = request.id;
+    let is_vm_heavy = is_vm_heavy_rpc(&request.method);
+    let dispatch = async move {
+        // Hold the VM permit for the duration of the work, not of the HTTP
+        // handler: a timed-out request keeps running in the blocking pool and
+        // must keep accounting for its slot.
+        let _vm_permit = if is_vm_heavy {
+            match VM_RPC_PERMIT.try_acquire() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    return invalid_params_response(
                         request.id,
                         crate::constants::VM_RPC_CAPACITY_ERROR,
-                    )),
-                )
-                    .into_response();
+                    );
+                }
             }
-        }
-    } else {
-        None
-    };
-
-    let request_id = request.id;
-    let dispatch = async move {
+        } else {
+            None
+        };
         // Dispatch the request to the appropriate handler based on the method name
         match request.method.as_str() {
             // Account & Balance
@@ -432,6 +516,12 @@ async fn handle_rpc(State(state): State<RpcServerState>, req: Request) -> impl I
 /// ceremony PK file; unset/missing yields 404 so clients fall back to the
 /// linkable JWT bundle path. This is the distribution leg of the prover
 /// infrastructure (clients cache the ~42 MiB file locally).
+/// Cached proving key bytes: the file is immutable public material and can be
+/// tens of MiB, so re-reading it per request (×128 concurrent) was an
+/// unauthenticated memory-exhaustion vector.
+static ZKLOGIN_PK_CACHE: std::sync::Mutex<Option<(std::path::PathBuf, axum::body::Bytes)>> =
+    std::sync::Mutex::new(None);
+
 async fn handle_zklogin_pk(State(state): State<RpcServerState>) -> Response {
     let Some(path) = state.zklogin_pk_path.as_ref() else {
         return (
@@ -441,35 +531,55 @@ async fn handle_zklogin_pk(State(state): State<RpcServerState>) -> Response {
         )
             .into_response();
     };
-    match tokio::fs::metadata(path).await {
-        Ok(meta) if meta.len() <= MAX_ZKLOGIN_PK_BYTES as u64 => {}
-        Ok(_) => {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-                "configured proving key exceeds size cap",
-            )
-                .into_response();
+    let cached = {
+        let guard = ZKLOGIN_PK_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .filter(|(cached_path, _)| cached_path == path)
+            .map(|(_, bytes)| bytes.clone())
+    };
+    let bytes = match cached {
+        Some(bytes) => bytes,
+        None => {
+            match tokio::fs::metadata(path).await {
+                Ok(meta) if meta.len() <= MAX_ZKLOGIN_PK_BYTES as u64 => {}
+                Ok(_) => {
+                    return (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                        "configured proving key exceeds size cap",
+                    )
+                        .into_response();
+                }
+                Err(_) => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                        "proving key file not found",
+                    )
+                        .into_response();
+                }
+            }
+            match tokio::fs::read(path).await {
+                Ok(file_bytes) => {
+                    let bytes = axum::body::Bytes::from(file_bytes);
+                    let mut guard =
+                        ZKLOGIN_PK_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *guard = Some((path.clone(), bytes.clone()));
+                    bytes
+                }
+                Err(_) => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                        "proving key file not found",
+                    )
+                        .into_response();
+                }
+            }
         }
-        Err(_) => {
-            return (
-                StatusCode::NOT_FOUND,
-                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-                "proving key file not found",
-            )
-                .into_response();
-        }
-    }
-    match tokio::fs::read(path).await {
-        Ok(bytes) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/octet-stream")], bytes)
-            .into_response(),
-        Err(_) => (
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            "proving key file not found",
-        )
-            .into_response(),
-    }
+    };
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
 }
 
 /// Salt-service request body (hex fields decode fail-closed).
@@ -557,15 +667,31 @@ async fn handle_zklogin_salt(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let current_epoch = state.engine.get_stats().epoch;
 
-    let mut guard = service.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    match guard.resolve_salt(
-        &salt_req,
-        &pinned_jwks,
-        &policy.allowed_issuers,
-        &policy.allowed_audiences,
-        now_secs,
-    ) {
+    // Run the CPU-bound JWT/RSA verification on the blocking pool: this route
+    // is not dispatched through `run_rpc_dispatch`, and locking a std mutex on
+    // a Tokio worker would stall the runtime under concurrent requests. The
+    // guard is created inside the blocking task (MutexGuard is not Send).
+    let service_for_task = service.clone();
+    let allowed_issuers = policy.allowed_issuers.clone();
+    let allowed_audiences = policy.allowed_audiences.clone();
+    let verified = tokio::task::spawn_blocking(move || {
+        let mut guard = service_for_task.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.resolve_salt(
+            &salt_req,
+            &pinned_jwks,
+            &allowed_issuers,
+            &allowed_audiences,
+            now_secs,
+            current_epoch,
+        )
+    })
+    .await
+    .unwrap_or_else(|error| {
+        Err(SignatureError::InvalidFormat(format!("salt verification task failed: {error}")))
+    });
+    match verified {
         Ok(salt) => Json(serde_json::json!({ "salt_hex": hex::encode(salt) })).into_response(),
         Err(SignatureError::InvalidFormat(_)) | Err(SignatureError::InvalidPublicKey(_)) => (
             StatusCode::BAD_REQUEST,
@@ -630,8 +756,19 @@ fn ensure_rpc_bind_safe(addr: &str) -> Result<()> {
 
 /// Start RPC server
 pub async fn start_server(engine: Arc<BlockchainEngine>, addr: &str) -> Result<()> {
+    start_server_with_auth_token(engine, addr, rpc_auth_token_from_env()).await
+}
+
+/// Start RPC server with an explicit bearer token (tests). `None` keeps the
+/// server open; production callers use [`start_server`] which reads
+/// `KANARI_RPC_AUTH_TOKEN`.
+pub async fn start_server_with_auth_token(
+    engine: Arc<BlockchainEngine>,
+    addr: &str,
+    auth_token: Option<std::sync::Arc<str>>,
+) -> Result<()> {
     let state = RpcServerState::new(engine);
-    let app = create_router_with_anti_spam(state);
+    let app = create_router_with_anti_spam_and_auth_token(state, auth_token);
     ensure_rpc_bind_safe(addr)?;
 
     info!("Starting RPC server on {}", addr);
@@ -655,6 +792,21 @@ pub async fn start_server_with_transaction_broadcaster(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
 
+    Ok(())
+}
+
+/// Serve the RPC app on an already-bound listener.
+///
+/// Lets the caller bind first and fail fast on an unbindable address instead
+/// of logging "ready" for a server that never started.
+pub async fn start_server_on_listener(
+    listener: tokio::net::TcpListener,
+    engine: Arc<BlockchainEngine>,
+    broadcaster: impl Fn(SignedTransaction) -> Result<()> + Send + Sync + 'static,
+) -> Result<()> {
+    let state = RpcServerState::with_transaction_broadcaster(engine, broadcaster);
+    let app = create_router_with_anti_spam(state);
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 

@@ -60,7 +60,7 @@ fn build_object_info(id: String, obj: kanari_adapter::changeset::CreatedObject) 
         id,
         owner: format!("{:#x}", obj.owner),
         owner_kind: obj.owner_kind,
-        type_: obj.type_,
+        type_: obj.type_name,
         data: obj.data,
         version: obj.version,
         digest: Some(digest),
@@ -238,21 +238,37 @@ pub async fn handle_get_owned_objects(state: &RpcServerState, request: &RpcReque
         }
     };
 
-    // Filter objects by type if specified
+    // Filter objects by type if specified, bounded by the page size.
+    let limit = req
+        .limit
+        .unwrap_or(crate::constants::DEFAULT_OBJECT_PAGE_SIZE)
+        .clamp(1, crate::constants::MAX_OBJECT_PAGE_SIZE);
     let mut objects = Vec::new();
+    let mut next_cursor = None;
+    let mut past_cursor = req.cursor.is_none();
     for uid in owned_ids {
+        if !past_cursor {
+            if Some(uid.as_str()) == req.cursor.as_deref() {
+                past_cursor = true;
+            }
+            continue;
+        }
         if let Ok(Some(obj)) = state_guard.get_object(&uid) {
             // If object_type filter is specified, check if it matches.
             // Compare normalized forms so padding differences between
             // the filter and the stored type cannot hide matches.
             if let Some(ref filter_type) = req.object_type
-                && !normalize_object_type_name(&obj.type_)
+                && !normalize_object_type_name(&obj.type_name)
                     .contains(&normalize_object_type_name(filter_type))
             {
                 continue;
             }
 
-            objects.push(build_object_info(uid, obj));
+            objects.push(build_object_info(uid.clone(), obj));
+            if objects.len() >= limit {
+                next_cursor = Some(uid);
+                break;
+            }
         }
     }
 
@@ -266,6 +282,7 @@ pub async fn handle_get_owned_objects(state: &RpcServerState, request: &RpcReque
                 object_changes_hint: "Use kanari_getObject for object-first reads and transaction effects for mutations".to_string(),
             }),
             objects,
+            next_cursor,
         },
     )
 }
@@ -281,8 +298,20 @@ pub async fn handle_get_objects_by_type(
             Err(response) => return *response,
         };
 
-    let objects = match state.engine.get_objects_by_type(&req.object_type) {
-        Ok(objects) => objects,
+    let limit = req
+        .limit
+        .unwrap_or(crate::constants::DEFAULT_OBJECT_PAGE_SIZE)
+        .clamp(1, crate::constants::MAX_OBJECT_PAGE_SIZE);
+    let (objects, next_cursor) = match state.engine.query_objects_paged(
+        None,
+        None,
+        Some(&req.object_type),
+        None,
+        None,
+        Some(limit),
+        req.cursor.as_deref(),
+    ) {
+        Ok(page) => page,
         Err(e) => {
             return internal_error_response(
                 request.id,
@@ -293,7 +322,7 @@ pub async fn handle_get_objects_by_type(
 
     respond_with_serialize(
         request.id,
-        kanari_rpc_api::OwnedObjectsResponse { objects, summary: None },
+        kanari_rpc_api::OwnedObjectsResponse { objects, summary: None, next_cursor },
     )
 }
 
@@ -302,15 +331,21 @@ pub async fn handle_get_objects(state: &RpcServerState, request: &RpcRequest) ->
         Ok(r) => r,
         Err(response) => return *response,
     };
+    let limit = req
+        .limit
+        .unwrap_or(crate::constants::DEFAULT_OBJECT_PAGE_SIZE)
+        .clamp(1, crate::constants::MAX_OBJECT_PAGE_SIZE);
 
-    let objects = match state.engine.query_objects(
+    let (objects, next_cursor) = match state.engine.query_objects_paged(
         req.owner.as_deref(),
         req.owner_kind,
         req.object_type.as_deref(),
         req.min_version,
         req.max_version,
+        Some(limit),
+        req.cursor.as_deref(),
     ) {
-        Ok(objects) => objects,
+        Ok(page) => page,
         Err(e) => {
             return internal_error_response(request.id, format!("Failed to query objects: {}", e));
         }
@@ -327,6 +362,7 @@ pub async fn handle_get_objects(state: &RpcServerState, request: &RpcRequest) ->
                         .to_string(),
             }),
             objects,
+            next_cursor,
         },
     )
 }
@@ -423,7 +459,7 @@ mod tests {
             owner_kind: ObjectOwnerKind::address_owner(&owner),
             uid: None,
             id: None,
-            type_: "0x2::coin::Coin<0x2::kanari::KANARI>".to_string(),
+            type_name: "0x2::coin::Coin<0x2::kanari::KANARI>".to_string(),
             data: vec![7u8; 40],
             version: 3,
         };

@@ -79,37 +79,19 @@ fn collect_fungible_asset_holders(
     }
 
     let token_type = CoinModule::normalize_token_type(token_type);
-    let mut balances: Vec<(AccountAddress, u64)> = Vec::new();
 
-    // Holder membership is derived directly from canonical coin objects.
-    let candidates: Vec<AccountAddress> =
-        state_guard.token_holder_set(&token_type)?.into_iter().collect();
-
-    // Resolve balances in parallel: per-owner resolution walks each
-    // owner's coin objects, and a popular token can have many holders.
-    // Indexed collect preserves candidate order; the sort below makes the
-    // final order canonical regardless.
-    let resolved: Vec<Option<(AccountAddress, u64)>> = {
-        use rayon::prelude::*;
-        candidates
-            .par_iter()
-            .map(|owner| -> anyhow::Result<Option<(AccountAddress, u64)>> {
-                if !is_public_asset_holder(owner) {
-                    return Ok(None);
-                }
-                let balance = state_guard.resolve_owner_token_balance(*owner, &token_type)?;
-                Ok((balance > 0).then_some((*owner, balance)))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?
-    };
-    for (owner, balance) in resolved.into_iter().flatten() {
-        if let Some(cursor) = cursor
-            && !holder_after_cursor(balance, &owner.to_hex_literal(), cursor)
-        {
-            continue;
-        }
-        balances.push((owner, balance));
-    }
+    // Holder membership is derived directly from canonical coin objects. One
+    // resolution pass feeds both membership and balances (the previous code
+    // resolved every holder twice: once for the set, once in parallel).
+    let holder_balances = state_guard.token_holder_balances(&token_type)?;
+    let mut balances: Vec<(AccountAddress, u64)> = holder_balances
+        .into_iter()
+        .filter(|(owner, _)| is_public_asset_holder(owner))
+        .filter(|(owner, balance)| match cursor {
+            Some(cursor) => holder_after_cursor(*balance, &owner.to_hex_literal(), cursor),
+            None => true,
+        })
+        .collect();
 
     balances.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     // Fetch one extra to know whether another page exists.
@@ -135,7 +117,7 @@ fn collect_fungible_asset_holders(
             let mut count = 0usize;
             for object_id in state_guard.get_owned_objects(&owner)? {
                 if let Some(object) = state_guard.get_object(&object_id)?
-                    && CoinModule::is_coin_type_for(&object.type_, &token_type)
+                    && CoinModule::is_coin_type_for(&object.type_name, &token_type)
                 {
                     count += 1;
                 }
@@ -234,13 +216,18 @@ pub async fn handle_get_owner_balances(
 /// Handle list tokens request. Token types are derived from canonical `Coin<T>`
 /// objects plus treasury indexes; no supply cache is consulted.
 pub async fn handle_list_tokens(state: &RpcServerState, request: &RpcRequest) -> RpcResponse {
-    let state_guard = state.engine.state_read();
+    // Snapshot-clone and release the live state lock immediately: the two full
+    // object scans below must not block checkpoint/state writes.
+    let state_snapshot = {
+        let state_guard = state.engine.state_read();
+        state_guard.clone()
+    };
 
-    let token_types = state_guard.known_token_types().unwrap_or_default();
+    let token_types = state_snapshot.known_token_types().unwrap_or_default();
 
     // Batch: one object pass for all tokens instead of one full scan each.
     let ordered_types: Vec<String> = token_types.into_iter().collect();
-    let summaries = match state_guard.token_supply_summaries(&ordered_types) {
+    let summaries = match state_snapshot.token_supply_summaries(&ordered_types) {
         Ok(summaries) => summaries,
         Err(e) => {
             warn!("[RPC] Failed to build supply summaries: {}", e);
@@ -251,17 +238,17 @@ pub async fn handle_list_tokens(state: &RpcServerState, request: &RpcRequest) ->
         .into_iter()
         .map(|summary| {
             let token_type = summary.token_type.clone();
-            let db_symbol = state_guard.get_token_symbol(&token_type).unwrap_or(None);
+            let db_symbol = state_snapshot.get_token_symbol(&token_type).unwrap_or(None);
             let symbol = db_symbol.unwrap_or_else(|| extract_symbol(&token_type));
 
-            let name = state_guard
+            let name = state_snapshot
                 .get_token_name(&token_type)
                 .unwrap_or(None)
                 .unwrap_or_else(|| symbol.clone());
 
-            let description = state_guard.get_token_description(&token_type).unwrap_or(None);
+            let description = state_snapshot.get_token_description(&token_type).unwrap_or(None);
 
-            let icon_url = state_guard.get_token_icon_url(&token_type).unwrap_or(None);
+            let icon_url = state_snapshot.get_token_icon_url(&token_type).unwrap_or(None);
 
             serde_json::json!({
                 "token_type": summary.token_type,
@@ -270,7 +257,7 @@ pub async fn handle_list_tokens(state: &RpcServerState, request: &RpcRequest) ->
                 "circulating_supply": summary.wallet_visible_supply,
                 "object_locked_supply": summary.object_locked_supply,
                 "accounted_supply": summary.accounted_supply,
-                "decimals": get_token_decimals(&state_guard, &token_type),
+                "decimals": get_token_decimals(&state_snapshot, &token_type),
                 "symbol": symbol,
                 "name": name,
                 "description": description,

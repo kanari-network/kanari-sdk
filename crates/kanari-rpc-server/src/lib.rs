@@ -32,8 +32,9 @@ pub(crate) use rpc_runtime::run_rpc_dispatch;
 #[cfg(test)]
 pub(crate) use rpc_server::RpcRateLimiter;
 pub use rpc_server::{
-    create_router, create_router_with_anti_spam, start_server,
-    start_server_with_transaction_broadcaster,
+    create_router, create_router_with_anti_spam, create_router_with_anti_spam_and_auth_token,
+    create_router_with_auth_token, start_server, start_server_on_listener,
+    start_server_with_auth_token, start_server_with_transaction_broadcaster,
 };
 
 type TransactionBroadcaster = Arc<dyn Fn(SignedTransaction) -> Result<()> + Send + Sync>;

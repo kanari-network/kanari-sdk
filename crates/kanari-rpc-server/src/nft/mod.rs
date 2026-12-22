@@ -154,7 +154,7 @@ fn parse_collection_fields(
     let mut website_url = String::new();
     let mut max_supply = 0u64;
 
-    if CollectionModule::is_collection_type(&obj.type_)
+    if CollectionModule::is_collection_type(&obj.type_name)
         && let Ok(parsed) = bcs::from_bytes::<ParsedCollection>(&obj.data)
     {
         name = move_str_to_string(&parsed.name);
@@ -205,20 +205,20 @@ pub async fn handle_get_owned_nfts(state: &RpcServerState, request: &RpcRequest)
                 if Address::parse_to_account_address(owner).ok() == Some(addr))
             && (collection_nft_ids.contains(&id)
                     || obj
-                        .type_
+                        .type_name
                         .ends_with(&format!(
                         "::{}::{}",
                         CollectionModule::NFT_MODULE,
                         CollectionModule::NFT_STRUCT
                     ))
-                    || Krc721Module::is_nft_object_type(&obj.type_))
+                    || Krc721Module::is_nft_object_type(&obj.type_name))
         {
             nfts.push(json!({
                 "object_id": id,
-                "type": obj.type_,
+                "type": obj.type_name,
                 "owner": owner,
                 "version": obj.version,
-                "parsed": parse_any_nft(&obj.type_, &obj.data),
+                "parsed": parse_any_nft(&obj.type_name, &obj.data),
                 "data": obj.data,
             }));
         }
@@ -242,7 +242,7 @@ pub async fn handle_list_collections(state: &RpcServerState, request: &RpcReques
 
             collections.push(serde_json::json!({
                 "id": id,
-                "type": obj.type_,
+                "type": obj.type_name,
                 "name": name,
                 "description": description,
                 "banner_url": banner_url,
@@ -276,8 +276,8 @@ pub async fn handle_get_nfts_by_collection(
         if let Ok(Some(obj)) = state_guard.get_object(&id) {
             nfts.push(serde_json::json!({
                 "object_id": id,
-                "type": obj.type_,
-                "parsed": parse_any_nft(&obj.type_, &obj.data),
+                "type": obj.type_name,
+                "parsed": parse_any_nft(&obj.type_name, &obj.data),
                 "data": obj.data,
             }));
         }

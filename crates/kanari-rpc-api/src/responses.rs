@@ -25,6 +25,10 @@ pub struct OwnedObjectsResponse {
     pub objects: Vec<ObjectInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<OwnerObjectSummary>,
+    /// Opaque cursor for the next page: pass it back as `cursor`. `None`
+    /// means this page reached the end of the matching set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -108,7 +108,7 @@ pub async fn handle_get_owned_krc1155_balances(
         if let Ok(Some(obj)) = state_guard.get_object(&id)
             && matches!(&obj.owner_kind, ObjectOwnerKind::AddressOwner(o)
                 if Address::parse_to_account_address(o).ok() == Some(addr))
-            && Krc1155Module::is_krc1155_object_type(&obj.type_)
+            && Krc1155Module::is_krc1155_object_type(&obj.type_name)
         {
             let token_type =
                 Krc1155Module::token_type_from_balance_bcs(&obj.data).map(|a| format!("{:#x}", a));
@@ -161,10 +161,10 @@ pub async fn handle_get_krc1155_token_type(
 
     let state_guard = state.engine.state_read();
     match state_guard.get_object(&id) {
-        Ok(Some(obj)) if Krc1155Module::is_token_type_object_type(&obj.type_) => {
+        Ok(Some(obj)) if Krc1155Module::is_token_type_object_type(&obj.type_name) => {
             let mut result = json!({
                 "object_id": id,
-                "type": obj.type_,
+                "type": obj.type_name,
                 "data": obj.data,
             });
             if let Some(details) = parse_token_type(&obj.data)

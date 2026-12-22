@@ -115,13 +115,15 @@ impl RpcClient {
             id: self.next_id(),
         };
 
-        let response = self
-            .client
-            .post(&self.url)
-            .json(&request)
-            .send()
-            .await
-            .context("Failed to send request")?;
+        let mut builder = self.client.post(&self.url).json(&request);
+        // The node enforces KANARI_RPC_AUTH_TOKEN when configured: forward it
+        // so CLI commands work against a secured node.
+        if let Ok(token) = std::env::var("KANARI_RPC_AUTH_TOKEN")
+            && !token.trim().is_empty()
+        {
+            builder = builder.bearer_auth(token.trim());
+        }
+        let response = builder.send().await.context("Failed to send request")?;
 
         let rpc_response: RpcResponse =
             response.json().await.context("Failed to parse response")?;

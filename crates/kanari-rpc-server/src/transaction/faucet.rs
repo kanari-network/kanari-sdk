@@ -89,6 +89,10 @@ struct FaucetService {
     sender_tagged: String,
     last_claim: Mutex<HashMap<String, Instant>>,
     last_claim_ip: Mutex<HashMap<String, Instant>>,
+    /// Tx hash reserved per cooldown key (recipient address, or `ip:<addr>`).
+    /// A claim that never commits must not keep the cooldown: the reservation
+    /// is released once the transaction is neither pending nor committed.
+    claim_reservations: Mutex<HashMap<String, Vec<u8>>>,
     /// Serializes claims across awaits (must be an async mutex: the guard is
     /// held while waiting for checkpoint commits, and a `std` guard there
     /// would make the handler future `!Send`).
@@ -120,10 +124,19 @@ fn cooldown_remaining(
     })
 }
 
-/// Record a claim, first dropping expired entries when the log is full.
+/// Record a claim, first dropping expired entries when the log is full and
+/// evicting the oldest live entry if it is still full, so the cap is a real
+/// bound rather than a pruning hint.
 fn record_claim(log: &mut HashMap<String, Instant>, key: String, now: Instant, cooldown: Duration) {
     if log.len() >= MAX_IP_LOG_ENTRIES {
         log.retain(|_, seen| now.saturating_duration_since(*seen) < cooldown);
+        while log.len() >= MAX_IP_LOG_ENTRIES {
+            let Some(oldest) = log.iter().min_by_key(|(_, seen)| **seen).map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            log.remove(&oldest);
+        }
     }
     log.insert(key, now);
 }
@@ -155,6 +168,7 @@ fn faucet_service() -> Option<Arc<FaucetService>> {
                 sender_tagged,
                 last_claim: Mutex::new(HashMap::new()),
                 last_claim_ip: Mutex::new(HashMap::new()),
+                claim_reservations: Mutex::new(HashMap::new()),
                 claim_lock: tokio::sync::Mutex::new(()),
             });
             let _ = SERVICE.set(service.clone());
@@ -292,17 +306,133 @@ async fn mint_leg(
     hex::decode(hash_hex).context("Faucet submit returned an invalid hash")
 }
 
+/// Why a claim was refused after it reached the serialized section.
+enum ClaimError {
+    Cooldown(String),
+    Failed(anyhow::Error),
+}
+
 async fn execute_claim(
     state: &RpcServerState,
     service: &FaucetService,
     request_id: u64,
     recipient: &str,
-) -> Result<Vec<Vec<u8>>> {
-    // Serialize claims because they mutate the same shared cap.
+    client_ip: Option<&str>,
+) -> Result<Vec<Vec<u8>>, ClaimError> {
+    // Serialize claims because they mutate the same shared cap AND so the
+    // cooldown check + record is atomic: checking before this lock let
+    // concurrent requests for one key all pass and mint.
     let _guard = service.claim_lock.lock().await;
-    let cap = shared_cap_id(state)?;
-    let hash = mint_leg(state, service, request_id, &cap, recipient, CLAIM_AMOUNT).await?;
-    Ok(vec![hash])
+    // Release cooldowns whose submitted transaction can no longer commit
+    // (dropped from the mempool without a committed effect). Without this a
+    // mint that was admitted but failed execution locks the address out for
+    // the whole cooldown, which contradicts recording only real claims.
+    {
+        let dead: Vec<String> = {
+            let reservations = lock_reservations(&service.claim_reservations);
+            reservations
+                .iter()
+                .filter(|(_, hash)| reservation_is_dead(state, hash))
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        for key in dead {
+            lock_reservations(&service.claim_reservations).remove(&key);
+            if let Some(ip) = key.strip_prefix("ip:") {
+                lock_claim_log(&service.last_claim_ip).remove(ip);
+            } else {
+                lock_claim_log(&service.last_claim).remove(&key);
+            }
+        }
+    }
+    {
+        let log = lock_claim_log(&service.last_claim);
+        if let Some(wait) = cooldown_remaining(&log, recipient, service.config.cooldown) {
+            return Err(ClaimError::Cooldown(format!(
+                "Cooldown active for this address, try again in {}s",
+                wait.as_secs()
+            )));
+        }
+    }
+    if let Some(ip) = client_ip {
+        let log = lock_claim_log(&service.last_claim_ip);
+        if let Some(wait) = cooldown_remaining(&log, ip, service.config.ip_cooldown) {
+            return Err(ClaimError::Cooldown(format!(
+                "Cooldown active for this network address, try again in {}s",
+                wait.as_secs()
+            )));
+        }
+    }
+    let cap = shared_cap_id(state).map_err(ClaimError::Failed)?;
+    // Reserve the cooldown before minting: the claim lock serializes claims,
+    // so a concurrent request must observe the reservation even while the
+    // first submission is still in flight. Released again if the mint fails.
+    //
+    // The reservation is capped at submission acceptance, not at commit: the
+    // `kanari_callFunction` response only reports mempool admission
+    // (`committed: false`), the RPC layer has no commit notification to await,
+    // and this request is cancelled by the router's 30s timeout while a
+    // checkpoint can take longer under load. Polling for the commit here would
+    // hold the claim lock and serialize every claim behind one slow mint;
+    // tracking it afterwards would need a background task plus durable state,
+    // while this cooldown log is in-memory and resets on restart anyway. A
+    // mint that is admitted but later fails execution therefore keeps its
+    // reservation until the cooldown expires (fail-closed: a failing mint
+    // cannot be used to farm free attempts).
+    let now = Instant::now();
+    record_claim(
+        &mut lock_claim_log(&service.last_claim),
+        recipient.to_string(),
+        now,
+        service.config.cooldown,
+    );
+    if let Some(ip) = client_ip {
+        record_claim(
+            &mut lock_claim_log(&service.last_claim_ip),
+            ip.to_string(),
+            now,
+            service.config.ip_cooldown,
+        );
+    }
+    match mint_leg(state, service, request_id, &cap, recipient, CLAIM_AMOUNT).await {
+        Ok(hash) => {
+            // Track what the cooldown now guards: the next claim for either
+            // key can release it as soon as this tx is dead.
+            {
+                let mut reservations = lock_reservations(&service.claim_reservations);
+                reservations.insert(recipient.to_string(), hash.clone());
+                if let Some(ip) = client_ip {
+                    reservations.insert(format!("ip:{ip}"), hash.clone());
+                }
+            }
+            Ok(vec![hash])
+        }
+        Err(error) => {
+            // Nothing was submitted: release the reservation so the address
+            // can retry immediately.
+            lock_claim_log(&service.last_claim).remove(recipient);
+            if let Some(ip) = client_ip {
+                lock_claim_log(&service.last_claim_ip).remove(ip);
+            }
+            Err(ClaimError::Failed(error))
+        }
+    }
+}
+
+fn lock_reservations(
+    mutex: &Mutex<HashMap<String, Vec<u8>>>,
+) -> std::sync::MutexGuard<'_, HashMap<String, Vec<u8>>> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A reservation is dead when its transaction is neither pending nor
+/// committed: it was dropped from the pool or failed before committing.
+fn reservation_is_dead(state: &RpcServerState, hash: &[u8]) -> bool {
+    if state.engine.has_pending_transaction(hash) {
+        return false;
+    }
+    let chain = state.engine.blockchain.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    chain.get_transaction_location_with_effect(hash).is_none()
 }
 
 pub async fn handle_faucet_usd_status(request: &crate::RpcRequest) -> RpcResponse {
@@ -382,22 +512,13 @@ pub async fn handle_request_usd_faucet(
     }
 
     // NOTE: the router applies a global 30s timeout. A claim that outlives it
-    // (slow checkpoints) is cancelled mid-flight: leg 1 may already be
-    // committed while leg 2 never builds. Cooldown is recorded only on full
-    // success, so the client can safely retry (worst case: extra devnet USD).
-    match execute_claim(state, &service, request.id, &recipient).await {
+    // (slow checkpoints) is cancelled mid-flight. The cooldown was reserved
+    // under the claim lock before submission and is released only when
+    // submission itself fails, so a cancelled or later-failed mint stays
+    // rate-limited (see `execute_claim` for why commit-time tracking is not
+    // possible here).
+    match execute_claim(state, &service, request.id, &recipient, client_ip).await {
         Ok(hashes) => {
-            let now = Instant::now();
-            record_claim(
-                &mut lock_claim_log(&service.last_claim),
-                recipient.clone(),
-                now,
-                service.config.cooldown,
-            );
-            if let Some(ip) = client_ip {
-                let mut log = lock_claim_log(&service.last_claim_ip);
-                record_claim(&mut log, ip.to_string(), now, service.config.ip_cooldown);
-            }
             let leg_hashes: Vec<String> = hashes.iter().map(hex::encode).collect();
             let total = CLAIM_AMOUNT;
             respond_with_serialize(
@@ -413,7 +534,8 @@ pub async fn handle_request_usd_faucet(
                 },
             )
         }
-        Err(error) => {
+        Err(ClaimError::Cooldown(message)) => invalid_params_response(request.id, message),
+        Err(ClaimError::Failed(error)) => {
             internal_error_response(request.id, format!("Faucet claim failed: {error:#}"))
         }
     }
@@ -458,6 +580,39 @@ mod tests {
         assert_eq!(cooldown_remaining(&log, "old", cooldown), None);
     }
 
+    #[tokio::test]
+    async fn execute_claim_refuses_while_address_cooldown_is_reserved() {
+        use kanari_crypto::keys::generate_keypair;
+
+        let state = RpcServerState::new(Arc::new(
+            kanari_core::BlockchainEngine::new_in_memory().expect("in-memory engine"),
+        ));
+        let keypair = generate_keypair(CurveType::K256).expect("sponsor keypair");
+        let recipient = format!("0x{}", "ab".repeat(32));
+        let service = FaucetService {
+            config: FaucetConfig {
+                sponsor_key: "test".to_string(),
+                cooldown: Duration::from_secs(60),
+                ip_cooldown: Duration::from_secs(60),
+            },
+            sender_tagged: keypair.tagged_address(),
+            keypair,
+            last_claim: Mutex::new(HashMap::from([(recipient.clone(), Instant::now())])),
+            claim_reservations: Mutex::new(HashMap::new()),
+            last_claim_ip: Mutex::new(HashMap::new()),
+            claim_lock: tokio::sync::Mutex::new(()),
+        };
+
+        // The reservation is taken before minting, so a concurrent claim for
+        // the same address is refused without touching the chain.
+        match execute_claim(&state, &service, 1, &recipient, None).await {
+            Err(ClaimError::Cooldown(message)) => {
+                assert!(message.contains("Cooldown active for this address"), "{message}");
+            }
+            _ => panic!("a reserved address must be refused before minting"),
+        }
+    }
+
     #[test]
     fn ip_claim_log_is_memory_bounded() {
         let mut log = HashMap::new();
@@ -466,10 +621,11 @@ mod tests {
         for n in 0..MAX_IP_LOG_ENTRIES {
             log.insert(format!("10.0.0.{n}"), now);
         }
-        // Full log of live entries keeps its size (no silent drops); expired
-        // entries are pruned instead.
+        // Full log of live entries stays capped: the oldest entry is
+        // evicted so memory cannot grow without bound.
         record_claim(&mut log, "10.9.9.9".to_string(), now, cooldown);
-        assert_eq!(log.len(), MAX_IP_LOG_ENTRIES + 1);
+        assert_eq!(log.len(), MAX_IP_LOG_ENTRIES);
+        assert!(log.contains_key("10.9.9.9"));
 
         let mut stale = HashMap::new();
         for n in 0..MAX_IP_LOG_ENTRIES {

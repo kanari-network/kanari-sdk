@@ -120,13 +120,12 @@ pub async fn handle_get_smt_status(state: &RpcServerState, request: &RpcRequest)
         }
     };
 
-    let _permit = if req.audit {
-        match try_acquire_expensive_rpc(request.id) {
-            Ok(permit) => Some(permit),
-            Err(response) => return *response,
-        }
-    } else {
-        None
+    // `smt_status` always recomputes the canonical state root (the audit flag
+    // only adds the root comparison), so every call is expensive and must be
+    // permit-gated, not just the audit variant.
+    let _permit = match try_acquire_expensive_rpc(request.id) {
+        Ok(permit) => permit,
+        Err(response) => return *response,
     };
 
     match state.engine.smt_status(req.audit) {

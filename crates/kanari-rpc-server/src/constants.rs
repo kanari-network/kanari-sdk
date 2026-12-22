@@ -23,6 +23,12 @@ pub const RPC_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(1);
 pub const RPC_RATE_LIMIT_PER_WINDOW: u32 = 200;
 pub const RPC_RATE_LIMITER_MAX_TRACKED_IPS: usize = 10_000;
 pub const RATE_LIMIT_ERROR_CODE: i32 = -32005;
+/// JSON-RPC error code for a missing or invalid bearer token.
+pub const UNAUTHORIZED_ERROR_CODE: i32 = -32001;
+/// Default page size for object-listing RPC methods.
+pub const DEFAULT_OBJECT_PAGE_SIZE: usize = 100;
+/// Hard cap on a page, regardless of a client-supplied limit.
+pub const MAX_OBJECT_PAGE_SIZE: usize = 1000;
 pub const RATE_LIMIT_MESSAGE: &str = "Rate limit exceeded; retry later";
 
 /// Common transaction/RPC defaults.
