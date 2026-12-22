@@ -27,7 +27,7 @@ param(
 
     [string]$KeystorePath = 'C:\Users\TaroPukpui\.kanari\kanari_config\kanari.keystore',
 
-    [string]$Password = '***REMOVED-SECRET***',
+    [string]$Password = '',
 
     [switch]$SkipBuild
 )

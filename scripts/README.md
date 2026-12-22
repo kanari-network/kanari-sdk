@@ -76,16 +76,9 @@ cargo build -p kanari-benchmarks --release
 | `KANARI_BENCH_ROCKSDB_FLUSH_PROFILE`   | Enable flush metrics                       | `run-persistent-rocksdb-benchmark-profile.ps1`              |
 | `KANARI_BENCH_ROCKSDB_COMPACT_PROFILE` | Enable compaction metrics                  | `run-persistent-rocksdb-benchmark-profile.ps1`              |
 
-Core strictness knobs are inherited by spawned nodes if you set them before
-launching a runner:
-
-```powershell
-$env:KANARI_OWNED_FASTPATH_STRICT_FINALIZE = '1'
-$env:KANARI_POST_APPLY_SUPPLY_AUDIT = '1'
-$env:KANARI_OWNED_FASTPATH_AUDIT_INTERVAL = '1'
-$env:KANARI_OWNED_FASTPATH_AUDIT_SMT = '1'
-$env:KANARI_VALIDATE_OWNED_FASTPATH_SUPPLY = '1'
-```
+Owned-fastpath strict finalize and owned fastpath supply validation are always
+on; debug-only diagnostics (`KANARI_POST_APPLY_SUPPLY_AUDIT`,
+`KANARI_VERBOSE_STARTUP`) only apply in debug builds.
 
 ### Default development wallets
 
@@ -212,28 +205,28 @@ jobs:
 
 ## Quick index
 
-| Script                                         | Purpose                                                         | Minimal run                                                                                                                                                                                               |
-| ---------------------------------------------- | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `run-local-four-node-tx-load.ps1`              | Deterministic four-node transaction acceptance                  | `./scripts/run-local-four-node-tx-load.ps1 -Password "***REMOVED-SECRET***" -Count 1 -SkipBuild -RootSyncTimeoutSec 120`                                                                                     |
-| `run-local-four-node-rpc-load.ps1`             | Four-node production RPC load smoke                             | `./scripts/run-local-four-node-rpc-load.ps1 -Requests 100 -Concurrency 8 -SkipBuild`                                                                                                                      |
-| `run-local-four-node-chaos.ps1`                | Four-node RPC load with follower kill/restart                   | `./scripts/run-local-four-node-chaos.ps1 -Requests 100 -Concurrency 8 -SkipBuild`                                                                                                                         |
-| `run-local-four-node-10k-load.ps1`             | Wrapper for 10k-style parallel tx load                          | `./scripts/run-local-four-node-10k-load.ps1 -Password "***REMOVED-SECRET***" -CountPerSender 10 -AutoCoinFanout -SkipBuild`                                                                                  |
-| `run-local-four-node-parallel-tx-chaos.ps1`    | Parallel sender lanes, P2P faults, crash/recovery, supply audit | `./scripts/run-local-four-node-parallel-tx-chaos.ps1 -Senders 0x3ba6... -Recipient 0x7e66... -Password "***REMOVED-SECRET***" -CountPerSender 1 -FundSenders -AutoCoinFanout -ChaosRounds 0 -SkipBuild`      |
-| `test-rejoin-admission.ps1`                    | Verifies catch-up admission gate on rejoin                      | `./scripts/test-rejoin-admission.ps1 -Password "***REMOVED-SECRET***" -RpcTimeoutSec 5`                                                                                                                      |
-| `run-production-rpc-load.ps1`                  | Load generator against any live endpoints                       | `./scripts/run-production-rpc-load.ps1 -RpcUrl http://127.0.0.1:6767 -Requests 1000 -Concurrency 32 -SkipBuild`                                                                                           |
-| `run-production-benchmark-profile.ps1`         | Labeled production RPC benchmark profile                        | `./scripts/run-production-benchmark-profile.ps1 -RpcUrl http://127.0.0.1:6767 -Requests 1000 -Concurrency 32 -MinRps 0 -MaxP99Ms 0 -MaxClientRejectedPercent 0 -MaxEndpointImbalancePercent 0 -SkipBuild` |
-| `run-rpc-load-dos.ps1`                         | PowerShell RPC load/DoS probe                                   | `./scripts/run-rpc-load-dos.ps1 -RpcUrl http://127.0.0.1:6767 -Requests 100 -Concurrency 8`                                                                                                               |
-| `run-persistent-rocksdb-benchmark-profile.ps1` | RocksDB write-stall/compaction profile                          | `./scripts/run-persistent-rocksdb-benchmark-profile.ps1 -Transactions 10000 -Senders 100 -Runs 1 -SkipBuild`                                                                                              |
-| `run-full-tx-benchmark-profile.ps1`            | Multiple transaction targets through the chaos runner           | `./scripts/run-full-tx-benchmark-profile.ps1 -Password "***REMOVED-SECRET***" -TxTargets 1000 -Wallets 10 -CrashDuringLoadRestartDelaySec 1 -SkipBuild`                                                      |
-| `run-security-audit.ps1`                       | `cargo audit` and workspace clippy                              | `./scripts/run-security-audit.ps1 -NoFetch`                                                                                                                                                               |
-| `run-fuzz-campaign.ps1`                        | Recurring scheduler/BCS/RPC/object fuzz campaign                | `./scripts/run-fuzz-campaign.ps1 -Hours 1 -Workers 2`                                                                                                                                                     |
-| `run-crypto-fuzz-campaign.ps1`                 | Crypto proptest, clippy, and audit campaign                     | `./scripts/run-crypto-fuzz-campaign.ps1 -Minutes 10 -Cases 64 -SkipAudit`                                                                                                                                 |
-| `run-adversarial-soak.ps1`                     | Long-run malformed input and Byzantine soak                     | `./scripts/run-adversarial-soak.ps1 -Minutes 10`                                                                                                                                                          |
-| `run-chaos-network-campaign.ps1`               | Repeated four-node chaos runs with JSON heartbeat               | `./scripts/run-chaos-network-campaign.ps1 -Minutes 10 -Senders 0x3ba6... -Recipient 0x7e66... -Password "***REMOVED-SECRET***" -SkipBuild`                                                                   |
-| `watch-chaos-network-campaign.ps1`             | One-shot watcher for campaign heartbeat                         | `./scripts/watch-chaos-network-campaign.ps1`                                                                                                                                                              |
-| `run-long-run-security-campaign.ps1`           | Chaos campaign + adversarial soak split                         | `./scripts/run-long-run-security-campaign.ps1 -Minutes 30 -Senders 0x3ba6... -Recipient 0x7e66... -Password "***REMOVED-SECRET***" -SkipBuild`                                                               |
-| `run-kanari-stress-lane.ps1`                   | One CLI stress-test lane (used by parallel runner)              | `./scripts/run-kanari-stress-lane.ps1 -KanariExe .\target\release\kanari.exe -KeystorePath <path> -Sender 0x3ba6... -Recipient 0x7e66... -Amount 0.000000001 -Count 10 -Rpc http://127.0.0.1:19501`       |
-| `lib/four-node-common.ps1`                     | Shared helpers; dot-source, not run directly                    | `. ./scripts/lib/four-node-common.ps1`                                                                                                                                                                    |
+| Script                                         | Purpose                                                         | Minimal run                                                                                                                                                                                                 |
+| ---------------------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `run-local-four-node-tx-load.ps1`              | Deterministic four-node transaction acceptance                  | `./scripts/run-local-four-node-tx-load.ps1 -Password "<your-keystore-password>" -Count 1 -SkipBuild -RootSyncTimeoutSec 120`                                                                                |
+| `run-local-four-node-rpc-load.ps1`             | Four-node production RPC load smoke                             | `./scripts/run-local-four-node-rpc-load.ps1 -Requests 100 -Concurrency 8 -SkipBuild`                                                                                                                        |
+| `run-local-four-node-chaos.ps1`                | Four-node RPC load with follower kill/restart                   | `./scripts/run-local-four-node-chaos.ps1 -Requests 100 -Concurrency 8 -SkipBuild`                                                                                                                           |
+| `run-local-four-node-10k-load.ps1`             | Wrapper for 10k-style parallel tx load                          | `./scripts/run-local-four-node-10k-load.ps1 -Password "<your-keystore-password>" -CountPerSender 10 -AutoCoinFanout -SkipBuild`                                                                             |
+| `run-local-four-node-parallel-tx-chaos.ps1`    | Parallel sender lanes, P2P faults, crash/recovery, supply audit | `./scripts/run-local-four-node-parallel-tx-chaos.ps1 -Senders 0x3ba6... -Recipient 0x7e66... -Password "<your-keystore-password>" -CountPerSender 1 -FundSenders -AutoCoinFanout -ChaosRounds 0 -SkipBuild` |
+| `test-rejoin-admission.ps1`                    | Verifies catch-up admission gate on rejoin                      | `./scripts/test-rejoin-admission.ps1 -Password "<your-keystore-password>" -RpcTimeoutSec 5`                                                                                                                 |
+| `run-production-rpc-load.ps1`                  | Load generator against any live endpoints                       | `./scripts/run-production-rpc-load.ps1 -RpcUrl http://127.0.0.1:6767 -Requests 1000 -Concurrency 32 -SkipBuild`                                                                                             |
+| `run-production-benchmark-profile.ps1`         | Labeled production RPC benchmark profile                        | `./scripts/run-production-benchmark-profile.ps1 -RpcUrl http://127.0.0.1:6767 -Requests 1000 -Concurrency 32 -MinRps 0 -MaxP99Ms 0 -MaxClientRejectedPercent 0 -MaxEndpointImbalancePercent 0 -SkipBuild`   |
+| `run-rpc-load-dos.ps1`                         | PowerShell RPC load/DoS probe                                   | `./scripts/run-rpc-load-dos.ps1 -RpcUrl http://127.0.0.1:6767 -Requests 100 -Concurrency 8`                                                                                                                 |
+| `run-persistent-rocksdb-benchmark-profile.ps1` | RocksDB write-stall/compaction profile                          | `./scripts/run-persistent-rocksdb-benchmark-profile.ps1 -Transactions 10000 -Senders 100 -Runs 1 -SkipBuild`                                                                                                |
+| `run-full-tx-benchmark-profile.ps1`            | Multiple transaction targets through the chaos runner           | `./scripts/run-full-tx-benchmark-profile.ps1 -Password "<your-keystore-password>" -TxTargets 1000 -Wallets 10 -CrashDuringLoadRestartDelaySec 1 -SkipBuild`                                                 |
+| `run-security-audit.ps1`                       | `cargo audit` and workspace clippy                              | `./scripts/run-security-audit.ps1 -NoFetch`                                                                                                                                                                 |
+| `run-fuzz-campaign.ps1`                        | Recurring scheduler/BCS/RPC/object fuzz campaign                | `./scripts/run-fuzz-campaign.ps1 -Hours 1 -Workers 2`                                                                                                                                                       |
+| `run-crypto-fuzz-campaign.ps1`                 | Crypto proptest, clippy, and audit campaign                     | `./scripts/run-crypto-fuzz-campaign.ps1 -Minutes 10 -Cases 64 -SkipAudit`                                                                                                                                   |
+| `run-adversarial-soak.ps1`                     | Long-run malformed input and Byzantine soak                     | `./scripts/run-adversarial-soak.ps1 -Minutes 10`                                                                                                                                                            |
+| `run-chaos-network-campaign.ps1`               | Repeated four-node chaos runs with JSON heartbeat               | `./scripts/run-chaos-network-campaign.ps1 -Minutes 10 -Senders 0x3ba6... -Recipient 0x7e66... -Password "<your-keystore-password>" -SkipBuild`                                                              |
+| `watch-chaos-network-campaign.ps1`             | One-shot watcher for campaign heartbeat                         | `./scripts/watch-chaos-network-campaign.ps1`                                                                                                                                                                |
+| `run-long-run-security-campaign.ps1`           | Chaos campaign + adversarial soak split                         | `./scripts/run-long-run-security-campaign.ps1 -Minutes 30 -Senders 0x3ba6... -Recipient 0x7e66... -Password "<your-keystore-password>" -SkipBuild`                                                          |
+| `run-kanari-stress-lane.ps1`                   | One CLI stress-test lane (used by parallel runner)              | `./scripts/run-kanari-stress-lane.ps1 -KanariExe .\target\release\kanari.exe -KeystorePath <path> -Sender 0x3ba6... -Recipient 0x7e66... -Amount 0.000000001 -Count 10 -Rpc http://127.0.0.1:19501`         |
+| `lib/four-node-common.ps1`                     | Shared helpers; dot-source, not run directly                    | `. ./scripts/lib/four-node-common.ps1`                                                                                                                                                                      |
 
 ## Shared helper library
 
@@ -284,10 +277,10 @@ transaction count, and state root.
 
 ```powershell
 $env:KANARI_KEYSTORE_PATH = "C:\Users\TaroPukpui\.kanari\kanari_config\kanari.keystore"
-$env:KANARI_LOAD_PASSWORD = "***REMOVED-SECRET***"
+$env:KANARI_LOAD_PASSWORD = "<your-keystore-password>"
 
 ./scripts/run-local-four-node-tx-load.ps1 `
-  -Password "***REMOVED-SECRET***" `
+  -Password "<your-keystore-password>" `
   -Count 1 `
   -SkipBuild `
   -RootSyncTimeoutSec 120
@@ -382,7 +375,7 @@ own devnet; the child runner does.
 
 ```powershell
 ./scripts/run-local-four-node-10k-load.ps1 `
-  -Password "***REMOVED-SECRET***" `
+  -Password "<your-keystore-password>" `
   -CountPerSender 10 `
   -AutoCoinFanout `
   -SkipBuild
@@ -411,12 +404,12 @@ root convergence, and audits native supply on every node.
 
 ```powershell
 $env:KANARI_KEYSTORE_PATH = "C:\Users\TaroPukpui\.kanari\kanari_config\kanari.keystore"
-$env:KANARI_LOAD_PASSWORD = "***REMOVED-SECRET***"
+$env:KANARI_LOAD_PASSWORD = "<your-keystore-password>"
 
 ./scripts/run-local-four-node-parallel-tx-chaos.ps1 `
   -Senders '0x3ba63b92aac5f2bff87e580e820b61faf1c5fe9ae12f0bc8addd931a340b3146' `
   -Recipient '0x7e669cf309e9761beb2083d12564895ccea1389f2851a479edcc0d1ad19e4350' `
-  -Password '***REMOVED-SECRET***' `
+  -Password '<your-keystore-password>' `
   -CountPerSender 1 `
   -FundSenders `
   -AutoCoinFanout `
@@ -476,21 +469,21 @@ This script does not build anything. `target\release\kanari-node.exe` and
 `target\release\kanari.exe` must already exist.
 
 ```powershell
-./scripts/test-rejoin-admission.ps1 -Password "***REMOVED-SECRET***" -RpcTimeoutSec 5
+./scripts/test-rejoin-admission.ps1 -Password "<your-keystore-password>" -RpcTimeoutSec 5
 ```
 
-| Parameter                              | Default             | Notes                                                                                  |
-| -------------------------------------- | ------------------- | -------------------------------------------------------------------------------------- |
-| `-From` / `-To`                        | dev wallets         | Transaction sender/recipient                                                           |
-| `-KeystorePath`                        | dev default path    | Must contain `-From`                                                                   |
-| `-Password`                            | `***REMOVED-SECRET***` | CLI password boundary                                                                  |
-| `-Amount`                              | `0.000000001`       | Invariant decimal string                                                               |
-| `-Count`                               | `5`                 | Initial transaction batch                                                              |
-| `-SyncAdmissionLag`                    | `5`                 | Sets `KANARI_SYNC_ADMISSION_LAG` for the scenario                                      |
-| `-BaseP2pPort` / `-BaseRpcPort`        | `19600` / `19601`   | Four-node port bases                                                                   |
-| `-CaptureProxyPort`                    | `19690`             | Local submit-capture proxy                                                             |
-| `-RpcTimeoutSec` / `-RawRpcTimeoutSec` | `3` / `2`           | Probe timeouts; declared range for the former is `5`–`300`, so pass `-RpcTimeoutSec 5` |
-| `-SyncTimeoutSec`                      | `180`               | Convergence timeout                                                                    |
+| Parameter                              | Default                    | Notes                                                                                  |
+| -------------------------------------- | -------------------------- | -------------------------------------------------------------------------------------- |
+| `-From` / `-To`                        | dev wallets                | Transaction sender/recipient                                                           |
+| `-KeystorePath`                        | dev default path           | Must contain `-From`                                                                   |
+| `-Password`                            | `<your-keystore-password>` | CLI password boundary                                                                  |
+| `-Amount`                              | `0.000000001`              | Invariant decimal string                                                               |
+| `-Count`                               | `5`                        | Initial transaction batch                                                              |
+| `-SyncAdmissionLag`                    | `5`                        | Sets `KANARI_SYNC_ADMISSION_LAG` for the scenario                                      |
+| `-BaseP2pPort` / `-BaseRpcPort`        | `19600` / `19601`          | Four-node port bases                                                                   |
+| `-CaptureProxyPort`                    | `19690`                    | Local submit-capture proxy                                                             |
+| `-RpcTimeoutSec` / `-RawRpcTimeoutSec` | `3` / `2`                  | Probe timeouts; declared range for the former is `5`–`300`, so pass `-RpcTimeoutSec 5` |
+| `-SyncTimeoutSec`                      | `180`                      | Convergence timeout                                                                    |
 
 Do not set a global `KANARI_CHAOS_P2P_PUBLISH_DELAY_MS` on nodes 1-3; this
 scenario applies its timing only to node 4's process spawn. The expected early
@@ -634,7 +627,7 @@ target (starting at `25000` P2P / `25001` RPC).
 
 ```powershell
 ./scripts/run-full-tx-benchmark-profile.ps1 `
-  -Password "***REMOVED-SECRET***" `
+  -Password "<your-keystore-password>" `
   -TxTargets 1000,10000 `
   -Wallets 60 `
   -CrashDuringLoadRestartDelaySec 1 `
@@ -754,7 +747,7 @@ currently listening ranges.
   -Minutes 10 `
   -Senders '0x3ba63b92aac5f2bff87e580e820b61faf1c5fe9ae12f0bc8addd931a340b3146' `
   -Recipient '0x7e669cf309e9761beb2083d12564895ccea1389f2851a479edcc0d1ad19e4350' `
-  -Password '***REMOVED-SECRET***' `
+  -Password '<your-keystore-password>' `
   -SkipBuild
 ```
 
@@ -800,7 +793,7 @@ creates `.kanari-runlogs\security-campaign-<timestamp>\`.
   -Minutes 30 `
   -Senders '0x3ba63b92aac5f2bff87e580e820b61faf1c5fe9ae12f0bc8addd931a340b3146' `
   -Recipient '0x7e669cf309e9761beb2083d12564895ccea1389f2851a479edcc0d1ad19e4350' `
-  -Password '***REMOVED-SECRET***' `
+  -Password '<your-keystore-password>' `
   -SkipBuild
 ```
 
@@ -822,7 +815,7 @@ uses this script for each sender. Run it manually only when debugging a single
 lane against an already-running RPC node.
 
 ```powershell
-$env:KANARI_LOAD_PASSWORD = "***REMOVED-SECRET***"
+$env:KANARI_LOAD_PASSWORD = "<your-keystore-password>"
 
 ./scripts/run-kanari-stress-lane.ps1 `
   -KanariExe .\target\release\kanari.exe `
@@ -892,7 +885,7 @@ Common log file names:
 | `CLI did not exit within <n>s (possible hang)`                           | Inspect the printed `*.out.log` / `*.err.log`. For rejoin, do not set a global P2P publish delay on nodes 1-3.                                                              |
 | `only x/4 RPC endpoints became ready` or `node process exited early`     | Inspect `node*.err.log` and `prepare*.log`. Confirm release binaries exist.                                                                                                 |
 | `state root did not converge within <n>s`                                | Increase `-RootSyncTimeoutSec`, inspect `Show-KanariStats` output and node logs. Do not weaken root/checkpoint checks.                                                      |
-| `Native supply audit failed` / lost tokens                                | Treat as a real supply regression: `accounted_supply` must equal `total_supply`. Inspect `kanari_getFungibleAsset` results and the failing node's log.                       |
+| `Native supply audit failed` / lost tokens                               | Treat as a real supply regression: `accounted_supply` must equal `total_supply`. Inspect `kanari_getFungibleAsset` results and the failing node's log.                      |
 | Rejoin first probe returns `rpc_code=0` when rejection is expected       | Re-run after confirming stale node4 cleanup. The gate needs the checkpoint-derived height gap; the scenario waits for that log line plus a tick.                            |
 | Rejoin error is `already executed` instead of a retryable catch-up error | The signed payload committed on healthy peers; verify the capture proxy is dropping the submit and that no stale node is serving it.                                        |
 | `NativeCommandError` appears in a four-node runner                       | Check that the runner dot-sources `lib/four-node-common.ps1` and uses `Start-KanariLoggedProcess` / `Invoke-KanariCliBounded` rather than `& exe 2>&1` or `*>` redirection. |

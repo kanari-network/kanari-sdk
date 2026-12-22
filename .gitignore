@@ -33,3 +33,6 @@ coverage
 
 .freebuff/
 
+# Generated Move build locks next to the genesis manifests
+crates/genesis/*.json.lock
+

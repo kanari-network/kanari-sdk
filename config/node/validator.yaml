@@ -1,0 +1,32 @@
+# Validator node: produces and signs checkpoints.
+#
+# Start (one process per server):
+#   kanari-node start \
+#     --network testnet \
+#     --data-dir /data/validator \
+#     --p2p-port 19000 --rpc-port 19001 --rpc-host 0.0.0.0 \
+#     --config config/node/validator.yaml \
+#     --authority-id 0x1 \
+#     --authorities-file config/node/authorities.txt \
+#     --consensus-private-key-file /keys/consensus.key \
+#     --consensus-public-keys /keys/consensus-public.json \
+#     --peer-authority-file /keys/peer-authority.json \
+#     --bootstrap /ip4/<peer>/tcp/19000/p2p/<peer-id>
+#
+# The RPC auth token below is a placeholder: replace it (or set
+# KANARI_RPC_AUTH_TOKEN) before exposing RPC outside loopback.
+rpc:
+  auth_token: "change-me"
+  allow_insecure_public: false
+
+p2p:
+  channel_capacity: 1024
+  max_concurrent_sync_messages: 128
+
+storage:
+  # Keep enough history for catch-up; 0/unset keeps everything.
+  history_retention_checkpoints: 10000
+
+consensus:
+  require_multi_authority: true
+  owned_fastpath_audit_interval: 100

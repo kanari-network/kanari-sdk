@@ -143,7 +143,7 @@ or production load-test runs.
 
 ```powershell
 .\scripts\run-local-four-node-tx-load.ps1 `
-  -Password '***REMOVED-SECRET***' `
+  -Password '<your-keystore-password>' `
   -Count 20 `
   -Amount 0.000000001
 ```
@@ -169,7 +169,7 @@ disabled by default and are only activated by the runner's environment variables
 ```powershell
 .\scripts\run-local-four-node-parallel-tx-chaos.ps1 `
   -KeystorePath "$env:USERPROFILE\.kanari\kanari_config\kanari.keystore" `
-  -Password '***REMOVED-SECRET***' `
+  -Password '<your-keystore-password>' `
   -Senders @(
     '0xsender1...',
     '0xsender2...',
@@ -203,7 +203,7 @@ stale process cannot silently poison the next run.
 .\scripts\run-chaos-network-campaign.ps1 `
   -Hours 6 `
   -KeystorePath "$env:USERPROFILE\.kanari\kanari_config\kanari.keystore" `
-  -Password '***REMOVED-SECRET***' `
+  -Password '<your-keystore-password>' `
   -Senders @(
     '0xsender1...',
     '0xsender2...',

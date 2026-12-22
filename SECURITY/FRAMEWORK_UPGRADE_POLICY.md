@@ -31,6 +31,8 @@ Each framework has its own expected-hash environment variable:
 Startup fails closed when a pinned variable does not match the hash computed
 from the disk artifacts. Without a pin, a hash change is only logged as a
 warning; that is acceptable for local development but **not** for mainnet.
+Set `KANARI_REQUIRE_FRAMEWORK_HASH_PIN=1` on production validators so a missing
+pin fails startup instead of being silently accepted.
 
 The loader also:
 

@@ -6,7 +6,7 @@ param(
 
     [string]$KeystorePath = "C:\Users\TaroPukpui\.kanari\kanari_config\kanari.keystore",
 
-    [string]$Password = "***REMOVED-SECRET***",
+    [string]$Password = "",
 
     [ValidateRange(0.000000001, 1000000000)]
     [double]$Amount = 0.000000001,
