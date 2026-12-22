@@ -7,14 +7,46 @@ use zeroize::Zeroizing;
 
 use kanari_crypto::SUPPORTED_CURVES;
 use kanari_crypto::keys::{
-    CurveType, KeyPair, generate_keypair, keypair_from_mnemonic, keypair_from_private_key,
-    keypair_from_seed,
+    CurveType, KeyPair, generate_keypair, keypair_from_private_key, keypair_from_seed,
 };
 use kanari_crypto::signatures::{sign_message, verify_signature_with_curve};
 use kanari_crypto::{hash_data_blake3, hd_wallet, keys};
 use serde::{Deserialize, Serialize};
 
 uniffi::setup_scaffolding!();
+
+/// Error returned across the Kotlin FFI boundary.
+///
+/// Declared in the UDL as a flat `[Error] enum KanariError { "Message" }`, so
+/// the Kotlin binding raises `KanariError.Message(message)` carrying the Rust
+/// error text instead of the generic `Unexpected CALL_ERROR`.
+#[derive(Debug, uniffi::Error)]
+#[uniffi(flat_error)]
+pub enum KanariError {
+    Message { message: String },
+}
+
+impl KanariError {
+    fn new(message: impl Into<String>) -> Self {
+        Self::Message { message: message.into() }
+    }
+}
+
+impl std::fmt::Display for KanariError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Message { message } => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for KanariError {}
+
+impl From<String> for KanariError {
+    fn from(message: String) -> Self {
+        Self::new(message)
+    }
+}
 
 /// Expose curve names safely for Kotlin/FFI
 #[derive(Serialize, Deserialize, Debug, Clone, uniffi::Record)]
@@ -53,7 +85,7 @@ impl std::fmt::Debug for KeyPairData {
 
 /// Generate a keypair for the specified curve type
 #[uniffi::export]
-pub fn generate_keypair_api(curve_name: String) -> Result<KeyPairData, String> {
+pub fn generate_keypair_api(curve_name: String) -> Result<KeyPairData, KanariError> {
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
@@ -64,15 +96,23 @@ pub fn generate_keypair_api(curve_name: String) -> Result<KeyPairData, String> {
 
 /// Derive a keypair from a mnemonic (BIP39).
 ///
-/// All curves are supported. Every curve derives a sub-seed under the unified
-/// `Kanari-Mnemonic-v2` domain with a per-curve label, so one mnemonic never
-/// reuses raw seed or legacy BIP32 material across curves. Changing a domain
-/// invalidates old addresses.
+/// All curves are supported. Derives through the same HD domain and default
+/// Kanari path as the wallet/CLI path API, so a mnemonic restored through
+/// either entry point yields the same address.
+///
+/// ## Migration note
+///
+/// This entry point now uses the HD path domain (`Kanari-HD-v2` at
+/// `m/44'/637'/0'/0/0`) instead of the legacy `Kanari-Mnemonic-v2` seed
+/// domain. Addresses created with the old domain do not reproduce from the
+/// same mnemonic. To restore an old address, derive the BIP39 seed of the
+/// mnemonic (empty passphrase) and call [`derive_keypair_from_seed_api`],
+/// which keeps the legacy seed derivation.
 #[uniffi::export]
 pub fn derive_keypair_from_mnemonic(
     mnemonic: Vec<u8>,
     curve_name: String,
-) -> Result<KeyPairData, String> {
+) -> Result<KeyPairData, KanariError> {
     // Take ownership into a zeroizing wrapper immediately.
     let mnemonic = Zeroizing::new(
         String::from_utf8(mnemonic).map_err(|_| "Invalid UTF-8 mnemonic".to_string())?,
@@ -80,7 +120,7 @@ pub fn derive_keypair_from_mnemonic(
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
-    let kp = keypair_from_mnemonic(&mnemonic, curve)
+    let kp = hd_wallet::derive_keypair_from_path(&mnemonic, "", "m/44'/637'/0'/0/0", curve)
         .map_err(|e| format!("Mnemonic derivation failed: {}", e))?;
 
     Ok(to_keypair_data(&kp, curve))
@@ -96,7 +136,7 @@ pub fn derive_keypair_from_mnemonic(
 pub fn derive_keypair_from_seed_api(
     seed: Vec<u8>,
     curve_name: String,
-) -> Result<KeyPairData, String> {
+) -> Result<KeyPairData, KanariError> {
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
@@ -113,7 +153,7 @@ pub fn derive_keypair_from_seed_api(
 pub fn import_keypair_from_private_key(
     private_key: Vec<u8>,
     curve_name: String,
-) -> Result<KeyPairData, String> {
+) -> Result<KeyPairData, KanariError> {
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
@@ -132,14 +172,15 @@ pub fn sign_message_api(
     private_key: Vec<u8>,
     message: Vec<u8>,
     curve_name: String,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, KanariError> {
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
     let private_key = Zeroizing::new(
         String::from_utf8(private_key).map_err(|_| "Invalid UTF-8 private key".to_string())?,
     );
-    sign_message(&private_key, &message, curve).map_err(|e| format!("Signing failed: {}", e))
+    sign_message(&private_key, &message, curve)
+        .map_err(|e| KanariError::new(format!("Signing failed: {}", e)))
 }
 
 /// Hash data using Blake3
@@ -155,24 +196,24 @@ pub fn verify_signature_api(
     message: Vec<u8>,
     signature: Vec<u8>,
     curve_name: String,
-) -> Result<bool, String> {
+) -> Result<bool, KanariError> {
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
     verify_signature_with_curve(&address, &message, &signature, curve)
-        .map_err(|e| format!("Verification failed: {}", e))
+        .map_err(|e| KanariError::new(format!("Verification failed: {}", e)))
 }
 
 /// Generate a random mnemonic
 #[uniffi::export]
-pub fn generate_mnemonic_api(word_count: u32) -> Result<Vec<u8>, String> {
+pub fn generate_mnemonic_api(word_count: u32) -> Result<Vec<u8>, KanariError> {
     if word_count != 12 && word_count != 24 {
-        return Err("Only 12 or 24-word mnemonics are supported".to_string());
+        return Err(KanariError::new("Only 12 or 24-word mnemonics are supported"));
     }
 
     keys::generate_mnemonic(word_count as usize)
         .map(|m| m.into_bytes())
-        .map_err(|e| format!("Mnemonic generation failed: {}", e))
+        .map_err(|e| KanariError::new(format!("Mnemonic generation failed: {}", e)))
 }
 
 /// Derive a keypair from a mnemonic at a specific derivation path.
@@ -183,7 +224,7 @@ pub fn derive_keypair_from_path_api(
     mnemonic: Vec<u8>,
     derivation_path: String,
     curve_name: String,
-) -> Result<KeyPairData, String> {
+) -> Result<KeyPairData, KanariError> {
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
@@ -203,7 +244,7 @@ pub fn derive_multiple_addresses_api(
     path_template: String,
     curve_name: String,
     count: u32,
-) -> Result<Vec<KeyPairData>, String> {
+) -> Result<Vec<KeyPairData>, KanariError> {
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
@@ -263,7 +304,7 @@ impl std::fmt::Debug for ZkLoginNonceData {
 
 /// Generate ephemeral keypair + randomness and bind them into a nonce.
 #[uniffi::export]
-pub fn zklogin_prepare_nonce(max_epoch: u64) -> Result<ZkLoginNonceData, String> {
+pub fn zklogin_prepare_nonce(max_epoch: u64) -> Result<ZkLoginNonceData, KanariError> {
     use kanari_crypto::signatures::zklogin::{
         EphemeralKeypair, compute_nonce, generate_randomness,
     };
@@ -291,7 +332,7 @@ pub fn zklogin_verify_jwt(
     expected_aud: String,
     expected_nonce: Option<String>,
     now_secs: u64,
-) -> Result<ZkLoginClaimsData, String> {
+) -> Result<ZkLoginClaimsData, KanariError> {
     use kanari_crypto::signatures::zklogin::verify_jwt_with_jwks;
     let jwks: kanari_crypto::signatures::zklogin::JwksDocument =
         serde_json::from_str(&jwks_json).map_err(|e| format!("bad JWKS JSON: {e}"))?;
@@ -322,11 +363,11 @@ pub fn zklogin_derive_address(
     aud: String,
     sub: String,
     salt: Vec<u8>,
-) -> Result<String, String> {
+) -> Result<String, KanariError> {
     let salt = Zeroizing::new(salt);
     use kanari_crypto::signatures::zklogin::derive_zklogin_address_v2;
     derive_zklogin_address_v2(&iss, &aud, &sub, &salt)
-        .map_err(|e| format!("address derivation failed: {e:?}"))
+        .map_err(|e| KanariError::new(format!("address derivation failed: {e:?}")))
 }
 
 /// Build the opaque `ZkLogin:` transaction signature bundle (v2 JSON).
@@ -343,7 +384,7 @@ pub fn zklogin_build_bundle(
     ephemeral_pubkey: Vec<u8>,
     ephemeral_sig: Vec<u8>,
     max_epoch: u64,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, KanariError> {
     let salt = Zeroizing::new(salt);
     use kanari_crypto::signatures::zk_authenticator::{
         JwtAuth, ZkAuthKind, ZkLoginAuthenticator, encode_zklogin_tx_signature,
@@ -369,7 +410,8 @@ pub fn zklogin_build_bundle(
             salt: salt_arr,
         }),
     };
-    encode_zklogin_tx_signature(&auth).map_err(|e| format!("bundle encode failed: {e:?}"))
+    encode_zklogin_tx_signature(&auth)
+        .map_err(|e| KanariError::new(format!("bundle encode failed: {e:?}")))
 }
 
 /// Build the opaque `ZkLogin:` PROOF-mode bundle (same wire envelope,
@@ -385,7 +427,7 @@ pub fn zklogin_build_proof_bundle(
     ephemeral_pubkey: Vec<u8>,
     ephemeral_sig: Vec<u8>,
     max_epoch: u64,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, KanariError> {
     use kanari_crypto::signatures::zk_authenticator::{
         ProofAuth, ZkAuthKind, ZkLoginAuthenticator, encode_zklogin_tx_signature,
     };
@@ -403,15 +445,16 @@ pub fn zklogin_build_proof_bundle(
             expected_address,
         }),
     };
-    encode_zklogin_tx_signature(&auth).map_err(|e| format!("bundle encode failed: {e:?}"))
+    encode_zklogin_tx_signature(&auth)
+        .map_err(|e| KanariError::new(format!("bundle encode failed: {e:?}")))
 }
 
 /// Sign bytes with an ephemeral secret (raw hybrid secret from prepare).
 #[uniffi::export]
-pub fn zklogin_sign_ephemeral(secret: Vec<u8>, message: Vec<u8>) -> Result<Vec<u8>, String> {
+pub fn zklogin_sign_ephemeral(secret: Vec<u8>, message: Vec<u8>) -> Result<Vec<u8>, KanariError> {
     use kanari_crypto::signatures::zklogin::EphemeralKeypair;
     let kp = EphemeralKeypair::from_secret(&secret).map_err(|e| format!("bad secret: {e:?}"))?;
-    kp.sign(&message).map_err(|e| format!("ephemeral sign failed: {e:?}"))
+    kp.sign(&message).map_err(|e| KanariError::new(format!("ephemeral sign failed: {e:?}")))
 }
 
 /// Verify an ephemeral hybrid signature.
@@ -420,12 +463,12 @@ pub fn zklogin_verify_ephemeral(
     pubkey: Vec<u8>,
     message: Vec<u8>,
     signature: Vec<u8>,
-) -> Result<bool, String> {
+) -> Result<bool, KanariError> {
     use kanari_crypto::signatures::zklogin::EphemeralKeypair;
     match EphemeralKeypair::verify(&pubkey, &message, &signature) {
         Ok(()) => Ok(true),
         Err(kanari_crypto::signatures::SignatureError::VerificationFailed) => Ok(false),
-        Err(e) => Err(format!("malformed ephemeral input: {e:?}")),
+        Err(e) => Err(KanariError::new(format!("malformed ephemeral input: {e:?}"))),
     }
 }
 
@@ -444,7 +487,7 @@ pub fn zklogin_prove(
     max_epoch: u64,
     address: Vec<u8>,
     nonce: Vec<u8>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, KanariError> {
     let salt = Zeroizing::new(salt);
     kanari_crypto::signatures::zklogin_circuit::prove_zklogin_binding(
         &pk_bytes,
@@ -458,16 +501,16 @@ pub fn zklogin_prove(
         &address,
         &nonce,
     )
-    .map_err(|e| format!("prove failed: {e:?}"))
+    .map_err(|e| KanariError::new(format!("prove failed: {e:?}")))
 }
 
 /// Fresh random 32-byte address salt. Persist it in the wallet salt
 /// store (it is a wallet secret — losing it loses the address).
 #[uniffi::export]
-pub fn zklogin_generate_salt() -> Result<Vec<u8>, String> {
+pub fn zklogin_generate_salt() -> Result<Vec<u8>, KanariError> {
     kanari_crypto::signatures::zklogin::generate_salt()
         .map(|s| s.to_vec())
-        .map_err(|e| format!("salt generation failed: {e:?}"))
+        .map_err(|e| KanariError::new(format!("salt generation failed: {e:?}")))
 }
 
 /// List all supported curves
@@ -630,5 +673,20 @@ mod zklogin_nonce_debug_tests {
         assert!(!rendered.contains("238"), "Debug leaked secret bytes: {rendered}");
         assert!(rendered.contains("**REDACTED**"), "Debug must redact: {rendered}");
         assert!(rendered.contains("nonce-xyz"), "non-secret fields still print: {rendered}");
+    }
+}
+
+#[cfg(test)]
+mod kanari_error_tests {
+    use super::*;
+
+    #[test]
+    fn error_display_preserves_the_rust_message() {
+        let error: KanariError = "Signing failed: boom".to_string().into();
+        assert_eq!(error.to_string(), "Signing failed: boom");
+        assert!(
+            matches!(error, KanariError::Message { .. }),
+            "the flat UDL error has exactly one wire variant"
+        );
     }
 }

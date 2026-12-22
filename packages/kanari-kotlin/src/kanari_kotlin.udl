@@ -1,19 +1,28 @@
 namespace kanari_kotlin {
   // Keypair Generation
+  [Throws=KanariError]
   KeyPairData generate_keypair_api(string curve_name);
 
   // Mnemonic and Derivation (all curves incl. PQC/hybrid supported)
+  [Throws=KanariError]
   sequence<u8> generate_mnemonic_api(u32 word_count);
+  [Throws=KanariError]
   KeyPairData derive_keypair_from_mnemonic(sequence<u8> mnemonic, string curve_name);
+  [Throws=KanariError]
   KeyPairData derive_keypair_from_seed_api(sequence<u8> seed, string curve_name);
+  [Throws=KanariError]
   KeyPairData derive_keypair_from_path_api(sequence<u8> mnemonic, string derivation_path, string curve_name);
+  [Throws=KanariError]
   sequence<KeyPairData> derive_multiple_addresses_api(sequence<u8> mnemonic, string path_template, string curve_name, u32 count);
 
   // Key Import/Export
+  [Throws=KanariError]
   KeyPairData import_keypair_from_private_key(sequence<u8> private_key, string curve_name);
 
   // Cryptographic Operations
+  [Throws=KanariError]
   sequence<u8> sign_message_api(sequence<u8> private_key, sequence<u8> message, string curve_name);
+  [Throws=KanariError]
   boolean verify_signature_api(string address, sequence<u8> message, sequence<u8> signature, string curve_name);
   sequence<u8> blake3_hash_api(sequence<u8> data);
 
@@ -21,15 +30,29 @@ namespace kanari_kotlin {
   sequence<CurveInfo> list_supported_curves();
 
   // zkLogin (Google OIDC bound to an ephemeral key)
+  [Throws=KanariError]
   ZkLoginNonceData zklogin_prepare_nonce(u64 max_epoch);
+  [Throws=KanariError]
   ZkLoginClaimsData zklogin_verify_jwt(sequence<u8> jwt, string jwks_json, string expected_iss, string expected_aud, string? expected_nonce, u64 now_secs);
+  [Throws=KanariError]
   string zklogin_derive_address(string iss, string aud, string sub, sequence<u8> salt);
+  [Throws=KanariError]
   sequence<u8> zklogin_generate_salt();
+  [Throws=KanariError]
   sequence<u8> zklogin_prove(sequence<u8> pk_bytes, string iss, string aud, sequence<u8> salt, string sub, sequence<u8> randomness, sequence<u8> ephemeral_pubkey, u64 max_epoch, sequence<u8> address, sequence<u8> nonce);
+  [Throws=KanariError]
   sequence<u8> zklogin_sign_ephemeral(sequence<u8> secret, sequence<u8> message);
+  [Throws=KanariError]
   boolean zklogin_verify_ephemeral(sequence<u8> pubkey, sequence<u8> message, sequence<u8> signature);
+  [Throws=KanariError]
   sequence<u8> zklogin_build_bundle(sequence<u8> jwt, string jwks_json, string iss, string aud, sequence<u8> salt, sequence<u8> randomness, sequence<u8> ephemeral_pubkey, sequence<u8> ephemeral_sig, u64 max_epoch);
+  [Throws=KanariError]
   sequence<u8> zklogin_build_proof_bundle(sequence<u8> vk, sequence<u8> inputs, sequence<u8> randomness, sequence<u8> proof, string expected_address, sequence<u8> ephemeral_pubkey, sequence<u8> ephemeral_sig, u64 max_epoch);
+};
+
+[Error]
+enum KanariError {
+  "Message",
 };
 
 dictionary ZkLoginNonceData {

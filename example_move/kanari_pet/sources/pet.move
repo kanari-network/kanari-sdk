@@ -130,7 +130,7 @@ module kanari_pet::pet {
     /// Publication-time setup, run once by the runtime.
     ///
     /// Creates collection-bound metadata and a 5% royalty policy.
-    public fun init(_otw: PET, _fee_otw: FEE, ctx: &mut TxContext) {
+    public fun init(_otw: PET, ctx: &mut TxContext) {
         let sender = tx_context::sender(ctx);
         share_stats(sender, ctx);
         let (collection, mint_cap) = create_pet_collection(ctx);

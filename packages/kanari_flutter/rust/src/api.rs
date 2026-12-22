@@ -7,8 +7,7 @@ use zeroize::Zeroizing;
 
 use kanari_crypto::SUPPORTED_CURVES;
 use kanari_crypto::keys::{
-    CurveType, KeyPair, generate_keypair, keypair_from_mnemonic, keypair_from_private_key,
-    keypair_from_seed,
+    CurveType, KeyPair, generate_keypair, keypair_from_private_key, keypair_from_seed,
 };
 use kanari_crypto::signatures::{sign_message, verify_signature_with_curve};
 use kanari_crypto::{hash_data_blake3, hd_wallet, keys};
@@ -61,10 +60,9 @@ pub fn generate_keypair_api(curve_name: String) -> Result<KeyPairData, String> {
 
 /// Derive a keypair from a mnemonic (BIP39).
 ///
-/// All curves are supported. Every curve derives a sub-seed under the unified
-/// `Kanari-Mnemonic-v2` domain with a per-curve label, so one mnemonic never
-/// reuses raw seed or legacy BIP32 material across curves. Changing a domain
-/// invalidates old addresses.
+/// All curves are supported. Derives through the same HD domain and default
+/// Kanari path as the wallet/CLI path API, so a mnemonic restored through
+/// either entry point yields the same address.
 pub fn derive_keypair_from_mnemonic(
     mnemonic: Vec<u8>,
     curve_name: String,
@@ -77,7 +75,7 @@ pub fn derive_keypair_from_mnemonic(
     let curve = parse_curve_type(&curve_name)
         .ok_or_else(|| format!("Unsupported curve type: {}", curve_name))?;
 
-    let kp = keypair_from_mnemonic(&mnemonic, curve)
+    let kp = hd_wallet::derive_keypair_from_path(&mnemonic, "", "m/44'/637'/0'/0/0", curve)
         .map_err(|e| format!("Mnemonic derivation failed: {}", e))?;
 
     Ok(to_keypair_data(&kp, curve))

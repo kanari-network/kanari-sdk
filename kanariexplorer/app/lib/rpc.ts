@@ -6,6 +6,9 @@ import { asArray } from "../components/ExplorerUI";
 // override ได้ด้วย NEXT_PUBLIC_RPC_URL)
 const DEFAULT_RPC_URL = "http://192.168.1.100:19001";
 const RPC_URL = process.env.NEXT_PUBLIC_RPC_URL || DEFAULT_RPC_URL;
+// The RPC enforces KANARI_RPC_AUTH_TOKEN when configured: forward it from the
+// explorer's own environment (browser-visible by design, local dev only).
+const RPC_AUTH_TOKEN = process.env.NEXT_PUBLIC_RPC_AUTH_TOKEN;
 const DEFAULT_RPC_PORT = (() => {
   try {
     const parsed = new URL(DEFAULT_RPC_URL);
@@ -270,6 +273,12 @@ export async function callRpc(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
   const targetRpcUrl = rpcUrl || getActiveRpcUrl();
+  // The browser calls the same-origin Next.js proxy (app/api/rpc) so the node
+  // needs no CORS configuration; server-side code talks to the RPC directly.
+  const requestUrl =
+    typeof window === "undefined"
+      ? targetRpcUrl
+      : `/api/rpc?target=${encodeURIComponent(targetRpcUrl)}`;
   const body = {
     jsonrpc: "2.0",
     method,
@@ -278,9 +287,12 @@ export async function callRpc(
   };
 
   try {
-    const res = await fetch(targetRpcUrl, {
+    const res = await fetch(requestUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(RPC_AUTH_TOKEN ? { Authorization: `Bearer ${RPC_AUTH_TOKEN}` } : {}),
+      },
       body: JSON.stringify(body),
     });
 
