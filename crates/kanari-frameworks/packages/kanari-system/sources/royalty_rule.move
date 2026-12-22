@@ -331,12 +331,9 @@ module kanari_system::royalty_rule {
 
     #[test_only]
     use std::option;
-
     #[test_only]
-    /// The asset the royalty settles in. It serves both as the coin witness
-    /// (`drop`) and as the `Asset: key + store` type bound by `pay`, but it is
-    /// only ever passed as a zero-sized witness, never stored as an object.
-    struct ASSET has key, store, drop {}
+    use kanari_system::royalty_rule_asset;
+
 
     // vec_set::insert aborts its duplicate with code 0 (`EKeyAlreadyExists`
     // is not importable across modules), which is exactly what a second
@@ -351,8 +348,8 @@ module kanari_system::royalty_rule {
         let (policy, cap) = transfer_policy::new<ROYALTY_RULE, ROYALTY_RULE>(&pub, &mut ctx);
         add<ROYALTY_RULE>(&mut policy, &cap, 500, 0, @0xB0B);
 
-        let (treasury, denycap, metadata) = coin::create_regulated_currency<ASSET>(
-            ASSET {},
+        let (treasury, denycap, metadata) = coin::create_regulated_currency<royalty_rule_asset::ROYALTY_RULE_ASSET>(
+            royalty_rule_asset::new(),
             2,
             b"USD",
             b"Test Asset",
@@ -367,7 +364,7 @@ module kanari_system::royalty_rule {
             1_000,
             object::id_from_address(@0xF00D)
         );
-        pay<ROYALTY_RULE, ASSET>(&mut policy, &mut request, &mut donation, &mut ctx);
+        pay<ROYALTY_RULE, royalty_rule_asset::ROYALTY_RULE_ASSET>(&mut policy, &mut request, &mut donation, &mut ctx);
         // 5% of 1_000 = 500bp * 1000 / 10000 = 50 left the payment.
         assert!(coin::value(&donation) == 950, 0);
         // The payout was recorded on the policy, and the hot potato is
@@ -396,8 +393,8 @@ module kanari_system::royalty_rule {
         let (policy, cap) = transfer_policy::new<ROYALTY_RULE, ROYALTY_RULE>(&pub, &mut ctx);
         add<ROYALTY_RULE>(&mut policy, &cap, 500, 0, @0xB0B);
 
-        let (treasury, denycap, metadata) = coin::create_regulated_currency<ASSET>(
-            ASSET {},
+        let (treasury, denycap, metadata) = coin::create_regulated_currency<royalty_rule_asset::ROYALTY_RULE_ASSET>(
+            royalty_rule_asset::new(),
             2,
             b"USD",
             b"Test Asset",
@@ -415,7 +412,7 @@ module kanari_system::royalty_rule {
             1_000,
             object::id_from_address(@0xF00D)
         );
-        pay<ROYALTY_RULE, ASSET>(&mut policy, &mut request, &mut payment, &mut ctx);
+        pay<ROYALTY_RULE, royalty_rule_asset::ROYALTY_RULE_ASSET>(&mut policy, &mut request, &mut payment, &mut ctx);
         // Everything below is unreachable at runtime (the `pay` above aborts
         // with E_INSUFFICIENT); it exists because the compiler requires every
         // path to consume the no-`drop` locals before returning. That is the
@@ -449,12 +446,12 @@ module kanari_system::royalty_rule {
             0,
             from_id
         );
-        let payment = coin::zero<ASSET>(&mut ctx);
-        pay<ROYALTY_RULE, ASSET>(&mut policy, &mut request, &mut payment, &mut ctx);
+        let payment = coin::zero<royalty_rule_asset::ROYALTY_RULE_ASSET>(&mut ctx);
+        pay<ROYALTY_RULE, royalty_rule_asset::ROYALTY_RULE_ASSET>(&mut policy, &mut request, &mut payment, &mut ctx);
         // Receipt is in place and authoritative; nothing was owed so no coin
         // moved. A second `pay` must abort rather than re-add the receipt.
         assert!(transfer_policy::are_receipts_complete(&policy, &request), 0);
-        pay<ROYALTY_RULE, ASSET>(&mut policy, &mut request, &mut payment, &mut ctx);
+        pay<ROYALTY_RULE, royalty_rule_asset::ROYALTY_RULE_ASSET>(&mut policy, &mut request, &mut payment, &mut ctx);
         // Runtime never reaches this point (the second `pay` aborts with the
         // duplicate-receipt abort of `vec_set::insert`, code 0); the rest of
         // the body consumes the no-`drop` locals as the compiler requires on
@@ -468,4 +465,11 @@ module kanari_system::royalty_rule {
         transfer::public_freeze_object(pub);
     }
 
+}
+
+#[test_only]
+module kanari_system::royalty_rule_asset {
+    struct ROYALTY_RULE_ASSET has key, store, drop {}
+
+    public fun new(): ROYALTY_RULE_ASSET { ROYALTY_RULE_ASSET {} }
 }

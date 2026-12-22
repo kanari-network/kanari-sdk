@@ -21,6 +21,8 @@ use crate::helpers::expect_native_signature;
 
 // Must match groth16.move.
 pub const E_INVALID_PROOF: u64 = 1;
+/// 64 public inputs x 32-byte field elements (matches the Move wrapper).
+pub const MAX_INPUTS_BYTES: usize = 2048;
 
 fn err(code: u64, context: &move_vm_runtime::native_functions::NativeContext) -> NativeResult {
     NativeResult::err(context.gas_used(), code)
@@ -41,7 +43,10 @@ fn make_verify_groth16_native(gas_cost: InternalGas) -> NativeFunction {
         let vk_bytes = vk_ref.as_bytes_ref().to_vec();
         let inputs_bytes = inputs_ref.as_bytes_ref().to_vec();
         let proof_bytes = proof_ref.as_bytes_ref().to_vec();
-        if vk_bytes.len() > MAX_VK_BYTES || proof_bytes.len() > MAX_PROOF_BYTES {
+        if vk_bytes.len() > MAX_VK_BYTES
+            || proof_bytes.len() > MAX_PROOF_BYTES
+            || inputs_bytes.len() > MAX_INPUTS_BYTES
+        {
             return Ok(err(E_INVALID_PROOF, context));
         }
         // Panic catcher: arkworks deserialization is fallible, but a

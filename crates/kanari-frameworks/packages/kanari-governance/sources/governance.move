@@ -168,12 +168,15 @@ module kanari_governance::governance {
         ctx: &mut TxContext,
         title: String,
         description: String,
-        voting_period: u64
+        _voting_period: u64
     ) {
         assert!(!state.is_paused, E_GOVERNANCE_PAUSED);
         assert!(string::length(&title) > 0, E_EMPTY_TITLE);
         assert!(string::length(&title) <= 256, E_TITLE_TOO_LONG);
         assert!(string::length(&description) <= 4096, E_DESCRIPTION_TOO_LONG);
+        // The admin-configured period is authoritative: a proposer-supplied
+        // value would let one create, vote and execute in the next millisecond.
+        let voting_period = state.voting_period;
         assert!(voting_period > 0, E_INVALID_VOTING_PERIOD);
         assert!(coin::value(&deposit) >= MIN_PROPOSAL_BALANCE, E_DEPOSIT_TOO_LOW);
 
@@ -313,15 +316,25 @@ module kanari_governance::governance {
         proposal: &mut Proposal,
         ctx: &mut TxContext
     ) {
+        // The emergency stop must also stop execution, not just creation/voting.
+        assert!(!state.is_paused, E_GOVERNANCE_PAUSED);
         assert!(!proposal.executed, E_PROPOSAL_ALREADY_EXECUTED);
         assert!(
             tx_context::epoch_timestamp_ms(ctx) >= proposal.created_at + proposal.voting_period,
             E_VOTING_NOT_ENDED
         );
 
-        // Quorum in basis points of `total_supply`. Divide first to avoid
-        // `u64` overflow; the floor costs at most (threshold-1) units.
-        let required = state.total_supply / 10000 * state.quorum_threshold;
+        // Quorum in basis points of `total_supply`. The exact value
+        // `floor(total * threshold / 10000)` is computed without overflow
+        // (legacy edition has no u128 casts): `total*t` exceeds u64 at
+        // ~5.5e19, but `q*t + floor(r*t/10000)` equals it and stays small
+        // because `r < 10000` and `threshold <= 10000`.
+        // An unconfigured total supply (0) would make every proposal pass
+        // with one vote: fail closed instead.
+        assert!(state.total_supply > 0, E_QUORUM_NOT_CONFIGURED);
+        let total = state.total_supply;
+        let threshold = state.quorum_threshold;
+        let required = (total / 10000) * threshold + ((total % 10000) * threshold) / 10000;
         let quorum_met = proposal.total_staked >= required;
         let passed = proposal.yes_votes > proposal.no_votes && quorum_met;
 
@@ -491,6 +504,7 @@ module kanari_governance::governance {
     const E_DEPOSIT_TOO_LOW: u64 = 14;
     const E_DEPOSIT_RETURNED: u64 = 15;
     const E_PROPOSAL_NOT_EXECUTED: u64 = 16;
+    const E_QUORUM_NOT_CONFIGURED: u64 = 17;
 
     // ========================================================================
     // Test-only helpers

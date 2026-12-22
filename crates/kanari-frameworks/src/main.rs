@@ -251,7 +251,10 @@ fn get_doc_configs(packages_dir: &Path) -> Result<Vec<PackageDocConfig>> {
             anyhow::bail!("Package directory not found for {}: {:?}", config.name, package_path);
         }
 
-        let mut doc_config = PackageDocConfig::new(config.name, package_path.to_str().unwrap());
+        let Some(package_path_str) = package_path.to_str() else {
+            anyhow::bail!("Package path is not valid UTF-8: {:?}", package_path);
+        };
+        let mut doc_config = PackageDocConfig::new(config.name, package_path_str);
 
         for (name, address) in &named_addresses {
             doc_config = doc_config.with_address(name.as_str(), &address.to_string())?;

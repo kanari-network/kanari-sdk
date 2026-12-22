@@ -923,8 +923,8 @@ module kanari_system::multisig {
 
     // --- Tests ---
 
-    /// Witness for the throwaway test coin. Module-private: unusable outside.
-    struct TestCoin has drop {}
+    #[test_only]
+    use kanari_system::multisig_test_coin;
 
     #[test_only]
     fun owners1(): vector<address> {
@@ -952,12 +952,12 @@ module kanari_system::multisig {
         fund_amount: u64,
         ctx: &mut TxContext
     ): (
-        MultisigWallet<TestCoin>,
-        coin::TreasuryCap<TestCoin>,
-        coin::CoinMetadata<TestCoin>
+        MultisigWallet<multisig_test_coin::MULTISIG_TEST_COIN>,
+        coin::TreasuryCap<multisig_test_coin::MULTISIG_TEST_COIN>,
+        coin::CoinMetadata<multisig_test_coin::MULTISIG_TEST_COIN>
     ) {
         let (cap, meta) = coin::create_currency(
-            TestCoin {},
+            multisig_test_coin::new(),
             6,
             b"TEST",
             b"Test Coin",
@@ -1119,11 +1119,11 @@ module kanari_system::multisig {
     fun test_cross_wallet_execute_rejected() {
         // Approvals for wallet A must never drain wallet B.
         let ctx = tx_context::new_from_hint(@0x1, 1, 0, 1000, 0);
-        // One currency funds both wallets. Claiming TestCoin twice in one transaction is itself
+        // One currency funds both wallets. Claiming multisig_test_coin::MULTISIG_TEST_COIN twice in one transaction is itself
         // rejected (one-time witness), so mint twice from a single claim, the way any real
         // transaction holding two same-coin wallets must.
         let (cap, meta) = coin::create_currency(
-            TestCoin {},
+            multisig_test_coin::new(),
             6,
             b"TEST",
             b"Test Coin",
@@ -1451,14 +1451,14 @@ module kanari_system::multisig {
         fund_amount: u64,
         ctx: &mut TxContext
     ): (
-        MultisigWallet<TestCoin>,
-        coin::TreasuryCap<TestCoin>,
-        kanari_system::deny_list::DenyCap<TestCoin>,
+        MultisigWallet<multisig_test_coin::MULTISIG_TEST_COIN>,
+        coin::TreasuryCap<multisig_test_coin::MULTISIG_TEST_COIN>,
+        kanari_system::deny_list::DenyCap<multisig_test_coin::MULTISIG_TEST_COIN>,
         DenyList,
-        coin::CoinMetadata<TestCoin>
+        coin::CoinMetadata<multisig_test_coin::MULTISIG_TEST_COIN>
     ) {
         let (cap, denycap, meta) = coin::create_regulated_currency(
-            TestCoin {},
+            multisig_test_coin::new(),
             6,
             b"REG",
             b"Regulated",
@@ -1595,6 +1595,17 @@ module kanari_system::multisig {
         assert!(balance(&wallet) == 900, 0);
         destroy_wallet(wallet, &mut ctx_a);
         destroy_cap(cap, meta);
+    }
+
+}
+
+#[test_only]
+module kanari_system::multisig_test_coin {
+
+    struct MULTISIG_TEST_COIN has drop {}
+
+    public fun new(): MULTISIG_TEST_COIN {
+        MULTISIG_TEST_COIN {}
     }
 
 }

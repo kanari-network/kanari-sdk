@@ -170,8 +170,15 @@ fn make_derive_address_native(gas_cost: InternalGas) -> NativeFunction {
         };
         match derive_zklogin_address_v2(iss, aud, sub, &salt_bytes) {
             Ok(hex_addr) => {
-                let bytes = hex::decode(hex_addr.trim_start_matches("0x")).unwrap_or_default();
-                Ok(NR::ok(context.gas_used(), smallvec![Value::vector_u8(bytes)]))
+                // The contract promises the 32-byte address; a decode failure
+                // must abort, never return an empty vector that callers could
+                // treat as a valid address.
+                match hex::decode(hex_addr.trim_start_matches("0x")) {
+                    Ok(bytes) if bytes.len() == 32 => {
+                        Ok(NR::ok(context.gas_used(), smallvec![Value::vector_u8(bytes)]))
+                    }
+                    _ => Ok(err(E_CLAIM_MISMATCH, context)),
+                }
             }
             Err(_) => Ok(err(E_CLAIM_MISMATCH, context)),
         }
@@ -190,6 +197,14 @@ fn make_check_nonce_native(gas_cost: InternalGas) -> NativeFunction {
         let epoch: u64 = pop_arg!(arguments, u64);
         let pk_ref: VectorRef = pop_arg!(arguments, VectorRef);
         let jwt_ref: VectorRef = pop_arg!(arguments, VectorRef);
+        // Bound before copying/hashing/parsing: this native has flat gas, so
+        // unbounded inputs are free CPU/memory.
+        let jwt_len = jwt_ref.as_bytes_ref().len();
+        let pk_len = pk_ref.as_bytes_ref().len();
+        let rand_len = rand_ref.as_bytes_ref().len();
+        if jwt_len > MAX_JWT_BYTES || pk_len > MAX_MSG_BYTES || rand_len > MAX_MSG_BYTES {
+            return Ok(NR::ok(context.gas_used(), smallvec![Value::bool(false)]));
+        }
         let jwt_bytes = jwt_ref.as_bytes_ref().to_vec();
         let pk_bytes = pk_ref.as_bytes_ref().to_vec();
         let rand_bytes = rand_ref.as_bytes_ref().to_vec();

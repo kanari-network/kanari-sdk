@@ -107,12 +107,26 @@ pub fn generate_documentation(config: &PackageDocConfig) -> Result<()> {
     info!("Found {} Move source file(s)", source_files.len());
 
     time_it(&format!("Generating {} documentation", config.name), || {
-        std::fs::remove_dir_all(&config.docs_dir).ok();
+        // A failed clean must be fatal: stale docs from removed modules would
+        // otherwise survive and be reported as a successful regeneration.
+        match std::fs::remove_dir_all(&config.docs_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                anyhow::bail!("Failed to clear docs directory {}: {error}", config.docs_dir)
+            }
+        }
         run_prover(make_docgen_options(config, &source_files)?, config.edition)
     })?;
 
     time_it(&format!("Generating {} error map", config.name), || {
-        std::fs::remove_file(&config.errmap_file).ok();
+        match std::fs::remove_file(&config.errmap_file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                anyhow::bail!("Failed to clear error map {}: {error}", config.errmap_file)
+            }
+        }
         run_prover(make_errmap_options(config, &source_files), config.edition)
     })?;
 

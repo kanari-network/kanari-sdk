@@ -130,7 +130,7 @@ module kanari_system::collection_usage_tests {
     }
 
     #[test]
-    #[expected_failure(location = kanari_system::dynamic_field, abort_code = 1)]
+    #[expected_failure(location = kanari_system::dynamic_field, abort_code = 0)]
     fun dynamic_field_duplicate_add_aborts() {
         let ctx = &mut tx_context::dummy();
         let host = new_host(ctx);

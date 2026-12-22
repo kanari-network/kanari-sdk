@@ -12,6 +12,8 @@ module kanari_system::krc_20 {
 
     use std::option::Option;
     use kanari_system::coin::{Self, Coin, CoinMetadata, DenyCapV2, TreasuryCap};
+    #[test_only]
+    use kanari_system::krc_20_witness;
     use kanari_system::deny_list::DenyList;
     use kanari_system::event;
     use kanari_system::pay;
@@ -190,14 +192,11 @@ module kanari_system::krc_20 {
         coin::total_supply(cap)
     }
 
-    #[test_only]
-    struct TEST has drop {}
-
     #[test]
     fun test_create_mint_and_burn_conserves_supply() {
         let ctx = kanari_system::tx_context::dummy();
         let (cap, metadata) = create(
-            TEST {},
+            krc_20_witness::new(),
             6,
             b"TEST",
             b"Test Token",
@@ -218,7 +217,7 @@ module kanari_system::krc_20 {
     fun test_split_conserves_balance() {
         let ctx = kanari_system::tx_context::dummy();
         let (cap, metadata) = create(
-            TEST {},
+            krc_20_witness::new(),
             6,
             b"TEST",
             b"Test Token",
@@ -237,6 +236,17 @@ module kanari_system::krc_20 {
         kanari_system::transfer::public_freeze_object(token);
         kanari_system::transfer::public_freeze_object(cap);
         kanari_system::transfer::public_freeze_object(metadata);
+    }
+
+}
+
+#[test_only]
+module kanari_system::krc_20_witness {
+
+    struct KRC_20_WITNESS has drop {}
+
+    public fun new(): KRC_20_WITNESS {
+        KRC_20_WITNESS {}
     }
 
 }

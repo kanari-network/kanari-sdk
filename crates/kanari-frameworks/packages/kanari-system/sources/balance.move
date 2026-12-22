@@ -15,6 +15,7 @@ module kanari_system::balance {
     const ERR_OVERFLOW: u64 = 2;
     const ERR_ZERO_AMOUNT: u64 = 3;
     const ERR_INSUFFICIENT_SUPPLY: u64 = 4; // New: Distinguish supply vs balance errors
+    const ERR_INVALID_WITNESS: u64 = 5;
 
     /// Balance resource - Stores the balance value (generic per token type)
     /// REMOVED `drop` ability to enforce explicit destruction via `destroy()`
@@ -125,6 +126,9 @@ module kanari_system::balance {
     /// per-pool LP patterns should track shares with plain counters (see
     /// the `uniswap_amm` test package) instead of one `Supply` per pool.
     public fun new_supply<T: drop>(witness: T): Supply<T> {
+        // One-time-witness convention (same rule as `package::new`): only a
+        // module's canonical OTW may create supply authority for its type.
+        assert!(kanari_system::types::is_one_time_witness<T>(&witness), ERR_INVALID_WITNESS);
         kanari_system::types::claim_witness(&witness);
         let _ = witness;
         Supply<T> {
@@ -151,6 +155,11 @@ module kanari_system::balance {
     // and must be handled explicitly, not via a public helper.
 
     // Test-only supply cleanup: unpacks the handle explicitly.
+    #[test_only]
+    /// Canonical one-time witness for this module (`BALANCE` in `balance`),
+    /// accepted by `new_supply`.
+    struct BALANCE has drop {}
+
     #[test_only]
     /// Destroy supply for testing (burns remaining supply).
     public fun destroy_supply_for_testing<T>(s: Supply<T>) {
@@ -238,33 +247,42 @@ module kanari_system::balance {
 
     #[test]
     fun test_supply_operations() {
-        let s = new_supply<u8>(0);
+        let s = new_supply<BALANCE>(BALANCE {});
         // Always take ownership of the minted `Balance`: it has no `drop` ability
-        let b1 = increase_supply<u8>(&mut s, 1000);
+        let b1 = increase_supply<BALANCE>(&mut s, 1000);
         assert!(supply_total(&s) == 1000, 0);
 
-        let b2 = increase_supply<u8>(&mut s, 500);
+        let b2 = increase_supply<BALANCE>(&mut s, 500);
         assert!(value(&b2) == 500, 1);
         assert!(supply_total(&s) == 1500, 2);
 
-        decrease_supply<u8>(&mut s, 800);
+        decrease_supply<BALANCE>(&mut s, 800);
         assert!(supply_total(&s) == 700, 3);
 
-        destroy<u8>(b1); // destroy it properly
-        destroy<u8>(b2);
+        destroy<BALANCE>(b1); // destroy it properly
+        destroy<BALANCE>(b2);
         destroy_supply_for_testing(s);
     }
 
     #[test]
     #[expected_failure(abort_code = ERR_OVERFLOW)]
     fun test_supply_overflow() {
-        let s = new_supply<u64>(0);
+        let s = new_supply<BALANCE>(BALANCE {});
         // use the max `u64` value instead of `u64::MAX`
-        let b1 = increase_supply<u64>(&mut s, 18446744073709551615);
-        let b2 = increase_supply<u64>(&mut s, 1);
-        destroy<u64>(b1);
-        destroy<u64>(b2);
+        let b1 = increase_supply<BALANCE>(&mut s, 18446744073709551615);
+        let b2 = increase_supply<BALANCE>(&mut s, 1);
+        destroy<BALANCE>(b1);
+        destroy<BALANCE>(b2);
         // Unreachable at runtime (aborts above), but satisfies the borrow checker.
+        destroy_supply_for_testing(s);
+    }
+
+    #[test]
+    #[expected_failure(abort_code = ERR_INVALID_WITNESS)]
+    fun test_new_supply_rejects_non_one_time_witness() {
+        // A plain `drop` value is not a one-time witness: it must not create
+        // supply authority for a type.
+        let s = new_supply<u8>(0);
         destroy_supply_for_testing(s);
     }
 

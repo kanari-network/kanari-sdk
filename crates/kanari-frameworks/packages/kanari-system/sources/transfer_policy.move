@@ -119,7 +119,10 @@ module kanari_system::transfer_policy {
     /// Owner authority over `T`'s policy. Whoever holds this can change the
     /// rules, so it is the object that must never leak.
     struct TransferPolicyCap<phantom T: key + store> has key, store {
-        id: UID
+        id: UID,
+        /// The policy this cap authorizes: a cap for one policy must not
+        /// administer every other policy of the same `T`.
+        policy_id: ID
     }
 
     /// A pending transfer awaiting rule resolution. No abilities, on purpose.
@@ -213,7 +216,8 @@ module kanari_system::transfer_policy {
             collection_id: option::none()
         };
         let cap = TransferPolicyCap<T> {
-            id: object::new(ctx)
+            id: object::new(ctx),
+            policy_id: object::uid_to_inner(&policy.id)
         };
         (policy, cap)
     }
@@ -238,7 +242,8 @@ module kanari_system::transfer_policy {
             collection_id: option::some(collection_id)
         };
         let policy_cap = TransferPolicyCap<T> {
-            id: object::new(ctx)
+            id: object::new(ctx),
+            policy_id: object::uid_to_inner(&policy.id)
         };
         (policy, policy_cap)
     }
@@ -393,15 +398,21 @@ module kanari_system::transfer_policy {
 
     // ==================== Rule registry ====================
 
+    /// Abort unless `cap` was issued for the policy with `policy_uid`.
+    fun assert_policy_cap<T: key + store>(policy_uid: &UID, cap: &TransferPolicyCap<T>) {
+        assert!(cap.policy_id == object::uid_to_inner(policy_uid), E_POLICY_MISMATCH);
+    }
+
     /// Register `R` on `policy` with an encoded `config`.
     ///
     /// Requires the type owner's `TransferPolicyCap<T>`, and `R`'s witness.
     public fun add_rule<Rule: drop, T: key + store>(
         _rule: Rule,
         policy: &mut TransferPolicy<T>,
-        _cap: &TransferPolicyCap<T>,
+        cap: &TransferPolicyCap<T>,
         config: vector<u8>
     ) {
+        assert_policy_cap(&policy.id, cap);
         let key = rule_key<Rule>();
         assert!(!vec_map::contains(&policy.rules, &key), E_RULE_ALREADY_PRESENT);
         vec_map::insert(&mut policy.rules, key, new_rule_config(config));
@@ -419,9 +430,10 @@ module kanari_system::transfer_policy {
     public fun replace_rule<Rule: drop, T: key + store>(
         _rule: Rule,
         policy: &mut TransferPolicy<T>,
-        _cap: &TransferPolicyCap<T>,
+        cap: &TransferPolicyCap<T>,
         config: vector<u8>
     ) {
+        assert_policy_cap(&policy.id, cap);
         let key = rule_key<Rule>();
         assert!(vec_map::contains(&policy.rules, &key), E_NO_RULE);
         let (removed_key, removed) = vec_map::remove(&mut policy.rules, &key);
@@ -441,8 +453,9 @@ module kanari_system::transfer_policy {
     public fun remove_rule<Rule: drop, T: key + store>(
         _rule: Rule,
         policy: &mut TransferPolicy<T>,
-        _cap: &TransferPolicyCap<T>
+        cap: &TransferPolicyCap<T>
     ) {
+        assert_policy_cap(&policy.id, cap);
         let key = rule_key<Rule>();
         assert!(vec_map::contains(&policy.rules, &key), E_NO_RULE);
         let (removed_key, removed) = vec_map::remove(&mut policy.rules, &key);
@@ -573,8 +586,9 @@ module kanari_system::transfer_policy {
     public fun take_collection<Rule: drop, T: key + store>(
         _rule: Rule,
         policy: &mut TransferPolicy<T>,
-        _cap: &TransferPolicyCap<T>
+        cap: &TransferPolicyCap<T>
     ): u64 {
+        assert_policy_cap(&policy.id, cap);
         let key = rule_key<Rule>();
         assert!(vec_map::contains(&policy.rules, &key), E_NO_SUCH_RULE);
         let amount = amount_of(policy, &key);
@@ -608,9 +622,10 @@ module kanari_system::transfer_policy {
     /// after receiving the amount. This keeps custody separate from accounting.
     public fun withdraw_owed<T: key + store>(
         policy: &mut TransferPolicy<T>,
-        _cap: &TransferPolicyCap<T>,
+        cap: &TransferPolicyCap<T>,
         recipient: address
     ): u64 {
+        assert_policy_cap(&policy.id, cap);
         let amount = policy.owed;
         policy.owed = 0;
         event::emit(

@@ -86,6 +86,7 @@ module kanari_system::coin {
     ): (TreasuryCap<T>, CoinMetadata<T>) {
         // One canonical currency per coin type: the host rejects a second
         // claim for `T`, so mint authority cannot fragment across caps.
+        assert!(kanari_system::types::is_one_time_witness<T>(&witness), ENotOneTimeWitness);
         kanari_system::types::claim_witness(&witness);
         let _ = witness;
 
@@ -137,6 +138,7 @@ module kanari_system::coin {
         TreasuryCap<T>, kanari_system::deny_list::DenyCap<T>, CoinMetadata<T>
     ) {
         // One canonical currency per coin type (see `create_currency`).
+        assert!(kanari_system::types::is_one_time_witness<T>(&witness), ENotOneTimeWitness);
         kanari_system::types::claim_witness(&witness);
         let _ = witness;
         assert!(decimals <= 9, EINVALID_DECIMALS);
@@ -271,6 +273,9 @@ module kanari_system::coin {
 
     /// Kill switch was not allowed at the creation of the DenyCapV2.
     const EGlobalPauseNotAllowed: u64 = 8;
+
+    /// The witness was not the module's canonical one-time witness.
+    const ENotOneTimeWitness: u64 = 9;
 
     /// Capability allowing the bearer to deny addresses for a regulated
     /// currency. When `allow_global_pause` is true the bearer may also

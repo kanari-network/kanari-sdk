@@ -9,16 +9,15 @@ module kanari_system::coin_tests {
     use kanari_system::transfer;
     use kanari_system::tx_context;
     use std::string;
+    use kanari_system::coin_tests_witness;
+    use kanari_system::coin_tests_witness_v2;
+    use kanari_system::coin_tests_witness_nopause;
 
-    struct TEST has drop {}
-
-    struct TESTV2 has drop {}
-
-    struct TESTV2_NOPAUSE has drop {}
-
-    fun setup(ctx: &mut tx_context::TxContext): (TreasuryCap<TEST>, CoinMetadata<TEST>) {
+    fun setup(
+        ctx: &mut tx_context::TxContext
+    ): (TreasuryCap<coin_tests_witness::COIN_TESTS_WITNESS>, CoinMetadata<coin_tests_witness::COIN_TESTS_WITNESS>) {
         coin::create_currency(
-            TEST {},
+            coin_tests_witness::new(),
             6,
             b"TEST",
             b"Test Coin",
@@ -28,7 +27,10 @@ module kanari_system::coin_tests {
         )
     }
 
-    fun cleanup(cap: TreasuryCap<TEST>, meta: CoinMetadata<TEST>) {
+    fun cleanup(
+        cap: TreasuryCap<coin_tests_witness::COIN_TESTS_WITNESS>,
+        meta: CoinMetadata<coin_tests_witness::COIN_TESTS_WITNESS>
+    ) {
         transfer::public_freeze_object(cap);
         transfer::public_freeze_object(meta);
     }
@@ -70,7 +72,7 @@ module kanari_system::coin_tests {
     #[test]
     fun test_zero_and_destroy_zero() {
         let ctx = tx_context::dummy();
-        let z: Coin<TEST> = coin::zero(&mut ctx);
+        let z: Coin<coin_tests_witness::COIN_TESTS_WITNESS> = coin::zero(&mut ctx);
         assert!(coin::value(&z) == 0, 0);
         coin::destroy_zero(z);
         let (cap, meta) = setup(&mut ctx);
@@ -144,7 +146,7 @@ module kanari_system::coin_tests {
         // EINVALID_DECIMALS in coin module.
         let ctx = tx_context::dummy();
         let (cap, meta) = coin::create_currency(
-            TEST {},
+            coin_tests_witness::new(),
             10,
             b"T",
             b"T",
@@ -161,7 +163,7 @@ module kanari_system::coin_tests {
         // Upper u8 bound must also abort, never persist as metadata.
         let ctx = tx_context::dummy();
         let (cap, meta) = coin::create_currency(
-            TEST {},
+            coin_tests_witness::new(),
             255,
             b"T",
             b"T",
@@ -177,7 +179,7 @@ module kanari_system::coin_tests {
         // Boundary: 9 is legal (native KANARI itself uses 9).
         let ctx = tx_context::dummy();
         let (cap, meta) = coin::create_currency(
-            TEST {},
+            coin_tests_witness::new(),
             9,
             b"T",
             b"T",
@@ -255,11 +257,11 @@ module kanari_system::coin_tests {
     // ================= Regulated currency v2 =================
     fun setup_v2(
         ctx: &mut tx_context::TxContext
-    ): (TreasuryCap<TESTV2>, DenyCapV2<TESTV2>, CoinMetadata<TESTV2>) {
+    ): (TreasuryCap<coin_tests_witness_v2::COIN_TESTS_WITNESS_V2>, DenyCapV2<coin_tests_witness_v2::COIN_TESTS_WITNESS_V2>, CoinMetadata<coin_tests_witness_v2::COIN_TESTS_WITNESS_V2>) {
         coin::create_regulated_currency_v2(
-            TESTV2 {},
+            coin_tests_witness_v2::new(),
             6,
-            b"TESTV2",
+            b"coin_tests_witness_v2::COIN_TESTS_WITNESS_V2",
             b"Test Coin V2",
             b"coin v2 tests",
             option::none(),
@@ -269,9 +271,9 @@ module kanari_system::coin_tests {
     }
 
     fun cleanup_v2(
-        cap: TreasuryCap<TESTV2>,
-        deny_cap: DenyCapV2<TESTV2>,
-        meta: CoinMetadata<TESTV2>
+        cap: TreasuryCap<coin_tests_witness_v2::COIN_TESTS_WITNESS_V2>,
+        deny_cap: DenyCapV2<coin_tests_witness_v2::COIN_TESTS_WITNESS_V2>,
+        meta: CoinMetadata<coin_tests_witness_v2::COIN_TESTS_WITNESS_V2>
     ) {
         transfer::public_freeze_object(cap);
         transfer::public_freeze_object(deny_cap);
@@ -284,12 +286,12 @@ module kanari_system::coin_tests {
         let (cap, deny_cap, meta) = setup_v2(&mut ctx);
         let deny_list = deny_list::new_for_testing(&mut ctx);
 
-        assert!(!coin::deny_list_v2_contains<TESTV2>(&deny_list, @0x100), 0);
+        assert!(!coin::deny_list_v2_contains<coin_tests_witness_v2::COIN_TESTS_WITNESS_V2>(&deny_list, @0x100), 0);
         coin::deny_list_v2_add(&mut deny_list, &deny_cap, @0x100, &mut ctx);
-        assert!(coin::deny_list_v2_contains<TESTV2>(&deny_list, @0x100), 1);
-        assert!(!coin::deny_list_v2_contains<TESTV2>(&deny_list, @0x200), 2);
+        assert!(coin::deny_list_v2_contains<coin_tests_witness_v2::COIN_TESTS_WITNESS_V2>(&deny_list, @0x100), 1);
+        assert!(!coin::deny_list_v2_contains<coin_tests_witness_v2::COIN_TESTS_WITNESS_V2>(&deny_list, @0x200), 2);
         coin::deny_list_v2_remove(&mut deny_list, &deny_cap, @0x100, &mut ctx);
-        assert!(!coin::deny_list_v2_contains<TESTV2>(&deny_list, @0x100), 3);
+        assert!(!coin::deny_list_v2_contains<coin_tests_witness_v2::COIN_TESTS_WITNESS_V2>(&deny_list, @0x100), 3);
 
         transfer::public_freeze_object(deny_list);
         cleanup_v2(cap, deny_cap, meta);
@@ -302,11 +304,11 @@ module kanari_system::coin_tests {
         let deny_list = deny_list::new_for_testing(&mut ctx);
 
         assert!(coin::deny_cap_v2_allows_global_pause(&deny_cap), 0);
-        assert!(!coin::deny_list_v2_is_global_pause_enabled<TESTV2>(&deny_list), 1);
+        assert!(!coin::deny_list_v2_is_global_pause_enabled<coin_tests_witness_v2::COIN_TESTS_WITNESS_V2>(&deny_list), 1);
         coin::deny_list_v2_enable_global_pause(&mut deny_list, &deny_cap, &mut ctx);
-        assert!(coin::deny_list_v2_is_global_pause_enabled<TESTV2>(&deny_list), 2);
+        assert!(coin::deny_list_v2_is_global_pause_enabled<coin_tests_witness_v2::COIN_TESTS_WITNESS_V2>(&deny_list), 2);
         coin::deny_list_v2_disable_global_pause(&mut deny_list, &deny_cap, &mut ctx);
-        assert!(!coin::deny_list_v2_is_global_pause_enabled<TESTV2>(&deny_list), 3);
+        assert!(!coin::deny_list_v2_is_global_pause_enabled<coin_tests_witness_v2::COIN_TESTS_WITNESS_V2>(&deny_list), 3);
 
         transfer::public_freeze_object(deny_list);
         cleanup_v2(cap, deny_cap, meta);
@@ -318,7 +320,7 @@ module kanari_system::coin_tests {
         // EGlobalPauseNotAllowed: the cap opted out of the kill switch.
         let ctx = tx_context::dummy();
         let (cap, deny_cap, meta) = coin::create_regulated_currency_v2(
-            TESTV2_NOPAUSE {},
+            coin_tests_witness_nopause::new(),
             6,
             b"NOPAUSE",
             b"No Pause Coin",
@@ -336,6 +338,39 @@ module kanari_system::coin_tests {
         transfer::public_freeze_object(cap);
         transfer::public_freeze_object(deny_cap);
         transfer::public_freeze_object(meta);
+    }
+
+}
+
+#[test_only]
+module kanari_system::coin_tests_witness {
+
+    struct COIN_TESTS_WITNESS has drop {}
+
+    public fun new(): COIN_TESTS_WITNESS {
+        COIN_TESTS_WITNESS {}
+    }
+
+}
+
+#[test_only]
+module kanari_system::coin_tests_witness_v2 {
+
+    struct COIN_TESTS_WITNESS_V2 has drop {}
+
+    public fun new(): COIN_TESTS_WITNESS_V2 {
+        COIN_TESTS_WITNESS_V2 {}
+    }
+
+}
+
+#[test_only]
+module kanari_system::coin_tests_witness_nopause {
+
+    struct COIN_TESTS_WITNESS_NOPAUSE has drop {}
+
+    public fun new(): COIN_TESTS_WITNESS_NOPAUSE {
+        COIN_TESTS_WITNESS_NOPAUSE {}
     }
 
 }

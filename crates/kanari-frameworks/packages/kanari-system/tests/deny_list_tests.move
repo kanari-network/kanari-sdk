@@ -324,6 +324,7 @@ module kanari_system::deny_list_tests {
 
     // =================================================================
     // Tests: Regulated transfers (production contains + enforced send)
+    use kanari_system::deny_list_tests_witness;
     // =================================================================
     struct REG has drop {}
 
@@ -341,12 +342,12 @@ module kanari_system::deny_list_tests {
     fun setup_regulated(
         ctx: &mut tx_context::TxContext
     ): (
-        kanari_system::coin::TreasuryCap<REG>,
-        kanari_system::deny_list::DenyCap<REG>,
-        kanari_system::coin::CoinMetadata<REG>
+        kanari_system::coin::TreasuryCap<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>,
+        kanari_system::deny_list::DenyCap<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>,
+        kanari_system::coin::CoinMetadata<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>
     ) {
         kanari_system::coin::create_regulated_currency(
-            REG {},
+            deny_list_tests_witness::new(),
             6,
             b"REG",
             b"Regulated",
@@ -361,9 +362,9 @@ module kanari_system::deny_list_tests {
         let ctx = &mut tx_context::dummy();
         let (cap, denycap, meta) = setup_regulated(ctx);
         let denylist = deny_list::new_for_testing(ctx);
-        kanari_system::coin::deny_list_add<REG>(&mut denylist, &denycap, @0xBAD, ctx);
-        assert!(kanari_system::coin::deny_list_contains<REG>(&denylist, @0xBAD), 0);
-        assert!(!kanari_system::coin::deny_list_contains<REG>(&denylist, @0xCAFE), 1);
+        kanari_system::coin::deny_list_add<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&mut denylist, &denycap, @0xBAD, ctx);
+        assert!(kanari_system::coin::deny_list_contains<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&denylist, @0xBAD), 0);
+        assert!(!kanari_system::coin::deny_list_contains<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&denylist, @0xCAFE), 1);
 
         let coin_val = kanari_system::coin::mint(&mut cap, 1000, ctx);
         let c = &mut coin_val;
@@ -372,7 +373,7 @@ module kanari_system::deny_list_tests {
         assert!(kanari_system::coin::value(c) == 900, 2);
 
         // Remove from list => allowed again.
-        kanari_system::coin::deny_list_remove<REG>(&mut denylist, &denycap, @0xBAD, ctx);
+        kanari_system::coin::deny_list_remove<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&mut denylist, &denycap, @0xBAD, ctx);
         kanari_system::pay::split_and_transfer_checked(c, 100, @0xBAD, &denylist, ctx);
         assert!(kanari_system::coin::value(c) == 800, 3);
 
@@ -394,7 +395,7 @@ module kanari_system::deny_list_tests {
         let ctx = &mut tx_context::dummy();
         let (cap, denycap, meta) = setup_regulated(ctx);
         let denylist = deny_list::new_for_testing(ctx);
-        kanari_system::coin::deny_list_add<REG>(&mut denylist, &denycap, @0xBAD, ctx);
+        kanari_system::coin::deny_list_add<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&mut denylist, &denycap, @0xBAD, ctx);
 
         let coin_val = kanari_system::coin::mint(&mut cap, 1000, ctx);
         let c = &mut coin_val;
@@ -434,7 +435,7 @@ module kanari_system::deny_list_tests {
         let ctx = &mut tx_context::dummy();
         let (cap, denycap, meta) = setup_regulated(ctx);
         let denylist = deny_list::new_for_testing(ctx);
-        kanari_system::coin::deny_list_add<REG>(&mut denylist, &denycap, @0xBAD, ctx);
+        kanari_system::coin::deny_list_add<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&mut denylist, &denycap, @0xBAD, ctx);
 
         let coin_val = kanari_system::coin::mint(&mut cap, 1000, ctx);
         let c = &mut coin_val;
@@ -451,11 +452,11 @@ module kanari_system::deny_list_tests {
         let ctx = &mut tx_context::dummy();
         let (cap, denycap, meta) = setup_regulated(ctx);
         let denylist = deny_list::new_for_testing(ctx);
-        kanari_system::coin::deny_list_add<REG>(&mut denylist, &denycap, @0xBAD, ctx);
+        kanari_system::coin::deny_list_add<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&mut denylist, &denycap, @0xBAD, ctx);
 
         let coin_a = kanari_system::coin::mint(&mut cap, 10, ctx);
         let coin_b = kanari_system::coin::mint(&mut cap, 20, ctx);
-        let coins = std::vector::empty<kanari_system::coin::Coin<REG>>();
+        let coins = std::vector::empty<kanari_system::coin::Coin<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>>();
         std::vector::push_back(&mut coins, coin_a);
         std::vector::push_back(&mut coins, coin_b);
 
@@ -475,11 +476,11 @@ module kanari_system::deny_list_tests {
         let ctx = &mut tx_context::dummy();
         let (cap, denycap, meta) = setup_regulated(ctx);
         let denylist = deny_list::new_for_testing(ctx);
-        kanari_system::coin::deny_list_add<REG>(&mut denylist, &denycap, @0xBAD, ctx);
+        kanari_system::coin::deny_list_add<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&mut denylist, &denycap, @0xBAD, ctx);
 
         let coin_a = kanari_system::coin::mint(&mut cap, 10, ctx);
         let coin_b = kanari_system::coin::mint(&mut cap, 20, ctx);
-        let coins = std::vector::empty<kanari_system::coin::Coin<REG>>();
+        let coins = std::vector::empty<kanari_system::coin::Coin<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>>();
         std::vector::push_back(&mut coins, coin_a);
         std::vector::push_back(&mut coins, coin_b);
         kanari_system::pay::join_vec_and_transfer_checked(coins, @0xBAD, &denylist, ctx);
@@ -496,12 +497,12 @@ module kanari_system::deny_list_tests {
     #[test]
     #[expected_failure(location = kanari_system::pay, abort_code = 1)]
     fun test_pause_blocks_checked_transfer() {
-        // EDENIED: @0xCAFE is not denied, but REG is paused.
+        // EDENIED: @0xCAFE is not denied, but deny_list_tests_witness::DENY_LIST_TESTS_WITNESS is paused.
         let ctx = &mut tx_context::dummy();
         let (cap, denycap, meta) = setup_regulated(ctx);
         let denylist = deny_list::new_for_testing(ctx);
-        kanari_system::coin::deny_list_pause<REG>(&mut denylist, &denycap, ctx);
-        assert!(kanari_system::coin::deny_list_paused<REG>(&denylist), 0);
+        kanari_system::coin::deny_list_pause<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&mut denylist, &denycap, ctx);
+        assert!(kanari_system::coin::deny_list_paused<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&denylist), 0);
 
         let coin_val = kanari_system::coin::mint(&mut cap, 1000, ctx);
         let c = &mut coin_val;
@@ -518,10 +519,10 @@ module kanari_system::deny_list_tests {
         let ctx = &mut tx_context::dummy();
         let (cap, denycap, meta) = setup_regulated(ctx);
         let denylist = deny_list::new_for_testing(ctx);
-        kanari_system::coin::deny_list_pause<REG>(&mut denylist, &denycap, ctx);
-        assert!(kanari_system::coin::deny_list_paused<REG>(&denylist), 0);
-        kanari_system::coin::deny_list_unpause<REG>(&mut denylist, &denycap, ctx);
-        assert!(!kanari_system::coin::deny_list_paused<REG>(&denylist), 1);
+        kanari_system::coin::deny_list_pause<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&mut denylist, &denycap, ctx);
+        assert!(kanari_system::coin::deny_list_paused<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&denylist), 0);
+        kanari_system::coin::deny_list_unpause<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&mut denylist, &denycap, ctx);
+        assert!(!kanari_system::coin::deny_list_paused<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&denylist), 1);
 
         let coin_val = kanari_system::coin::mint(&mut cap, 1000, ctx);
         let c = &mut coin_val;
@@ -544,18 +545,29 @@ module kanari_system::deny_list_tests {
         let (cap, denycap, meta) = setup_regulated(ctx);
         let denylist = deny_list::new_for_testing(ctx);
         // Unpausing a type that was never paused is a no-op, not an abort.
-        kanari_system::coin::deny_list_unpause<REG>(&mut denylist, &denycap, ctx);
-        assert!(!kanari_system::coin::deny_list_paused<REG>(&denylist), 0);
+        kanari_system::coin::deny_list_unpause<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&mut denylist, &denycap, ctx);
+        assert!(!kanari_system::coin::deny_list_paused<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&denylist), 0);
 
-        kanari_system::coin::deny_list_pause<REG>(&mut denylist, &denycap, ctx);
-        assert!(kanari_system::coin::deny_list_paused<REG>(&denylist), 1);
-        // Other coin types are unaffected by REG's pause.
+        kanari_system::coin::deny_list_pause<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&mut denylist, &denycap, ctx);
+        assert!(kanari_system::coin::deny_list_paused<deny_list_tests_witness::DENY_LIST_TESTS_WITNESS>(&denylist), 1);
+        // Other coin types are unaffected by deny_list_tests_witness::DENY_LIST_TESTS_WITNESS's pause.
         assert!(!kanari_system::coin::deny_list_paused<u64>(&denylist), 2);
         assert!(!kanari_system::coin::deny_list_contains<u64>(&denylist, @0xCAFE), 3);
         kanari_system::transfer::public_freeze_object(cap);
         kanari_system::transfer::public_freeze_object(denycap);
         kanari_system::transfer::public_freeze_object(meta);
         kanari_system::transfer::public_freeze_object(denylist);
+    }
+
+}
+
+#[test_only]
+module kanari_system::deny_list_tests_witness {
+
+    struct DENY_LIST_TESTS_WITNESS has drop {}
+
+    public fun new(): DENY_LIST_TESTS_WITNESS {
+        DENY_LIST_TESTS_WITNESS {}
     }
 
 }

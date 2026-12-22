@@ -7,15 +7,17 @@ module kanari_system::pay_tests {
     use kanari_system::coin::Coin;
     use kanari_system::coin::{Self, TreasuryCap, CoinMetadata};
     use kanari_system::pay;
+    use kanari_system::pay_tests_witness;
     use kanari_system::transfer;
     use kanari_system::tx_context;
     use kanari_system::kanari::KANARI;
 
-    struct TEST has drop {}
 
-    fun setup(ctx: &mut tx_context::TxContext): (TreasuryCap<TEST>, CoinMetadata<TEST>) {
+    fun setup(
+        ctx: &mut tx_context::TxContext
+    ): (TreasuryCap<pay_tests_witness::PAY_TESTS_WITNESS>, CoinMetadata<pay_tests_witness::PAY_TESTS_WITNESS>) {
         coin::create_currency(
-            TEST {},
+            pay_tests_witness::new(),
             6,
             b"TEST",
             b"Test Coin",
@@ -25,7 +27,10 @@ module kanari_system::pay_tests {
         )
     }
 
-    fun cleanup(cap: TreasuryCap<TEST>, meta: CoinMetadata<TEST>) {
+    fun cleanup(
+        cap: TreasuryCap<pay_tests_witness::PAY_TESTS_WITNESS>,
+        meta: CoinMetadata<pay_tests_witness::PAY_TESTS_WITNESS>
+    ) {
         transfer::public_freeze_object(cap);
         transfer::public_freeze_object(meta);
     }
@@ -80,7 +85,7 @@ module kanari_system::pay_tests {
         let (cap, meta) = setup(&mut ctx);
         let supply_before = coin::total_supply(&cap);
 
-        let coins = vector::empty<Coin<TEST>>();
+        let coins = vector::empty<Coin<pay_tests_witness::PAY_TESTS_WITNESS>>();
         vector::push_back(&mut coins, coin::mint(&mut cap, 600, &mut ctx));
         vector::push_back(&mut coins, coin::mint(&mut cap, 400, &mut ctx));
         let supply_after_mint = coin::total_supply(&cap);
@@ -175,6 +180,17 @@ module kanari_system::pay_tests {
         assert!(coin::value(&coin_val) == 1000, 1);
         transfer::public_transfer(coin_val, @0x1);
         cleanup(cap, meta);
+    }
+
+}
+
+#[test_only]
+module kanari_system::pay_tests_witness {
+
+    struct PAY_TESTS_WITNESS has drop {}
+
+    public fun new(): PAY_TESTS_WITNESS {
+        PAY_TESTS_WITNESS {}
     }
 
 }

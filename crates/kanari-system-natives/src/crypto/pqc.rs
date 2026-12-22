@@ -61,11 +61,20 @@ fn make_hybrid_verify(gas_cost: InternalGas, verifier: Verifier) -> NativeFuncti
         let pqc_public_key = pqc_public_key.as_bytes_ref().to_vec();
         let classical_public_key = classical_public_key.as_bytes_ref().to_vec();
         let signature = signature.as_bytes_ref().to_vec();
-        let key = format!("{}:{}", hex::encode(classical_public_key), hex::encode(pqc_public_key));
+        // Bound the inputs BEFORE hex-encoding them: the encoding doubles
+        // memory and is driven by attacker-controlled lengths.
         let valid = message.len() <= MAX_MESSAGE_BYTES
+            && classical_public_key.len() <= MAX_PUBLIC_KEY_BYTES
+            && pqc_public_key.len() <= MAX_PUBLIC_KEY_BYTES
             && signature.len() <= MAX_SIGNATURE_BYTES
-            && key.len() <= (MAX_PUBLIC_KEY_BYTES * 2 + 1) * 2
-            && verifier(&key, &message, &signature).unwrap_or(false);
+            && {
+                let key = format!(
+                    "{}:{}",
+                    hex::encode(&classical_public_key),
+                    hex::encode(&pqc_public_key)
+                );
+                verifier(&key, &message, &signature).unwrap_or(false)
+            };
         Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(valid)]))
     })
 }

@@ -167,8 +167,6 @@ pub fn make_all(gas_params: GasParameters) -> impl Iterator<Item = (String, Nati
 
 // transfer::transfer_with_uid<T: key + store>(obj: T, recipient: address)
 // Tracks transferred objects in the transaction-local native context extensions
-// transfer::transfer_with_uid<T: key + store>(obj: T, recipient: address)
-// Tracks transferred objects in the transaction-local native context extensions
 fn native_transfer_with_uid(
     gas_params: &TransferWithUidGasParameters,
     context: &mut NativeContext,

@@ -94,7 +94,7 @@ module kanari_system::transfer {
 
     /// Freeze an object (make it immutable).
     /// The object must have `key` and `store`.
-    public native fun freeze_object<T: key + store>(obj: T);
+    public native fun freeze_object<T: key>(obj: T);
 
     /// Helper to 'freeze' a metadata object returned by currency creation.
     /// Redirects to `freeze_object` native.
@@ -104,6 +104,13 @@ module kanari_system::transfer {
 
     /// Transfer an owned object to another address.
     public fun public_transfer<T: key + store>(obj: T, recipient: address) {
+        transfer_with_uid(obj, recipient);
+    }
+
+    /// Transfer an object that only has `key` (Sui `transfer<T: key>`):
+    /// objects without `store` cannot be wrapped, but they can still move
+    /// between addresses.
+    public fun transfer_object<T: key>(obj: T, recipient: address) {
         transfer_with_uid(obj, recipient);
     }
 
@@ -128,13 +135,31 @@ module kanari_system::transfer {
     }
 
     /// Internal transfer that extracts UID for tracking
-    native fun transfer_with_uid<T: key + store>(obj: T, recipient: address);
+    native fun transfer_with_uid<T: key>(obj: T, recipient: address);
 
     /// Share an object: anyone can use it as a mutable transaction input.
     /// Unlike `freeze_object` (immutable forever), shared objects stay
     /// mutable but lose single-owner control — the Sui `share_object` model.
     /// The object must have `key` and `store`.
-    public native fun share_object<T: key + store>(obj: T);
+    public native fun share_object<T: key>(obj: T);
+
+    /// Helper to share an object. Redirects to `share_object` native.
+    public fun public_share_object<T: key + store>(obj: T) {
+        share_object(obj)
+    }
+
+    /// Entry wrapper for `public_freeze_object` (PTBs may only call entry
+    /// functions on this runtime).
+    public entry fun freeze_entry<T: key + store>(obj: T, ctx: &mut TxContext) {
+        let _ = ctx;
+        public_freeze_object(obj)
+    }
+
+    /// Entry wrapper for `public_share_object`.
+    public entry fun share_entry<T: key + store>(obj: T, ctx: &mut TxContext) {
+        let _ = ctx;
+        public_share_object(obj)
+    }
 
     #[test]
     fun test_total_amount() {
