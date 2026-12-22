@@ -56,9 +56,9 @@ fn deny_list_singleton_persists_across_runtime_instances() -> Result<()> {
         .get_object(DENY_LIST_ID)?
         .context("deny-list singleton @0x403 missing after genesis")?;
     assert!(
-        deny_obj.type_.ends_with("::deny_list::DenyList"),
+        deny_obj.type_name.ends_with("::deny_list::DenyList"),
         "unexpected deny-list type: {}",
-        deny_obj.type_
+        deny_obj.type_name
     );
     assert!(matches!(deny_obj.owner_kind, ObjectOwnerKind::Shared { .. }));
 
@@ -67,7 +67,7 @@ fn deny_list_singleton_persists_across_runtime_instances() -> Result<()> {
         .context("publish deny_list_e2e module")?;
 
     // `deny_list`'s mutators are `public(friend)` — only `kanari_system::coin`
-    // may call them — so every write below must present a `DenyCap<TEST_COIN>`
+    // may call them — so every write below must present a `DenyCap<DENY_LIST_E2E>`
     // and goes through the `coin` wrappers. Reads stay `public`.
     let create_cap_changes = call_entry_no_objects(&runtime, &module_id, "create_cap", vec![])
         .context("create deny cap")?;
@@ -75,8 +75,8 @@ fn deny_list_singleton_persists_across_runtime_instances() -> Result<()> {
         .created_objects
         .iter()
         .find(|(_, object)| {
-            object.type_.contains("::deny_list::DenyCap<")
-                && object.type_.contains("::deny_list_e2e::TEST_COIN")
+            object.type_name.contains("::deny_list::DenyCap<")
+                && object.type_name.contains("::deny_list_e2e::DENY_LIST_E2E")
         })
         .context("deny cap should be created")?;
     let cap_id = cap_id.clone();

@@ -65,7 +65,7 @@ fn nft_cap_is_a_canonical_owned_object_not_a_scalar_record() {
     assert_eq!(cs.created_objects.len(), 1, "the cap is a real Move object");
     let (object_id, object) = &cs.created_objects[0];
     assert_eq!(object_id, &expected_id);
-    assert_eq!(object.type_, kanari_types::collection::CollectionModule::nft_cap_type());
+    assert_eq!(object.type_name, kanari_types::collection::CollectionModule::nft_cap_type());
     assert_eq!(object.owner, owner);
     assert_eq!(
         object.uid.as_ref().invariant("cap has a UID").address(),
@@ -268,6 +268,90 @@ fn merge_and_merge_from_produce_identical_changesets() {
         bcs::to_bytes(&by_move).invariant("serialize merge() result"),
         bcs::to_bytes(&by_ref).invariant("serialize merge_from() result")
     );
+}
+
+#[test]
+fn merge_keeps_last_dynamic_field_op_per_identity() {
+    let removal = || crate::changeset::DynamicFieldRemoval {
+        parent_id: "0x1".to_string(),
+        name_bytes: vec![7],
+        name_type: "u64".to_string(),
+        value_type: Some("u64".to_string()),
+        value_bytes: Some(vec![1]),
+    };
+    let write = || crate::changeset::DynamicFieldWrite {
+        parent_id: "0x1".to_string(),
+        name_bytes: vec![7],
+        name_type: "u64".to_string(),
+        value_type: "u64".to_string(),
+        value_bytes: vec![2],
+    };
+
+    // remove then add: the add is the final effect.
+    let mut merged = ChangeSet::new();
+    merged.removed_dynamic_fields.push(removal());
+    let mut later = ChangeSet::new();
+    later.added_dynamic_fields.push(write());
+    merged.merge(later);
+    assert!(merged.removed_dynamic_fields.is_empty());
+    assert_eq!(merged.added_dynamic_fields.len(), 1);
+
+    // add then remove: the remove is the final effect.
+    let mut merged = ChangeSet::new();
+    merged.added_dynamic_fields.push(write());
+    let mut later = ChangeSet::new();
+    later.removed_dynamic_fields.push(removal());
+    merged.merge(later);
+    assert!(merged.added_dynamic_fields.is_empty());
+    assert_eq!(merged.removed_dynamic_fields.len(), 1);
+
+    // unrelated fields are untouched.
+    let mut merged = ChangeSet::new();
+    merged.added_dynamic_fields.push(write());
+    let mut later = ChangeSet::new();
+    let mut other = removal();
+    other.name_bytes = vec![8];
+    later.removed_dynamic_fields.push(other);
+    merged.merge(later);
+    assert_eq!(merged.added_dynamic_fields.len(), 1);
+    assert_eq!(merged.removed_dynamic_fields.len(), 1);
+}
+
+#[test]
+fn merge_keeps_last_object_op_per_identity() {
+    let id = "0x9".to_string();
+    let created = |id: &str| {
+        (
+            id.to_string(),
+            crate::changeset::CreatedObject {
+                owner: AccountAddress::ZERO,
+                owner_kind: ObjectOwnerKind::address_owner(&AccountAddress::ZERO),
+                uid: None,
+                id: None,
+                type_name: "0x2::coin::Coin<0x2::gas_coin::GasCoin>".to_string(),
+                data: vec![1],
+                version: 1,
+            },
+        )
+    };
+
+    // create then delete: the delete is the final effect.
+    let mut merged = ChangeSet::new();
+    merged.created_objects.push(created(&id));
+    let mut later = ChangeSet::new();
+    later.add_deleted_object(id.clone());
+    merged.merge(later);
+    assert!(merged.created_objects.is_empty());
+    assert_eq!(merged.deleted_objects, vec![ChangeSet::canonicalize_object_id(&id)]);
+
+    // delete then create: the create is the final effect.
+    let mut merged = ChangeSet::new();
+    merged.add_deleted_object(id.clone());
+    let mut later = ChangeSet::new();
+    later.created_objects.push(created(&id));
+    merged.merge(later);
+    assert!(merged.deleted_objects.is_empty());
+    assert_eq!(merged.created_objects.len(), 1);
 }
 
 #[test]
@@ -502,7 +586,7 @@ fn effects_causal_edges_have_no_duplicates_for_shared_mutations() {
             owner_kind: ObjectOwnerKind::AddressOwner("0x1".to_string()),
             uid: None,
             id: None,
-            type_: "0x2::coin::Coin<0x2::kanari::KANARI>".to_string(),
+            type_name: "0x2::coin::Coin<0x2::kanari::KANARI>".to_string(),
             data: vec![0u8; 40],
             version: 1,
         },
@@ -514,7 +598,7 @@ fn effects_causal_edges_have_no_duplicates_for_shared_mutations() {
             owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
             uid: None,
             id: None,
-            type_: "0x2::escrow::EscrowDeal<0x2::james::JAMES>".to_string(),
+            type_name: "0x2::escrow::EscrowDeal<0x2::james::JAMES>".to_string(),
             data: vec![1u8; 8],
             version: 2,
         },
@@ -526,7 +610,7 @@ fn effects_causal_edges_have_no_duplicates_for_shared_mutations() {
             owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
             uid: None,
             id: None,
-            type_: "0x2::escrow::EscrowProof".to_string(),
+            type_name: "0x2::escrow::EscrowProof".to_string(),
             data: vec![2u8; 8],
             version: 2,
         },

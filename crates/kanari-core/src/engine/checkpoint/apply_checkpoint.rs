@@ -8,15 +8,85 @@
 //! The checkpoint application and finalization process ensures that the blockchain state remains consistent and valid, while also maintaining the integrity of the blockchain metadata and transaction history.
 //!
 use super::BlockchainEngine;
+use crate::blockchain::Blockchain;
 use crate::consensus::Checkpoint;
 use anyhow::{Context, Result, bail};
-use kanari_adapter::state::{PrecomputedSmtChanges, StateManager};
+use kanari_adapter::state::StateManager;
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::transaction::SignedTransaction;
 use log::info;
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 type CheckpointRawChanges = (Vec<(Vec<u8>, Vec<u8>)>, Vec<Vec<u8>>);
+
+/// Per-engine checkpoint finalization gate.
+///
+/// Every path that can commit a checkpoint converges on
+/// [`BlockchainEngine::finalize_checkpoint`], but the engine struct has no
+/// lock of its own: `DagEngine::finalization_lock` only covers the paths that
+/// go through a `DagEngine`, so it misses `produce_owned_fast_checkpoint` and
+/// the public `apply_checkpoint`. The gate is keyed by the engine's shared
+/// `Arc<RwLock<Blockchain>>` allocation, so every clone of one engine -
+/// including the DAG clone, which deliberately gets a fresh DAG cache -
+/// resolves to the same gate without creating a reference cycle back into
+/// that cache.
+#[derive(Default)]
+struct FinalizationGate {
+    /// Held for the whole finalize. `Some` means a post-commit failure
+    /// latched the engine: the state is already advanced, so retrying would
+    /// re-execute against state that is ahead of the checkpoint metadata.
+    state: Mutex<Option<String>>,
+    /// Number of state commits performed through this gate (tests only).
+    #[cfg(test)]
+    commits: std::sync::atomic::AtomicUsize,
+    /// One-shot fault injection for the post-commit metadata step (tests only).
+    #[cfg(test)]
+    fail_next_metadata: std::sync::atomic::AtomicBool,
+}
+
+/// `(weak handle to the engine's blockchain, its gate)`. The registry owns the
+/// gate strongly so a latch survives the finalize call that set it, while the
+/// weak blockchain handle tells the registry when the engine is gone (a reused
+/// allocation address must never inherit a stale, possibly latched, gate).
+type FinalizationGateEntry = (Weak<RwLock<Blockchain>>, Arc<FinalizationGate>);
+
+static FINALIZATION_GATES: OnceLock<Mutex<HashMap<usize, FinalizationGateEntry>>> = OnceLock::new();
+
+impl BlockchainEngine {
+    /// The finalization gate shared by every clone of this engine.
+    fn finalization_gate(&self) -> Arc<FinalizationGate> {
+        // `blockchain` is shared by every clone (the DAG clone shares it too),
+        // so its allocation address identifies the engine instance for as
+        // long as any clone is alive.
+        let key = Arc::as_ptr(&self.blockchain) as usize;
+        let mut gates = FINALIZATION_GATES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .invariant("checkpoint finalization gate registry poisoned");
+        gates.retain(|_, (engine, _)| engine.strong_count() > 0);
+        if let Some((_, gate)) = gates.get(&key) {
+            return gate.clone();
+        }
+        let gate = Arc::new(FinalizationGate::default());
+        gates.insert(key, (Arc::downgrade(&self.blockchain), gate.clone()));
+        gate
+    }
+
+    /// Refuses to prepare or finalize on an engine halted by a post-commit
+    /// finalize failure. Preparing after such a failure would execute against
+    /// state that is already ahead of the checkpoint metadata.
+    pub(super) fn ensure_checkpoint_finalization_healthy(&self) -> Result<()> {
+        let gate = self.finalization_gate();
+        let state = gate.state.lock().invariant("checkpoint finalization gate poisoned");
+        if let Some(fatal) = state.as_deref() {
+            bail!(
+                "Checkpoint finalization is halted on this engine: {fatal}. Restart the node to recover committed metadata from the durable checkpoint commit marker."
+            );
+        }
+        Ok(())
+    }
+}
 
 /// Checkpoint transaction hashes are canonical 32-byte digests. Converting once
 /// here keeps the fixed-size set allocations out of the hot finalize path.
@@ -26,7 +96,6 @@ fn committed_hash_key(hash: &[u8], label: &'static str) -> [u8; 32] {
 
 pub struct PreparedCheckpointState {
     pub state_root: Vec<u8>,
-    pub smt_changes: Option<PrecomputedSmtChanges>,
     pub state: StateManager,
     pub transactions: Vec<SignedTransaction>,
     pub effects: Vec<kanari_types::transaction::TransactionEffects>,
@@ -181,6 +250,11 @@ impl BlockchainEngine {
         owned_transactions: Option<Vec<SignedTransaction>>,
         consensus_ordered: bool,
     ) -> Result<PreparedCheckpointState> {
+        // An engine halted by a post-commit finalize failure must not execute
+        // anything else: the live state is already ahead of the checkpoint
+        // metadata, so preparing a retry would re-execute against advanced
+        // state and could commit a second checkpoint from a stale base.
+        self.ensure_checkpoint_finalization_healthy()?;
         let profile = Self::env_flag_enabled("KANARI_CHECKPOINT_PREPARE_PROFILE");
         let started_at = std::time::Instant::now();
         // The inherited state was validated strictly at startup, and the exact
@@ -254,8 +328,7 @@ impl BlockchainEngine {
                 arc.read().invariant("state lock poisoned while cloning verified state").clone()
             }
         };
-        let (computed_root, smt_changes) =
-            verified_state.try_compute_state_root_with_smt_changes()?;
+        let computed_root = verified_state.try_compute_state_root()?;
         let rooted_at = std::time::Instant::now();
         if profile {
             eprintln!(
@@ -271,7 +344,6 @@ impl BlockchainEngine {
         }
         Ok(PreparedCheckpointState {
             state_root: computed_root,
-            smt_changes,
             state: verified_state,
             transactions: to_execute,
             effects: transaction_effects,
@@ -283,9 +355,22 @@ impl BlockchainEngine {
         &self,
         checkpoint: Checkpoint,
         mut new_state: StateManager,
-        precomputed_smt_changes: Option<PrecomputedSmtChanges>,
         validate_supply: bool,
     ) -> Result<()> {
+        // Serialize every finalize entry point (DAG producer/ingest, owned
+        // fast path, public apply) for this engine and refuse to run once a
+        // previous post-commit failure latched it. Holding the guard for the
+        // whole function is what guarantees two concurrent finalizes cannot
+        // both commit. It is always acquired after `DagEngine`'s
+        // `finalization_lock`, never before, so the two cannot deadlock.
+        let gate = self.finalization_gate();
+        let mut gate_state = gate.state.lock().invariant("checkpoint finalization gate poisoned");
+        if let Some(fatal) = gate_state.as_deref() {
+            bail!(
+                "Checkpoint finalization is halted on this engine: {fatal}. Restart the node to recover committed metadata from the durable checkpoint commit marker."
+            );
+        }
+        let checkpoint_sequence = checkpoint.sequence;
         let profile = Self::env_flag_enabled("KANARI_CHECKPOINT_FINALIZE_PROFILE");
         let started_at = std::time::Instant::now();
         let inspected_at = std::time::Instant::now();
@@ -362,9 +447,33 @@ impl BlockchainEngine {
         let (mut raw_updates, raw_deletes) = metadata_result?;
         let marker = marker_result?;
         if !marker.is_empty() {
+            // One marker key: overwriting an unrecovered marker would destroy
+            // the only metadata copy of an earlier committed checkpoint.
+            if let Some(store) = &self.persistent_store
+                && let Some(existing) =
+                    store.load::<Checkpoint>(Self::pending_checkpoint_commit_key())?
+                && existing.sequence != checkpoint.sequence
+            {
+                anyhow::bail!(
+                    "Unrecovered checkpoint commit marker {} is still pending; refusing to overwrite it with checkpoint {}",
+                    existing.sequence,
+                    checkpoint.sequence
+                );
+            }
             raw_updates.push((Self::pending_checkpoint_commit_key().to_vec(), marker));
         }
         let validated_at = std::time::Instant::now();
+
+        // Pre-validate the checkpoint against the chain BEFORE the irreversible
+        // state commit below. The authoritative re-check still runs after the
+        // commit (under the chain write lock), but a deterministic rejection
+        // there would otherwise leave advanced state with an uncommitted
+        // checkpoint, and a retry would re-execute against that state.
+        let ordered_tx_hashes =
+            crate::blockchain::Blockchain::checkpoint_transaction_hashes(&checkpoint)?;
+        self.blockchain_read()
+            .prevalidate_checkpoint(&checkpoint, &ordered_tx_hashes)
+            .context("Checkpoint rejected before state commit")?;
 
         // Commit the staged state outside the global state lock. The previous
         // live state stays installed until commit succeeds, so a RocksDB failure
@@ -373,12 +482,7 @@ impl BlockchainEngine {
         let mut committed_state = new_state;
         if self.persistent_store.is_some() {
             committed_state
-                .commit_with_raw_changes_verified_root_and_smt_changes(
-                    raw_updates,
-                    raw_deletes,
-                    &checkpoint.state_root,
-                    precomputed_smt_changes,
-                )
+                .commit_with_raw_changes(raw_updates, raw_deletes)
                 .context("Failed to commit state and checkpoint marker to RocksDB")?;
         } else {
             committed_state.commit().context("Failed to commit state to RocksDB")?;
@@ -387,30 +491,66 @@ impl BlockchainEngine {
             let mut live_state = self.state_write();
             *live_state = committed_state;
         }
+        #[cfg(test)]
+        gate.commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        let inject_metadata_failure =
+            gate.fail_next_metadata.swap(false, std::sync::atomic::Ordering::SeqCst);
         let committed_at = std::time::Instant::now();
 
-        for runtime in &self.runtime_pool {
-            runtime.clear_object_cache()?;
-        }
-        let cache_cleared_at = std::time::Instant::now();
-
-        self.finalize_checkpoint_metadata(checkpoint, inline_checkpoint_metadata)?;
-        let metadata_at = std::time::Instant::now();
-
-        if has_module_publish {
+        // The state commit above is the point of no return: the new state is
+        // durable and installed. Every failure from here on is fatal, not
+        // retryable. Treating it as retryable kept the batch pending and made
+        // the caller retry against the already-advanced state (re-execution),
+        // potentially committing a second checkpoint from a stale base. Latch
+        // the engine instead so production stops; the durable checkpoint
+        // commit marker written with the state lets a restart recover the
+        // metadata.
+        let mut cache_cleared_at = committed_at;
+        let mut metadata_at = committed_at;
+        let mut durable_marker_at = committed_at;
+        let post_commit = (|| -> Result<()> {
             for runtime in &self.runtime_pool {
-                runtime
-                    .refresh_committed_modules()
-                    .context("Failed to refresh Move VM modules after checkpoint commit")?;
+                runtime.clear_object_cache()?;
             }
-        }
+            cache_cleared_at = std::time::Instant::now();
 
-        if let Some(store) = &self.persistent_store {
-            store
-                .delete(Self::pending_checkpoint_commit_key())
-                .context("Failed to clear durable checkpoint commit marker")?;
+            #[cfg(test)]
+            if inject_metadata_failure {
+                anyhow::bail!("injected post-commit metadata finalization failure");
+            }
+            self.finalize_checkpoint_metadata(
+                checkpoint,
+                inline_checkpoint_metadata,
+                ordered_tx_hashes,
+            )?;
+            metadata_at = std::time::Instant::now();
+
+            if has_module_publish {
+                for runtime in &self.runtime_pool {
+                    runtime
+                        .refresh_committed_modules()
+                        .context("Failed to refresh Move VM modules after checkpoint commit")?;
+                }
+            }
+
+            if let Some(store) = &self.persistent_store {
+                store
+                    .delete(Self::pending_checkpoint_commit_key())
+                    .context("Failed to clear durable checkpoint commit marker")?;
+            }
+            durable_marker_at = std::time::Instant::now();
+            Ok(())
+        })();
+        if let Err(error) = post_commit {
+            let fatal = format!(
+                "checkpoint {checkpoint_sequence} state was committed and installed, but post-commit finalization failed: {error:#}"
+            );
+            *gate_state = Some(fatal.clone());
+            return Err(error.context(format!(
+                "Checkpoint production is halted after a fatal post-commit finalize failure ({fatal}). Retrying would re-execute against the advanced state; restart the node to recover checkpoint metadata from the durable commit marker."
+            )));
         }
-        let durable_marker_at = std::time::Instant::now();
 
         if profile {
             eprintln!(
@@ -432,6 +572,7 @@ impl BlockchainEngine {
         &self,
         checkpoint: Checkpoint,
         checkpoint_metadata_already_persisted: bool,
+        ordered_tx_hashes: Vec<Vec<u8>>,
     ) -> Result<()> {
         let profile = Self::env_flag_enabled("KANARI_CHECKPOINT_METADATA_PROFILE");
         let started_at = std::time::Instant::now();
@@ -444,9 +585,8 @@ impl BlockchainEngine {
         // Capture canonical hashes once, in checkpoint order. The same vector
         // feeds the mempool drain set and the blockchain index, so (sequence,
         // index) pairs and duplicate detection stay identical while the chain
-        // write lock does not re-walk every signed transaction.
-        let ordered_tx_hashes =
-            crate::blockchain::Blockchain::checkpoint_transaction_hashes(&checkpoint)?;
+        // write lock does not re-walk every signed transaction. The hashes
+        // were already computed for the pre-commit validation above.
         // Fixed-size keys avoid one heap allocation per committed transaction;
         // checkpoint hashes are canonical 32-byte digests.
         let committed_hashes: ahash::AHashSet<[u8; 32]> = ordered_tx_hashes
@@ -591,7 +731,6 @@ impl BlockchainEngine {
         &self,
         checkpoint: Checkpoint,
         verified_state: StateManager,
-        smt_changes: Option<PrecomputedSmtChanges>,
         requires_runtime_side_effect_persistence: bool,
         validate_supply: bool,
     ) -> Result<()> {
@@ -602,7 +741,7 @@ impl BlockchainEngine {
             );
         }
 
-        self.finalize_checkpoint(checkpoint, verified_state, smt_changes, validate_supply)
+        self.finalize_checkpoint(checkpoint, verified_state, validate_supply)
     }
 
     /// Applies a checkpoint end-to-end, preparing state and finalizing it.
@@ -621,9 +760,203 @@ impl BlockchainEngine {
         self.apply_prepared_checkpoint(
             checkpoint,
             prepared.state,
-            prepared.smt_changes,
             requires_runtime_side_effect_persistence,
             true,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::test_support::{fund_sender_with_coin, signed_transfer_with_refs};
+    use kanari_crypto::keys::{CurveType, generate_keypair};
+    use std::sync::Barrier;
+    use std::sync::atomic::Ordering;
+
+    /// Next checkpoint on the current chain with the given transactions and no
+    /// DAG vertices (the metadata path only needs sequence/prev-hash linkage).
+    fn next_checkpoint(
+        engine: &BlockchainEngine,
+        transactions: Vec<SignedTransaction>,
+    ) -> Checkpoint {
+        let chain = engine.blockchain_read();
+        Checkpoint::new(
+            chain.latest_checkpoint().sequence.saturating_add(1),
+            Vec::new(),
+            transactions,
+            Vec::new(),
+            1,
+            chain.latest_checkpoint().hash().unwrap(),
+        )
+    }
+
+    fn funded_transfer(
+        engine: &BlockchainEngine,
+    ) -> (SignedTransaction, Checkpoint, PreparedCheckpointState) {
+        let sender = generate_keypair(CurveType::Ed25519).unwrap();
+        let recipient = generate_keypair(CurveType::Ed25519).unwrap();
+        fund_sender_with_coin(engine, &sender.address, "0xaaaa", 3_000_000);
+        fund_sender_with_coin(engine, &sender.address, "0x1001", 1_000_000);
+        engine.state_write().commit().unwrap();
+
+        let tx = signed_transfer_with_refs(
+            &sender,
+            &recipient.address,
+            "0xaaaa",
+            3_000_000,
+            "0x1001",
+            1_000_000,
+        );
+        let mut checkpoint = next_checkpoint(engine, vec![tx.clone()]);
+        let prepared = engine.prepare_checkpoint_state(&checkpoint).unwrap();
+        checkpoint.state_root = prepared.state_root.clone();
+        (tx, checkpoint, prepared)
+    }
+
+    #[test]
+    fn post_commit_finalize_failure_halts_the_engine() {
+        let engine = BlockchainEngine::new_in_memory().unwrap();
+        let (_tx, checkpoint, prepared) = funded_transfer(&engine);
+        let committed_root = prepared.state_root.clone();
+        let gate = engine.finalization_gate();
+
+        // A second, fully prepared checkpoint that must never commit after the
+        // first finalize fails post-commit.
+        let mut retry = next_checkpoint(&engine, Vec::new());
+        let retry_prepared = engine.prepare_checkpoint_state(&retry).unwrap();
+        retry.state_root = retry_prepared.state_root.clone();
+
+        gate.fail_next_metadata.store(true, Ordering::SeqCst);
+        let error = engine
+            .apply_prepared_checkpoint(checkpoint, prepared.state, false, true)
+            .expect_err("post-commit metadata failure must surface");
+        let error_chain = format!("{error:#}");
+        assert!(error_chain.contains("halted"), "unexpected error: {error_chain}");
+        assert!(error_chain.contains("injected post-commit"), "{error_chain}");
+
+        // The state commit happened (it is the point of no return) but the
+        // checkpoint metadata did not.
+        assert_eq!(gate.commits.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.blockchain_read().height(), 0);
+        assert_eq!(engine.state_read().try_compute_state_root().unwrap(), committed_root);
+
+        // The engine is latched: neither a new prepare nor the already
+        // prepared checkpoint may execute or commit again.
+        let error = match engine.prepare_checkpoint_state(&next_checkpoint(&engine, Vec::new())) {
+            Ok(_) => panic!("halted engine must refuse to prepare"),
+            Err(error) => error,
+        };
+        assert!(format!("{error:#}").contains("halted"), "{error:#}");
+        let error = engine
+            .apply_prepared_checkpoint(retry, retry_prepared.state, false, true)
+            .expect_err("halted engine must refuse to finalize");
+        assert!(format!("{error:#}").contains("halted"), "{error:#}");
+        assert_eq!(gate.commits.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.blockchain_read().height(), 0);
+    }
+
+    #[test]
+    fn restart_recovers_metadata_after_post_commit_finalize_failure() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let data_dir = temp_dir.path().to_str().unwrap();
+        let committed_root;
+        {
+            let engine = BlockchainEngine::new_dir(data_dir).unwrap();
+            let (_tx, checkpoint, prepared) = funded_transfer(&engine);
+            committed_root = prepared.state_root.clone();
+            engine.finalization_gate().fail_next_metadata.store(true, Ordering::SeqCst);
+            let error = engine
+                .apply_prepared_checkpoint(checkpoint, prepared.state, false, true)
+                .expect_err("post-commit metadata failure must surface");
+            assert!(format!("{error:#}").contains("halted"), "{error:#}");
+            assert!(
+                engine
+                    .persistent_store
+                    .as_ref()
+                    .unwrap()
+                    .load::<Checkpoint>(BlockchainEngine::pending_checkpoint_commit_key())
+                    .unwrap()
+                    .is_some(),
+                "the durable commit marker must survive the fatal finalize"
+            );
+        }
+
+        // Operator restart: startup recovery finishes the metadata from the
+        // durable marker instead of re-executing against advanced state.
+        let restarted = BlockchainEngine::new_dir(data_dir).unwrap();
+        assert_eq!(restarted.blockchain_read().height(), 1);
+        assert_eq!(restarted.state_read().try_compute_state_root().unwrap(), committed_root);
+        assert!(
+            restarted
+                .persistent_store
+                .as_ref()
+                .unwrap()
+                .load::<Checkpoint>(BlockchainEngine::pending_checkpoint_commit_key())
+                .unwrap()
+                .is_none(),
+            "startup recovery must clear the durable commit marker"
+        );
+    }
+
+    #[test]
+    fn finalization_gate_is_shared_by_engine_clones_but_not_engines() {
+        let engine = BlockchainEngine::new_in_memory().unwrap();
+        let clone = engine.clone_for_dag();
+        let gate = engine.finalization_gate();
+        let clone_gate = clone.finalization_gate();
+        assert!(
+            Arc::ptr_eq(&gate, &clone_gate),
+            "the DAG clone must share the engine's gate even though it has its own DAG cache"
+        );
+        let other = BlockchainEngine::new_in_memory().unwrap();
+        assert!(!Arc::ptr_eq(&gate, &other.finalization_gate()));
+
+        let held = gate.state.lock().unwrap();
+        assert!(clone_gate.state.try_lock().is_err(), "the gate must serialize clones");
+        drop(held);
+        assert!(clone_gate.state.try_lock().is_ok());
+    }
+
+    #[test]
+    fn concurrent_finalizes_commit_exactly_once() {
+        let engine = BlockchainEngine::new_in_memory().unwrap();
+        let gate = engine.finalization_gate();
+        let rounds = 4u64;
+        for round in 0..rounds {
+            let mut left = next_checkpoint(&engine, Vec::new());
+            let mut right = next_checkpoint(&engine, Vec::new());
+            let left_prepared = engine.prepare_checkpoint_state(&left).unwrap();
+            let right_prepared = engine.prepare_checkpoint_state(&right).unwrap();
+            left.state_root = left_prepared.state_root;
+            right.state_root = right_prepared.state_root;
+
+            let barrier = Arc::new(Barrier::new(3));
+            let left_engine = engine.clone_for_dag();
+            let right_engine = engine.clone_for_dag();
+            let left_barrier = barrier.clone();
+            let right_barrier = barrier.clone();
+            let left_handle = std::thread::spawn(move || {
+                left_barrier.wait();
+                left_engine.apply_prepared_checkpoint(left, left_prepared.state, false, true)
+            });
+            let right_handle = std::thread::spawn(move || {
+                right_barrier.wait();
+                right_engine.apply_prepared_checkpoint(right, right_prepared.state, false, true)
+            });
+            barrier.wait();
+            let left_result = left_handle.join().unwrap();
+            let right_result = right_handle.join().unwrap();
+            assert!(
+                left_result.is_ok() ^ right_result.is_ok(),
+                "exactly one concurrent finalize must commit: left={left_result:?} right={right_result:?}"
+            );
+            assert_eq!(
+                gate.commits.load(Ordering::SeqCst) as u64,
+                round + 1,
+                "exactly one state commit per round"
+            );
+        }
+        assert_eq!(engine.blockchain_read().height(), rounds);
     }
 }

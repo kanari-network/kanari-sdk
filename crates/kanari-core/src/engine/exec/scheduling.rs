@@ -14,7 +14,7 @@ use super::{
     DEFAULT_SYNC_ADMISSION_LAG, HashSet, IntoParallelRefIterator, MAX_DAG_VERTEX_TRANSACTION_BYTES,
     MAX_DAG_VERTEX_TRANSACTIONS, MAX_QUERY_RESULTS, ObjectInfo, ObjectOwnerKind, Ordering,
     ParallelIterator, PendingTransactionRecord, Result, SignedTransaction, StateManager,
-    Transaction, env_flag_default_true, env_u64_interval, env_u64_positive, env_usize_positive,
+    Transaction, env_u64_interval, env_u64_positive, env_usize_positive,
 };
 use kanari_types::error::KanariUnwrapExt;
 
@@ -50,9 +50,14 @@ impl super::BlockchainEngine {
     where
         F: FnMut(&PendingTransactionRecord) -> bool,
     {
+        let mempool = self.mempool_read();
+        // Cursor semantics over a moving set: the cursor row itself never
+        // reappears. When it is still pending, resume strictly after it. When
+        // it already committed, older pending rows cannot be positioned
+        // without server-side state, so they are skipped here and will be
+        // reachable through the committed stream; clients must dedupe by hash.
         let mut cursor_passed = cursor_hash.is_none();
         let mut results = Vec::with_capacity(limit.min(MAX_QUERY_RESULTS));
-        let mempool = self.mempool_read();
         for record in mempool.pending_txs.iter().rev() {
             if results.len() >= limit {
                 break;
@@ -68,6 +73,12 @@ impl super::BlockchainEngine {
             }
         }
         (results, cursor_passed)
+    }
+
+    /// Whether `hash` is currently pending in the mempool.
+    #[must_use]
+    pub fn has_pending_transaction(&self, hash: &[u8]) -> bool {
+        self.mempool_read().pending_tx_hashes.contains(hash)
     }
 
     /// Returns a snapshot of all pending signed transactions in the mempool.
@@ -157,10 +168,6 @@ impl super::BlockchainEngine {
         )
     }
 
-    pub(super) fn dag_lane_aware_selection_enabled() -> bool {
-        env_flag_default_true("KANARI_DAG_LANE_AWARE")
-    }
-
     pub(super) fn owned_fast_checkpoint_tx_cap() -> usize {
         env_usize_positive(
             "KANARI_OWNED_FAST_CHECKPOINT_MAX_TXS",
@@ -182,6 +189,16 @@ impl super::BlockchainEngine {
 
     pub(super) fn is_owned_fast_path_eligible(tx: &SignedTransaction) -> bool {
         !tx.transaction.has_shared_object_input()
+    }
+
+    /// Opt-in until the adaptive window is benchmarked on production shapes.
+    pub(super) fn blockstm_estimation_enabled() -> bool {
+        Self::env_flag_enabled("KANARI_BLOCKSTM_ESTIMATION")
+    }
+
+    /// Initial speculative window; adapted per wave by the executor.
+    pub(super) fn blockstm_estimation_initial_window() -> usize {
+        env_usize_positive("KANARI_BLOCKSTM_ESTIMATION_WINDOW", 16)
     }
 
     /// Returns conflict-free owned-fast-path transactions suitable for single-authority checkpoints.
@@ -252,22 +269,12 @@ impl super::BlockchainEngine {
         if transactions.is_empty() {
             return Vec::new();
         }
-        if Self::dag_lane_aware_selection_enabled() {
-            let mut keyed: Vec<(_, SignedTransaction)> =
-                transactions.into_iter().map(|tx| (Self::pending_sort_key(&tx), tx)).collect();
-            keyed.sort_by(|a, b| a.0.cmp(&b.0));
-            transactions = keyed.into_iter().map(|(_, tx)| tx).collect();
-        } else {
-            transactions.sort_by(|a, b| {
-                a.transaction
-                    .primary_access_key()
-                    .cmp(&b.transaction.primary_access_key())
-                    .then_with(|| {
-                        a.transaction.sender_address().cmp(b.transaction.sender_address())
-                    })
-                    .then_with(|| a.transaction_hash().cmp(b.transaction_hash()))
-            });
-        }
+        // Lane-aware ordering is the only selection order: it groups by lane
+        // rank first so unrelated senders do not serialize behind one lane.
+        let mut keyed: Vec<(_, SignedTransaction)> =
+            transactions.into_iter().map(|tx| (Self::pending_sort_key(&tx), tx)).collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        transactions = keyed.into_iter().map(|(_, tx)| tx).collect();
         let selected = Self::select_conflict_free_transactions(transactions);
         let hot_object_tx_cap = Self::dag_hot_object_tx_cap();
         let mut hot_object_counts = AHashMap::<String, usize>::new();
@@ -320,6 +327,13 @@ impl super::BlockchainEngine {
         }
     }
 
+    /// Replace the observed peer height (peers disconnect or are quarantined):
+    /// the value must be able to go DOWN, otherwise one bad claim blocks
+    /// transaction admission forever.
+    pub fn reset_observed_network_height(&self, height: u64) {
+        self.observed_network_height.store(height, Ordering::Relaxed);
+    }
+
     /// Highest peer height observed by sync.
     #[must_use]
     pub fn observed_network_height(&self) -> u64 {
@@ -369,7 +383,7 @@ impl super::BlockchainEngine {
                 .ok_or_else(|| {
                     anyhow::anyhow!("Owned-object index references missing object {id}")
                 })?;
-            let coin_amount = if CoinModule::is_coin_object_type(&obj.type_) {
+            let coin_amount = if CoinModule::is_coin_object_type(&obj.type_name) {
                 CoinModule::read_balance(&obj.data)
             } else {
                 None

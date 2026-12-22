@@ -14,14 +14,14 @@ module tester::deny_list_e2e {
     use kanari_system::tx_context::TxContext;
     use kanari_system::url;
 
-    struct TEST_COIN has drop {}
+    struct DENY_LIST_E2E has drop {}
 
-    /// Create a regulated currency, which mints the `DenyCap<TEST_COIN>` that
+    /// Create a regulated currency, which mints the `DenyCap<DENY_LIST_E2E>` that
     /// every write below requires. This is the only cap-minting path.
     public entry fun create_cap(ctx: &mut TxContext) {
         let sender = kanari_system::tx_context::sender(ctx);
-        let (treasury, cap, metadata) = coin::create_regulated_currency<TEST_COIN>(
-            TEST_COIN {},
+        let (treasury, cap, metadata) = coin::create_regulated_currency<DENY_LIST_E2E>(
+            DENY_LIST_E2E {},
             9,
             b"TEST",
             b"Test Coin",
@@ -36,7 +36,7 @@ module tester::deny_list_e2e {
 
     public entry fun add(
         dl: &mut DenyList,
-        cap: &DenyCap<TEST_COIN>,
+        cap: &DenyCap<DENY_LIST_E2E>,
         addr: address,
         ctx: &mut TxContext
     ) {
@@ -45,7 +45,7 @@ module tester::deny_list_e2e {
 
     public entry fun remove(
         dl: &mut DenyList,
-        cap: &DenyCap<TEST_COIN>,
+        cap: &DenyCap<DENY_LIST_E2E>,
         addr: address,
         ctx: &mut TxContext
     ) {
@@ -54,7 +54,7 @@ module tester::deny_list_e2e {
 
     public entry fun pause(
         dl: &mut DenyList,
-        cap: &DenyCap<TEST_COIN>,
+        cap: &DenyCap<DENY_LIST_E2E>,
         ctx: &mut TxContext
     ) {
         coin::deny_list_pause(dl, cap, ctx);
@@ -62,33 +62,33 @@ module tester::deny_list_e2e {
 
     public entry fun unpause(
         dl: &mut DenyList,
-        cap: &DenyCap<TEST_COIN>,
+        cap: &DenyCap<DENY_LIST_E2E>,
         ctx: &mut TxContext
     ) {
         coin::deny_list_unpause(dl, cap, ctx);
     }
 
     public fun contains(dl: &DenyList, addr: address): bool {
-        coin::deny_list_contains<TEST_COIN>(dl, addr)
+        coin::deny_list_contains<DENY_LIST_E2E>(dl, addr)
     }
 
     public fun paused(dl: &DenyList): bool {
-        coin::deny_list_paused<TEST_COIN>(dl)
+        coin::deny_list_paused<DENY_LIST_E2E>(dl)
     }
 
     /// Singleton-based read: resolves the shared list without a declared
     /// object input. Proves the runtime preloads `@0x403` for every
     /// execution (the host-side half of the clean entry API).
     public fun contains_explicit(dl: &DenyList, addr: address): bool {
-        coin::is_denied<TEST_COIN>(dl, addr)
+        coin::is_denied<DENY_LIST_E2E>(dl, addr)
     }
 
     public fun paused_explicit(dl: &DenyList): bool {
-        coin::is_paused<TEST_COIN>(dl)
+        coin::is_paused<DENY_LIST_E2E>(dl)
     }
 
     public entry fun assert_not_denied(dl: &DenyList, addr: address) {
-        assert!(!coin::is_denied<TEST_COIN>(dl, addr), 1);
+        assert!(!coin::is_denied<DENY_LIST_E2E>(dl, addr), 1);
     }
 
 }

@@ -16,21 +16,42 @@ use move_binary_format::file_format::{CompiledModule, SignatureToken, StructFiel
 use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::TypeTag;
 
-const MAX_DECODE_DEPTH: usize = 64;
-const MAX_VECTOR_ELEMENTS: usize = 1_000_000;
+/// Move itself refuses types with more than `MAX_TYPE_INSTANTIATION_NODES`
+/// (128) nodes, so a lower decode limit would reject valid holders. Keep a
+/// fixed bound well above that for layout recursion (struct fields add a
+/// level per field, not just per type node).
+const MAX_DECODE_DEPTH: usize = 256;
+/// Byte budget for one decoded vector. A `vector<u8>` field holding an
+/// ordinary blob easily exceeds a million elements, so element count alone
+/// is not a size bound. The cursor is monotonic, so this also bounds total
+/// work across nested vectors.
+const MAX_VECTOR_BYTES: usize = 64 * 1024 * 1024;
+/// Element cap for zero-sized element layouts, where the byte budget cannot
+/// bound the number of loop iterations.
+const MAX_ZERO_SIZED_VECTOR_ELEMENTS: usize = 1_000_000;
 
-/// Rewrite embedded-`Balance` identities (raw amount bytes at decode time)
-/// into holder-scoped unique identities. Equal amounts in different
-/// holders — or in different fields of the same holder — are distinct
-/// physical balances and must each be counted; identity by amount alone
-/// undercounts locked supply and fails strict validation. The occurrence
-/// counter follows deterministic layout-walk order.
+/// Rewrite embedded-`Balance`/mint-authority identities (raw amount bytes at
+/// decode time) into holder-scoped unique identities. Equal amounts in
+/// different holders — or in different fields of the same holder — are
+/// distinct physical values and must each be counted; identity by amount
+/// alone undercounts locked supply or collapses two authorities into one and
+/// fails strict validation. The occurrence counter follows deterministic
+/// layout-walk order.
 fn namespace_balance_identities(object_id: &str, values: &mut [LockedValue]) {
     let mut occurrence = 0u64;
     for value in values.iter_mut() {
-        if matches!(value.kind, LockedKind::Balance) {
-            value.identity = format!("{object_id}:balance:{occurrence}").into_bytes();
-            occurrence += 1;
+        match value.kind {
+            LockedKind::Balance => {
+                value.identity = format!("{object_id}:balance:{occurrence}").into_bytes();
+                occurrence += 1;
+            }
+            // Two Supply/TreasuryCap objects with an equal total are still
+            // two authorities: the raw total bytes are not an identity.
+            LockedKind::Supply | LockedKind::TreasuryCap => {
+                value.identity = format!("{object_id}:authority:{occurrence}").into_bytes();
+                occurrence += 1;
+            }
+            LockedKind::Coin => {}
         }
     }
 }
@@ -55,11 +76,11 @@ impl StateManager {
             data.len() - consumed
         );
         for value in &values {
-            ensure!(
-                holder_types.is_empty() || holder_types.contains(&value.token_type),
-                "Holder object {object_id} ({type_name}) cannot hold token {}",
-                value.token_type
-            );
+            // No allow-list: the layout decode is type-accurate, and a holder
+            // may legitimately carry concrete coins unrelated to its type
+            // parameters (e.g. a fee vault holding KANARI). Rejecting them
+            // halted checkpoint production for valid state.
+            let _ = (&holder_types, value);
         }
         namespace_balance_identities(object_id, &mut values);
         Ok(values)
@@ -70,7 +91,7 @@ impl StateManager {
         object_id: &str,
         type_name: &str,
         data: &[u8],
-        holder_types: &BTreeSet<String>,
+        _holder_types: &BTreeSet<String>,
         cache: &mut ModuleCache,
     ) -> Result<Vec<LockedValue>> {
         let struct_tag = StructTag::from_str(type_name).context("Malformed dynamic-field type")?;
@@ -83,19 +104,26 @@ impl StateManager {
         let mut values = Vec::new();
         let name_start = read_fixed(data, 0, MOVE_UID_BYTES)?;
         let value_start = self.read_layout(&name_layout, data, name_start, &mut values)?;
-        let consumed = self.read_layout(&value_layout, data, value_start, &mut values)?;
+        // A dynamic OBJECT field's value is materialized as its own child
+        // object and counted there: decoding the embedded copy here too would
+        // count every embedded Balance/Coin twice (and could mask an equal
+        // loss). Still decode it to validate the layout and trailing bytes,
+        // but discard the values.
+        let is_object_field = crate::dynamic_object::is_dynamic_object_field_name_type(
+            &struct_tag.type_params[0].to_string(),
+        );
+        let mut discarded = Vec::new();
+        let sink = if is_object_field { &mut discarded } else { &mut values };
+        let consumed = self.read_layout(&value_layout, data, value_start, sink)?;
         ensure!(
             consumed == data.len(),
             "Dynamic-field object {object_id} has {} trailing bytes after layout decode",
             data.len() - consumed
         );
-        for value in &values {
-            ensure!(
-                holder_types.is_empty() || holder_types.contains(&value.token_type),
-                "Dynamic-field object {object_id} ({type_name}) cannot hold token {}",
-                value.token_type
-            );
-        }
+        // Do not enforce the holder allow-list here: a dynamic field's value
+        // type is authoritative, and concrete coins nested inside it (e.g.
+        // `Field<u64, Escrow>` where `Escrow` holds `Coin<KANARI>`) are not
+        // type parameters of the Field itself.
         namespace_balance_identities(object_id, &mut values);
         Ok(values)
     }
@@ -364,17 +392,42 @@ impl StateManager {
             ResolvedType::Vector(inner) => {
                 let (length, mut cursor) = kanari_types::bcs_codec::read_uleb128(data, offset)
                     .context("Malformed ULEB128 length")?;
-                ensure!(length <= MAX_VECTOR_ELEMENTS, "Move vector too large: {length}");
-                for _ in 0..length {
+                let mut decoded_bytes = 0usize;
+                for index in 0..length {
+                    let element_start = cursor;
                     cursor = self.read_layout(inner, data, cursor, values)?;
+                    decoded_bytes = decoded_bytes.saturating_add(cursor - element_start);
+                    ensure!(
+                        decoded_bytes <= MAX_VECTOR_BYTES,
+                        "Move vector exceeds {MAX_VECTOR_BYTES} decoded bytes"
+                    );
+                    if cursor == element_start {
+                        ensure!(
+                            index < MAX_ZERO_SIZED_VECTOR_ELEMENTS,
+                            "Move vector has too many zero-sized elements: {length}"
+                        );
+                    }
                 }
                 Ok(cursor)
             }
             ResolvedType::Struct { tag, fields } => {
                 if let Some(kind) = layout.locked_kind() {
-                    let token_type = CoinModule::token_type_from_struct_tag(tag)
-                        .context("Coin/Balance layout has no token type")?;
-                    let token_type = CoinModule::normalize_token_type(&token_type);
+                    // Only struct-instantiated token types can carry supply
+                    // authority (a cap or Supply is always for a struct type).
+                    // Primitive/vector instantiations (Coin<u64>, ...) are
+                    // decoded for cursor arithmetic but never recorded -
+                    // erroring on them let anyone halt the checkpoint.
+                    let token_type = match kind {
+                        LockedKind::Supply | LockedKind::TreasuryCap => {
+                            tag.type_params.first().and_then(|param| {
+                                matches!(param, TypeTag::Struct(_)).then(|| param.to_string())
+                            })
+                        }
+                        LockedKind::Coin | LockedKind::Balance => {
+                            CoinModule::token_type_from_struct_tag(tag)
+                                .map(|token| CoinModule::normalize_token_type(&token))
+                        }
+                    };
                     let (amount, consumed, identity) = match kind {
                         LockedKind::Coin => {
                             let end = offset
@@ -401,8 +454,33 @@ impl StateManager {
                                 value.to_le_bytes().to_vec(),
                             )
                         }
+                        LockedKind::Supply => {
+                            let total = kanari_types::layout::read_u64_at(data, offset)
+                                .context("Truncated embedded Supply total")?;
+                            (
+                                total,
+                                offset + kanari_types::layout::MOVE_U64_BYTES,
+                                total.to_le_bytes().to_vec(),
+                            )
+                        }
+                        LockedKind::TreasuryCap => {
+                            // `TreasuryCap<T> { id: UID, total_supply: u64 }`:
+                            // the supply follows the 32-byte UID.
+                            let supply_offset = offset
+                                .checked_add(MOVE_UID_BYTES)
+                                .require("TreasuryCap layout offset overflow")?;
+                            let total = kanari_types::layout::read_u64_at(data, supply_offset)
+                                .context("Truncated embedded TreasuryCap total")?;
+                            (
+                                total,
+                                supply_offset + kanari_types::layout::MOVE_U64_BYTES,
+                                total.to_le_bytes().to_vec(),
+                            )
+                        }
                     };
-                    values.push(LockedValue { kind, token_type, amount, identity });
+                    if let Some(token_type) = token_type {
+                        values.push(LockedValue { kind, token_type, amount, identity });
+                    }
                     return Ok(consumed);
                 }
                 let mut cursor = offset;

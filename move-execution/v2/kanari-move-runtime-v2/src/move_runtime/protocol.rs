@@ -190,11 +190,7 @@ impl MoveRuntime {
         input_snapshots: &[PolicyObjectSnapshot],
         arg_snapshots: &[PolicyObjectSnapshot],
         singleton_snapshot: Option<&PolicyObjectSnapshot>,
-        bypass_entry_check: bool,
     ) -> Result<()> {
-        if bypass_entry_check {
-            return Ok(());
-        }
         let Some(sender) = sender else {
             return Ok(());
         };
@@ -287,13 +283,9 @@ impl MoveRuntime {
         input_snapshots: &[PolicyObjectSnapshot],
         arg_snapshots: &[PolicyObjectSnapshot],
         singleton_snapshot: Option<&PolicyObjectSnapshot>,
-        bypass_entry_check: bool,
     ) -> Result<()> {
         use std::str::FromStr;
 
-        if bypass_entry_check {
-            return Ok(());
-        }
         let Some(sender) = sender else {
             return Ok(());
         };
@@ -433,7 +425,7 @@ impl MoveRuntime {
             .created_objects
             .iter()
             .filter_map(|(_, created)| {
-                Self::coin_recipient_candidate(&created.type_, created.owner)
+                Self::coin_recipient_candidate(&created.type_name, created.owner)
             })
             .collect();
         for obj in

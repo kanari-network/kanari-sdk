@@ -1,6 +1,5 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use kanari_types::address::Address as KanariAddress;
-use kanari_types::env::{env_exact, env_flag};
 use kanari_types::hash::blake3_hex;
 use log::warn;
 use move_binary_format::compatibility::Compatibility;
@@ -64,14 +63,24 @@ pub fn verify_framework_hash(
     // is already pinned by the canonical genesis root check at boot).
     let (_manifest, hash_hex) = compute_framework_manifest_and_hash(modules);
     log::info!("{framework_id} framework hash (disk): {hash_hex}");
-    if let Ok(expected) = std::env::var(expected_env_var)
-        && expected != hash_hex
-    {
-        return Err(anyhow!(
+    match std::env::var(expected_env_var) {
+        Ok(expected) if expected != hash_hex => Err(anyhow!(
             "{framework_id} framework hash mismatch: expected {expected}, got {hash_hex}"
-        ));
+        )),
+        Ok(_) => Ok(()),
+        Err(std::env::VarError::NotPresent) => {
+            if crate::config::RuntimeConfig::get().require_framework_hash_pin {
+                return Err(anyhow!(
+                    "{framework_id} framework hash pin is required but {expected_env_var} is not set (measured {hash_hex})"
+                ));
+            }
+            log::warn!(
+                "{framework_id} framework hash is not pinned; set {expected_env_var} in production (measured {hash_hex})"
+            );
+            Ok(())
+        }
+        Err(e) => Err(anyhow!("Invalid {expected_env_var}: {e}")),
     }
-    Ok(())
 }
 
 pub fn prune_framework_modules(
@@ -117,7 +126,9 @@ pub fn save_framework_modules(
             let old_norm = normalized::Module::new(&old_compiled);
             let new_norm = normalized::Module::new(&m.compiled);
             if let Err(e) = Compatibility::full_check().check(&old_norm, &new_norm) {
-                if !env_exact("KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE", "1") {
+                // Read dynamically: integration tests toggle this override
+                // within one process, so it must not be cached.
+                if !kanari_types::env::env_exact("KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE", "1") {
                     return Err(anyhow!(
                         "Incompatible {} upgrade for {} (set KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE=1 to override): {:?}",
                         incompatible_error_prefix,
@@ -131,10 +142,12 @@ pub fn save_framework_modules(
                 );
             }
         }
-        if let Err(e) = runtime.state.save_module(&m.module_id, &m.bytes) {
-            tracing::warn!("Failed to save {}: {}", module_file, e);
-            continue;
-        }
+        // A failed persist after pruning would leave a missing or stale
+        // framework module while startup reports success - consensus-critical
+        // divergence, so it must abort startup.
+        runtime.state.save_module(&m.module_id, &m.bytes).with_context(|| {
+            format!("Failed to save framework module {module_file} ({})", m.module_id)
+        })?;
         if let Ok(mut mods) = runtime.published_modules.write() {
             mods.insert(m.module_id);
         }
@@ -269,7 +282,7 @@ pub fn framework_specs() -> Vec<FrameworkSpec> {
 }
 
 pub fn verbose_startup_enabled() -> bool {
-    env_flag("KANARI_VERBOSE_STARTUP")
+    crate::config::RuntimeConfig::get().verbose_startup
 }
 
 pub fn capitalize_first(s: &str) -> String {

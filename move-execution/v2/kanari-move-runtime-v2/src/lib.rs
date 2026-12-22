@@ -14,6 +14,7 @@
 
 pub mod changeset;
 mod common;
+pub mod config;
 mod dynamic_object;
 mod genesis;
 mod kanari_gas_meter;

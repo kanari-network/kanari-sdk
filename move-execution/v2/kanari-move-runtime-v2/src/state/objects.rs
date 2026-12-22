@@ -10,6 +10,7 @@ use super::{
     extract_balance_from_object_bytes, is_balance_struct, object_key, object_owned_objects_key,
     owned_objects_key, token_type_from_struct_tag,
 };
+use kanari_storage::keys::{MODULE_KEY_PREFIX, OBJECT_KEY_PREFIX, SYSTEM_KEY_PREFIX};
 
 type CanonicalModuleKeys = ahash::AHashSet<Vec<u8>>;
 
@@ -90,7 +91,7 @@ impl StateManager {
 
     pub(crate) fn is_canonical_state_root_key(key: &[u8]) -> bool {
         key != GENESIS_INITIALIZED_KEY
-            && (key.starts_with(b"object:") || key.starts_with(b"system:"))
+            && (key.starts_with(OBJECT_KEY_PREFIX) || key.starts_with(SYSTEM_KEY_PREFIX))
     }
 
     /// Validates canonical object entries and returns the module keys that
@@ -117,9 +118,9 @@ impl StateManager {
             if key == MODULE_INDEX_KEY {
                 bcs::from_bytes::<Vec<String>>(value)
                     .context("Malformed canonical module index")?;
-            } else if key.starts_with(b"module:") {
+            } else if key.starts_with(MODULE_KEY_PREFIX) {
                 present_module_keys.push(key);
-            } else if key.starts_with(b"object:") {
+            } else if key.starts_with(OBJECT_KEY_PREFIX) {
                 object_items.push((key, value));
             }
         }
@@ -127,7 +128,7 @@ impl StateManager {
             .par_iter()
             .map(|(key, value)| {
                 let raw_id = key
-                    .strip_prefix(b"object:")
+                    .strip_prefix(OBJECT_KEY_PREFIX)
                     .ok_or_else(|| anyhow::anyhow!("Invalid object key prefix"))?;
                 let id = std::str::from_utf8(raw_id)
                     .context("Canonical object key contains a non-UTF-8 id")?;
@@ -299,7 +300,7 @@ impl StateManager {
             owner_kind: stored.owner_kind,
             uid,
             id,
-            type_: stored.type_name,
+            type_name: stored.type_name,
             data: stored.data,
             version: stored.version,
         }))
@@ -320,10 +321,45 @@ impl StateManager {
         min_version: Option<u64>,
         max_version: Option<u64>,
     ) -> Result<Vec<(String, CreatedObject)>> {
+        self.query_objects_paged(
+            owner,
+            owner_kind,
+            object_type,
+            min_version,
+            max_version,
+            None,
+            None,
+        )
+    }
+
+    /// [`Self::query_objects`] with a page size and an opaque cursor (the last
+    /// object id of the previous page). The object index is iterated in a
+    /// stable order and scanning stops at `limit`, so a caller can never force
+    /// the whole object set into memory with one request.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_objects_paged(
+        &self,
+        owner: Option<AccountAddress>,
+        owner_kind: Option<&ObjectOwnerKind>,
+        object_type: Option<&str>,
+        min_version: Option<u64>,
+        max_version: Option<u64>,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+    ) -> Result<Vec<(String, CreatedObject)>> {
         let object_ids = self.load_index_list(OBJECT_INDEX_KEY)?;
         let mut objects = Vec::new();
-
+        // Resume strictly after the cursor by lexicographic comparison:
+        // canonical object ids are fixed-width lowercase hex and the index is
+        // sorted, so a cursor object deleted between pages still positions
+        // correctly (an exact-match cursor would silently return an empty
+        // page).
         for object_id in object_ids {
+            if let Some(cursor) = cursor
+                && object_id.as_str() <= cursor
+            {
+                continue;
+            }
             let object = self.get_object(&object_id)?.ok_or_else(|| {
                 anyhow::anyhow!("Object index references missing object {object_id}")
             })?;
@@ -352,7 +388,7 @@ impl StateManager {
                 }
             }
             if let Some(object_type) = object_type
-                && normalize_object_type(&object.type_) != normalize_object_type(object_type)
+                && normalize_object_type(&object.type_name) != normalize_object_type(object_type)
             {
                 continue;
             }
@@ -368,6 +404,11 @@ impl StateManager {
             }
 
             objects.push((object_id, object));
+            if let Some(limit) = limit
+                && objects.len() >= limit
+            {
+                break;
+            }
         }
 
         Ok(objects)

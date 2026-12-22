@@ -7,13 +7,14 @@
 //! The guards ensure that the engine operates correctly under various network conditions and configurations, while the health reports provide visibility into the current state of the runtime and any potential issues that may arise.
 use super::{BlockchainEngine, DEFAULT_NETWORK, Result, StateManager, env};
 
-pub fn strict_guard_required(network: &str, override_value: Option<&str>) -> bool {
-    match override_value {
-        None => !(network.eq_ignore_ascii_case("local") || network.eq_ignore_ascii_case("test")),
-        Some(value) => kanari_types::env::parse_bool_flag(value).unwrap_or_else(|| {
-            panic!("Invalid boolean env override '{value}' (expected 1/0/true/false/yes/no/on/off)")
-        }),
-    }
+/// Whether a production safety guard is required.
+///
+/// Purely network-derived: every network except the explicit `local`/`test`
+/// modes always enforces the guard. There is deliberately no environment
+/// override - a safety check that can be switched off by configuration is not
+/// a safety check.
+pub fn strict_guard_required(network: &str) -> bool {
+    !(network.eq_ignore_ascii_case("local") || network.eq_ignore_ascii_case("test"))
 }
 
 /// Configuration flags controlling production runtime safety guards.
@@ -52,19 +53,13 @@ impl BlockchainEngine {
     /// Returns whether strict persistent storage is required for this network.
     #[must_use]
     pub fn strict_persistence_required() -> bool {
-        strict_guard_required(
-            &Self::network_name(),
-            env::var("KANARI_REQUIRE_PERSISTENT_STORAGE").ok().as_deref(),
-        )
+        strict_guard_required(&Self::network_name())
     }
 
     /// Returns whether strict checkpoint root validation is required for this network.
     #[must_use]
     pub fn strict_checkpoint_roots_required() -> bool {
-        strict_guard_required(
-            &Self::network_name(),
-            env::var("KANARI_STRICT_CHECKPOINT_ROOTS").ok().as_deref(),
-        )
+        strict_guard_required(&Self::network_name())
     }
 
     /// Returns whether fail-fast on supply invariant violations is enabled.
@@ -120,20 +115,10 @@ mod tests {
 
     #[test]
     fn strict_guard_required_defaults_by_network() {
-        assert!(!strict_guard_required("local", None));
-        assert!(!strict_guard_required("test", None));
-        assert!(strict_guard_required("mainnet", None));
-    }
-
-    #[test]
-    fn strict_guard_required_parses_explicit_values() {
-        assert!(strict_guard_required("local", Some("true")));
-        assert!(!strict_guard_required("mainnet", Some("0")));
-    }
-
-    #[test]
-    fn strict_guard_required_rejects_invalid_value() {
-        let err = std::panic::catch_unwind(|| strict_guard_required("mainnet", Some("maybe")));
-        assert!(err.is_err());
+        assert!(!strict_guard_required("local"));
+        assert!(!strict_guard_required("test"));
+        assert!(strict_guard_required("mainnet"));
+        assert!(strict_guard_required("testnet"));
+        assert!(strict_guard_required("devnet"));
     }
 }

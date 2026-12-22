@@ -71,7 +71,8 @@ fn split_and_transfer_separates_objects() -> Result<()> {
         vec![owned_input(&faucet, true)],
         &mut nonce,
     )?;
-    let minted = find_created(&mint, |t| t.contains("coin::Coin") && t.contains("MOCK"))?;
+    let minted =
+        find_created(&mint, |t| t.contains("coin::Coin") && t.contains("COIN_SPLIT_TRANSFER"))?;
     assert_eq!(coin_balance(&minted.data), MINT_AMOUNT);
     assert_eq!(minted.owner, sender);
     let original_id = minted.id.clone();
@@ -90,7 +91,9 @@ fn split_and_transfer_separates_objects() -> Result<()> {
     let coins: Vec<_> = send
         .created_objects
         .iter()
-        .filter(|(_, c)| c.type_.contains("coin::Coin") && c.type_.contains("MOCK"))
+        .filter(|(_, c)| {
+            c.type_name.contains("coin::Coin") && c.type_name.contains("COIN_SPLIT_TRANSFER")
+        })
         .map(|(id, c)| (id.clone(), c.owner, coin_balance(&c.data)))
         .collect();
 
@@ -173,7 +176,7 @@ fn freeze_and_share_use_sui_object_owner_kinds() -> Result<()> {
         .created_objects
         .iter()
         .map(|(_, object)| object)
-        .find(|object| object.type_.contains("CoinMetadata"))
+        .find(|object| object.type_name.contains("CoinMetadata"))
         .context("frozen coin metadata object must be created")?;
     assert_eq!(metadata.owner_kind, ObjectOwnerKind::Immutable);
 
@@ -183,7 +186,7 @@ fn freeze_and_share_use_sui_object_owner_kinds() -> Result<()> {
         .created_objects
         .iter()
         .map(|(_, object)| object)
-        .find(|object| object.type_.contains("SharedFixture"))
+        .find(|object| object.type_name.contains("SharedFixture"))
         .context("shared fixture object must be created")?;
     assert!(matches!(
         &shared.owner_kind,
@@ -226,7 +229,8 @@ fn system_pay_split_and_transfer_separates_objects() -> Result<()> {
         vec![owned_input(&faucet, true)],
         &mut nonce,
     )?;
-    let minted = find_created(&mint, |t| t.contains("coin::Coin") && t.contains("MOCK"))?;
+    let minted =
+        find_created(&mint, |t| t.contains("coin::Coin") && t.contains("COIN_SPLIT_TRANSFER"))?;
     let original_id = minted.id.clone();
 
     let pay_module =
@@ -276,7 +280,8 @@ fn joining_coins_persists_primary_and_deletes_other() -> Result<()> {
         vec![owned_input(&faucet, true)],
         &mut nonce,
     )?;
-    let primary = find_created(&mint_one, |t| t.contains("coin::Coin") && t.contains("MOCK"))?;
+    let primary =
+        find_created(&mint_one, |t| t.contains("coin::Coin") && t.contains("COIN_SPLIT_TRANSFER"))?;
 
     let faucet = find_created_by_id(&mint_one, &faucet.id)?;
     let mint_two = entry(
@@ -288,7 +293,8 @@ fn joining_coins_persists_primary_and_deletes_other() -> Result<()> {
         vec![owned_input(&faucet, true)],
         &mut nonce,
     )?;
-    let other = find_created(&mint_two, |t| t.contains("coin::Coin") && t.contains("MOCK"))?;
+    let other =
+        find_created(&mint_two, |t| t.contains("coin::Coin") && t.contains("COIN_SPLIT_TRANSFER"))?;
 
     let join = entry(
         &runtime,
@@ -333,7 +339,9 @@ fn mint_and_burn_persist_treasury_supply_without_save_object() -> Result<()> {
 
     let create =
         entry(&runtime, &module_id, "create_treasury", vec![], vec![], vec![], &mut nonce)?;
-    let cap = find_created(&create, |t| t.contains("coin::TreasuryCap") && t.contains("MOCK"))?;
+    let cap = find_created(&create, |t| {
+        t.contains("coin::TreasuryCap") && t.contains("COIN_SPLIT_TRANSFER")
+    })?;
 
     let mint = entry(
         &runtime,
@@ -344,7 +352,8 @@ fn mint_and_burn_persist_treasury_supply_without_save_object() -> Result<()> {
         vec![owned_input(&cap, true)],
         &mut nonce,
     )?;
-    let minted = find_created(&mint, |t| t.contains("coin::Coin") && t.contains("MOCK"))?;
+    let minted =
+        find_created(&mint, |t| t.contains("coin::Coin") && t.contains("COIN_SPLIT_TRANSFER"))?;
     let cap = find_created_by_id(&mint, &cap.id)?;
     assert_eq!(
         view_treasury_supply(&runtime, &cap)?,
@@ -406,7 +415,9 @@ fn join_vec_and_pay_persists_remainder_without_save_object() -> Result<()> {
             &mut nonce,
         )?;
         faucet = find_created_by_id(&mint, &faucet.id)?;
-        coins.push(find_created(&mint, |t| t.contains("coin::Coin") && t.contains("MOCK"))?);
+        coins.push(find_created(&mint, |t| {
+            t.contains("coin::Coin") && t.contains("COIN_SPLIT_TRANSFER")
+        })?);
     }
 
     let mut raw_vector = vec![coins.len() as u8];
@@ -429,7 +440,9 @@ fn join_vec_and_pay_persists_remainder_without_save_object() -> Result<()> {
     let updated_coins: Vec<_> = payment
         .created_objects
         .iter()
-        .filter(|(_, c)| c.type_.contains("coin::Coin") && c.type_.contains("MOCK"))
+        .filter(|(_, c)| {
+            c.type_name.contains("coin::Coin") && c.type_name.contains("COIN_SPLIT_TRANSFER")
+        })
         .collect();
     let paid = updated_coins
         .iter()
@@ -470,7 +483,9 @@ fn assert_split_objects(
     let coins: Vec<_> = cs
         .created_objects
         .iter()
-        .filter(|(_, c)| c.type_.contains("coin::Coin") && c.type_.contains("MOCK"))
+        .filter(|(_, c)| {
+            c.type_name.contains("coin::Coin") && c.type_name.contains("COIN_SPLIT_TRANSFER")
+        })
         .map(|(id, c)| (id.clone(), c.owner, coin_balance(&c.data)))
         .collect();
 
@@ -495,7 +510,9 @@ fn assert_split_objects(
 }
 
 fn mock_type() -> Result<TypeTag> {
-    Ok(TypeTag::Struct(Box::new(StructTag::from_str("0x4c::coin_split_transfer::MOCK")?)))
+    Ok(TypeTag::Struct(Box::new(StructTag::from_str(
+        "0x4c::coin_split_transfer::COIN_SPLIT_TRANSFER",
+    )?)))
 }
 
 fn view_coin_value(

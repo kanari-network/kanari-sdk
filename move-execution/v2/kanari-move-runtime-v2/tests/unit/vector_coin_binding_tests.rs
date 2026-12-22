@@ -39,6 +39,7 @@ fn coin_vector_binding_substitutes_stored_balance_and_marks_inputs_used() -> Res
         Some(sender),
         None,
         &mut deterministic_reads,
+        &mut std::collections::BTreeSet::new(),
     )?;
 
     let mut expected = vec![2u8];
@@ -99,6 +100,7 @@ fn coin_vector_binding_accepts_zero_uid_stored_data() -> Result<()> {
         Some(sender),
         None,
         &mut deterministic_reads,
+        &mut std::collections::BTreeSet::new(),
     )?;
 
     let mut expected = vec![1u8];
@@ -243,6 +245,7 @@ fn coin_vector_binding_rejects_undeclared_coin_id() -> Result<()> {
             Some(sender),
             None,
             &mut deterministic_reads,
+            &mut std::collections::BTreeSet::new(),
         )
         .expect_err("undeclared coin id must be rejected");
 
@@ -302,7 +305,7 @@ fn join_vec_and_pay_uses_authoritative_coin_balances_end_to_end() -> Result<()> 
     let output_balances: Vec<u64> = changes
         .created_objects
         .iter()
-        .filter(|(_, object)| object.type_.contains("coin::Coin"))
+        .filter(|(_, object)| object.type_name.contains("coin::Coin"))
         .map(|(_, object)| coin_balance(&object.data))
         .collect();
     assert!(
@@ -374,7 +377,7 @@ fn join_vec_accepts_zero_uid_stored_coin_data_end_to_end() -> Result<()> {
     let output_balances: Vec<u64> = changes
         .created_objects
         .iter()
-        .filter(|(_, object)| object.type_.contains("coin::Coin"))
+        .filter(|(_, object)| object.type_name.contains("coin::Coin"))
         .map(|(_, object)| coin_balance(&object.data))
         .collect();
     assert!(output_balances.contains(&amount), "payment coin: {output_balances:?}");

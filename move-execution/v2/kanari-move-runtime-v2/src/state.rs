@@ -23,6 +23,7 @@ use crate::common::keys::{
 use crate::storage::object_storage::StoredObject;
 use crate::storage::persistent_store::PersistentStore;
 use anyhow::{Context, Result, ensure};
+use kanari_storage::keys::{MODULE_KEY_PREFIX, OBJECT_KEY_PREFIX, SYSTEM_KEY_PREFIX};
 use kanari_types::address::GenesisAddresses;
 use kanari_types::balance::BalanceModule;
 use kanari_types::clock::ClockModule;
@@ -77,8 +78,6 @@ pub(crate) fn deleted_object_key(object_id: &str) -> Vec<u8> {
     key.extend_from_slice(object_id.as_bytes());
     key
 }
-
-pub type PrecomputedSmtChanges = (Vec<(Vec<u8>, Vec<u8>)>, Vec<Vec<u8>>, smt::SmtNodeOverlay);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TokenSupplySummary {
@@ -264,9 +263,9 @@ impl StateManager {
             .context("Failed to inspect state for genesis evidence")?
             .into_iter()
             .any(|(key, _)| {
-                key.starts_with(b"module:")
-                    || key.starts_with(b"object:")
-                    || key.starts_with(b"system:")
+                key.starts_with(MODULE_KEY_PREFIX)
+                    || key.starts_with(OBJECT_KEY_PREFIX)
+                    || key.starts_with(SYSTEM_KEY_PREFIX)
             });
         let genesis_already_initialized = canonical_genesis_evidence;
 
@@ -300,20 +299,43 @@ impl StateManager {
                 .context("Failed to re-check genesis evidence")?
                 .into_iter()
                 .any(|(key, _)| {
-                    key.starts_with(b"module:")
-                        || key.starts_with(b"object:")
-                        || key.starts_with(b"system:")
+                    key.starts_with(MODULE_KEY_PREFIX)
+                        || key.starts_with(OBJECT_KEY_PREFIX)
+                        || key.starts_with(SYSTEM_KEY_PREFIX)
                 });
             if !initialized_while_waiting {
-                crate::genesis::init_genesis(&mut state)
-                    .context("Genesis initialization failed")?;
-                // Flush genesis state to DB immediately while still holding the
-                // initialization lock, so subsequent constructors see a complete DB.
-                state.commit().context("Failed to commit genesis state")?;
-                ensure!(
-                    state.issued_supply_for_token(GAS_COIN)? > 0,
-                    "Genesis initialization completed but native treasury supply is still 0"
-                );
+                // Ephemeral in-memory stores are created constantly by tests.
+                // Genesis runs framework init code through the VM and is fully
+                // deterministic, so replay its committed entries instead of
+                // re-executing it for every instance.
+                let cached = if state.store.is_in_memory() {
+                    in_memory_genesis_cache_get(&state.genesis_addresses)
+                } else {
+                    None
+                };
+                if let Some(entries) = cached {
+                    state
+                        .store
+                        .apply_raw_changes(entries.as_ref(), &[])
+                        .context("Failed to replay cached genesis state")?;
+                } else {
+                    crate::genesis::init_genesis(&mut state)
+                        .context("Genesis initialization failed")?;
+                    // Flush genesis state to DB immediately while still holding the
+                    // initialization lock, so subsequent constructors see a complete DB.
+                    state.commit().context("Failed to commit genesis state")?;
+                    ensure!(
+                        state.issued_supply_for_token(GAS_COIN)? > 0,
+                        "Genesis initialization completed but native treasury supply is still 0"
+                    );
+                    if state.store.is_in_memory() {
+                        let entries = state
+                            .store
+                            .logical_entries()
+                            .context("Failed to snapshot genesis state")?;
+                        in_memory_genesis_cache_put(&state.genesis_addresses, entries);
+                    }
+                }
             }
             drop(genesis_guard);
         }
@@ -351,6 +373,30 @@ pub(crate) fn default_owner_kind_for_type(
     } else {
         ObjectOwnerKind::address_owner(&owner)
     }
+}
+
+/// Committed genesis entries replayed into new in-memory stores.
+type GenesisEntries = Arc<Vec<(Vec<u8>, Vec<u8>)>>;
+type InMemoryGenesisCache =
+    std::sync::Mutex<std::collections::HashMap<(AccountAddress, AccountAddress), GenesisEntries>>;
+
+/// Committed genesis entries for ephemeral in-memory stores, keyed by the
+/// deployment address pair. Genesis executes framework `init` code through the
+/// VM, which dominates `StateManager` creation cost in tests; the result is
+/// deterministic, so it is replayed instead of re-executed.
+static IN_MEMORY_GENESIS_CACHE: std::sync::OnceLock<InMemoryGenesisCache> =
+    std::sync::OnceLock::new();
+
+fn in_memory_genesis_cache_get(addresses: &GenesisAddresses) -> Option<GenesisEntries> {
+    let cache = IN_MEMORY_GENESIS_CACHE.get()?;
+    let guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.get(&(addresses.dev(), addresses.dao())).cloned()
+}
+
+fn in_memory_genesis_cache_put(addresses: &GenesisAddresses, entries: Vec<(Vec<u8>, Vec<u8>)>) {
+    let cache = IN_MEMORY_GENESIS_CACHE.get_or_init(Default::default);
+    let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.entry((addresses.dev(), addresses.dao())).or_insert_with(|| Arc::new(entries));
 }
 
 #[cfg(test)]

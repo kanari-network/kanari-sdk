@@ -9,9 +9,9 @@ use super::{
     OWNER_INDEX_KEY, PACKAGE_INDEX_KEY, Result, StateManager, StructTag, ensure,
     extract_balance_from_object_bytes, object_key, owned_index_key,
 };
+use kanari_storage::keys::{MODULE_KEY_PREFIX, SYSTEM_KEY_PREFIX};
 use kanari_system_natives::types::CLAIMED_WITNESSES_KEY;
 use kanari_types::coin::CoinModule;
-use kanari_types::env::env_flag;
 use kanari_types::transaction::{ObjectOwnerKind, ObjectRef};
 
 use super::GasDebitContext;
@@ -34,8 +34,8 @@ impl StateManager {
     ) -> Result<()> {
         for key in changeset.move_writes.keys() {
             ensure!(
-                key.starts_with(b"module:")
-                    || key.starts_with(b"system:")
+                key.starts_with(MODULE_KEY_PREFIX)
+                    || key.starts_with(SYSTEM_KEY_PREFIX)
                     || key.as_slice() == CLAIMED_WITNESSES_KEY,
                 "Unsupported Move write key in object-only state: {}",
                 String::from_utf8_lossy(key)
@@ -133,7 +133,7 @@ impl StateManager {
         // from `Coin<T>`/`Balance<T>` bytes embedded in holder objects whenever
         // supply is queried or validated.
         let native_cap_updated = changeset.created_objects.iter().any(|(_, created)| {
-            CoinModule::treasury_cap_token_type(&created.type_)
+            CoinModule::treasury_cap_token_type(&created.type_name)
                 .is_some_and(|token| CoinModule::normalize_token_type(&token) == GAS_COIN)
         });
         self.apply_explicit_native_burn(changeset.native_burn_amount, native_cap_updated)?;
@@ -142,7 +142,10 @@ impl StateManager {
         // Checkpoint prepare performs strict object-derived supply validation on
         // the candidate before commit; keep this full scan opt-in to avoid
         // hot-path overhead.
-        let post_apply_audit = env_flag("KANARI_POST_APPLY_SUPPLY_AUDIT");
+        // Diagnostic-only: compiled out of release behavior (the checkpoint
+        // boundary owns strict supply validation).
+        let post_apply_audit =
+            cfg!(debug_assertions) && crate::config::RuntimeConfig::get().post_apply_supply_audit;
         if post_apply_audit && let Err(error) = self.validate_no_lost_tokens() {
             log::warn!("Post-apply supply audit: {error}");
         }
@@ -220,6 +223,63 @@ impl StateManager {
             let canonical_obj_id = Self::canonical_owned_object_id(obj_id)?;
             let obj_key = object_key(&canonical_obj_id);
 
+            match &new_obj.owner_kind {
+                ObjectOwnerKind::ObjectOwner(parent_id) => {
+                    let canonical_parent = crate::common::ids::canonical_object_id(parent_id)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Object {} has invalid ObjectOwner parent id {}",
+                                canonical_obj_id,
+                                parent_id
+                            )
+                        })?;
+                    ensure!(
+                        canonical_parent != canonical_obj_id,
+                        "Object {} cannot be owned by itself",
+                        canonical_obj_id
+                    );
+                    let parent_addr = AccountAddress::from_hex_literal(&canonical_parent)
+                        .context("ObjectOwner parent id is not an address")?;
+                    ensure!(
+                        new_obj.owner == parent_addr,
+                        "Object {} owner address does not match ObjectOwner parent {}",
+                        canonical_obj_id,
+                        canonical_parent
+                    );
+                    // No orphan objects: the parent must already exist, be
+                    // created by this changeset, or be a dynamic-field object
+                    // added by it (Sui requires the parent to be present).
+                    let parent_exists =
+                        self.load_stored_object_by_any_id(&canonical_parent)?.is_some()
+                            || changeset.created_objects.iter().any(|(id, _)| {
+                                Self::canonical_owned_object_id(id)
+                                    .map(|canonical| canonical == canonical_parent)
+                                    .unwrap_or(false)
+                            })
+                            || changeset.added_dynamic_fields.iter().any(|field| {
+                                crate::common::ids::canonical_object_id(&field.parent_id)
+                                .map(|parent| {
+                                    kanari_system_natives::dynamic_field::dynamic_field_object_id(
+                                        &parent,
+                                        &field.name_type,
+                                        &field.name_bytes,
+                                    ) == canonical_parent
+                                })
+                                .unwrap_or(false)
+                            });
+                    ensure!(
+                        parent_exists,
+                        "Object {} is owned by missing parent object {}",
+                        canonical_obj_id,
+                        canonical_parent
+                    );
+                }
+                ObjectOwnerKind::AddressOwner(_) => {
+                    // owner_kind carries the address form; keep owner address authoritative.
+                }
+                ObjectOwnerKind::Shared { .. } | ObjectOwnerKind::Immutable => {}
+            }
+
             if existing_obj.is_none()
                 && let Some(tombstone) = self.deleted_object_record(&canonical_obj_id)?
             {
@@ -240,7 +300,7 @@ impl StateManager {
                 // even though the `Clock` object is unchanged.
                 let identical_clock_replay = self
                     .is_system_clock_object(obj_id, &existing.type_name)?
-                    && existing.type_name == new_obj.type_
+                    && existing.type_name == new_obj.type_name
                     && existing.data == new_obj.data
                     && existing.owner == new_obj.owner
                     && existing.owner_kind == new_obj.owner_kind;
@@ -250,17 +310,54 @@ impl StateManager {
                 // producer). Identical clock replay already requires
                 // type equality above.
                 anyhow::ensure!(
-                    existing.type_name == new_obj.type_,
+                    existing.type_name == new_obj.type_name,
                     "object {canonical_obj_id} type changed from {} to {}",
                     existing.type_name,
-                    new_obj.type_
+                    new_obj.type_name
                 );
                 // Immutable objects reject any later write (only an identical
-                // clock replay is a no-op).
+                // clock replay is a no-op). Package objects are the exception:
+                // they are immutable by design yet an upgrade versions the
+                // same package object, so a package-to-package write is the
+                // canonical upgrade shape.
+                let is_package_upgrade =
+                    kanari_types::package::PackageModule::is_package_type(&existing.type_name)
+                        && kanari_types::package::PackageModule::is_package_type(
+                            &new_obj.type_name,
+                        );
                 if matches!(existing.owner_kind, ObjectOwnerKind::Immutable)
                     && !identical_clock_replay
+                    && !is_package_upgrade
                 {
                     anyhow::bail!("immutable object {canonical_obj_id} cannot be mutated");
+                }
+                if is_package_upgrade {
+                    anyhow::ensure!(
+                        matches!(new_obj.owner_kind, ObjectOwnerKind::Immutable),
+                        "package {canonical_obj_id} upgrade must keep the package immutable"
+                    );
+                }
+
+                // Shared objects cannot be unshared/frozen/owned. They may only
+                // remain shared (version/data updates).
+                if matches!(existing.owner_kind, ObjectOwnerKind::Shared { .. })
+                    && !matches!(new_obj.owner_kind, ObjectOwnerKind::Shared { .. })
+                {
+                    anyhow::bail!(
+                        "shared object {canonical_obj_id} cannot change owner kind from {:?} to {:?}",
+                        existing.owner_kind,
+                        new_obj.owner_kind
+                    );
+                }
+                if let ObjectOwnerKind::Shared { initial_shared_version: existing_v } =
+                    existing.owner_kind
+                    && let ObjectOwnerKind::Shared { initial_shared_version: new_v } =
+                        &mut new_obj.owner_kind
+                {
+                    // Preserve canonical initial shared version.
+                    if *new_v == 0 || *new_v != existing_v {
+                        *new_v = existing_v;
+                    }
                 }
                 new_obj.version = if identical_clock_replay {
                     existing.version
@@ -291,7 +388,7 @@ impl StateManager {
                         native_object_gas_adjusted.get(&existing.owner).copied().unwrap_or(0);
                     let remaining_debit = sender_native_debit.saturating_sub(already_adjusted);
                     if remaining_debit > 0 {
-                        let new_struct_tag = StructTag::from_str(&new_obj.type_)
+                        let new_struct_tag = StructTag::from_str(&new_obj.type_name)
                             .context("Invalid transferred native coin object type")?;
                         let object_amount =
                             extract_balance_from_object_bytes(&new_obj.data, &new_struct_tag)
@@ -342,7 +439,7 @@ impl StateManager {
             let stored_obj = new_obj.to_stored_object(&canonical_obj_id, new_obj.version);
             self.save_internal(&obj_key, &stored_obj)?;
             object_index_additions.push(canonical_obj_id.clone());
-            if kanari_types::package::PackageModule::is_package_type(&new_obj.type_) {
+            if kanari_types::package::PackageModule::is_package_type(&new_obj.type_name) {
                 self.add_to_index_list(PACKAGE_INDEX_KEY, canonical_obj_id.clone())?;
             }
 
@@ -401,6 +498,16 @@ impl StateManager {
 
         for gas_ref in &changeset.gas_object_refs {
             let canonical_gas_id = Self::canonical_owned_object_id(&gas_ref.object_id)?;
+            // The native burn path may have consumed the whole gas coin for
+            // burn + fee: there is nothing left to debit.
+            if changeset
+                .settled_gas_objects
+                .iter()
+                .filter_map(|id| Self::canonical_owned_object_id(id).ok())
+                .any(|id| id == canonical_gas_id)
+            {
+                continue;
+            }
             if let Some(owner) = created_object_owners_by_id.get(&canonical_gas_id) {
                 let sender_debit = if is_native_gas {
                     self.owner_native_gas_debit(owner, true, gas_debit_ctx)?
@@ -463,7 +570,16 @@ impl StateManager {
             let mut next_object = existing.clone();
             next_object.id = canonical_gas_id.clone();
             next_object.data = next_data;
-            next_object.version = existing.version.saturating_add(1);
+            // A gas object already written by Move in this changeset was saved
+            // at pre + 1 by apply_created_objects; bumping again would skip a
+            // version and disagree with the effects. The native path is
+            // skipped earlier via native_object_gas_adjusted.
+            let move_already_bumped = created_object_owners_by_id.contains_key(&canonical_gas_id);
+            next_object.version = if move_already_bumped {
+                existing.version
+            } else {
+                existing.version.saturating_add(1)
+            };
             self.save_internal(&object_key(&canonical_gas_id), &next_object)?;
             if stored_id != canonical_gas_id {
                 std::sync::Arc::make_mut(&mut self.overlay).insert(object_key(&stored_id), None);

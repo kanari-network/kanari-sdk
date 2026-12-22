@@ -396,7 +396,7 @@ impl MoveRuntime {
             owner_kind: ObjectOwnerKind::Immutable,
             uid: None,
             id: Some(IDRecord::new(object_address)),
-            type_: PackageModule::type_tag(),
+            type_name: PackageModule::type_tag(),
             data,
             version: NEW_OBJECT_VERSION_PLACEHOLDER,
         };
@@ -512,7 +512,17 @@ impl MoveRuntime {
                 continue;
             }
             match tag {
-                Some(TypeTag::Struct(_)) => {
+                Some(TypeTag::Struct(struct_tag)) => {
+                    // Only this module's own one-time witness may be handed to
+                    // init: otherwise a module could request (and receive) a
+                    // foreign OTW such as KANARI's and gain authority over it.
+                    anyhow::ensure!(
+                        struct_tag.address == *module_id.address()
+                            && struct_tag.module.as_str() == module_id.name().as_str()
+                            && struct_tag.name.as_str()
+                                == module_id.name().as_str().to_ascii_uppercase(),
+                        "Unsupported init parameter: only this module's one-time witness and TxContext are allowed"
+                    );
                     let layout = session
                         .type_to_type_layout(base_type)
                         .require("Failed to resolve init parameter layout")?;

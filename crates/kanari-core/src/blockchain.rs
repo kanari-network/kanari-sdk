@@ -95,7 +95,13 @@ impl Blockchain {
     /// Creates a new blockchain pre-loaded with the genesis checkpoint.
     #[must_use]
     pub fn new() -> Self {
-        let genesis = Checkpoint::genesis();
+        Self::with_genesis(Checkpoint::genesis())
+    }
+
+    /// Creates a new blockchain pre-loaded with an explicit genesis
+    /// checkpoint (custom genesis addresses).
+    #[must_use]
+    pub fn with_genesis(genesis: Checkpoint) -> Self {
         let epoch_start_timestamp_ms = genesis.timestamp;
         Self {
             dag_checkpoints: vec![genesis].into(),
@@ -328,6 +334,24 @@ impl Blockchain {
         self.total_transaction_count = self.total_transaction_count.max(persisted_total);
     }
 
+    /// Seed the replay guard from the persisted recent-hash index.
+    ///
+    /// After a restart the in-memory set is rebuilt only from the retained
+    /// checkpoint window, while the persisted index covers much older
+    /// transactions: without this, resubmitting a >1000-checkpoint-old
+    /// transaction looks fresh.
+    pub fn seed_executed_tx_hashes(&mut self, hashes: impl IntoIterator<Item = Vec<u8>>) {
+        for hash in hashes {
+            if hash.len() != 32 {
+                continue;
+            }
+            if self.executed_tx_hashes.insert(hash.clone()) {
+                self.tx_hash_queue.push_back(hash);
+            }
+        }
+        self.evict_retained_tx_hashes();
+    }
+
     /// Appends a new checkpoint to the chain.
     ///
     /// When `validate` is true, enforces consecutive sequencing, correct
@@ -373,6 +397,36 @@ impl Blockchain {
     /// Hot-path variant: ordered transaction hashes and the vertex-set key are
     /// prepared by the caller before acquiring `blockchain_write`, leaving only
     /// the sequence/replay checks and index insertion under the lock.
+    /// Validate that `checkpoint` could be appended without mutating the chain.
+    ///
+    /// Mirrors the checks in [`Self::add_checkpoint_with_prevalidated_hashes`].
+    /// Callers that commit irreversible state before adding the checkpoint must
+    /// run this first: a rejection after the state commit leaves the node with
+    /// advanced state and an uncommitted checkpoint.
+    pub(crate) fn prevalidate_checkpoint(
+        &self,
+        checkpoint: &Checkpoint,
+        tx_hashes: &[Vec<u8>],
+    ) -> Result<()> {
+        let expected_seq = self.latest_checkpoint().sequence + 1;
+        if checkpoint.sequence != expected_seq {
+            anyhow::bail!(
+                "Invalid checkpoint sequence: expected {}, got {}",
+                expected_seq,
+                checkpoint.sequence
+            );
+        }
+        if checkpoint.prev_checkpoint_hash != self.latest_checkpoint().hash()? {
+            anyhow::bail!("Invalid previous checkpoint hash");
+        }
+        for tx_hash in tx_hashes {
+            if self.executed_tx_hashes.contains(tx_hash) {
+                anyhow::bail!("Replay attack detected: Transaction already executed");
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn add_checkpoint_with_prevalidated_hashes(
         &mut self,
         checkpoint: Checkpoint,

@@ -61,22 +61,50 @@ impl super::BlockchainEngine {
         // Object ids must canonicalize: storage and access tracking key by
         // the canonical full form, so a non-hex id can never resolve.
         // Rejecting at admission keeps every downstream canonicalization
-        // infallible on execution paths.
+        // infallible on execution paths. Duplicates are rejected too: two
+        // parameters bound to the same object (same id listed twice) make
+        // apply see a delete-and-recreate of one id, which aborts the
+        // checkpoint.
+        let mut seen_inputs = std::collections::HashSet::new();
         for input in &tx.object_inputs() {
+            let canonical = kanari_types::object::canonical_object_id(&input.object_ref.object_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Object input id {} is not a valid hex object address",
+                        input.object_ref.object_id
+                    )
+                })?;
             ensure!(
-                kanari_types::object::canonical_object_id(&input.object_ref.object_id).is_some(),
-                "Object input id {} is not a valid hex object address",
+                seen_inputs.insert(canonical),
+                "Duplicate object input {} in one transaction",
                 input.object_ref.object_id
             );
         }
         if let Some(payment) = tx.gas_payment_ref() {
+            let mut seen_payments = std::collections::HashSet::new();
             for payment_object in &payment.payment_objects {
+                let canonical =
+                    kanari_types::object::canonical_object_id(&payment_object.object_id)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Gas payment object id {} is not a valid hex object address",
+                                payment_object.object_id
+                            )
+                        })?;
                 ensure!(
-                    kanari_types::object::canonical_object_id(&payment_object.object_id).is_some(),
-                    "Gas payment object id {} is not a valid hex object address",
+                    seen_payments.insert(canonical),
+                    "Duplicate gas payment object {}",
                     payment_object.object_id
                 );
             }
+            // Apply settles the fee against a single gas object; multiple
+            // payment objects are rejected at the RPC boundary and must not
+            // slip in through gossip (apply would abort the checkpoint).
+            ensure!(
+                payment.payment_objects.len() <= 1,
+                "Transaction declares {} gas payment objects; at most one is supported",
+                payment.payment_objects.len()
+            );
             // The executor settles against the protocol-fixed table, so a
             // wallet-pinned price version newer or stale relative to it must
             // never reach the mempool. `None` is treated as the current fixed
@@ -299,6 +327,12 @@ impl super::BlockchainEngine {
             "Transaction gas price {} is not valid for the active gas model ({}); minimum is 1 Mist",
             tx.gas_price(),
             kanari_types::gas::GAS_MODEL,
+        );
+        ensure!(
+            tx.gas_price() <= kanari_types::gas::MAX_GAS_PRICE,
+            "Transaction gas price {} exceeds the maximum {}",
+            tx.gas_price(),
+            kanari_types::gas::MAX_GAS_PRICE,
         );
         Ok(())
     }

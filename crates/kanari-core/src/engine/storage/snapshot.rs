@@ -299,6 +299,13 @@ impl super::BlockchainEngine {
         Self::prefixed_sequence_key(CHECKPOINT_TRANSACTIONS_KEY_PREFIX, sequence)
     }
 
+    pub(super) fn pruned_checkpoint_hash_key(sequence: u64) -> Vec<u8> {
+        Self::prefixed_sequence_key(
+            kanari_types::protocol::PRUNED_CHECKPOINT_HASH_KEY_PREFIX,
+            sequence,
+        )
+    }
+
     pub(super) fn checkpoint_metadata_key(sequence: u64) -> Vec<u8> {
         Self::prefixed_sequence_key(CHECKPOINT_METADATA_KEY_PREFIX, sequence)
     }

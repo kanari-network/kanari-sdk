@@ -303,7 +303,10 @@ impl MysticetiBackend {
             metrics,
             storage,
             recovered,
-            false,
+            // Durability: own blocks and commit records are fsynced. A
+            // checkpoint acknowledged to the chain DB must not be re-decided
+            // after a power loss.
+            true,
             committer,
             MysticetiCryptoEngine::enabled(MysticetiSigner::from_bytes(
                 local_signing_key.to_bytes(),
@@ -501,19 +504,23 @@ impl MysticetiBackend {
         Ok(batches)
     }
 
-    fn ack_committed_batches(&mut self) {
-        let committed = std::mem::take(&mut self.pending_committed_subdags);
-        if !committed.is_empty() {
-            for block in committed.iter().flat_map(|subdag| &subdag.blocks) {
-                for transaction in block.transactions() {
-                    if let Ok(signed) = bcs::from_bytes::<SignedTransaction>(transaction.as_bytes())
-                    {
-                        self.submitted_tx_hashes.remove(signed.transaction_hash());
-                    }
+    fn ack_committed_batches(&mut self, ack_count: usize) {
+        if ack_count == 0 {
+            return;
+        }
+        let mut committed = std::mem::take(&mut self.pending_committed_subdags);
+        // Keep the unprocessed tail pending so a failed batch is retried on the
+        // next production round instead of being silently dropped.
+        let remaining = committed.split_off(ack_count.min(committed.len()));
+        for block in committed.iter().flat_map(|subdag| &subdag.blocks) {
+            for transaction in block.transactions() {
+                if let Ok(signed) = bcs::from_bytes::<SignedTransaction>(transaction.as_bytes()) {
+                    self.submitted_tx_hashes.remove(signed.transaction_hash());
                 }
             }
-            self.core.handle_committed_subdag(committed);
         }
+        self.core.handle_committed_subdag(committed);
+        self.pending_committed_subdags = remaining;
     }
 }
 
@@ -797,6 +804,10 @@ impl DagEngine {
     }
 
     fn finalize_ready_commits(&self) -> Result<Option<CheckpointInfo>> {
+        // A post-commit finalize failure latches the engine as halted (see
+        // `BlockchainEngine::finalize_checkpoint`): production must stop
+        // instead of re-executing against the advanced state.
+        self.engine.ensure_checkpoint_finalization_healthy()?;
         let _finalization_guard = self.finalization_lock.lock().invariant("lock poisoned");
         let committed_batches = {
             let mut state = lock_write(&self.state);
@@ -807,25 +818,46 @@ impl DagEngine {
         }
 
         let mut checkpoint_info = None;
+        let mut ack_count = 0usize;
+        let mut first_error = None;
         for batch in committed_batches {
             match self.finalize_committed_batch(batch) {
-                Ok(Some(info)) => checkpoint_info = Some(info),
-                Ok(None) => {}
+                Ok(Some(info)) => {
+                    checkpoint_info = Some(info);
+                    ack_count += 1;
+                }
+                Ok(None) => ack_count += 1,
                 Err(error) => {
-                    // Deterministic preparation failure: every authority
-                    // derives the same failure from the same batch and
-                    // state, so skipping the batch (and acking below) is
-                    // consistent everywhere and preserves liveness instead
-                    // of retrying the poisoned batch forever. Logged at
-                    // error level because silently dropping committed
-                    // transactions can hide real bugs.
-                    log::error!(
-                        "[DAG v2] Skipping committed batch that failed to finalize: {error:#}"
-                    );
+                    // A post-commit failure is fatal, not retryable: the
+                    // checkpoint state is already committed and installed, so
+                    // retrying would re-execute against advanced state. Keep
+                    // the batch pending (a concurrent finalize may have set
+                    // the latch without this batch committing) but surface the
+                    // halt; the next attempt is refused before execution, and
+                    // a restart reconciles the batch through duplicate
+                    // detection and the durable commit marker.
+                    if let Err(halted) = self.engine.ensure_checkpoint_finalization_healthy() {
+                        first_error = Some(halted);
+                        break;
+                    }
+                    // Otherwise the failure is not provably deterministic:
+                    // transient I/O errors and local state inconsistencies are
+                    // indistinguishable from a genuinely poisoned batch by
+                    // this layer. Ack only the prefix that finalized and keep
+                    // the failed batch pending for retry (the node loop logs
+                    // the error and retries). Silently dropping committed
+                    // transactions would diverge this node from the network.
+                    first_error = Some(error.context(
+                        "Failed to finalize a committed Mysticeti batch; it stays pending for retry",
+                    ));
+                    break;
                 }
             }
         }
-        lock_write(&self.state).mysticeti.ack_committed_batches();
+        lock_write(&self.state).mysticeti.ack_committed_batches(ack_count);
+        if let Some(error) = first_error {
+            return Err(error);
+        }
         Ok(checkpoint_info)
     }
 
@@ -904,9 +936,8 @@ impl DagEngine {
         self.engine.apply_prepared_checkpoint(
             checkpoint,
             prepared.state,
-            prepared.smt_changes,
             requires_runtime_side_effect_persistence,
-            false,
+            true,
         )?;
         info!(
             "[DAG v2] Finalized committed sub-DAG anchor {} as checkpoint {}",

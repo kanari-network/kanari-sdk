@@ -110,6 +110,11 @@ impl MoveRuntime {
             .with_state_view(context.state_view)
             .with_ids_created(context.ids_created)
             .with_epoch(context.epoch)
+            // The VM still executes with bypass_visibility (to support
+            // system calls and non-entry signatures), but the callable
+            // surface stays restricted: private and public(package)
+            // functions are not reachable from a transaction.
+            .enforce_callable_surface()
             .bypass_entry_check(),
         )
     }

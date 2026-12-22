@@ -84,7 +84,7 @@ fn log_genesis_created_objects(changeset: &ChangeSet) {
         log::info!(
             "      Created object: {} (type: {}, owner: {})",
             obj_id,
-            obj.type_,
+            obj.type_name,
             obj.owner.to_hex_literal()
         );
     }

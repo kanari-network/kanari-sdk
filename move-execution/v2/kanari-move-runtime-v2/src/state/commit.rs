@@ -1,10 +1,8 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{
-    MODULE_INDEX_KEY, OBJECT_INDEX_KEY, PACKAGE_INDEX_KEY, PrecomputedSmtChanges, Result,
-    StateManager,
-};
+use super::{MODULE_INDEX_KEY, OBJECT_INDEX_KEY, PACKAGE_INDEX_KEY, Result, StateManager};
+use kanari_storage::keys::{MODULE_KEY_PREFIX, OBJECT_KEY_PREFIX, SYSTEM_KEY_PREFIX};
 
 impl StateManager {
     /// Raw checkpoint metadata is normally disjoint from canonical objects. If a
@@ -18,9 +16,9 @@ impl StateManager {
             key == OBJECT_INDEX_KEY
                 || key == MODULE_INDEX_KEY
                 || key == PACKAGE_INDEX_KEY
-                || key.starts_with(b"object:")
-                || key.starts_with(b"module:")
-                || key.starts_with(b"system:")
+                || key.starts_with(OBJECT_KEY_PREFIX)
+                || key.starts_with(MODULE_KEY_PREFIX)
+                || key.starts_with(SYSTEM_KEY_PREFIX)
         }
         updates.iter().any(|(key, _)| supply_key(key)) || deletes.iter().any(|key| supply_key(key))
     }
@@ -36,23 +34,25 @@ impl StateManager {
         self.commit_with_raw_updates(vec![(key, value)])
     }
 
-    /// Commit raw changes with a verified root and precomputed SMT changes.
-    pub fn commit_with_raw_changes_verified_root_and_smt_changes(
+    /// Commit raw changes (state overlay + caller-owned metadata records).
+    ///
+    /// The caller must have verified any canonical root it cares about before
+    /// committing: this function performs no root computation. The batch is
+    /// fsynced before returning: an acknowledged checkpoint commit must
+    /// survive power loss.
+    pub fn commit_with_raw_changes(
         &mut self,
         updates: Vec<(Vec<u8>, Vec<u8>)>,
         deletes: Vec<Vec<u8>>,
-        verified_root: &[u8],
-        smt_changes: Option<PrecomputedSmtChanges>,
     ) -> Result<()> {
-        let root = kanari_types::hash::bytes32_exact(verified_root, "Verified state root")?;
-        self.commit_with_raw_updates_and_root(updates, deletes, Some(root), smt_changes)
+        self.commit_with_raw_updates_and_root(updates, deletes, None, true)
     }
 
     pub(crate) fn commit_with_raw_updates(
         &mut self,
         updates: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<()> {
-        self.commit_with_raw_updates_and_root(updates, Vec::new(), None, None)
+        self.commit_with_raw_updates_and_root(updates, Vec::new(), None, false)
     }
 
     pub(crate) fn commit_with_raw_updates_and_root(
@@ -60,9 +60,9 @@ impl StateManager {
         mut updates: Vec<(Vec<u8>, Vec<u8>)>,
         mut deletes: Vec<Vec<u8>>,
         verified_root: Option<[u8; 32]>,
-        precomputed_smt_changes: Option<PrecomputedSmtChanges>,
+        sync: bool,
     ) -> Result<()> {
-        let _ = (verified_root, precomputed_smt_changes);
+        let _ = verified_root;
         if Self::raw_changes_affect_supply_inventory(&updates, &deletes) {
             self.invalidate_supply_inventory_cache();
         }
@@ -85,7 +85,11 @@ impl StateManager {
             }
         }
 
-        self.store.apply_raw_changes_owned(updates, deletes)?;
+        if sync {
+            self.store.apply_raw_changes_owned_synced(updates, deletes)?;
+        } else {
+            self.store.apply_raw_changes_owned(updates, deletes)?;
+        }
         std::sync::Arc::make_mut(&mut self.overlay).clear();
         Ok(())
     }

@@ -40,21 +40,28 @@ impl ChangeSet {
         let normalized = CoinModule::normalize_token_type(coin_type);
         let object_type = CoinModule::coin_type(&normalized);
         let mut ordinal = GenesisModule::INITIAL_ORDINAL;
-        let object_id = loop {
+        let object_address = loop {
             let mut input = CoinModule::FEE_COIN_OBJECT_ID_DOMAIN.to_vec();
             input.extend_from_slice(seed);
             input.extend_from_slice(collector.as_ref());
             input.extend_from_slice(normalized.as_bytes());
             input.extend_from_slice(&amount.to_le_bytes());
             input.extend_from_slice(&ordinal.to_le_bytes());
-            let candidate =
-                AccountAddress::new(kanari_types::hash::blake3(&input)).to_hex_literal();
-            if !self.created_objects.iter().any(|(id, _)| id == &candidate) {
+            let candidate = AccountAddress::new(kanari_types::hash::blake3(&input));
+            // Compare canonical spellings: created objects store canonical ids,
+            // while `to_hex_literal` can drop leading zero bytes.
+            let candidate_id = crate::common::ids::object_id_for_address(&candidate);
+            if !self.created_objects.iter().any(|(id, _)| id == &candidate_id) {
                 break candidate;
             }
             ordinal = ordinal.saturating_add(1);
         };
-        let mut data = vec![0u8; MOVE_UID_BYTES];
+        let object_id = crate::common::ids::object_id_for_address(&object_address);
+        // The coin's UID is its own object address. A zero UID would make every
+        // fee coin share the same UID, so any Move code deriving from it would
+        // alias them.
+        let mut data = Vec::with_capacity(MOVE_UID_BYTES + MOVE_U64_BYTES);
+        data.extend_from_slice(object_address.as_ref());
         data.extend_from_slice(&amount.to_le_bytes());
         self.add_created_object(
             collector,
@@ -123,16 +130,17 @@ impl ChangeSet {
         let Some(object) = self.gas_fee_coin_objects().next() else {
             return GAS_COIN;
         };
-        if !CoinModule::is_coin_object_type(&object.type_) {
+        if !CoinModule::is_coin_object_type(&object.type_name) {
             return GAS_COIN;
         }
-        let (Some(start), Some(end)) = (object.type_.find('<'), object.type_.rfind('>')) else {
+        let (Some(start), Some(end)) = (object.type_name.find('<'), object.type_name.rfind('>'))
+        else {
             return GAS_COIN;
         };
         if end <= start {
             return GAS_COIN;
         }
-        &object.type_[start + 1..end]
+        &object.type_name[start + 1..end]
     }
 
     /// Whether gas settles in native KANARI.

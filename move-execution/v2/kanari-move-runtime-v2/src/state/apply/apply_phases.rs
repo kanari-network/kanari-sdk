@@ -11,6 +11,7 @@ use super::{
     object_owned_objects_key,
 };
 use crate::common::keys::MODULE_INDEX_KEY;
+use kanari_storage::keys::MODULE_KEY_PREFIX;
 
 impl StateManager {
     /// Process deleted objects: drop index entries and tombstone overlay keys.
@@ -45,6 +46,9 @@ impl StateManager {
         let explicit = canonical_deleted.clone();
         for parent in explicit {
             for child in self.object_descendants(&parent)? {
+                if created_canonical.contains(&child) {
+                    continue;
+                }
                 if seen.insert(child.clone()) {
                     canonical_deleted.push(child);
                 }
@@ -119,7 +123,7 @@ impl StateManager {
                 self.invalidate_supply_inventory_cache();
             }
 
-            if key.starts_with(b"module:") {
+            if key.starts_with(MODULE_KEY_PREFIX) {
                 let module_key =
                     String::from_utf8(key.clone()).context("Move module key is not valid UTF-8")?;
                 if value.is_some() {
@@ -145,6 +149,26 @@ impl StateManager {
                 })?;
             let parent = AccountAddress::from_hex_literal(&parent_id)
                 .context("Dynamic-field parent id is not an address")?;
+            // The parent is a UID holder address, not necessarily a top-level
+            // object: framework code parents fields on nested UIDs (e.g. the
+            // `Bag` inside `DenyList`), and Move cannot fabricate a UID by
+            // value. The real invariant is that a parent deleted by this very
+            // changeset cannot gain children.
+            ensure!(
+                !changeset.deleted_objects.iter().any(|id| {
+                    Self::canonical_owned_object_id(id)
+                        .map(|canonical| canonical == parent_id)
+                        .unwrap_or(false)
+                }),
+                "Dynamic field cannot be added to parent {parent_id} deleted in this changeset"
+            );
+            // An immutable object has no mutable UID: fields cannot be added.
+            if let Some((_, parent_object)) = self.load_stored_object_by_any_id(&parent_id)? {
+                ensure!(
+                    !matches!(parent_object.owner_kind, ObjectOwnerKind::Immutable),
+                    "Dynamic field cannot be added to immutable parent {parent_id}"
+                );
+            }
             let field_id = kanari_system_natives::dynamic_field::dynamic_field_object_id(
                 &parent_id,
                 &field.name_type,
@@ -170,14 +194,18 @@ impl StateManager {
                     "Dynamic-field object {field_id} is owned by a different parent"
                 );
                 ensure!(
-                    // A field's value type is part of its identity.
-                    existing.type_name == type_name
-                        && existing.data.get(..field_address.as_ref().len())
-                            == Some(field_address.as_ref())
+                    // The field object identity is (parent, name type, name
+                    // bytes): the value type is deliberately not part of the
+                    // derived id. A tx that removes a field and re-adds it
+                    // under the same name with a new value type collapses into
+                    // one Add op, so a type change is legal here and the
+                    // object is fully replaced below. Identity stays strict.
+                    existing.data.get(..field_address.as_ref().len())
+                        == Some(field_address.as_ref())
                         && existing.data.get(
                             AccountAddress::LENGTH..AccountAddress::LENGTH + field.name_bytes.len()
                         ) == Some(field.name_bytes.as_slice()),
-                    "Dynamic-field object {field_id} has inconsistent type or contents"
+                    "Dynamic-field object {field_id} has inconsistent contents"
                 );
                 // Record the previous ref so effects classify this as Mutated.
                 changeset.previous_object_refs.entry(field_id.clone()).or_insert_with(|| {
@@ -208,6 +236,14 @@ impl StateManager {
                 crate::common::ids::canonical_object_id(&field.parent_id).ok_or_else(|| {
                     anyhow::anyhow!("Invalid dynamic-field parent id {}", field.parent_id)
                 })?;
+            // An immutable object has no mutable UID: fields cannot be removed
+            // either (deleting the parent cascades through deleted objects).
+            if let Some((_, parent_object)) = self.load_stored_object_by_any_id(&parent_id)? {
+                ensure!(
+                    !matches!(parent_object.owner_kind, ObjectOwnerKind::Immutable),
+                    "Dynamic field cannot be removed from immutable parent {parent_id}"
+                );
+            }
             let field_id = kanari_system_natives::dynamic_field::dynamic_field_object_id(
                 &parent_id,
                 &field.name_type,
@@ -215,7 +251,7 @@ impl StateManager {
             );
             if let Some((stored_id, existing)) = self.load_stored_object_by_any_id(&field_id)? {
                 ensure!(
-                    existing.owner_kind == ObjectOwnerKind::object_owner(parent_id),
+                    existing.owner_kind == ObjectOwnerKind::object_owner(parent_id.clone()),
                     "Dynamic-field object {field_id} is owned by a different parent"
                 );
                 // Record the previous ref so effects classify this as Deleted.
@@ -235,6 +271,69 @@ impl StateManager {
                         ) == Some(field.name_bytes.as_slice()),
                     "Dynamic-field object {field_id} has inconsistent type or contents"
                 );
+
+                // Dynamic object fields materialize the child object as a real
+                // object owned by the field object. Removing the field must also
+                // remove that child object record; otherwise it becomes an
+                // orphan owned by a deleted parent.
+                if crate::dynamic_object::is_dynamic_object_field_name_type(&field.name_type) {
+                    let value_start = AccountAddress::LENGTH + field.name_bytes.len();
+                    if let Some(value_bytes) = existing.data.get(value_start..)
+                        && let Some(child_id) =
+                            crate::dynamic_object::child_object_id_from_value_bytes(value_bytes)
+                        && let Some((child_stored_id, child_existing)) =
+                            self.load_stored_object_by_any_id(&child_id)?
+                    {
+                        let still_owned_by_field = child_existing.owner_kind
+                            == ObjectOwnerKind::object_owner(field_id.clone())
+                            && child_existing.owner == expected_uid;
+                        if still_owned_by_field {
+                            self.remove_owned_object_index_variants(
+                                child_existing.owner,
+                                &child_existing.owner_kind,
+                                &child_id,
+                                Some(&child_stored_id),
+                            )?;
+                            self.remove_from_index_list(OBJECT_INDEX_KEY, &child_stored_id)?;
+                            self.remove_from_index_list(OBJECT_INDEX_KEY, &child_id)?;
+                            // Mirror apply_deleted_objects for effects: the
+                            // previous ref makes the deletion visible. No
+                            // durable tombstone: a DOF child id is derived
+                            // and may legitimately be re-added after removal.
+                            changeset.previous_object_refs.entry(child_id.clone()).or_insert_with(
+                                || {
+                                    ObjectRef::new(
+                                        child_stored_id.clone(),
+                                        child_existing.version,
+                                        child_existing.digest(),
+                                    )
+                                },
+                            );
+                            std::sync::Arc::make_mut(&mut self.overlay)
+                                .insert(object_key(&child_stored_id), None);
+                            if !changeset.deleted_objects.iter().any(|id| id == &child_id) {
+                                changeset.deleted_objects.push(child_id.clone());
+                            }
+                        } else {
+                            // The child was transferred out of the field by
+                            // the same transaction (a legitimate pattern:
+                            // remove DOF, then transfer the returned child).
+                            // Only accept that when the changeset really
+                            // rewrote the child; otherwise the ownership
+                            // graph is corrupt.
+                            let rewritten = changeset.created_objects.iter().any(|(id, _)| {
+                                Self::canonical_owned_object_id(id)
+                                    .map(|canonical| canonical == child_id)
+                                    .unwrap_or(false)
+                            });
+                            ensure!(
+                                rewritten,
+                                "Dynamic object field child {child_id} is not owned by field {field_id}"
+                            );
+                        }
+                    }
+                }
+
                 self.remove_owned_object_index_variants(
                     existing.owner,
                     &existing.owner_kind,

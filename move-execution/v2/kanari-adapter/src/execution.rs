@@ -116,8 +116,9 @@ pub fn execute_transaction_to_changeset(
         // transaction. When they already cover the maximum charge, skip the
         // owner-wide balance walk (which re-reads every Coin owned by the
         // sender for every transaction). If they cannot cover it, fall back
-        // to the previous owner-wide check so acceptance semantics stay the
-        // same for wallets that spread funds across owned objects.
+        // to the owner-wide check so acceptance semantics stay the same for
+        // wallets that spread funds across owned objects; the charged fee is
+        // capped by the designated object's balance at settlement.
         let payment_object_balance = gas_payment_object_balance(&state, tx, &gas_coin);
         let balance = if payment_object_balance >= max_gas_cost {
             payment_object_balance
@@ -127,25 +128,6 @@ pub fn execute_transaction_to_changeset(
         if balance < max_gas_cost {
             let msg = format!(
                 "Insufficient balance for maximum gas: need {max_gas_cost}, have {balance}"
-            );
-            changeset.mark_failed(msg);
-            apply_gas_settlement(
-                dao,
-                &mut changeset,
-                base_gas_cost.min(balance),
-                gas_meter.gas_used,
-                &gas_coin,
-                tx_hash,
-            )?;
-            annotate_changeset_object_effects(&state, &mut changeset)?;
-            return Ok(changeset);
-        }
-        // Non-native fees settle at the gas-object level: the designated
-        // payment objects must cover the maximum, otherwise apply would
-        // fail the whole checkpoint instead of failing just this tx.
-        if gas_coin != GAS_COIN && payment_object_balance < max_gas_cost {
-            let msg = format!(
-                "Insufficient gas object balance for maximum gas: need {max_gas_cost}, have {payment_object_balance}"
             );
             changeset.mark_failed(msg);
             apply_gas_settlement(
@@ -396,6 +378,47 @@ pub fn execute_transaction_to_changeset(
     );
     let charged_gas_cost =
         charged_gas_units.checked_mul(unit_price).context("Transaction gas cost overflow")?;
+
+    // Never settle more than the gas objects can actually be debited: the
+    // apply layer hard-fails on an insufficient gas coin and that aborts the
+    // whole checkpoint. Capping keeps the chain live; it is logged loudly.
+    let gas_debit_capacity = {
+        let mut capacity = 0u64;
+        if let Some(payment) = tx.gas_payment() {
+            for payment_ref in &payment.payment_objects {
+                let Some(canonical) =
+                    kanari_types::object::canonical_object_id(&payment_ref.object_id)
+                else {
+                    continue;
+                };
+                let final_balance = changeset
+                    .created_objects
+                    .iter()
+                    .rev()
+                    .find(|(id, _)| {
+                        kanari_types::object::canonical_object_id(id).as_deref()
+                            == Some(canonical.as_str())
+                    })
+                    .map(|(_, created)| {
+                        kanari_types::coin::CoinModule::read_balance(&created.data).unwrap_or(0)
+                    })
+                    .or_else(|| {
+                        state.get_object(&canonical).ok().flatten().map(|stored| {
+                            kanari_types::coin::CoinModule::read_balance(&stored.data).unwrap_or(0)
+                        })
+                    })
+                    .unwrap_or(0);
+                capacity = capacity.saturating_add(final_balance);
+            }
+        }
+        capacity
+    };
+    if charged_gas_cost > gas_debit_capacity {
+        eprintln!(
+            "WARN: capping gas settlement to what the gas objects can cover: requested={charged_gas_cost} capacity={gas_debit_capacity}"
+        );
+    }
+    let charged_gas_cost = charged_gas_cost.min(gas_debit_capacity);
     apply_gas_settlement(
         dao,
         &mut changeset,

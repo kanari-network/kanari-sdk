@@ -31,6 +31,69 @@ fn layout_is_uid_shaped(layout: &MoveTypeLayout) -> bool {
     }
 }
 
+/// Depth bound for walking a parameter's type tree when proving that it
+/// cannot smuggle an object through a wrapper. Recursive generic types are
+/// cut off here and treated as containing an object (fail closed).
+const MAX_PARAM_SHAPE_DEPTH: usize = 64;
+
+/// Whether `ty` is a `key` struct or contains one anywhere below a wrapper
+/// (a vector, `Option`, a non-key struct field, ...). References are
+/// transparent. Used to reject parameters whose bytes the entry binding code
+/// does not rewrite but which carry an object value, since such bytes reach
+/// transfer natives caller-supplied and could forge a UID.
+fn type_contains_key_struct(
+    ty: &RuntimeType,
+    probe: &ParamProbe<'_, '_, '_>,
+    depth: usize,
+) -> bool {
+    if depth > MAX_PARAM_SHAPE_DEPTH {
+        return true;
+    }
+    match ty {
+        RuntimeType::Reference(inner) | RuntimeType::MutableReference(inner) => {
+            type_contains_key_struct(inner, probe, depth + 1)
+        }
+        RuntimeType::Vector(inner) => type_contains_key_struct(inner, probe, depth + 1),
+        RuntimeType::TyParam(_) => probe.is_key_struct_param(ty),
+        RuntimeType::Struct(_) | RuntimeType::StructInstantiation(_) => {
+            if probe.is_key_struct_param(ty) {
+                return true;
+            }
+            let (index, type_args): (_, &[RuntimeType]) = match ty {
+                RuntimeType::Struct(index) => (*index, &[]),
+                RuntimeType::StructInstantiation(instantiation) => {
+                    (instantiation.0, instantiation.1.as_slice())
+                }
+                _ => unreachable!(),
+            };
+            let Some(struct_type) = probe.session.get_struct_type(index) else {
+                // Unknown struct definition: fail closed.
+                return true;
+            };
+            struct_type.fields.iter().any(|field| {
+                field.subst(type_args).map_or(true, |field_type| {
+                    type_contains_key_struct(&field_type, probe, depth + 1)
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether the entry binding code rewrites this parameter with authoritative
+/// stored bytes: a direct object parameter (key struct by value, or a struct
+/// reference) or the supported `vector<Coin<T>>` shape. `TxContext` is
+/// supplied by the runtime.
+fn is_bound_object_param(param_type: &RuntimeType, probe: &ParamProbe<'_, '_, '_>) -> bool {
+    if probe.is_tx_context_param(param_type) {
+        return true;
+    }
+    if MoveRuntime::coin_vector_element_type(param_type, probe).is_some() {
+        return true;
+    }
+    MoveRuntime::object_param_mutability(param_type, |ty| probe.is_key_struct_param(ty)).is_some()
+}
+
 impl MoveRuntime {
     /// Same as
     /// [`execute_entry_function_with_object_context_and_persistence`](Self::execute_entry_function_with_object_context_and_persistence),
@@ -80,6 +143,7 @@ impl MoveRuntime {
             object_inputs,
             persist_runtime_state,
             bypass_entry_check,
+            enforce_callable_surface,
             state_view,
             ids_created,
             epoch,
@@ -143,6 +207,10 @@ impl MoveRuntime {
             self.build_tx_context_bytes(sender, timestamp, Some(&tx_hash), ids_created, epoch)?;
 
         let mut loaded_mutable_objects: Vec<LoadedMutableObject> = Vec::new();
+        // Object ids bound to entry parameters taken by value (not &/&mut):
+        // the PTB executor uses this to enforce argument linearity.
+        let mut consumed_objects: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         // Filled inside the load_function block below (where the function
         // signature and probe are still in scope) and consumed after the
         // session finishes: per-return element splitting plus by-value
@@ -152,6 +220,46 @@ impl MoveRuntime {
         let mut return_type_tags: Vec<Option<TypeTag>> = Vec::new();
 
         if let Ok(func) = session.load_function(module_id, ident, &ty_args_loaded) {
+            // Callable surface for transactions: `public` functions and entry
+            // functions. `public(package)` and private non-entry functions are
+            // only reachable from framework/system code, which does not set
+            // `enforce_callable_surface`.
+            if enforce_callable_surface {
+                use move_core_types::resolver::ModuleResolver as _;
+                // A module published earlier in this same PTB is not visible to
+                // the session's resolver yet: only enforce when it loads. The VM
+                // itself rejects genuinely missing modules.
+                if let Some(module_bytes) = self
+                    .resolver
+                    .get_module(module_id)
+                    .map_err(|e| anyhow::anyhow!("Failed to load module {module_id}: {e:?}"))?
+                {
+                    let module = move_binary_format::CompiledModule::deserialize_with_defaults(
+                        &module_bytes,
+                    )
+                    .map_err(|e| {
+                        anyhow::anyhow!("Module {module_id} is not valid bytecode: {e:?}")
+                    })?;
+                    let function = module
+                        .function_defs()
+                        .iter()
+                        .find(|definition| {
+                            let handle = module.function_handle_at(definition.function);
+                            module.identifier_at(handle.name).as_str() == function_name
+                        })
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Function {module_id}::{function_name} not found")
+                        })?;
+                    let callable = matches!(
+                        function.visibility,
+                        move_binary_format::file_format::Visibility::Public
+                    ) || function.is_entry;
+                    anyhow::ensure!(
+                        callable,
+                        "Function {module_id}::{function_name} is not callable from a transaction"
+                    );
+                }
+            }
             // Skip storage lookups for scalar parameters whose BCS bytes can
             // never be object ids. The remaining arguments keep the prior
             // zero-padding behavior for stripped display forms.
@@ -192,7 +300,6 @@ impl MoveRuntime {
                 &input_policy_snapshots,
                 &arg_policy_snapshots,
                 singleton_policy_snapshot.as_ref(),
-                bypass_entry_check,
             )?;
             // KRC-721 has `store` for composability, so a package can call
             // `transfer::public_transfer` directly.  Enforce its
@@ -204,7 +311,6 @@ impl MoveRuntime {
                 &input_policy_snapshots,
                 &arg_policy_snapshots,
                 singleton_policy_snapshot.as_ref(),
-                bypass_entry_check,
             )?;
 
             let probe = ParamProbe::new(&session, &ty_args_loaded);
@@ -245,6 +351,19 @@ impl MoveRuntime {
                     final_args[i] = otw_bytes;
                 }
 
+                // Only direct object parameters and `vector<Coin<T>>` are
+                // rewritten from declared inputs. Any other shape that nests an
+                // object (`Option<Coin<T>>`, a non-key struct holding a key
+                // struct, nested vectors, ...) would reach transfer natives as
+                // caller-supplied bytes and could forge a UID. Fail closed.
+                if !is_bound_object_param(param_type, &probe)
+                    && type_contains_key_struct(param_type, &probe, 0)
+                {
+                    anyhow::bail!(
+                        "Unsupported object parameter {i}: nested objects are only supported as direct object parameters or vector<Coin<T>>"
+                    );
+                }
+
                 // `vector<Coin<T>>` arguments carry BCS-encoded by-value
                 // objects. Bind every UID against a declared object input and
                 // replace caller-supplied bytes with authoritative stored data
@@ -259,8 +378,19 @@ impl MoveRuntime {
                         sender,
                         state_view.as_ref(),
                         &mut deterministic_reads,
+                        &mut consumed_objects,
                     )?;
                     final_args[i] = bound;
+                } else if let RuntimeType::Vector(inner) = param_type
+                    && Self::object_param_mutability(inner, |t| probe.is_key_struct_param(t))
+                        .is_some()
+                {
+                    // Any other vector of objects would be handed to the VM as
+                    // caller-supplied bytes: a forged element could carry a
+                    // victim's UID through a transfer native. Fail closed.
+                    anyhow::bail!(
+                        "Unsupported object vector parameter {i}: only vector<Coin<T>> object vectors are supported"
+                    );
                 }
 
                 let explicit_binding_index =
@@ -308,6 +438,20 @@ impl MoveRuntime {
                     bound_from_explicit_input = true;
                 }
 
+                // An object parameter that did not bind a declared input must
+                // never be handed the caller's raw bytes: the VM would
+                // deserialize them into an object with a forged UID/owner.
+                // Object values produced by earlier commands are synthesized
+                // as declared inputs by the PTB executor, so they bind above.
+                if bound_object_mutability.is_some()
+                    && explicit_binding_index.is_none()
+                    && !probe.is_tx_context_param(param_type)
+                {
+                    anyhow::bail!(
+                        "Object argument {i} for entry parameter {param_type:?} was not bound to a declared object input"
+                    );
+                }
+
                 let is_potential_id = final_args[i].len() == 32;
 
                 if is_potential_id
@@ -347,7 +491,20 @@ impl MoveRuntime {
                             let sys_addr = KanariAddress::kanari_system_account_address();
                             let std_addr = KanariAddress::std_account_address();
                             match &stored_obj.owner_kind {
-                                ObjectOwnerKind::Shared { .. } | ObjectOwnerKind::Immutable => {}
+                                ObjectOwnerKind::Shared { .. } => {
+                                    // Shared objects are only ever borrowed:
+                                    // binding one by value would consume it and
+                                    // delete it from the shared object set.
+                                    anyhow::ensure!(
+                                        matches!(
+                                            param_type,
+                                            RuntimeType::Reference(_)
+                                                | RuntimeType::MutableReference(_)
+                                        ),
+                                        "Shared object input {object_id} must be passed by reference, not by value"
+                                    );
+                                }
+                                ObjectOwnerKind::Immutable => {}
                                 ObjectOwnerKind::AddressOwner(_) => {
                                     // Zero/system-owned objects stay readable
                                     // by anyone (framework singletons), but a
@@ -380,6 +537,13 @@ impl MoveRuntime {
 
                         final_args[i] = stored_obj.data.clone();
 
+                        let by_value = !matches!(
+                            param_type,
+                            RuntimeType::Reference(_) | RuntimeType::MutableReference(_)
+                        );
+                        if by_value && object_mutability.is_some() {
+                            consumed_objects.insert(stored_obj.id.clone());
+                        }
                         if object_mutability == Some(true) {
                             loaded_mutable_objects.push((
                                 i,
@@ -473,6 +637,7 @@ impl MoveRuntime {
         let vm_gas_used = metered_gas.gas_used();
 
         let mut cs = ChangeSet::new();
+        cs.consumed_objects = consumed_objects.into_iter().collect();
 
         match execution_result {
             Ok(return_values) => {
@@ -570,7 +735,7 @@ impl MoveRuntime {
                                 owner_kind: ObjectOwnerKind::address_owner(&s_addr),
                                 uid: Some(kanari_types::object::UIDRecord::new(addr)),
                                 id: None,
-                                type_: type_tag.to_string(),
+                                type_name: type_tag.to_string(),
                                 data: obj_bytes.clone(),
                                 version: kanari_types::object::INITIAL_OBJECT_VERSION,
                             },
@@ -598,22 +763,23 @@ impl MoveRuntime {
                     }
                 }
 
-                if !bypass_entry_check {
-                    self.enforce_coin_output_policy(
-                        &vm_guard,
-                        &cs,
-                        &transferred,
-                        state_view.clone(),
-                        &resolver_trace,
-                    )?;
-                    self.enforce_krc721_output_policy(
-                        &vm_guard,
-                        &cs,
-                        &transferred,
-                        state_view.clone(),
-                        &resolver_trace,
-                    )?;
-                }
+                // Policy is enforced regardless of `bypass_entry_check`: the
+                // bypass exists for the entry-signature/visibility rule, not
+                // to disable the deny-list or regulated-coin gates.
+                self.enforce_coin_output_policy(
+                    &vm_guard,
+                    &cs,
+                    &transferred,
+                    state_view.clone(),
+                    &resolver_trace,
+                )?;
+                self.enforce_krc721_output_policy(
+                    &vm_guard,
+                    &cs,
+                    &transferred,
+                    state_view.clone(),
+                    &resolver_trace,
+                )?;
 
                 self.add_transferred_objects_to_changeset(
                     &mut cs,
@@ -634,6 +800,40 @@ impl MoveRuntime {
                     claimed_witnesses,
                     state_view.as_ref(),
                 )?;
+
+                // Objects consumed by value that were not re-created, returned
+                // or transferred no longer exist at the top level: they were
+                // wrapped into another object or dropped. Mark them deleted so
+                // state and the supply inventory stop counting them.
+                // A returned object is still owned by the caller: its BCS
+                // starts with the UID, so collect returned ids first. Scalar
+                // object returns are only in `returned_object_candidates`
+                // (`cs.return_values` is filled by the adapter afterwards).
+                let returned_ids: std::collections::BTreeSet<String> = cs
+                    .return_values
+                    .iter()
+                    .chain(cs.return_value_elements.iter().flatten())
+                    .chain(returned_object_candidates.iter().map(|(bytes, _)| bytes))
+                    .filter_map(|value| {
+                        let addr = AccountAddress::from_bytes(value.get(..MOVE_UID_BYTES)?).ok()?;
+                        let id = crate::common::ids::object_id_for_address(&addr);
+                        crate::common::ids::canonical_object_id(&id)
+                    })
+                    .collect();
+                let consumed_ids = cs.consumed_objects.clone();
+                for consumed_id in &consumed_ids {
+                    let canonical = crate::common::ids::canonical_object_id(consumed_id);
+                    let still_present = cs.created_objects.iter().any(|(created_id, _)| {
+                        crate::common::ids::canonical_object_id(created_id) == canonical
+                    });
+                    let already_deleted = cs.deleted_objects.iter().any(|deleted_id| {
+                        crate::common::ids::canonical_object_id(deleted_id) == canonical
+                    });
+                    let returned = canonical.as_ref().is_some_and(|id| returned_ids.contains(id));
+                    if !still_present && !already_deleted && !returned {
+                        cs.deleted_objects.push(consumed_id.clone());
+                    }
+                }
 
                 if let Some((gas_limit, gas_price)) = gas_info {
                     let complexity = 1;
@@ -727,6 +927,7 @@ impl MoveRuntime {
         sender: Option<AccountAddress>,
         state_view: Option<&crate::StateViewRef>,
         deterministic_reads: &mut BTreeSet<Vec<u8>>,
+        consumed_objects: &mut BTreeSet<String>,
     ) -> Result<Vec<u8>> {
         const COIN_BCS_LEN: usize = MOVE_UID_BYTES + std::mem::size_of::<u64>();
 
@@ -774,10 +975,28 @@ impl MoveRuntime {
             let stored = self
                 .get_object_for_execution(&canonical_id, state_view)?
                 .with_context(|| format!("Declared coin input {object_id} was not found"))?;
-            ensure!(
-                Some(stored.owner) == sender,
-                "Object input {object_id} owner does not match transaction sender"
-            );
+            if let Some(s_addr) = sender {
+                match &stored.owner_kind {
+                    // Vector elements are bound read-only: they are recorded as
+                    // deterministic reads and never consumed/deleted, so shared
+                    // and immutable coins are safe.
+                    ObjectOwnerKind::Shared { .. } | ObjectOwnerKind::Immutable => {}
+                    ObjectOwnerKind::AddressOwner(_) => {
+                        ensure!(
+                            stored.owner == s_addr,
+                            "Object input {object_id} is owned by {}, not transaction sender {s_addr}",
+                            stored.owner
+                        );
+                    }
+                    ObjectOwnerKind::ObjectOwner(parent_id) => {
+                        let canonical_parent = crate::common::ids::canonical_object_id(parent_id)
+                            .unwrap_or_else(|| parent_id.clone());
+                        anyhow::bail!(
+                            "Object input {object_id} is object-owned by {canonical_parent}; child objects are not top-level inputs in the closed-ownership model"
+                        );
+                    }
+                }
+            }
             let actual_type = stored.type_name.parse::<TypeTag>().map_err(|_| {
                 anyhow::anyhow!(
                     "Stored object {object_id} has invalid type tag {}",
@@ -807,6 +1026,13 @@ impl MoveRuntime {
 
             used_inputs.insert(binding_index);
             deterministic_reads.insert(format!("object:{canonical_id}").into_bytes());
+            // vector<Coin<T>> is passed by value: an owned coin element is
+            // consumed exactly like a by-value scalar argument, so a later
+            // use or a stash must not leave it as a live top-level object.
+            // Shared/immutable elements stay read-only.
+            if matches!(stored.owner_kind, ObjectOwnerKind::AddressOwner(_)) {
+                consumed_objects.insert(canonical_id.clone());
+            }
             if stored_uid_is_zero && stored.data[..MOVE_UID_BYTES] != element[..MOVE_UID_BYTES] {
                 bound.extend_from_slice(&element[..MOVE_UID_BYTES]);
                 bound.extend_from_slice(&stored.data[MOVE_UID_BYTES..]);
@@ -816,5 +1042,146 @@ impl MoveRuntime {
         }
 
         Ok(bound)
+    }
+}
+
+#[cfg(test)]
+mod coin_vector_binding_owner_regression_tests {
+    use super::*;
+    use crate::storage::object_storage::StoredObject;
+    use crate::test_support::{coin_data, coin_object_input, store_coin};
+    use std::collections::{BTreeSet, HashSet};
+
+    #[test]
+    fn coin_vector_binding_allows_shared_and_immutable_owner_kinds() -> Result<()> {
+        let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+        let sender = kanari_types::address::Address::dev_account_address();
+        let shared_id = "0xc5fd69ee1ac3b3e43b0348b5c59202059404f529a23d4c054d56841193fdb45a";
+        let immutable_id = "0xd5fd69ee1ac3b3e43b0348b5c59202059404f529a23d4c054d56841193fdb45a";
+
+        runtime.object_storage.store_object(StoredObject {
+            id: shared_id.to_string(),
+            owner: AccountAddress::ZERO,
+            owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
+            type_name: format!("0x2::coin::Coin<{}>", kanari_types::gas_coin::GAS_COIN),
+            data: coin_data(shared_id, 11)?,
+            version: 1,
+        })?;
+        runtime.object_storage.store_object(StoredObject {
+            id: immutable_id.to_string(),
+            owner: AccountAddress::ZERO,
+            owner_kind: ObjectOwnerKind::Immutable,
+            type_name: format!("0x2::coin::Coin<{}>", kanari_types::gas_coin::GAS_COIN),
+            data: coin_data(immutable_id, 22)?,
+            version: 1,
+        })?;
+
+        let object_inputs =
+            vec![coin_object_input(shared_id, sender), coin_object_input(immutable_id, sender)];
+        let mut raw_arg = vec![2u8];
+        raw_arg.extend(coin_data(shared_id, 1)?);
+        raw_arg.extend(coin_data(immutable_id, 2)?);
+        let expected_type: TypeTag =
+            format!("0x2::coin::Coin<{}>", kanari_types::gas_coin::GAS_COIN).parse()?;
+        let mut used_inputs = HashSet::new();
+        let mut deterministic_reads = BTreeSet::new();
+        let mut consumed_objects = BTreeSet::new();
+
+        let bound = runtime.bind_coin_vector_arg(
+            &expected_type,
+            &raw_arg,
+            &object_inputs,
+            &mut used_inputs,
+            Some(sender),
+            None,
+            &mut deterministic_reads,
+            &mut consumed_objects,
+        )?;
+
+        let mut expected = vec![2u8];
+        expected.extend(coin_data(shared_id, 11)?);
+        expected.extend(coin_data(immutable_id, 22)?);
+        assert_eq!(bound, expected);
+        assert_eq!(used_inputs, HashSet::from([0usize, 1usize]));
+        Ok(())
+    }
+
+    #[test]
+    fn option_wrapped_coin_argument_is_rejected_before_execution() -> Result<()> {
+        // `Option<Coin<T>>` is a non-key wrapper around a key object. The
+        // binding code does not rewrite it, so without the fail-closed check
+        // the caller-supplied Coin bytes (forged UID included) would reach
+        // `option::destroy_some` and could be transferred as a real object.
+        let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+        let sender = kanari_types::address::Address::dev_account_address();
+        let option_module_id = ModuleId::new(
+            AccountAddress::from_hex_literal("0x1")?,
+            move_core_types::identifier::Identifier::new("option")?,
+        );
+        let coin_type: TypeTag =
+            format!("0x2::coin::Coin<{}>", kanari_types::gas_coin::GAS_COIN).parse()?;
+        let forged_id = "0xf5fd69ee1ac3b3e43b0348b5c59202059404f529a23d4c054d56841193fdb45a";
+        // BCS for `Option<Coin<T>>::Some`: vector length 1 + the coin bytes.
+        let mut arg = vec![1u8];
+        arg.extend(coin_data(forged_id, 999)?);
+
+        let err = runtime
+            .execute_function_with_object_context_returns(
+                &option_module_id,
+                "destroy_some",
+                vec![coin_type],
+                vec![arg],
+                EntryFunctionObjectContext {
+                    epoch: 0,
+                    object_inputs: vec![],
+                    sender: Some(sender),
+                    gas_info: None,
+                    timestamp: None,
+                    tx_hash: Some(vec![7; 32]),
+                    persist_runtime_state: false,
+                    state_view: None,
+                    ids_created: 0,
+                },
+            )
+            .expect_err("Option<Coin<T>> must be rejected");
+        assert!(
+            format!("{err:?}").contains("Unsupported object parameter"),
+            "expected nested-object rejection, got {err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn coin_vector_binding_allows_senderless_context() -> Result<()> {
+        let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+        let owner = kanari_types::address::Address::dev_account_address();
+        let coin_id = "0xe5fd69ee1ac3b3e43b0348b5c59202059404f529a23d4c054d56841193fdb45a";
+        store_coin(&runtime, coin_id, 77, owner)?;
+
+        let object_inputs = vec![coin_object_input(coin_id, owner)];
+        let mut raw_arg = vec![1u8];
+        raw_arg.extend(coin_data(coin_id, 1)?);
+        let expected_type: TypeTag =
+            format!("0x2::coin::Coin<{}>", kanari_types::gas_coin::GAS_COIN).parse()?;
+        let mut used_inputs = HashSet::new();
+        let mut deterministic_reads = BTreeSet::new();
+        let mut consumed_objects = BTreeSet::new();
+
+        let bound = runtime.bind_coin_vector_arg(
+            &expected_type,
+            &raw_arg,
+            &object_inputs,
+            &mut used_inputs,
+            None,
+            None,
+            &mut deterministic_reads,
+            &mut consumed_objects,
+        )?;
+
+        let mut expected = vec![1u8];
+        expected.extend(coin_data(coin_id, 77)?);
+        assert_eq!(bound, expected);
+        assert_eq!(used_inputs, HashSet::from([0usize]));
+        Ok(())
     }
 }

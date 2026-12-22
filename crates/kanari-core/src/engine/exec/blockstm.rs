@@ -59,8 +59,7 @@
 //! state only advances through it, in wave order.
 
 use super::{
-    Arc, ChangeSet, Context, IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator,
-    Result, RwLock, SignedTransaction, StateManager, TransactionEffects,
+    Arc, ChangeSet, Context, Result, RwLock, SignedTransaction, StateManager, TransactionEffects,
 };
 use kanari_adapter::changeset::StateAccessSet;
 use kanari_adapter::{MultiVersionState, ReadVersionLog, StateOverlay};
@@ -72,6 +71,10 @@ pub(super) struct BlockStmWaveOutcome {
     pub failed: usize,
     pub speculative_committed: usize,
     pub serial_retry: usize,
+    /// Incarnations that failed validation and had to run again. Aptos-style
+    /// estimation input: high re-execution rates argue for a smaller
+    /// speculative window next wave.
+    pub reexecutions: usize,
 }
 
 /// Ordered validator over committed incarnations, keyed by wave index so
@@ -130,10 +133,13 @@ fn incarnation_valid(
         return false;
     }
     let observed = read_log.read().invariant("blockstm read-log lock poisoned");
-    access.writes.iter().all(|key| match mv_state.latest_writer(index, key) {
-        None => true,
-        Some(writer) => {
-            matches!(observed.get(key), Some(Some((seen_writer, _))) if *seen_writer == writer)
+    access.writes.iter().all(|key| {
+        // Compare the full (writer, generation) version, not just the writer
+        // index: a re-executed writer at the same index is a different
+        // version and must invalidate this incarnation too.
+        match mv_state.latest_version(index, key) {
+            None => true,
+            Some(version) => observed.get(key) == Some(&Some(version)),
         }
     })
 }
@@ -143,15 +149,63 @@ fn incarnation_valid(
 /// bookkeeping keys (`runtime:` access-version batches) are excluded:
 /// they are commit metadata, never read by the VM, and would otherwise
 /// churn a fresh entry per transaction.
+/// Install a committed delta and report the keys it changed (if any), so
+/// dependent invalidation only wakes transactions that actually read them.
 fn install_committed_version(
     mv_state: &MultiVersionState,
     tx_index: u64,
     before: &StateOverlay,
     after: &StateOverlay,
-) {
+) -> Option<std::collections::BTreeSet<Vec<u8>>> {
     let mut delta = kanari_adapter::overlay_diff(before, after);
     delta.retain(|key, _| !key.starts_with(b"runtime:"));
-    mv_state.install(tx_index, delta);
+    let changed_keys = delta.keys().cloned().collect();
+    if mv_state.install_with_change(tx_index, delta).1 { Some(changed_keys) } else { None }
+}
+
+/// Proactively invalidate downstream incarnations whose recorded reads are no
+/// longer valid after changed_index published a different version.
+///
+/// Dependency-aware first filter: a transaction can only be stale if its read
+/// log shares a key with the changed set, so unrelated transactions are skipped
+/// without touching the multi-version store.
+fn invalidate_dependents(
+    mv_state: &MultiVersionState,
+    changed_index: u64,
+    changed_keys: Option<&std::collections::BTreeSet<Vec<u8>>>,
+    incarnations: &mut [Option<ChangeSet>],
+    read_logs: &[Option<ReadVersionLog>],
+) {
+    for j in ((changed_index as usize) + 1)..incarnations.len() {
+        let Some(log) = read_logs[j].as_ref() else {
+            continue;
+        };
+        let observes_change = match changed_keys {
+            // Unknown changed set (e.g. a speculative slot was dropped):
+            // conservatively revalidate every downstream reader.
+            None => true,
+            Some(changed_keys) => {
+                if changed_keys.is_empty() {
+                    continue;
+                }
+                let guard = log.read().invariant("blockstm read-log lock poisoned");
+                if guard.len() <= changed_keys.len() {
+                    guard.keys().any(|key| changed_keys.contains(key))
+                } else {
+                    changed_keys.iter().any(|key| guard.contains_key(key))
+                }
+            }
+        };
+        if !observes_change {
+            continue;
+        }
+        if !mv_state.read_versions_valid(j as u64, log) {
+            // Remove stale speculative bytes so other txs don't observe an
+            // incarnation we already know is invalid.
+            mv_state.remove(j as u64);
+            incarnations[j] = None;
+        }
+    }
 }
 
 fn deterministic_access_of(cs: &ChangeSet) -> Option<StateAccessSet> {
@@ -187,6 +241,7 @@ impl super::BlockchainEngine {
             failed: 0,
             speculative_committed: 0,
             serial_retry: 0,
+            reexecutions: 0,
         };
         let mut validator = IncarnationValidator::new();
         let mut incarnations: Vec<Option<ChangeSet>> =
@@ -194,6 +249,10 @@ impl super::BlockchainEngine {
         let mut read_logs: Vec<Option<ReadVersionLog>> = incarnation_read_logs;
         read_logs.resize_with(wave.len(), || None);
         let mut epoch_broken = reason == Some("epoch_changed");
+        // The epoch only detects *external* state changes: our own speculative
+        // commits advance it too, so the local copy is refreshed after each of
+        // them (otherwise every tx after the first commit falls back to serial).
+        let mut access_epoch = access_epoch;
 
         for (index, signed_tx) in wave.iter().enumerate() {
             let mut attempts = 0usize;
@@ -229,7 +288,8 @@ impl super::BlockchainEngine {
                             .is_ok();
                         if apply_ok && candidate.validate_supply_invariants().is_ok() {
                             *state_write = candidate;
-                            install_committed_version(
+                            access_epoch = state_write.access_epoch();
+                            let changed = install_committed_version(
                                 mv_state,
                                 index as u64,
                                 &pre_overlay,
@@ -241,6 +301,15 @@ impl super::BlockchainEngine {
                             outcome.executed += 1;
                             validator.commit(index as u64, access);
                             outcome.speculative_committed += 1;
+                            if let Some(changed_keys) = changed {
+                                invalidate_dependents(
+                                    mv_state,
+                                    index as u64,
+                                    Some(&changed_keys),
+                                    &mut incarnations,
+                                    &read_logs,
+                                );
+                            }
                             break;
                         }
                     } else {
@@ -288,7 +357,7 @@ impl super::BlockchainEngine {
                                     "Failed to apply deterministic failure gas changeset",
                                 );
                             }
-                            install_committed_version(
+                            let changed = install_committed_version(
                                 mv_state,
                                 index as u64,
                                 &pre_overlay,
@@ -298,6 +367,15 @@ impl super::BlockchainEngine {
                                 .push(failed.effects(signed_tx.transaction.gas_payment()));
                             outcome.failed += 1;
                             validator.invalidate_all();
+                            if let Some(changed_keys) = changed {
+                                invalidate_dependents(
+                                    mv_state,
+                                    index as u64,
+                                    Some(&changed_keys),
+                                    &mut incarnations,
+                                    &read_logs,
+                                );
+                            }
                             break;
                         }
                     };
@@ -306,7 +384,8 @@ impl super::BlockchainEngine {
                     let pre_overlay = state_write.overlay.clone();
                     match state_write.apply_changeset(&cs) {
                         Ok(()) => {
-                            install_committed_version(
+                            access_epoch = state_write.access_epoch();
+                            let changed = install_committed_version(
                                 mv_state,
                                 index as u64,
                                 &pre_overlay,
@@ -315,6 +394,15 @@ impl super::BlockchainEngine {
                             match deterministic_access_of(&cs) {
                                 Some(access) => validator.commit(index as u64, access),
                                 None => validator.invalidate_all(),
+                            }
+                            if let Some(changed_keys) = changed {
+                                invalidate_dependents(
+                                    mv_state,
+                                    index as u64,
+                                    Some(&changed_keys),
+                                    &mut incarnations,
+                                    &read_logs,
+                                );
                             }
                             transaction_effects
                                 .push(cs.effects(signed_tx.transaction.gas_payment()));
@@ -335,18 +423,14 @@ impl super::BlockchainEngine {
                     break;
                 }
 
-                // Re-execute the not-yet-committed suffix in parallel. The
-                // validator thread is blocked collecting results, so no
-                // commit can mutate the live state concurrently; engine
-                // reads use the live committed state directly while every
-                // VM read goes through the reader-pinned, read-tracking MV
-                // view. Suffix txs observe committed predecessor versions
-                // at the frontier and may additionally read speculative
-                // versions published by earlier suffix txs in this same
-                // round — read-version validation sorts out which reads
-                // were current once the frontier reaches them.
+                // Re-execute only the invalid incarnation. Downstream txs keep
+                // their speculative versions and are lazily revalidated in
+                // order; any that observed a stale version from this tx will
+                // fail read-version validation when the frontier reaches them.
+                // This avoids re-running independent suffix txs whose reads are
+                // still valid (a tighter Block-STM invalidation strategy).
                 attempts += 1;
-                mv_state.truncate_from(index as u64);
+                outcome.reexecutions += 1;
                 let live_epoch = {
                     let state = state_arc.read().invariant("lock poisoned");
                     state.access_epoch()
@@ -355,34 +439,46 @@ impl super::BlockchainEngine {
                     epoch_broken = true;
                     continue;
                 }
-                let suffix_results: Vec<(Option<ChangeSet>, Option<ReadVersionLog>)> = wave
-                    [index..]
-                    .par_iter()
-                    .enumerate()
-                    .map(|(offset, suffix_tx)| {
-                        let reader = index + offset;
-                        let runtime = &self.runtime_pool[reader % self.runtime_pool.len()];
-                        let read_log = MultiVersionState::new_read_log();
-                        let result = self.execute_transaction_with_runtime_overlay(
-                            &suffix_tx.transaction,
-                            suffix_tx.transaction_hash(),
-                            runtime,
-                            state_arc,
-                            false,
-                            timestamp,
-                            false,
-                            Some(mv_state.view_at_tracked(reader as u64, read_log.clone())),
-                            0,
-                        );
-                        if let Ok(cs) = &result {
-                            mv_state.install(reader as u64, cs.speculative_version_delta());
-                        }
-                        (result.ok(), Some(read_log))
-                    })
-                    .collect();
-                for (offset, (fresh, fresh_log)) in suffix_results.into_iter().enumerate() {
-                    incarnations[index + offset] = fresh;
-                    read_logs[index + offset] = fresh_log;
+                let runtime = &self.runtime_pool[index % self.runtime_pool.len()];
+                let read_log = MultiVersionState::new_read_log();
+                let result = self.execute_transaction_with_runtime_overlay(
+                    &signed_tx.transaction,
+                    signed_tx.transaction_hash(),
+                    runtime,
+                    state_arc,
+                    false,
+                    timestamp,
+                    false,
+                    Some(mv_state.view_at_tracked(index as u64, read_log.clone())),
+                    0,
+                );
+                let (changed, changed_keys) = match &result {
+                    Ok(cs) => {
+                        let speculative = cs.speculative_version_delta();
+                        let keys = speculative.keys().cloned().collect();
+                        let (_, changed) = mv_state.install_with_change(index as u64, speculative);
+                        incarnations[index] = Some(cs.clone());
+                        (changed, Some(keys))
+                    }
+                    Err(_) => {
+                        // Drop stale speculative bytes from a previous
+                        // incarnation; serial fallback will publish the exact
+                        // failure/success delta if needed.
+                        mv_state.remove(index as u64);
+                        incarnations[index] = None;
+                        // Removed keys are unknown: revalidate all readers.
+                        (true, None)
+                    }
+                };
+                read_logs[index] = Some(read_log);
+                if changed {
+                    invalidate_dependents(
+                        mv_state,
+                        index as u64,
+                        changed_keys.as_ref(),
+                        &mut incarnations,
+                        &read_logs,
+                    );
                 }
             }
         }
@@ -470,6 +566,35 @@ mod tests {
         // No log: coarse access-conflict fallback still applies.
         assert!(!incarnation_valid(&validator, &access(&[b"k"], &[b"k"]), None, &mv_state, 1));
         assert!(incarnation_valid(&validator, &access(&[b"other"], &[]), None, &mv_state, 1));
+    }
+
+    #[test]
+    fn invalidate_dependents_clears_only_stale_downstream_incarnations() {
+        let mv_state = MultiVersionState::new(None);
+        let mut delta = kanari_adapter::VersionDelta::new();
+        delta.insert(b"k".to_vec(), Some(Some(vec![1u8])));
+        mv_state.install(1, delta);
+
+        // Reader 2 observed k at writer 1; reader 3 only read an unrelated key.
+        let stale = MultiVersionState::new_read_log();
+        assert_eq!(mv_state.view_at_tracked(2, stale.clone()).get(b"k"), Some(Some(vec![1])));
+        let unrelated = MultiVersionState::new_read_log();
+        assert_eq!(mv_state.view_at_tracked(3, unrelated.clone()).get(b"other"), None);
+
+        let mut incarnations =
+            vec![None, Some(ChangeSet::new()), Some(ChangeSet::new()), Some(ChangeSet::new())];
+        let read_logs = vec![None, None, Some(stale), Some(unrelated)];
+
+        // A re-execution of writer 1 publishes a different version of k.
+        let mut delta = kanari_adapter::VersionDelta::new();
+        delta.insert(b"k".to_vec(), Some(Some(vec![2u8])));
+        let (_, changed) = mv_state.install_with_change(1, delta);
+        assert!(changed);
+        let changed_keys = std::collections::BTreeSet::from([b"k".to_vec()]);
+        invalidate_dependents(&mv_state, 1, Some(&changed_keys), &mut incarnations, &read_logs);
+
+        assert!(incarnations[2].is_none(), "stale downstream incarnation must be cleared");
+        assert!(incarnations[3].is_some(), "unrelated downstream incarnation must survive");
     }
 
     #[test]

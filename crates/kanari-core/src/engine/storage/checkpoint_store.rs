@@ -255,7 +255,7 @@ impl super::BlockchainEngine {
     /// Delete old transaction payloads while retaining checkpoint metadata and
     /// transaction hash indexes. The retained hash index remains the permanent
     /// replay guard even when an archival node no longer serves the payload.
-    pub(super) fn prune_transaction_payloads(store: &PersistentStore, through: u64) -> Result<()> {
+    pub(crate) fn prune_transaction_payloads(store: &PersistentStore, through: u64) -> Result<()> {
         if through == 0 {
             return Ok(());
         }
@@ -267,6 +267,24 @@ impl super::BlockchainEngine {
         let mut pruned_hashes = HashSet::new();
         for sequence in previous.saturating_add(1)..=through {
             if let Some(transactions) = Self::load_checkpoint_transactions(store, sequence)? {
+                // Record the checkpoint hash before deleting the payload:
+                // recovery recomputes hashes from transactions, so without
+                // this record the next checkpoint's prev-hash check could
+                // never pass after a restart.
+                if let Some(mut checkpoint) = Self::load_checkpoint_metadata(store, sequence)? {
+                    checkpoint.transactions = transactions.clone();
+                    match checkpoint.hash() {
+                        Ok(hash) => {
+                            store.save(&Self::pruned_checkpoint_hash_key(sequence), &hash)?;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                checkpoint = sequence,
+                                "Could not hash checkpoint before pruning it: {error}"
+                            );
+                        }
+                    }
+                }
                 for tx in transactions.iter() {
                     let hash = tx.transaction_hash().to_vec();
                     store.delete(&Self::transaction_payload_key(&hash))?;

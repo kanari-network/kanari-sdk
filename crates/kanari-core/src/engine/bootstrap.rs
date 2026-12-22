@@ -51,12 +51,19 @@ impl BlockchainEngine {
             return Ok(None);
         }
 
-        // Always seed from the canonical genesis: a database created under
-        // a previous framework genesis (different canonical root) fails
-        // the first checkpoint's prev-hash check below, recovery returns
-        // None, and startup refuses with a reset instruction. There is no
-        // legacy-boot opt-in: framework genesis changes require a rebuild.
-        let mut blockchain = Blockchain::new();
+        // Seed from the persisted genesis pair: a database created with
+        // custom genesis addresses must recover against ITS genesis root.
+        // (A database from a previous framework genesis still fails the
+        // prev-hash check below and startup refuses with a reset
+        // instruction - there is no legacy-boot opt-in.)
+        let genesis_addresses = store
+            .load::<GenesisAddresses>(Self::GENESIS_ADDRESSES_KEY)
+            .context("Failed to load persisted genesis addresses during recovery")?
+            .unwrap_or_else(GenesisAddresses::canonical);
+        let mut blockchain = Blockchain::with_genesis(Checkpoint::genesis_with_state_root(
+            crate::genesis_root_for_addresses(genesis_addresses),
+        ));
+        let mut expected_prev_hash: Option<Vec<u8>> = None;
         for sequence in checkpoint_sequences {
             if sequence == 0 {
                 continue;
@@ -91,12 +98,45 @@ impl BlockchainEngine {
                 checkpoint.transactions = transactions;
             }
 
-            blockchain.add_checkpoint_with_validation(checkpoint, true).with_context(|| {
+            // A pruned checkpoint cannot recompute its hash (it commits to
+            // the deleted transactions): use the hash recorded at pruning
+            // time to validate the next checkpoint's prev-hash instead.
+            let pruned_hash = if checkpoint.transactions.is_empty() {
+                store.load::<Vec<u8>>(&Self::pruned_checkpoint_hash_key(sequence))?
+            } else {
+                None
+            };
+            if let Some(expected) = &expected_prev_hash
+                && checkpoint.prev_checkpoint_hash != *expected
+            {
+                anyhow::bail!(
+                    "Invalid previous checkpoint hash while recovering checkpoint {sequence}"
+                );
+            }
+            let validate = expected_prev_hash.is_none();
+            blockchain.add_checkpoint_with_validation(checkpoint, validate).with_context(|| {
                 format!("Failed to recover checkpoint {sequence} from metadata store")
             })?;
+            expected_prev_hash = match pruned_hash {
+                Some(hash) => Some(hash),
+                None => Some(
+                    blockchain
+                        .latest_checkpoint()
+                        .hash()
+                        .context("Failed to hash recovered checkpoint")?,
+                ),
+            };
         }
 
         blockchain.rebuild_tx_hash_index();
+        // The retained window is bounded; the persisted recent-hash index
+        // covers older transactions and is the permanent replay guard.
+        if let Some(hashes) = store
+            .load::<Vec<Vec<u8>>>(Self::recent_transaction_hashes_key())
+            .context("Failed to load recent transaction index during recovery")?
+        {
+            blockchain.seed_executed_tx_hashes(hashes);
+        }
         // Restore the persisted epoch state onto the recovered chain.
         // Seeding defaults (epoch 0 anchored at genesis) and letting the
         // recovery repersist overwrite epoch_state:v2 would corrupt it:
@@ -220,7 +260,9 @@ impl BlockchainEngine {
                 "No recoverable blockchain metadata found; creating fresh genesis metadata in non-strict mode: {reason}"
             );
         }
-        let blockchain = Blockchain::new();
+        let blockchain = Blockchain::with_genesis(Checkpoint::genesis_with_state_root(
+            crate::genesis_root_for_addresses(genesis_addresses),
+        ));
         // Persist the initial epoch state with genesis so later boots load
         // it directly (epoch loading has no fallback synthesis).
         store.save(
@@ -310,6 +352,10 @@ impl BlockchainEngine {
                     chain
                         .add_checkpoint_with_validation(checkpoint.clone(), true)
                         .context("Failed to recover checkpoint metadata from durable marker")?;
+                    // The marker recovery must replay the epoch advance too:
+                    // the checkpoint may have crossed a boundary, and the
+                    // persisted epoch state still predates it.
+                    chain.advance_epoch_to_timestamp(checkpoint.timestamp);
                 }
                 std::cmp::Ordering::Equal => {
                     anyhow::ensure!(
@@ -517,11 +563,14 @@ impl BlockchainEngine {
             state,
             mempool,
             invalid_pending_drop_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            blockstm_reexecuted_txs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            blockstm_serial_retry_txs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             persistent_store,
             genesis_addresses,
             runtime_pool,
             proof_cache,
             dag_engine: Arc::new(RwLock::new(None)),
+            dag_engine_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             authority_id,
             authorities,
             consensus_signing_key: None,
@@ -585,23 +634,39 @@ impl BlockchainEngine {
             {
                 let mut blockchain = serde_json::from_slice::<Blockchain>(&json)
                     .context("Failed to decode JSON blockchain metadata")?;
-                let genesis_restored = blockchain.ensure_genesis_retained();
-                Self::hydrate_blockchain_transactions(store, &mut blockchain)
-                    .context("Failed to hydrate blockchain transactions")?;
-                info!(
-                    "Successfully loaded JSON blockchain metadata (height: {}, checkpoints: {})",
-                    blockchain.height(),
-                    blockchain.dag_checkpoints.len()
-                );
-                blockchain.rebuild_tx_hash_index();
-                if genesis_restored {
+                // A stale JSON snapshot must not shadow newer per-checkpoint
+                // metadata (the JSON blob is only refreshed on the snapshot
+                // path, so toggling KANARI_PERSIST_BLOCKCHAIN_JSON can leave it
+                // behind the real height).
+                let metadata_height = Self::recover_checkpoint_sequences_from_store(store)?
+                    .last()
+                    .copied()
+                    .unwrap_or(0);
+                if blockchain.height() < metadata_height {
                     tracing::warn!(
-                        "Restored deterministic genesis checkpoint missing from persisted retention"
+                        json_height = blockchain.height(),
+                        metadata_height,
+                        "Ignoring stale JSON blockchain metadata in favor of checkpoint metadata"
                     );
-                    Self::persist_blockchain_snapshot_to_store(store, &blockchain)
-                        .context("Failed to persist restored genesis checkpoint")?;
+                } else {
+                    let genesis_restored = blockchain.ensure_genesis_retained();
+                    Self::hydrate_blockchain_transactions(store, &mut blockchain)
+                        .context("Failed to hydrate blockchain transactions")?;
+                    info!(
+                        "Successfully loaded JSON blockchain metadata (height: {}, checkpoints: {})",
+                        blockchain.height(),
+                        blockchain.dag_checkpoints.len()
+                    );
+                    blockchain.rebuild_tx_hash_index();
+                    if genesis_restored {
+                        tracing::warn!(
+                            "Restored deterministic genesis checkpoint missing from persisted retention"
+                        );
+                        Self::persist_blockchain_snapshot_to_store(store, &blockchain)
+                            .context("Failed to persist restored genesis checkpoint")?;
+                    }
+                    return Ok(Arc::new(RwLock::new(blockchain)));
                 }
-                return Ok(Arc::new(RwLock::new(blockchain)));
             }
 
             // Legacy `BLOCKCHAIN_KEY` BCS blobs are no longer read: no

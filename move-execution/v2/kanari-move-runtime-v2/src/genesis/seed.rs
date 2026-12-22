@@ -39,7 +39,8 @@ pub(super) fn retarget_genesis_dev_ownership(
     let coin_type = CoinModule::coin_type(GAS_COIN);
     let treasury_type = CoinModule::treasury_cap_type(GAS_COIN);
     for (_, obj) in &mut cs.created_objects {
-        if obj.owner == placeholder_owner && (obj.type_ == coin_type || obj.type_ == treasury_type)
+        if obj.owner == placeholder_owner
+            && (obj.type_name == coin_type || obj.type_name == treasury_type)
         {
             set_created_owner(obj, dev);
         }
@@ -63,11 +64,11 @@ pub(super) fn seed_gas_market_from_protocol(
     let price_table_type = GasMarketModule::price_table_type();
     let mut seeded_table = false;
     for (_, obj) in &mut cs.created_objects {
-        if obj.owner == placeholder_owner && obj.type_ == admin_type {
+        if obj.owner == placeholder_owner && obj.type_name == admin_type {
             set_created_owner(obj, genesis_addresses.dao());
-        } else if obj.owner == placeholder_owner && obj.type_ == feeder_type {
+        } else if obj.owner == placeholder_owner && obj.type_name == feeder_type {
             set_created_owner(obj, genesis_addresses.dev());
-        } else if obj.type_ == price_table_type {
+        } else if obj.type_name == price_table_type {
             obj.data = encode_price_table_data(&obj.data, table)?;
             seeded_table = true;
         }
@@ -84,7 +85,7 @@ pub(super) fn seed_authenticator_admin(cs: &mut ChangeSet, dao: AccountAddress) 
     let state_type = AuthenticatorStateModule::state_type();
     let mut seeded = false;
     for (_, obj) in &mut cs.created_objects {
-        if obj.type_ == state_type {
+        if obj.type_name == state_type {
             ensure!(obj.data.len() >= 64, "AuthenticatorState data too short");
             obj.data[32..64].copy_from_slice(dao.as_ref());
             seeded = true;

@@ -5,6 +5,7 @@
 //! interpretation over a working-clone StateManager, native commands, and
 //! cross-command argument resolution.
 
+use crate::gas::{gas_payment_object_balance, gas_unit_price_for_coin, tx_gas_coin_type};
 use crate::move_runtime::MoveRuntime;
 use crate::state::StateManager;
 use crate::{ChangeSet, StateViewRef};
@@ -27,6 +28,25 @@ struct ResolvedPtbValue {
     /// back), which breaks read-only uses like `coin::value`. Mutable
     /// parameters still bind mutably via the function's own signature.
     mutable_binding: bool,
+}
+
+/// Fresh object address for ids created by PTB-native commands.
+///
+/// Domain-separated from `tx_context::fresh_object_address`: the VM's
+/// `ids_created` counter is not observable from the adapter (it advances for
+/// nested, destroyed and wrapped ids too), so sharing its derivation domain
+/// could hand out an address the VM already consumed in this transaction.
+pub fn ptb_fresh_object_address(
+    tx_hash: &[u8],
+    counter: u64,
+) -> Option<move_core_types::account_address::AccountAddress> {
+    let mut seed = Vec::with_capacity(32 + tx_hash.len() + 8);
+    seed.extend_from_slice(b"kanari::ptb-native::object-id::v1");
+    seed.extend_from_slice(tx_hash);
+    seed.extend_from_slice(&counter.to_le_bytes());
+    let digest = kanari_types::hash::blake3(&seed);
+    let id = kanari_types::object::object_id_from_address_bytes(&digest)?;
+    move_core_types::account_address::AccountAddress::from_hex_literal(&id).ok()
 }
 
 fn ptb_canonical_id(bytes32: &[u8]) -> Option<String> {
@@ -331,9 +351,14 @@ fn resolve_ptb_object_id(
                 gas_coin_id,
                 returns_elements_per_command,
             )?;
-            resolved
-                .object_id
-                .with_context(|| "PTB native command arg does not resolve to an object".to_string())
+            let object_id = resolved.object_id.with_context(|| {
+                "PTB native command arg does not resolve to an object".to_string()
+            })?;
+            // Same authority gate as Input/GasCoin: a created object may have
+            // been handed to a third party by the creating Move call.
+            let stored = ptb_load_object(working_arc, &object_id)?;
+            ensure_native_mutation_authority(&stored, &object_id, sender_addr)?;
+            Ok(object_id)
         }
         PtbArg::Result { command: src, .. } | PtbArg::NestedResult { command: src, .. } => {
             // Resolution (earlier-command check, return/element lookup,
@@ -437,7 +462,7 @@ fn ptb_materialize_returned_coins(
     let coin_type = cs
         .created_objects
         .iter()
-        .map(|(_, created)| created.type_.clone())
+        .map(|(_, created)| created.type_name.clone())
         .find(|type_| kanari_types::coin::CoinModule::is_coin_object_type(type_));
     let Some(coin_type) = coin_type else {
         return;
@@ -454,7 +479,7 @@ fn ptb_materialize_returned_coins(
         let mut last_by_id: std::collections::BTreeMap<String, &crate::changeset::CreatedObject> =
             std::collections::BTreeMap::new();
         for (id, created) in &cs.created_objects {
-            if created.type_ == coin_type
+            if created.type_name == coin_type
                 && let Some(canonical) = kanari_types::object::canonical_object_id(id)
             {
                 last_by_id.insert(canonical, created);
@@ -469,6 +494,23 @@ fn ptb_materialize_returned_coins(
                 let new = kanari_types::coin::CoinModule::read_balance(&created.data).unwrap_or(0)
                     as i128;
                 net_debit += old - new;
+            }
+        }
+        // Coins consumed by value are deleted, not rewritten: their balance
+        // funds returned coins too (`into_balance` + `from_balance`, merge
+        // sources). Skipping them made legitimate returns unmaterializable.
+        for deleted_id in &cs.deleted_objects {
+            let Some(canonical) = kanari_types::object::canonical_object_id(deleted_id) else {
+                continue;
+            };
+            if last_by_id.contains_key(&canonical) {
+                continue;
+            }
+            if let Ok(Some(existing)) = working.get_object(&canonical)
+                && existing.type_name == coin_type
+            {
+                net_debit += kanari_types::coin::CoinModule::read_balance(&existing.data)
+                    .unwrap_or(0) as i128;
             }
         }
         net_debit.max(0)
@@ -552,7 +594,7 @@ fn ptb_materialize_returned_coins(
                 ),
                 uid: Some(kanari_types::object::UIDRecord::new(addr)),
                 id: None,
-                type_: coin_type.clone(),
+                type_name: coin_type.clone(),
                 data: candidate,
                 version: kanari_types::object::INITIAL_OBJECT_VERSION,
             },
@@ -958,6 +1000,72 @@ pub fn execute_programmable_commands(
 
     let sender_addr = KanariAddress::parse_to_account_address(tx.sender_address())?;
 
+    // A fee coin is minted at settlement and debited from the gas objects:
+    // without a gas payment there is nothing to debit and the checkpoint
+    // would abort at apply.
+    ensure!(
+        tx.gas_payment().is_some_and(|payment| !payment.payment_objects.is_empty()),
+        "Programmable transaction requires a non-empty gas payment"
+    );
+
+    // Pin the caller-supplied object refs once against the block-start state.
+    // The per-command refresh below exists for legitimate in-block reuse;
+    // without this initial check it would overwrite a stale version/digest
+    // before any validator could reject it, making the pinning vacuous.
+    let declared_inputs: Vec<ObjectInput> = tx.object_inputs();
+    validate_native_declared_inputs(&working_arc, &declared_inputs, sender_addr)?;
+
+    // Gas payment objects must belong to the sender and be mutable coins:
+    // a PTB made only of native commands never runs the synthetic
+    // transaction that would otherwise check this, and the fee debit would
+    // take funds from a foreign object.
+    if let Some(payment) = tx.gas_payment() {
+        let working = working_arc.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for payment_ref in &payment.payment_objects {
+            let stored =
+                working.get_object(&payment_ref.object_id).ok().flatten().with_context(|| {
+                    format!("Gas payment object {} does not exist", payment_ref.object_id)
+                })?;
+            ensure!(
+                stored.owner == sender_addr,
+                "Gas payment object {} is owned by {:?}, not the sender",
+                payment_ref.object_id,
+                stored.owner
+            );
+            ensure!(
+                !matches!(
+                    stored.owner_kind,
+                    kanari_types::transaction::ObjectOwnerKind::Shared { .. }
+                        | kanari_types::transaction::ObjectOwnerKind::Immutable
+                ),
+                "Gas payment object {} must be an owned coin",
+                payment_ref.object_id
+            );
+        }
+    }
+
+    // Mirror the single-call path's gas solvency check: commands may spend the
+    // gas coin (SplitCoins(GasCoin), ...), and an underfunded payment would
+    // otherwise produce a successful changeset whose fee cannot be debited,
+    // failing the whole checkpoint deterministically at apply time.
+    let gas_coin_type = tx_gas_coin_type(tx);
+    let unit_price = gas_unit_price_for_coin(tx.gas_price(), &gas_coin_type);
+    let max_gas_cost =
+        tx.gas_limit().checked_mul(unit_price).context("Transaction maximum gas cost overflow")?;
+    if max_gas_cost > 0 {
+        let working = working_arc.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let payment_object_balance = gas_payment_object_balance(&working, tx, &gas_coin_type);
+        let balance = if payment_object_balance >= max_gas_cost {
+            payment_object_balance
+        } else {
+            working.resolve_owner_token_balance(sender_addr, &gas_coin_type).unwrap_or(0)
+        };
+        ensure!(
+            balance >= max_gas_cost,
+            "Insufficient balance for maximum gas: need {max_gas_cost}, have {balance}"
+        );
+    }
+
     // Tx-level input union for `PtbArg::Input` resolution: every
     // command's declared inputs flattened in declaration order.
     let tx_input_union: Vec<ObjectInput> =
@@ -981,6 +1089,12 @@ pub fn execute_programmable_commands(
 
     let mut merged = ChangeSet::new();
     let mut ids_created: u64 = 0;
+    // Objects consumed by value (transfer / merge source / move-vec element)
+    // cannot be referenced again in this block: Sui arguments are linear.
+    // MoveCall uses are not recorded here because a call may legitimately take
+    // the same object by mutable reference in several commands.
+    let mut consumed_objects: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let mut remaining_gas_limit: u64 = tx.gas_limit();
     let mut created_ids_per_command: Vec<Vec<String>> = Vec::with_capacity(commands.len());
     let mut returns_per_command: Vec<Vec<Vec<u8>>> = Vec::with_capacity(commands.len());
@@ -997,7 +1111,10 @@ pub fn execute_programmable_commands(
         // working-clone debits are throwaway — the caller applies the
         // merged changeset (single gas debit) on the real state.
         let refreshed_gas_payment = tx.gas_payment().map(|mut payment| {
-            payment.budget = remaining_gas_limit.saturating_mul(tx.gas_price());
+            // `GasPayment::budget` is in gas units (validation compares it to
+            // the transaction gas limit), not in cost: multiplying by the gas
+            // price made every PTB with a price != 1 fail validation.
+            payment.budget = remaining_gas_limit;
             if let Some(first) = payment.payment_objects.first_mut() {
                 let working = working_arc.read().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Ok(Some(stored)) = working.get_object(&first.object_id) {
@@ -1031,6 +1148,10 @@ pub fn execute_programmable_commands(
                             &returns_elements_per_command,
                         )?;
                         if let Some(created_id) = &resolved.object_id {
+                            ensure!(
+                                !consumed_objects.contains(created_id),
+                                "PTB object {created_id} was already consumed by an earlier command"
+                            );
                             let already_declared = synthetic_inputs.iter().any(|input| {
                                 kanari_types::object::canonical_object_id(
                                     &input.object_ref.object_id,
@@ -1061,7 +1182,14 @@ pub fn execute_programmable_commands(
                                     synthetic_inputs.push(ObjectInput {
                                         object_ref: kanari_types::transaction::ObjectRef::new(
                                             created_id.clone(),
-                                            stored.version,
+                                            // Shared inputs pin their initial shared
+                                            // version (the digest commits to current state).
+                                            match &stored.owner_kind {
+                                                kanari_types::transaction::ObjectOwnerKind::Shared {
+                                                    initial_shared_version,
+                                                } => *initial_shared_version,
+                                                _ => stored.version,
+                                            },
                                             stored.digest(created_id),
                                         ),
                                         owner: Some(stored.owner_kind.clone()),
@@ -1138,6 +1266,11 @@ pub fn execute_programmable_commands(
                             sender_addr,
                             &returns_elements_per_command,
                         )?;
+                        ensure!(
+                            !consumed_objects.contains(&object_id),
+                            "PTB object {object_id} was already consumed by an earlier command"
+                        );
+                        consumed_objects.insert(object_id.clone());
                         let stored = ptb_load_object(&working_arc, &object_id)?;
                         ensure!(
                             matches!(
@@ -1157,7 +1290,7 @@ pub fn execute_programmable_commands(
                                     ),
                                 uid: stored.uid.clone(),
                                 id: stored.id.clone(),
-                                type_: stored.type_.clone(),
+                                type_name: stored.type_name.clone(),
                                 data: stored.data.clone(),
                                 version: stored.version.saturating_add(1),
                             },
@@ -1191,9 +1324,13 @@ pub fn execute_programmable_commands(
                         sender_addr,
                         &returns_elements_per_command,
                     )?;
+                    ensure!(
+                        !consumed_objects.contains(&coin_id),
+                        "PTB object {coin_id} was already consumed by an earlier command"
+                    );
                     let stored = ptb_load_object(&working_arc, &coin_id)?;
                     ensure!(
-                        kanari_types::coin::CoinModule::is_coin_object_type(&stored.type_),
+                        kanari_types::coin::CoinModule::is_coin_object_type(&stored.type_name),
                         "PTB SplitCoins target is not a Coin object"
                     );
                     ensure!(
@@ -1232,7 +1369,7 @@ pub fn execute_programmable_commands(
                             owner_kind: stored.owner_kind.clone(),
                             uid: stored.uid.clone(),
                             id: stored.id.clone(),
-                            type_: stored.type_.clone(),
+                            type_name: stored.type_name.clone(),
                             data: source_data,
                             version: stored.version.saturating_add(1),
                         },
@@ -1241,11 +1378,7 @@ pub fn execute_programmable_commands(
                     let mut elements: Vec<Vec<u8>> = Vec::with_capacity(amount_values.len());
                     let mut next_id_counter = ids_created;
                     for amount in &amount_values {
-                        let addr =
-                            kanari_types::tx_context::TxContextModule::derive_object_address(
-                                tx_hash,
-                                next_id_counter,
-                            )
+                        let addr = ptb_fresh_object_address(tx_hash, next_id_counter)
                             .context("PTB SplitCoins cannot derive fresh object id")?;
                         next_id_counter = next_id_counter.saturating_add(1);
                         // Canonical padded spelling: `to_hex_literal`
@@ -1265,7 +1398,7 @@ pub fn execute_programmable_commands(
                                 owner_kind: stored.owner_kind.clone(),
                                 uid: Some(kanari_types::object::UIDRecord::new(addr)),
                                 id: None,
-                                type_: stored.type_.clone(),
+                                type_name: stored.type_name.clone(),
                                 data,
                                 version: kanari_types::object::INITIAL_OBJECT_VERSION,
                             },
@@ -1304,9 +1437,13 @@ pub fn execute_programmable_commands(
                         sender_addr,
                         &returns_elements_per_command,
                     )?;
+                    ensure!(
+                        !consumed_objects.contains(&destination_id),
+                        "PTB object {destination_id} was already consumed by an earlier command"
+                    );
                     let stored = ptb_load_object(&working_arc, &destination_id)?;
                     ensure!(
-                        kanari_types::coin::CoinModule::is_coin_object_type(&stored.type_),
+                        kanari_types::coin::CoinModule::is_coin_object_type(&stored.type_name),
                         "PTB MergeCoins destination is not a Coin object"
                     );
                     ensure!(
@@ -1314,8 +1451,10 @@ pub fn execute_programmable_commands(
                         "PTB MergeCoins coin object has unexpected layout"
                     );
                     let destination_token =
-                        kanari_types::coin::CoinModule::token_type_of_coin_object(&stored.type_)
-                            .context("PTB MergeCoins destination is not a Coin object")?;
+                        kanari_types::coin::CoinModule::token_type_of_coin_object(
+                            &stored.type_name,
+                        )
+                        .context("PTB MergeCoins destination is not a Coin object")?;
                     let destination_token =
                         kanari_types::coin::CoinModule::normalize_token_type(&destination_token);
                     let mut balance = kanari_types::coin::CoinModule::read_balance(&stored.data)
@@ -1343,17 +1482,22 @@ pub fn execute_programmable_commands(
                             "PTB MergeCoins source equals destination"
                         );
                         ensure!(
+                            !consumed_objects.contains(&source_id),
+                            "PTB object {source_id} was already consumed by an earlier command"
+                        );
+                        ensure!(
                             seen_source_ids.insert(source_id.clone()),
                             "PTB MergeCoins duplicate source coin {source_id}"
                         );
+                        consumed_objects.insert(source_id.clone());
                         let source = ptb_load_object(&working_arc, &source_id)?;
                         ensure!(
-                            kanari_types::coin::CoinModule::is_coin_object_type(&source.type_),
+                            kanari_types::coin::CoinModule::is_coin_object_type(&source.type_name),
                             "PTB MergeCoins source is not a Coin object"
                         );
                         let source_token =
                             kanari_types::coin::CoinModule::token_type_of_coin_object(
-                                &source.type_,
+                                &source.type_name,
                             )
                             .context("PTB MergeCoins source is not a Coin object")?;
                         ensure!(
@@ -1379,7 +1523,7 @@ pub fn execute_programmable_commands(
                             owner_kind: stored.owner_kind.clone(),
                             uid: stored.uid.clone(),
                             id: stored.id.clone(),
-                            type_: stored.type_.clone(),
+                            type_name: stored.type_name.clone(),
                             data: destination_data,
                             version: stored.version.saturating_add(1),
                         },
@@ -1401,6 +1545,14 @@ pub fn execute_programmable_commands(
                             gas_coin_id.as_deref(),
                             &returns_elements_per_command,
                         )?;
+                        if let Some(object_id) = &resolved.object_id {
+                            ensure!(
+                                !consumed_objects.contains(object_id),
+                                "PTB object {object_id} was already consumed by an earlier command"
+                            );
+                            // Elements are moved into the vector by value.
+                            consumed_objects.insert(object_id.clone());
+                        }
                         resolved_elements.push(resolved.bytes);
                     }
                     let mut vector_bcs = Vec::new();
@@ -1472,6 +1624,13 @@ pub fn execute_programmable_commands(
             command_cs.gas_used <= remaining_gas_limit,
             "Programmable transaction out of gas at command {index}"
         );
+        // Objects consumed by value in this command become unusable for the
+        // rest of the block (Sui argument linearity).
+        for id in &command_cs.consumed_objects {
+            consumed_objects.insert(
+                kanari_types::object::canonical_object_id(id).unwrap_or_else(|| id.clone()),
+            );
+        }
         remaining_gas_limit = remaining_gas_limit.saturating_sub(command_cs.gas_used);
         ids_created = ids_created.saturating_add(new_object_ids.len() as u64);
         // Every arm must record canonical spellings so the created-id
@@ -1505,6 +1664,19 @@ pub fn execute_programmable_commands(
         merged.merge(command_cs);
     }
 
+    // A dynamic field added by an earlier command whose parent is deleted
+    // later in the block cannot be applied (apply deletes first, then rejects
+    // the orphan add). The working apply already cascaded it, so drop it here.
+    let deleted_canonical: std::collections::BTreeSet<String> = merged
+        .deleted_objects
+        .iter()
+        .filter_map(|id| kanari_types::object::canonical_object_id(id))
+        .collect();
+    merged.added_dynamic_fields.retain(|field| {
+        kanari_types::object::canonical_object_id(&field.parent_id)
+            .is_none_or(|parent| !deleted_canonical.contains(&parent))
+    });
+
     // Compact cross-command object churn before the caller applies the
     // merged changeset once: keep only the last write per object and
     // drop writes for objects deleted by a later command (apply phases
@@ -1536,5 +1708,49 @@ pub fn execute_programmable_commands(
     merged.gas_payment = tx.gas_payment();
     merged.gas_object_refs =
         tx.gas_payment().map(|payment| payment.payment_objects.clone()).unwrap_or_default();
+
+    // Commands may have spent the gas coin (SplitCoins(GasCoin), ...). The
+    // apply-side fee debit needs the coin's final balance to cover the fee;
+    // reject here instead of producing a changeset that fails at apply.
+    // `gas_fee_total()` is empty in the PTB path (synthetic fees are stripped
+    // before merging), so bound by what the outer settlement will actually
+    // charge: the PTB base operation plus the gas consumed by the commands.
+    let base_units = kanari_types::gas::GasOperation::ExecuteFunction {
+        complexity: u32::try_from(commands.len()).unwrap_or(u32::MAX),
+    }
+    .gas_units();
+    let required_fee = base_units.saturating_add(merged.gas_used).saturating_mul(unit_price);
+    if required_fee > 0
+        && let Some(payment) = tx.gas_payment()
+        && let Some(first) = payment.payment_objects.first()
+    {
+        let canonical_gas = kanari_types::object::canonical_object_id(&first.object_id)
+            .with_context(|| {
+                format!("PTB gas payment object id {} is not a valid address", first.object_id)
+            })?;
+        let working = working_arc.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let final_balance = merged
+            .created_objects
+            .iter()
+            .rev()
+            .find(|(id, _)| {
+                kanari_types::object::canonical_object_id(id).as_deref()
+                    == Some(canonical_gas.as_str())
+            })
+            .map(|(_, created)| {
+                kanari_types::coin::CoinModule::read_balance(&created.data).unwrap_or(0)
+            })
+            .or_else(|| {
+                working.get_object(&canonical_gas).ok().flatten().map(|stored| {
+                    kanari_types::coin::CoinModule::read_balance(&stored.data).unwrap_or(0)
+                })
+            })
+            .unwrap_or(0);
+        ensure!(
+            final_balance >= required_fee,
+            "PTB commands left the gas coin {canonical_gas} with balance {final_balance}, \
+             below the required fee {required_fee}"
+        );
+    }
     Ok(merged)
 }

@@ -39,7 +39,7 @@ pub struct CreatedObject {
     /// Optional `IDRecord` for DEX/DeFi objects that need copyable IDs
     pub id: Option<IDRecord>,
     #[serde(rename = "type")]
-    pub type_: String,
+    pub type_name: String,
     pub data: Vec<u8>,
     pub version: u64,
 }
@@ -68,16 +68,24 @@ impl CreatedObject {
     /// Commits to version + owner + type + data (see
     /// [`kanari_types::transaction::object_digest_v1`]). This intentionally
     /// differs from a payload-only hash: a transfer changes the digest even
-    /// when the payload bytes are unchanged.
+    /// when the payload bytes are unchanged. Uses the canonical version so a
+    /// placeholder never reports a ref that does not exist in state.
     #[must_use]
     pub fn digest(&self, object_id: &str) -> String {
-        object_digest_v1(object_id, self.version, &self.owner_kind, &self.type_, &self.data)
+        object_digest_v1(
+            object_id,
+            self.initial_version(),
+            &self.owner_kind,
+            &self.type_name,
+            &self.data,
+        )
     }
 
-    /// Constructs an `ObjectRef` for this object with the given id, version, and digest.
+    /// Constructs an `ObjectRef` for this object with the given id and the
+    /// canonical (post-materialization) version.
     #[must_use]
     pub fn object_ref(&self, object_id: &str) -> ObjectRef {
-        ObjectRef::new(object_id.to_string(), self.version, self.digest(object_id))
+        ObjectRef::new(object_id.to_string(), self.initial_version(), self.digest(object_id))
     }
 
     /// The canonical stored-object form of this created object. This is the
@@ -89,7 +97,7 @@ impl CreatedObject {
             id: object_id.to_string(),
             owner: self.owner,
             owner_kind: self.owner_kind.clone(),
-            type_name: self.type_.clone(),
+            type_name: self.type_name.clone(),
             data: self.data.clone(),
             version,
         }
@@ -158,7 +166,7 @@ impl DynamicFieldWrite {
                 owner_kind: ObjectOwnerKind::object_owner(parent_id),
                 uid: Some(UIDRecord::new(field_address)),
                 id: None,
-                type_: type_name,
+                type_name,
                 data,
                 version,
             },
@@ -171,6 +179,12 @@ pub struct DynamicFieldRemoval {
     pub parent_id: String,
     pub name_bytes: Vec<u8>,
     pub name_type: String,
+    /// In-memory only: removal-time value type (used for DOF child cleanup).
+    #[serde(default, skip)]
+    pub value_type: Option<String>,
+    /// In-memory only: removal-time serialized value bytes (used for DOF child cleanup).
+    #[serde(default, skip)]
+    pub value_bytes: Option<Vec<u8>>,
 }
 
 impl DynamicFieldRemoval {
@@ -276,6 +290,11 @@ pub struct ChangeSet {
     /// `dynamic_field:*` conflict fence.
     #[serde(skip)]
     pub dynamic_field_reads_traced: bool,
+    /// Object ids consumed by value during this execution (entry parameters
+    /// taken by value, not by reference). Execution metadata only: the PTB
+    /// executor uses it to enforce argument linearity across commands.
+    #[serde(skip)]
+    pub consumed_objects: Vec<String>,
     pub gas_used: u64,
     pub success: bool,
     pub error_message: Option<String>,
@@ -296,6 +315,12 @@ pub struct ChangeSet {
     /// threaded exactly. Same execution-only treatment as `return_values`.
     #[serde(skip)]
     pub return_value_elements: Vec<Vec<Vec<u8>>>,
+    /// Gas objects whose entire balance was consumed by burn + fee in the
+    /// native burn path. The apply-side gas debit must skip them: the object
+    /// no longer exists and the fee was already accounted. Execution-only
+    /// metadata like `consumed_objects`.
+    #[serde(skip)]
+    pub settled_gas_objects: BTreeSet<String>,
 }
 
 impl ChangeSet {
@@ -318,11 +343,13 @@ impl ChangeSet {
             move_writes: BTreeMap::new(),
             resolver_reads: BTreeSet::new(),
             dynamic_field_reads_traced: false,
+            consumed_objects: Vec::new(),
             gas_used,
             success,
             error_message,
             return_values: Vec::new(),
             return_value_elements: Vec::new(),
+            settled_gas_objects: BTreeSet::new(),
         }
     }
 

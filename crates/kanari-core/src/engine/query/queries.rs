@@ -38,9 +38,30 @@ impl BlockchainEngine {
     }
 
     /// Returns the current SMT (Sparse Merkle Tree) status with optional diagnostics.
+    ///
+    /// An audit recomputes the canonical state root from live state and
+    /// compares it against the latest checkpoint's committed root (`consistent`
+    /// / `consistency_error`). Without a persisted SMT in the runtime this is
+    /// the meaningful root check the endpoint exists for.
     pub fn smt_status(&self, audit: bool) -> Result<SmtStatusResponse> {
         let diagnostics = self.state_read().smt_diagnostics(audit)?;
         let stats = self.try_get_stats()?;
+        let (audit_performed, consistent, consistency_error) = if audit {
+            let normalize = |hash: &str| hash.trim().trim_start_matches("0x").to_ascii_lowercase();
+            let matches = normalize(&diagnostics.effective_root) == normalize(&stats.state_root);
+            (
+                true,
+                Some(matches),
+                (!matches).then(|| {
+                    format!(
+                        "computed state root {} does not match latest checkpoint root {}",
+                        diagnostics.effective_root, stats.state_root
+                    )
+                }),
+            )
+        } else {
+            (false, None, None)
+        };
         Ok(SmtStatusResponse {
             height: stats.height,
             checkpoint_state_root: stats.state_root,
@@ -54,10 +75,10 @@ impl BlockchainEngine {
             runtime_schema_version: diagnostics.runtime_schema_version,
             expected_runtime_schema_version: diagnostics.expected_runtime_schema_version,
             audit_requested: diagnostics.audit_requested,
-            audit_performed: diagnostics.audit_performed,
+            audit_performed,
             persisted_leaf_count: diagnostics.persisted_leaf_count,
-            consistent: diagnostics.consistent,
-            consistency_error: diagnostics.consistency_error,
+            consistent,
+            consistency_error,
         })
     }
 
@@ -256,27 +277,51 @@ impl BlockchainEngine {
 
     /// Attempts to return full blockchain statistics, propagating any errors.
     pub fn try_get_stats(&self) -> Result<BlockchainStats> {
-        let state = self.state_read();
-        let chain = self.blockchain_read();
+        // Snapshot the state and release its lock before the O(state) scans
+        // below: holding the live read guard would stall checkpoint writes for
+        // the whole owner/supply walk (the clone shares the canonical store and
+        // sees a consistent overlay snapshot).
+        let state = {
+            let live = self.state_read();
+            live.clone()
+        };
         let pending_transactions = self.pending_transaction_len();
 
         // Stored epoch state, advanced at checkpoint commit — the same
         // value execution stamps into `tx_context::epoch` and admission
         // uses for zkLogin expiry.
-        let height = chain.height();
-        let epoch = chain.epoch();
+        let (
+            height,
+            epoch,
+            epoch_start_timestamp_ms,
+            epoch_duration_ms,
+            total_blocks,
+            total_transactions,
+            state_root,
+        ) = {
+            let chain = self.blockchain_read();
+            (
+                chain.height(),
+                chain.epoch(),
+                chain.epoch_start_timestamp_ms(),
+                chain.epoch_duration_ms(),
+                chain.dag_checkpoints.len(),
+                chain.get_transaction_count(),
+                hex::encode(&chain.latest_checkpoint().state_root),
+            )
+        };
         Ok(BlockchainStats {
             height,
             epoch,
-            epoch_start_timestamp_ms: chain.epoch_start_timestamp_ms(),
-            epoch_duration_ms: chain.epoch_duration_ms(),
+            epoch_start_timestamp_ms,
+            epoch_duration_ms,
             committee_authorities: self.effective_committee(epoch).0,
-            total_blocks: chain.dag_checkpoints.len(),
-            total_transactions: chain.get_transaction_count(),
+            total_blocks,
+            total_transactions,
             pending_transactions,
             total_owners: state.try_owner_count()?,
             total_supply: state.issued_supply_for_token(GAS_COIN)?,
-            state_root: hex::encode(&chain.latest_checkpoint().state_root),
+            state_root,
         })
     }
 
@@ -345,7 +390,7 @@ impl BlockchainEngine {
             id,
             owner: format!("{:#x}", obj.owner),
             owner_kind: obj.owner_kind,
-            type_: obj.type_,
+            type_: obj.type_name,
             data: obj.data,
             version: obj.version,
             digest: Some(digest),
@@ -361,6 +406,31 @@ impl BlockchainEngine {
         min_version: Option<u64>,
         max_version: Option<u64>,
     ) -> Result<Vec<ObjectInfo>> {
+        self.query_objects_paged(
+            owner,
+            owner_kind,
+            object_type,
+            min_version,
+            max_version,
+            None,
+            None,
+        )
+        .map(|(objects, _)| objects)
+    }
+
+    /// [`Self::query_objects`] with page size and cursor. Returns the page and
+    /// the cursor for the next page (`None` when exhausted).
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_objects_paged(
+        &self,
+        owner: Option<&str>,
+        owner_kind: Option<RpcObjectOwnerKindFilter>,
+        object_type: Option<&str>,
+        min_version: Option<u64>,
+        max_version: Option<u64>,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<ObjectInfo>, Option<String>)> {
         let state = self.state_read();
         // Lenient: the zero address owns every shared system object and
         // must stay queryable through this read path.
@@ -372,17 +442,25 @@ impl BlockchainEngine {
             }
             RpcObjectOwnerKindFilter::Immutable => ObjectOwnerKind::Immutable,
         });
-        Ok(state
-            .query_objects(
-                owner_addr,
-                owner_kind_filter.as_ref(),
-                object_type,
-                min_version,
-                max_version,
-            )?
-            .into_iter()
-            .map(|(id, obj)| Self::object_info_from_created_object(id, obj))
-            .collect())
+        let page = state.query_objects_paged(
+            owner_addr,
+            owner_kind_filter.as_ref(),
+            object_type,
+            min_version,
+            max_version,
+            limit,
+            cursor,
+        )?;
+        let next_cursor = match (limit, page.last()) {
+            (Some(limit), Some((id, _))) if page.len() >= limit => Some(id.clone()),
+            _ => None,
+        };
+        Ok((
+            page.into_iter()
+                .map(|(id, obj)| Self::object_info_from_created_object(id, obj))
+                .collect(),
+            next_cursor,
+        ))
     }
 
     /// Returns an object matching the given object reference, or None if not found.

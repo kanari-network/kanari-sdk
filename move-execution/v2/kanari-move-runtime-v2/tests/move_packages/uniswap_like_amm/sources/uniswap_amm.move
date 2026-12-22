@@ -20,13 +20,10 @@ module tester::uniswap_amm {
     /// Test-only marker asset types for the two pool sides. The `pad` field
     /// keeps the witness's BCS encoding non-empty (1 byte), so it survives
     /// the runtime's entry-argument preprocessing.
-    struct USD_MOCK has drop {
+    struct UNISWAP_AMM has drop {
         pad: u8
     }
 
-    struct KAN_MOCK has drop {
-        pad: u8
-    }
 
     /// Constant-product pool: reserves are held as `Balance` values and the
     /// LP share supply tracks who may withdraw them.
@@ -257,6 +254,19 @@ module tester::uniswap_amm {
             (balance::value(&pool.reserve_y) as u128)
         );
         (amount_out as u64)
+    }
+
+}
+
+/// KANARI-side mock witness. Its own module so the OTW convention
+/// (module name uppercase == struct name) accepts it in `balance::new_supply`.
+module 0x4c::kan_mock {
+
+    // `pad` keeps the witness BCS encoding non-empty (entry-argument
+    // preprocessing drops empty arguments).
+    #[allow(unused_field)]
+    struct KAN_MOCK has drop {
+        pad: u8
     }
 
 }

@@ -21,7 +21,7 @@ use std::sync::Arc;
 #[path = "support/common.rs"]
 mod common;
 use common::{
-    Created, coin_balance, compile_test_module, create_test_package, find_created,
+    Created, coin_balance, compile_test_package, create_test_package, find_created,
     find_created_by_id, owned_input,
 };
 
@@ -30,8 +30,8 @@ const MODULE_NAME: &str = "uniswap_amm";
 
 const MOVE_SOURCE: &str = include_str!("move_packages/uniswap_like_amm/sources/uniswap_amm.move");
 
-const USD_TYPE: &str = "0x4c::uniswap_amm::USD_MOCK";
-const KAN_TYPE: &str = "0x4c::uniswap_amm::KAN_MOCK";
+const USD_TYPE: &str = "0x4c::uniswap_amm::UNISWAP_AMM";
+const KAN_TYPE: &str = "0x4c::kan_mock::KAN_MOCK";
 
 /// Input-side fee kept by the pool (9970 bps = 0.30%), mirrored from Move.
 const FEE_BPS: u128 = 9970;
@@ -43,7 +43,14 @@ const SWAP_IN: u64 = 100_000;
 #[test]
 fn uniswap_like_amm_full_cycle() -> Result<()> {
     let package_dir = create_test_package("UniswapLikeAmm", MODULE_NAME, MOVE_SOURCE, TESTER_ADDR)?;
-    let (module_id, module_bytes) = compile_test_module(&package_dir)?;
+    // The package declares the AMM plus the KANARI-side mock witness module:
+    // every module must be published before its types can be referenced.
+    let modules = compile_test_package(&package_dir)?;
+    let module_id = modules
+        .iter()
+        .find(|(id, _)| id.name().as_str() == MODULE_NAME)
+        .map(|(id, _)| id.clone())
+        .context("compiled package must contain the amm module")?;
     let sender = *module_id.address();
     assert_eq!(sender, AccountAddress::from_hex_literal(TESTER_ADDR)?);
 
@@ -53,9 +60,11 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
     let writer =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
 
-    let _ = writer
-        .publish_module(module_bytes, sender, None, None)
-        .context("publish uniswap-like amm module")?;
+    for (_, module_bytes) in modules {
+        let _ = writer
+            .publish_module(module_bytes, sender, None, None)
+            .context("publish uniswap-like amm package")?;
+    }
 
     // Faucet both sides of the pool.
     let usd_coin = mint(&writer, &module_id, USD_TYPE, USD_INITIAL, &mut nonce)?;
@@ -85,7 +94,8 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
         vec![owned_input(&pool, true), owned_input(&usd_coin, true), owned_input(&kan_coin, true)],
         &mut nonce,
     )?;
-    let usd_drained = find_created(&add, |t| t.contains("coin::Coin") && t.contains("USD_MOCK"))?;
+    let usd_drained =
+        find_created(&add, |t| t.contains("coin::Coin") && t.contains("UNISWAP_AMM"))?;
     assert_eq!(coin_balance(&usd_drained.data), 0, "add_liquidity must drain the USD coin");
     let kan_drained = find_created(&add, |t| t.contains("coin::Coin") && t.contains("KAN_MOCK"))?;
     assert_eq!(coin_balance(&kan_drained.data), 0, "add_liquidity must drain the KAN coin");
@@ -125,7 +135,8 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
         vec![owned_input(&pool, true), owned_input(&swap_in_coin, true)],
         &mut nonce,
     )?;
-    let swap_drained = find_created(&swap, |t| t.contains("coin::Coin") && t.contains("USD_MOCK"))?;
+    let swap_drained =
+        find_created(&swap, |t| t.contains("coin::Coin") && t.contains("UNISWAP_AMM"))?;
     assert_eq!(coin_balance(&swap_drained.data), 0, "swap must drain the input coin");
     let out_coin = find_created(&swap, |t| t.contains("coin::Coin") && t.contains("KAN_MOCK"))?;
     assert_eq!(
@@ -193,7 +204,8 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
         remove.deleted_objects.contains(&receipt.id),
         "remove_liquidity must consume the receipt"
     );
-    let usd_back = find_created(&remove, |t| t.contains("coin::Coin") && t.contains("USD_MOCK"))?;
+    let usd_back =
+        find_created(&remove, |t| t.contains("coin::Coin") && t.contains("UNISWAP_AMM"))?;
     let kan_back = find_created(&remove, |t| t.contains("coin::Coin") && t.contains("KAN_MOCK"))?;
     let pool = find_created_by_id(&remove, &pool_id)?;
     assert_ne!(usd_back.id, kan_back.id, "distinct output coins");
@@ -283,7 +295,7 @@ fn mint(
     amount: u64,
     nonce: &mut Nonce,
 ) -> Result<Created> {
-    // The witness is a 1-byte pad struct (`USD_MOCK { pad: u8 }`), so its
+    // The witness is a 1-byte pad struct (`UNISWAP_AMM { pad: u8 }`), so its
     // BCS encoding is a single zero byte.
     let faucet_create = entry(
         runtime,

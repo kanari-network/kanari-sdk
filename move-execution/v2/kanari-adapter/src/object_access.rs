@@ -9,6 +9,7 @@ use crate::state::StateManager;
 use anyhow::{Context, Result, ensure};
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::coin::CoinModule;
+use kanari_types::object::INITIAL_OBJECT_VERSION;
 use kanari_types::transaction::{
     ObjectChange, ObjectChangeKind, ObjectInput, ObjectOwnerKind, ObjectRef, Transaction,
 };
@@ -39,13 +40,36 @@ pub fn annotate_changeset_object_effects(
 ) -> Result<()> {
     let mut object_changes = Vec::new();
 
-    for (object_id, created) in &changeset.created_objects {
+    for (object_id, created) in &mut changeset.created_objects {
+        let existing = state.read_stored_object(object_id)?;
+        // Normalize to the version apply stores, never an intermediate
+        // working version carried by a PTB's working clone (a shared object
+        // can be written several times in one block, but commits once):
+        // an object new to state starts at INITIAL_OBJECT_VERSION, and an
+        // existing one advances by exactly one version per transaction.
+        // An identical system-clock replay is a no-op in apply and keeps
+        // the existing version.
+        let identical_clock_replay = existing.as_ref().is_some_and(|existing| {
+            kanari_types::clock::ClockModule::is_clock_type(&existing.type_name)
+                && existing.type_name == created.type_name
+                && existing.data == created.data
+                && existing.owner == created.owner
+                && existing.owner_kind == created.owner_kind
+        });
+        created.version = match &existing {
+            Some(existing) if identical_clock_replay => existing.version,
+            Some(existing) => existing
+                .version
+                .checked_add(1)
+                .with_context(|| format!("Object {object_id} version overflow"))?,
+            None => INITIAL_OBJECT_VERSION,
+        };
         let next_ref = created.object_ref(object_id);
-        if let Some(existing) = state.read_stored_object(object_id)? {
+        if let Some(existing) = existing {
             let previous_owner = existing.owner_kind.clone();
             let next_owner = created.owner_kind();
             let previous_ref =
-                ObjectRef::new(object_id.clone(), existing.version, existing.digest());
+                ObjectRef::new(existing.id.clone(), existing.version, existing.digest());
             let moved = existing.owner != created.owner;
             let change_type =
                 if moved { ObjectChangeKind::Transferred } else { ObjectChangeKind::Mutated };
@@ -53,7 +77,7 @@ pub fn annotate_changeset_object_effects(
             // Set only when the coin actually changed hands; a Mutated
             // remainder is not a transferred amount.
             let amount = if moved {
-                CoinModule::coin_balance_from_object(&created.type_, &created.data)
+                CoinModule::coin_balance_from_object(&created.type_name, &created.data)
             } else {
                 None
             };
@@ -61,7 +85,7 @@ pub fn annotate_changeset_object_effects(
                 change_type,
                 object_ref: next_ref,
                 previous_object_ref: Some(previous_ref),
-                type_: Some(created.type_.clone()),
+                type_: Some(created.type_name.clone()),
                 owner: Some(next_owner),
                 previous_owner: Some(previous_owner),
                 previous_version: Some(existing.version),
@@ -72,12 +96,12 @@ pub fn annotate_changeset_object_effects(
                 change_type: ObjectChangeKind::Created,
                 object_ref: next_ref,
                 previous_object_ref: None,
-                type_: Some(created.type_.clone()),
+                type_: Some(created.type_name.clone()),
                 owner: Some(created.owner_kind()),
                 previous_owner: None,
                 previous_version: None,
                 // New coin: its balance is what the recipient received.
-                amount: CoinModule::coin_balance_from_object(&created.type_, &created.data),
+                amount: CoinModule::coin_balance_from_object(&created.type_name, &created.data),
             });
         }
     }
@@ -298,11 +322,11 @@ pub fn validate_transaction_object_access(
                 anyhow::anyhow!("Gas payment object {} does not exist", payment.object_id)
             })?;
             ensure!(
-                is_gas_coin_type(&stored.type_, &gas_coin),
+                is_gas_coin_type(&stored.type_name, &gas_coin),
                 "Gas payment object {} must be Coin<{}>, found {}",
                 payment.object_id,
                 gas_coin,
-                stored.type_
+                stored.type_name
             );
             if stored.owner != expected_owner {
                 anyhow::bail!("Gas payment object {} is not owned by sender", payment.object_id);
@@ -366,4 +390,66 @@ pub fn resolve_shared_inputs_at_execution(
         input.object_ref.digest = stored.digest(&input.object_ref.object_id);
     }
     Ok(object_inputs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::changeset::CreatedObject;
+    use kanari_types::object::INITIAL_OBJECT_VERSION;
+
+    fn test_created(owner: AccountAddress, version: u64) -> CreatedObject {
+        CreatedObject {
+            owner,
+            owner_kind: ObjectOwnerKind::address_owner(&owner),
+            uid: None,
+            id: None,
+            type_name: "0x2::test::Thing".to_string(),
+            data: vec![1, 2, 3],
+            version,
+        }
+    }
+
+    #[test]
+    fn effects_report_versions_apply_stores_not_working_versions() -> Result<()> {
+        let mut state = StateManager::new_in_memory();
+        let owner = AccountAddress::from_hex_literal("0x10")?;
+        let existing_id = format!("0x{:0>64x}", 0x11);
+        let new_id = format!("0x{:0>64x}", 0x22);
+
+        let mut seed = ChangeSet::new();
+        seed.created_objects.push((existing_id.clone(), test_created(owner, 5)));
+        state.apply_changeset_without_supply_validation(&seed)?;
+
+        let mut changeset = ChangeSet::new();
+        // A VM write carries the placeholder version, and a PTB-sequenced
+        // new object can carry an intermediate working version.
+        changeset.created_objects.push((existing_id.clone(), test_created(owner, 0)));
+        changeset.created_objects.push((new_id.clone(), test_created(owner, 4)));
+
+        annotate_changeset_object_effects(&state, &mut changeset)?;
+
+        let changes = changeset.object_changes();
+        let existing_change = changes
+            .iter()
+            .find(|change| change.object_ref.object_id == existing_id)
+            .expect("existing object change");
+        assert!(matches!(existing_change.change_type, ObjectChangeKind::Mutated));
+        assert_eq!(existing_change.object_ref.version, 6);
+        assert_eq!(existing_change.previous_object_ref.as_ref().unwrap().version, 5);
+
+        let new_change = changes
+            .iter()
+            .find(|change| change.object_ref.object_id == new_id)
+            .expect("new object change");
+        assert!(matches!(new_change.change_type, ObjectChangeKind::Created));
+        assert_eq!(new_change.object_ref.version, INITIAL_OBJECT_VERSION);
+
+        // Annotation normalized the changeset itself, so apply stores the
+        // same versions the effects report.
+        state.apply_changeset_without_supply_validation(&changeset)?;
+        assert_eq!(state.get_object(&existing_id)?.unwrap().version, 6);
+        assert_eq!(state.get_object(&new_id)?.unwrap().version, INITIAL_OBJECT_VERSION);
+        Ok(())
+    }
 }

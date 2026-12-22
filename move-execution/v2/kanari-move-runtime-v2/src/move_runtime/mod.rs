@@ -200,11 +200,40 @@ impl SessionNativeOutputs {
                         value_bytes,
                     });
                 }
-                DynamicFieldOp::Remove { object_id, name_bytes, name_type } => {
+                DynamicFieldOp::Remove {
+                    object_id,
+                    name_bytes,
+                    name_type,
+                    value_bytes,
+                    value_type,
+                } => {
+                    // For dynamic object fields, proactively mark the child object
+                    // deleted in this changeset so speculative MV views don't keep
+                    // an orphaned child owned by a removed field.
+                    if crate::dynamic_object::is_dynamic_object_field_name_type(&name_type)
+                        && let Some(value_bytes_ref) = value_bytes.as_ref()
+                        && let Some(child_id) =
+                            crate::dynamic_object::child_object_id_from_value_bytes(value_bytes_ref)
+                    {
+                        // If the returned child was transferred (or otherwise
+                        // rewritten) in this same transaction it must survive,
+                        // not be reported as deleted.
+                        let transferred = cs.created_objects.iter().any(|(id, _)| {
+                            crate::common::ids::canonical_object_id(id)
+                                .map(|canonical| canonical == child_id)
+                                .unwrap_or(false)
+                        });
+                        if !transferred {
+                            cs.deleted_objects.retain(|id| id != &child_id);
+                            cs.deleted_objects.push(child_id);
+                        }
+                    }
                     cs.removed_dynamic_fields.push(crate::changeset::DynamicFieldRemoval {
                         parent_id: object_id,
                         name_bytes,
                         name_type,
+                        value_type,
+                        value_bytes,
                     });
                 }
             }
@@ -316,6 +345,7 @@ struct ExecutionOptions {
     object_inputs: Vec<ObjectInput>,
     persist_runtime_state: bool,
     bypass_entry_check: bool,
+    enforce_callable_surface: bool,
     state_view: Option<crate::StateViewRef>,
     ids_created: u64,
     epoch: u64,
@@ -336,6 +366,7 @@ impl ExecutionOptions {
             object_inputs: Vec::new(),
             persist_runtime_state: true,
             bypass_entry_check: false,
+            enforce_callable_surface: false,
             state_view: None,
             ids_created: 0,
             epoch: TxContextModule::DEFAULT_EPOCH,
@@ -369,6 +400,11 @@ impl ExecutionOptions {
 
     const fn bypass_entry_check(mut self) -> Self {
         self.bypass_entry_check = true;
+        self
+    }
+
+    const fn enforce_callable_surface(mut self) -> Self {
+        self.enforce_callable_surface = true;
         self
     }
 }

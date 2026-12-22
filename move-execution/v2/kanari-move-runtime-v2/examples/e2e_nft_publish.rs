@@ -67,8 +67,8 @@ fn main() {
     let mut found_nftcap: Option<(String, MoveAccountAddress)> = None;
     let mut found_collection: Option<(String, MoveAccountAddress)> = None;
     for (id, obj) in publish_cs.created_objects.iter() {
-        if obj.type_.contains("::NftCap") {
-            println!("Found NftCap: id={} type={}", id, obj.type_);
+        if obj.type_name.contains("::NftCap") {
+            println!("Found NftCap: id={} type={}", id, obj.type_name);
             found_nftcap = Some((id.clone(), obj.owner));
 
             // Preload the NftCap object into the runtime's object storage
@@ -77,13 +77,13 @@ fn main() {
                     id,
                     obj.owner,
                     obj.owner_kind.clone(),
-                    &obj.type_,
+                    &obj.type_name,
                     obj.data.clone(),
                     obj.version,
                 )
                 .unwrap_or_else(|e| eprintln!("Failed to preload NftCap: {:?}", e));
-        } else if obj.type_.contains("::Collection") {
-            println!("Found Collection: id={} type={}", id, obj.type_);
+        } else if obj.type_name.contains("::Collection") {
+            println!("Found Collection: id={} type={}", id, obj.type_name);
             found_collection = Some((id.clone(), obj.owner));
             // Preload the Collection object into the runtime's object storage
             runtime
@@ -91,7 +91,7 @@ fn main() {
                     id,
                     obj.owner,
                     obj.owner_kind.clone(),
-                    &obj.type_,
+                    &obj.type_name,
                     obj.data.clone(),
                     obj.version,
                 )

@@ -3,9 +3,10 @@
 
 use super::{
     Context, KanariUnwrapExt, MODULE_INDEX_KEY, OBJECT_INDEX_KEY, PACKAGE_INDEX_KEY,
-    PrecomputedSmtChanges, RUNTIME_STATE_SCHEMA_KEY, RUNTIME_STATE_SCHEMA_VERSION, Result,
-    SmtDiagnostics, StateManager, smt,
+    RUNTIME_STATE_SCHEMA_KEY, RUNTIME_STATE_SCHEMA_VERSION, Result, SmtDiagnostics, StateManager,
+    smt,
 };
+use kanari_storage::keys::{MODULE_KEY_PREFIX, OBJECT_KEY_PREFIX, SYSTEM_KEY_PREFIX};
 use std::collections::BTreeMap;
 
 /// Keys that can survive canonical root retention: `object:`/`system:`
@@ -14,9 +15,9 @@ use std::collections::BTreeMap;
 /// and `runtime:` bookkeeping values that retention would discard anyway;
 /// the retained result is unchanged.
 fn root_collect_key(key: &[u8]) -> bool {
-    key.starts_with(b"object:")
-        || key.starts_with(b"system:")
-        || key.starts_with(b"module:")
+    key.starts_with(OBJECT_KEY_PREFIX)
+        || key.starts_with(SYSTEM_KEY_PREFIX)
+        || key.starts_with(MODULE_KEY_PREFIX)
         || key == MODULE_INDEX_KEY
 }
 
@@ -34,8 +35,8 @@ impl StateManager {
             (key == OBJECT_INDEX_KEY
                 || key == MODULE_INDEX_KEY
                 || key == PACKAGE_INDEX_KEY
-                || key.starts_with(b"object:")
-                || key.starts_with(b"module:"))
+                || key.starts_with(OBJECT_KEY_PREFIX)
+                || key.starts_with(MODULE_KEY_PREFIX))
                 && (value.is_some() || self.store_has_persisted_key(key))
         });
         Ok(SmtDiagnostics {
@@ -63,7 +64,7 @@ impl StateManager {
 
     /// Compute SMT state root from the full canonical state view.
     pub fn try_compute_state_root(&self) -> Result<Vec<u8>> {
-        let profile = kanari_types::env::env_flag("KANARI_STATE_ROOT_PROFILE");
+        let profile = crate::config::RuntimeConfig::get().state_root_profile;
         let profile_started_at = std::time::Instant::now();
         if self.overlay.is_empty() {
             let entries = self
@@ -143,13 +144,6 @@ impl StateManager {
             );
         }
         Ok(root)
-    }
-
-    /// Compute SMT state root from the full canonical state view, and return any precomputed SMT changes.
-    pub fn try_compute_state_root_with_smt_changes(
-        &self,
-    ) -> Result<(Vec<u8>, Option<PrecomputedSmtChanges>)> {
-        Ok((self.try_compute_state_root()?, None))
     }
 
     /// Compute SMT state root from the full canonical state view.

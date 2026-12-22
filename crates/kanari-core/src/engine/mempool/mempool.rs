@@ -19,7 +19,6 @@ use kanari_crypto::signatures::zk_authenticator::{
     record_zklogin_admission, set_zklogin_chain_epoch,
 };
 use kanari_crypto::{BatchVerificationItem, verify_batch_with_curve};
-use kanari_types::env::env_flag;
 
 /// Durable pending-transaction keys in the chain store. Accepted mempool
 /// entries are persisted under this prefix and removed on commit/eviction,
@@ -171,7 +170,7 @@ impl BlockchainEngine {
         if signed_txs.is_empty() {
             return Ok(Vec::new());
         }
-        let profile = env_flag("KANARI_MEMPOOL_ADMISSION_PROFILE");
+        let profile = Self::env_flag_enabled("KANARI_MEMPOOL_ADMISSION_PROFILE");
         let started_at = std::time::Instant::now();
 
         if self.is_far_behind_observed_network() {
@@ -363,6 +362,11 @@ impl BlockchainEngine {
         }
         let mut batch_hashes = AHashSet::with_capacity(batch_size);
         let mut accepted_hashes = Vec::with_capacity(batch_size);
+        // zkLogin admissions are recorded only after every transaction in the
+        // batch passed all checks (see below): recording inside this loop
+        // would lock valid transactions out of resubmission for the replay
+        // TTL when a later transaction rejects the batch.
+        let mut zklogin_hashes: Vec<Vec<u8>> = Vec::new();
         let mut accepted_counts_by_sender = ahash::AHashMap::new();
         let mut accepted_counts_by_access = ahash::AHashMap::new();
         let mut accepted_counts_by_primary_access = ahash::AHashMap::new();
@@ -429,15 +433,11 @@ impl BlockchainEngine {
                 );
             }
 
-            // zkLogin: record admission only after all checks (lane,
-            // congestion) have passed so a valid tx rejected for capacity
-            // reasons is not locked out of resubmission.
-            if let Some((CurveType::ZkLogin, _)) = KeyPair::parse_tagged_address(tagged_sender)
-                && !record_zklogin_admission(tx_hash)
-            {
-                anyhow::bail!(
-                    "Signature verification failed: zkLogin replay (transaction already admitted within the replay TTL)"
-                );
+            // zkLogin: remember the admission here; it is recorded only after
+            // the whole batch passed every check, so a valid tx rejected for
+            // capacity reasons is not locked out of resubmission.
+            if let Some((CurveType::ZkLogin, _)) = KeyPair::parse_tagged_address(tagged_sender) {
+                zklogin_hashes.push(tx_hash.clone());
             }
             accepted_hashes.push(tx_hash.clone());
             // get_mut-or-insert avoids cloning the key on the (common) hit path.
@@ -479,12 +479,32 @@ impl BlockchainEngine {
 
         // Persist accepted transactions before they become visible in the
         // in-memory pool, so admission is atomic with durability: a crash
-        // after this point reloads exactly what was accepted here.
+        // after this point reloads exactly what was accepted here. One write
+        // batch keeps the persisted set atomic with the in-memory commit (a
+        // partial per-tx save could leave entries on disk for a batch the
+        // caller was told had failed).
         if let Some(store) = &self.persistent_store {
+            let mut updates = Vec::with_capacity(verified_txs.len());
             for item in &verified_txs {
-                store
-                    .save(&pending_tx_key(&item.tx_hash), &(&item.signed_tx, &metadata))
-                    .context("Failed to persist pending transaction")?;
+                updates.push((
+                    pending_tx_key(&item.tx_hash),
+                    bcs::to_bytes(&(&item.signed_tx, &metadata))
+                        .context("Failed to encode pending transaction")?,
+                ));
+            }
+            store
+                .apply_raw_changes(&updates, &[])
+                .context("Failed to persist pending transactions")?;
+        }
+
+        // Record zkLogin admissions only after the batch is persisted: the
+        // replay guard has no rollback, so recording before a failed write
+        // would lock the transactions out of resubmission.
+        for tx_hash in &zklogin_hashes {
+            if !record_zklogin_admission(tx_hash) {
+                anyhow::bail!(
+                    "Signature verification failed: zkLogin replay (transaction already admitted within the replay TTL)"
+                );
             }
         }
 

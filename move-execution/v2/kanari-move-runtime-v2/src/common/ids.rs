@@ -40,13 +40,10 @@ pub fn canonical_object_id(id: &str) -> Option<String> {
     object_ids::canonical_object_id(id)
 }
 
-/// Canonicalize an object id, asserting the input is a valid address.
+/// Canonicalize an object id without panicking: malformed ids stay verbatim.
 ///
-/// Only for call sites where the id is valid by construction (storage keys,
-/// derived ids, RPC-validated payloads). Invalid input is a programmer error.
-pub fn canonical_object_id_invariant(id: &str) -> String {
-    kanari_types::error::KanariUnwrapExt::invariant(
-        object_ids::canonical_object_id(id),
-        "object id must be a valid hex address",
-    )
+/// Access-set/merge builders can see deserialized ids, so a panic would be a
+/// remote abort. Callers that require a valid id must validate explicitly.
+pub fn canonical_object_id_lenient(id: &str) -> String {
+    object_ids::canonical_object_id(id).unwrap_or_else(|| id.to_string())
 }

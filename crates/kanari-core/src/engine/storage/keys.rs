@@ -62,7 +62,9 @@ impl super::BlockchainEngine {
     /// Reads a boolean feature flag from the environment. Only the explicit
     /// truthy spellings count; anything else (including unset) is false.
     pub(crate) fn env_flag_enabled(var: &str) -> bool {
-        env_flag(var)
+        // Typed, once-read config for the known flags; direct env read for
+        // dynamic/test-only names.
+        crate::engine::EngineConfig::get().flag(var).unwrap_or_else(|| env_flag(var))
     }
 
     pub(super) fn persist_transaction_hash_index_enabled(store: &PersistentStore) -> bool {
