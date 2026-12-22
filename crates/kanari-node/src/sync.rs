@@ -22,6 +22,11 @@ use std::time::Duration;
 const REQUEST_RETRY_COOLDOWN_MS: u64 = 2_000;
 const DAG_VERTEX_REQUEST_RETRY_COOLDOWN_MS: u64 = 1_000;
 const MAX_CHECKPOINTS_PER_REQUEST: u64 = 200;
+/// How far ahead of the local height a peer's claimed height is believed.
+const MAX_PLAUSIBLE_PEER_LEAD: u64 = 1_000_000;
+/// How far ahead of the local height a checkpoint may be buffered: entries
+/// beyond this can never be applied next and are never evicted.
+const MAX_CHECKPOINT_AHEAD_WINDOW: u64 = 1_024;
 const MAX_TRACKED_PEERS: usize = 2_048;
 const MAX_PENDING_REQUEST_TRACKING: usize = 4_096;
 const DAG_REBROADCAST_COOLDOWN_MS: u64 = 5_000;
@@ -31,6 +36,8 @@ const MAX_TRACKED_DAG_REBROADCASTS: usize = 4_096;
 struct BufferedCheckpointCandidate {
     checkpoint: CheckpointSyncData,
     source_peer_id: Option<String>,
+    /// BCS size of `checkpoint`, for the byte budget.
+    bytes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +74,8 @@ pub struct SyncManager {
     dag_vertex_rebroadcasts: Mutex<BTreeMap<[u8; 32], u64>>,
     /// Maximum number of checkpoints to keep in buffer to prevent memory exhaustion
     max_buffer_size: usize,
+    /// Byte budget for buffered checkpoint candidates.
+    max_buffer_bytes: usize,
     max_dag_vertex_buffer_size: usize,
 }
 
@@ -159,6 +168,7 @@ impl SyncManager {
             dag_vertex_buffer: Mutex::new(VecDeque::new()),
             dag_vertex_rebroadcasts: Mutex::new(BTreeMap::new()),
             max_buffer_size: 1000, // Limit buffer to 1000 checkpoints for 200-node networks
+            max_buffer_bytes: 512 * 1024 * 1024,
             max_dag_vertex_buffer_size: 2048,
         }
     }
@@ -625,12 +635,33 @@ impl SyncManager {
         label: &str,
     ) -> Option<usize> {
         let sequence = checkpoint.checkpoint.sequence;
+        // Reject implausible far-future checkpoints: they can never be applied
+        // next, would fill the buffer, and are never evicted (wedge until
+        // restart).
+        let height = self.engine.get_stats().height;
+        if sequence > height.saturating_add(MAX_CHECKPOINT_AHEAD_WINDOW) {
+            warn!(
+                "[SYNC] Dropping {} #{}: more than {} checkpoint(s) ahead of height {}",
+                label, sequence, MAX_CHECKPOINT_AHEAD_WINDOW, height
+            );
+            return None;
+        }
         let mut buffer = self.checkpoint_buffer_guard();
         let candidate_count: usize = buffer.values().map(VecDeque::len).sum();
-        if candidate_count >= self.max_buffer_size {
+        let candidate_bytes: usize = buffer
+            .values()
+            .flat_map(|candidates| candidates.iter())
+            .map(|candidate| candidate.bytes)
+            .sum();
+        let new_bytes = bincode::serde::encode_to_vec(&checkpoint, bincode::config::standard())
+            .map(|encoded| encoded.len())
+            .unwrap_or(0);
+        if candidate_count >= self.max_buffer_size
+            || candidate_bytes.saturating_add(new_bytes) > self.max_buffer_bytes
+        {
             warn!(
-                "[SYNC] Checkpoint buffer full (max: {}). Dropping checkpoint #{}",
-                self.max_buffer_size, sequence
+                "[SYNC] Checkpoint buffer full (max: {} entries / {} bytes). Dropping checkpoint #{}",
+                self.max_buffer_size, self.max_buffer_bytes, sequence
             );
             return None;
         }
@@ -646,6 +677,7 @@ impl SyncManager {
         candidates.push_back(BufferedCheckpointCandidate {
             checkpoint,
             source_peer_id: source_peer_id.map(str::to_owned),
+            bytes: new_bytes,
         });
         let candidate_count = candidate_count + 1;
         info!(
@@ -721,6 +753,10 @@ impl SyncManager {
     }
 
     fn record_peer_height(&self, peer_id: String, height: u64) {
+        // A peer's claimed height is unverified: bound it so one bogus claim
+        // cannot latch admission far into the future.
+        let local_height = self.engine.get_stats().height;
+        let height = height.min(local_height.saturating_add(MAX_PLAUSIBLE_PEER_LEAD));
         let mut peers = self.peer_heights_guard();
         if !peers.contains_key(&peer_id)
             && peers.len() >= MAX_TRACKED_PEERS
@@ -729,6 +765,13 @@ impl SyncManager {
             peers.remove(&oldest);
         }
         peers.insert(peer_id, height);
+    }
+
+    /// Recompute the admission signal from the peers that are still known and
+    /// eligible. Must run whenever the peer set shrinks (disconnect,
+    /// quarantine): the observed height is otherwise monotonic forever.
+    fn refresh_observed_network_height(&self) {
+        self.engine.reset_observed_network_height(self.max_eligible_peer_height());
     }
 
     fn mark_peer_divergent(&self, peer_info: &PeerInfoMsg) {
@@ -751,6 +794,7 @@ impl SyncManager {
         }
 
         self.peer_heights_guard().remove(&peer_info.peer_id);
+        self.refresh_observed_network_height();
     }
 
     fn clear_peer_divergence_if_recovered(

@@ -233,7 +233,10 @@ fn configured_sender_count(config: &HarnessConfig) -> usize {
             std::env::var("KANARI_BENCH_SENDERS").ok().and_then(|value| value.parse::<usize>().ok())
         })
         .unwrap_or(DEFAULT_SENDER_COUNT)
-        .min(config.tx_count)
+        // The env var bypasses CLI validation and 0 would divide by zero
+        // when mapping txs to senders.
+        .max(1)
+        .min(config.tx_count.max(1))
 }
 
 fn use_persistent_state_backend(_config: &HarnessConfig) -> bool {

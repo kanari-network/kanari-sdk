@@ -57,16 +57,28 @@ impl New {
             None => Path::new(&name),
         };
 
-        // 1. Create directory structure
+        // 1. Create directory structure. The manifest and source file below
+        // are opened with truncation, so refuse to touch an existing package.
+        let manifest_path = path.join(SourcePackageLayout::Manifest.path());
+        if manifest_path.exists() {
+            anyhow::bail!(
+                "a Move package already exists at {} (found {}); refusing to overwrite it",
+                path.display(),
+                manifest_path.display()
+            );
+        }
         create_dir_all(path.join(SourcePackageLayout::Sources.path()))?;
 
         // 2. Create the Move.toml manifest file
-        let mut w = std::fs::File::create(path.join(SourcePackageLayout::Manifest.path()))?;
+        let mut w = std::fs::File::create(&manifest_path)?;
 
         // 3. Create the initial source file (e.g., my_package/sources/my_package.move)
         let file_path =
             path.join(SourcePackageLayout::Sources.path()).join(format!("{}.move", name));
-        let mut file = File::create(file_path)?;
+        let mut file =
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&file_path).map_err(
+                |error| anyhow::anyhow!("cannot create {}: {error}", file_path.display()),
+            )?;
         // Initial module declaration
         write!(file, "module {}::{} {{\n\n}}", name, name)?;
 
@@ -184,4 +196,37 @@ Thumbs.db
 "#;
 
     std::fs::write(project_path.join(".gitignore"), gitignore_content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_creates_package_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("hello");
+        New { name: "hello".to_string() }.execute_with_defaults(Some(pkg.clone())).unwrap();
+        assert!(pkg.join("Move.toml").is_file());
+        assert!(pkg.join("sources").join("hello.move").is_file());
+        assert!(pkg.join("tests").join("hello_tests.move").is_file());
+    }
+
+    #[test]
+    fn new_refuses_to_overwrite_an_existing_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("pkg");
+        New { name: "pkg".to_string() }.execute_with_defaults(Some(pkg.clone())).unwrap();
+        let manifest = pkg.join("Move.toml");
+        let source = pkg.join("sources").join("pkg.move");
+        let manifest_before = std::fs::read_to_string(&manifest).unwrap();
+        let source_before = std::fs::read_to_string(&source).unwrap();
+
+        let err = New { name: "pkg".to_string() }
+            .execute_with_defaults(Some(pkg.clone()))
+            .expect_err("re-running move new on an existing package must fail");
+        assert!(format!("{err:#}").contains("already exists"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), manifest_before);
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), source_before);
+    }
 }

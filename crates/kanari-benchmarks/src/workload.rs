@@ -294,7 +294,7 @@ fn new_coin_object_with_data(
         owner_kind: ObjectOwnerKind::AddressOwner(owner_address.to_string()),
         uid: None,
         id: None,
-        type_: coin_type.to_string(),
+        type_name: coin_type.to_string(),
         data,
         version: 1,
     }

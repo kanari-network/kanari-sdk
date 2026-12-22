@@ -14,7 +14,6 @@ param(
     [switch]$AllowReuseData,
     [string]$GenesisPath = "",
     [string]$SnapshotPath = "",
-    [switch]$DisableFailFast,
     [switch]$SkipHealthCheck,
     [string]$ConsensusKeyDir = "$env:USERPROFILE\.kanari\consensus-keys",
     [switch]$ResetConsensusKeys,
@@ -84,8 +83,6 @@ if ($NodeCount -lt 1) {
     exit 1
 }
 
-$failFastEnabled = -not $DisableFailFast
-$env:KANARI_FAIL_FAST_ON_SUPPLY_MISMATCH = if ($failFastEnabled) { "true" } else { "false" }
 # kanari-node start refuses single-authority DAG startup outright; use >= 2
 # nodes here, or the Local command for single-node local mode.
 
@@ -94,7 +91,6 @@ Write-Host "Network: $Network" -ForegroundColor Cyan
 Write-Host "Source node data dir (node1): $SourceNodeDataDir" -ForegroundColor Cyan
 Write-Host "Replica base data dir (node2..N): $ReplicaBaseDataDir" -ForegroundColor Cyan
 Write-Host "RPC bind host: $RpcHost" -ForegroundColor Cyan
-Write-Host "Supply fail-fast: $($env:KANARI_FAIL_FAST_ON_SUPPLY_MISMATCH)" -ForegroundColor Cyan
 Write-Host "Allow reuse existing data: $AllowReuseData" -ForegroundColor Cyan
 Write-Host "Consensus key dir: $ConsensusKeyDir" -ForegroundColor Cyan
 Write-Host "Peer-authority mapping: $(if ($PeerAuthority) { $PeerAuthority } elseif ($PeerAuthorityFile) { $PeerAuthorityFile } else { 'auto from node identities' })" -ForegroundColor Cyan

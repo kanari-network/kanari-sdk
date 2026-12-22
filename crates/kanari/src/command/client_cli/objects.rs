@@ -47,6 +47,8 @@ impl Objects {
         let request = GetOwnedObjectsRequest {
             owner: owner_address.clone(),
             object_type: self.object_type.clone(),
+            limit: Some(1000),
+            cursor: None,
         };
 
         let rpc_request = RpcRequest {

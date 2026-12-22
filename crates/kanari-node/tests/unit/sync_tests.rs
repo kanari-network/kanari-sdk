@@ -135,6 +135,7 @@ fn checkpoint_waiting_for_dag_evidence_is_retained_for_retry() {
             dag_vertices: Vec::new(),
         },
         source_peer_id: Some("peer-1".to_string()),
+        bytes: 0,
     };
 
     sync.requeue_checkpoint_candidate_front(candidate);

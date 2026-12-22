@@ -164,12 +164,29 @@ fn required_backup_files(
         ("network/genesis.json".to_string(), genesis.to_path_buf()),
     ];
 
-    for entry in fs::read_dir(data_dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with("mysticeti-") && name.ends_with(".wal") {
-            files.push((format!("wal/{name}"), entry.path()));
+    // Every WAL under the data dir, including epoch-tagged subdirectories
+    // (`epoch-<n>/mysticeti-<i>.wal`): a backup missing the current epoch's
+    // WAL lets the validator re-sign rounds it already signed after restore.
+    let mut stack = vec![data_dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in fs::read_dir(&current)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.starts_with("mysticeti-") && name.ends_with(".wal") {
+                let relative = path
+                    .strip_prefix(data_dir)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push((format!("wal/{relative}"), path));
+            }
         }
     }
     Ok(files)

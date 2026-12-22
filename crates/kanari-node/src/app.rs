@@ -7,7 +7,7 @@ use kanari_core::{
     write_json_pretty_atomically,
 };
 use kanari_rpc_api::{CanonicalStateSnapshotResponse, CompareCanonicalStateSnapshotRequest};
-use kanari_rpc_server::start_server_with_transaction_broadcaster;
+use kanari_rpc_server::start_server_on_listener;
 use kanari_types::gas_coin::GasModule;
 use libp2p_core::Multiaddr;
 use libp2p_identity::Keypair;
@@ -156,8 +156,12 @@ fn configure_engine_environment(
         std::env::set_var("KANARI_NETWORK", network.as_str());
     }
 
-    if let Some(dir) = data_dir {
-        let dir_str = path_to_env_value(dir)?;
+    {
+        // Without --data-dir the chain DB still persists (movedb default), so
+        // the DAG WAL must persist too: an ephemeral WAL lets the node re-sign
+        // rounds it already signed after a restart (equivocation evidence).
+        let dir = data_dir.map(std::path::Path::to_path_buf).unwrap_or_else(default_data_dir);
+        let dir_str = path_to_env_value(&dir)?;
         // Safety: guarded by the same startup-only contract described above.
         unsafe {
             std::env::set_var("KANARI_STATE_DB", dir_str);
@@ -343,6 +347,18 @@ pub fn configure_consensus_signing_key(
     let mut public_keys = BTreeMap::new();
     for (authority, key_hex) in public_key_hex_by_authority {
         public_keys.insert(authority, decode_hex_exact("consensus public key", &key_hex, 32)?);
+    }
+    // One signing key must never count as two authorities: quorum would then
+    // be reachable by a single compromised key.
+    {
+        let mut seen: BTreeMap<Vec<u8>, String> = BTreeMap::new();
+        for (authority, key) in &public_keys {
+            if let Some(other) = seen.insert(key.clone(), authority.clone()) {
+                anyhow::bail!(
+                    "Consensus public key for authority {authority} is also used by authority {other}"
+                );
+            }
+        }
     }
 
     engine.set_consensus_signing_key(signing_key, public_keys)?;
@@ -797,26 +813,26 @@ pub async fn run_node(
     };
     tracing::info!(listen = %bind_addr, public_url = %format!("http://{}:{}", display_ip, rpc_port), "Starting JSON-RPC HTTP server");
 
+    // Bind before spawning: an unbindable address must abort startup, not be
+    // logged as "ready" while the server task quietly dies.
+    let rpc_listener = tokio::net::TcpListener::bind(&bind_addr)
+        .await
+        .with_context(|| format!("Failed to bind RPC address {bind_addr}"))?;
     let engine_for_rpc = engine.clone();
-    let bind_addr_clone = bind_addr.clone();
     let network_tx_for_rpc = network_tx.clone();
     tokio::spawn(async move {
-        if let Err(e) = start_server_with_transaction_broadcaster(
-            engine_for_rpc,
-            &bind_addr_clone,
-            move |signed_tx| {
-                let payload = serde_json::to_string(&signed_tx)?;
-                if let Err(error) = network_tx_for_rpc
-                    .try_send(crate::p2p::QueuedP2PMessage::new(P2PMessage::NewTransaction(payload)))
-                {
-                    tracing::warn!(
-                        error = %error,
-                        "P2P transaction broadcast queue is full; transaction remains accepted locally"
-                    );
-                }
-                Ok(())
-            },
-        )
+        if let Err(e) = start_server_on_listener(rpc_listener, engine_for_rpc, move |signed_tx| {
+            let payload = serde_json::to_string(&signed_tx)?;
+            if let Err(error) = network_tx_for_rpc
+                .try_send(crate::p2p::QueuedP2PMessage::new(P2PMessage::NewTransaction(payload)))
+            {
+                tracing::warn!(
+                    error = %error,
+                    "P2P transaction broadcast queue is full; transaction remains accepted locally"
+                );
+            }
+            Ok(())
+        })
         .await
         {
             tracing::error!("RPC server error: {}", e);

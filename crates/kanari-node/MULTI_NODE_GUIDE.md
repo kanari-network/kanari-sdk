@@ -45,7 +45,7 @@ Keep private key files out of git and do not reuse one private key across valida
 The PowerShell setup script generates consensus keys automatically when they are missing.
 
 ```powershell
-.\setup-multi-node.ps1 -NodeCount 4 -Network devnet -ResetSourceData -ResetReplicaData -ResetConsensusKeys
+.\scripts\setup-multi-node.ps1 -NodeCount 4 -Network devnet -ResetSourceData -ResetReplicaData -ResetConsensusKeys
 ```
 
 By default it stores keys under:
@@ -57,19 +57,19 @@ By default it stores keys under:
 Start nodes in separate terminals:
 
 ```powershell
-.\start-node.ps1 -NodeId 1 -Network devnet -Authorities "0x1,0x2,0x3,0x4"
+.\scripts\start-node.ps1 -NodeId 1 -Network devnet -Authorities "0x1,0x2,0x3,0x4"
 ```
 
 ```powershell
-.\start-node.ps1 -NodeId 2 -Network devnet -Authorities "0x1,0x2,0x3,0x4" -Bootstrap "/ip4/127.0.0.1/tcp/19000"
+.\scripts\start-node.ps1 -NodeId 2 -Network devnet -Authorities "0x1,0x2,0x3,0x4" -Bootstrap "/ip4/127.0.0.1/tcp/19000"
 ```
 
 ```powershell
-.\start-node.ps1 -NodeId 3 -Network devnet -Authorities "0x1,0x2,0x3,0x4" -Bootstrap "/ip4/127.0.0.1/tcp/19000"
+.\scripts\start-node.ps1 -NodeId 3 -Network devnet -Authorities "0x1,0x2,0x3,0x4" -Bootstrap "/ip4/127.0.0.1/tcp/19000"
 ```
 
 ```powershell
-.\start-node.ps1 -NodeId 4 -Network devnet -Authorities "0x1,0x2,0x3,0x4" -Bootstrap "/ip4/127.0.0.1/tcp/19000"
+.\scripts\start-node.ps1 -NodeId 4 -Network devnet -Authorities "0x1,0x2,0x3,0x4" -Bootstrap "/ip4/127.0.0.1/tcp/19000"
 ```
 
 `setup-multi-node.ps1` builds the required peer-authority map automatically from each node's `p2p-identity.key` and passes it to `start-node.ps1`. Use `-PeerAuthority "12D3Koo…=0x1,..."` or `-PeerAuthorityFile .\peer-authorities.json` to override it. `start-node.ps1` accepts the same two parameters and forwards `--peer-authority` / `--peer-authority-file` to `kanari-node`. A validator start without a mapping is rejected; the catch-up admission gate cannot be silently disabled.
@@ -208,10 +208,12 @@ state root before writing. It refuses to overwrite a non-empty data directory.
 ## Important Start Options
 
 - `--network <NETWORK>`: selects `devnet`, `testnet`, or `mainnet`
-- `--authority-id <ID>`: validator authority ID, for example `0x1`
+- `--authority-id <ID>`: validator authority ID, for example `0x1` (must be in the committee)
 - `--authorities <IDS>`: comma-separated committee, for example `0x1,0x2,0x3,0x4`
+- `--authorities-file <PATH>`: committee from a file (JSON array or comma/whitespace/newline separated); easier than a long CLI string for 16+ authorities
 - `--consensus-private-key-file <PATH>`: encrypted consensus key file (plaintext is rejected on mainnet)
 - `--consensus-public-keys <PATH>`: JSON map of authority ID to public key hex
+- `--config <PATH>`: YAML node configuration (see `config/node/*.yaml`); values are normalized into the environment once at startup
 - `--peer-authority <PEER_ID=AUTHORITY_ID>`: trusted libp2p peer mapped to a validator for admission gating; repeatable/comma-separated and never changes the committee
 - `--peer-authority-file <PATH>`: JSON map with the same `{"12D3Koo…":"0x1"}` shape
 - `--p2p-port <PORT>`: P2P networking port
@@ -297,7 +299,7 @@ Use this flow before treating a branch as mainnet-ready. It exercises determinis
 ### 1. Start From a Clean 4-Node Devnet
 
 ```powershell
-.\setup-multi-node.ps1 -NodeCount 4 -Network devnet -ResetSourceData -ResetReplicaData -ResetConsensusKeys
+.\scripts\setup-multi-node.ps1 -NodeCount 4 -Network devnet -ResetSourceData -ResetReplicaData -ResetConsensusKeys
 ```
 
 Start the four nodes with the commands from **Fast Local Setup**. Wait until all nodes report synced heights in the explorer or logs.
@@ -331,7 +333,7 @@ Set the target and password for your local wallet, then run a loop. Keep `--coun
 
 ```powershell
 $to = "0x3ba63b92aac5f2bff87e580e820b61faf1c5fe9ae12f0bc8addd931a340b3146"
-$password = "***REMOVED-SECRET***"
+$password = "<your-keystore-password>"
 $end = (Get-Date).AddHours(6)
 
 while ((Get-Date) -lt $end) {

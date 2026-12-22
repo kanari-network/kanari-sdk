@@ -194,7 +194,10 @@ impl Publish {
             operation.submit_method(),
             serde_json::to_value(request)?,
         )?;
-        let published = render_transaction_submission(&client, &rpc, rpc_response, "     ", false)?;
+        // A rejected publish/upgrade must fail the command: scripts and CI
+        // rely on the exit code, and the returned flag is otherwise only
+        // printed.
+        let published = render_transaction_submission(&client, &rpc, rpc_response, "     ", true)?;
 
         eprintln!("Package build and validation complete!");
         eprintln!(

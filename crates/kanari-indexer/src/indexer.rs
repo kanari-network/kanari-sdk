@@ -99,6 +99,17 @@ impl Indexer {
             _ => Krc1155Action::Unknown,
         };
 
+        // Slices below are action-shaped: check the exact length before
+        // indexing so a short payload can never panic the indexing thread.
+        let required_len = match action_byte {
+            1 | 2 => 73,
+            3 => 105,
+            _ => 41,
+        };
+        if event_data.len() < required_len {
+            return None;
+        }
+
         // Parse based on action type
         let (sender, recipient, owner) = match action_byte {
             1 => {
@@ -538,6 +549,15 @@ mod tests {
         // Test too-short data (less than 81 bytes)
         let short_data = &minted_data[0..80];
         assert!(Indexer::parse_krc_1155_event(short_data, None, 0).is_none());
+
+        // A transferred event needs 105 bytes (sender + recipient); an
+        // 81-byte payload with action 3 must be rejected, not panic.
+        let mut truncated_transfer = vec![0u8; 81];
+        truncated_transfer[40] = 3;
+        assert!(Indexer::parse_krc_1155_event(&truncated_transfer, None, 0).is_none());
+        let mut truncated_mint = vec![0u8; 72];
+        truncated_mint[40] = 1;
+        assert!(Indexer::parse_krc_1155_event(&truncated_mint, None, 0).is_none());
 
         // Test empty data
         assert!(Indexer::parse_krc_1155_event(&[], None, 0).is_none());

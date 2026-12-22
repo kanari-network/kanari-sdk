@@ -65,7 +65,7 @@ function Get-GenesisManifestPath {
         return [System.IO.Path]::GetFullPath($GenesisPath)
     }
 
-    $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
+    $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\.."))
     return Join-Path $repoRoot (Join-Path "crates/genesis" "$Network-genesis.json")
 }
 
@@ -109,12 +109,12 @@ function Get-RpcConnectHost {
 function Find-KanariNodeExecutable {
     $localBuilds = @(
         @{
-            Path = Join-Path $PSScriptRoot "..\..\target\release\kanari-node.exe"
+            Path = Join-Path $PSScriptRoot "..\..\..\target\release\kanari-node.exe"
             Kind = "release"
             Color = "Green"
         },
         @{
-            Path = Join-Path $PSScriptRoot "..\..\target\debug\kanari-node.exe"
+            Path = Join-Path $PSScriptRoot "..\..\..\target\debug\kanari-node.exe"
             Kind = "debug"
             Color = "Yellow"
         }
@@ -163,7 +163,14 @@ function Invoke-KanariJsonRpc {
         id = $RequestId
     } | ConvertTo-Json -Depth 8
 
-    return Invoke-RestMethod -Uri $RpcUrl -Method Post -Body $body -ContentType "application/json" -TimeoutSec 5
+    # The RPC enforces KANARI_RPC_AUTH_TOKEN when it is set: forward it so
+    # health checks work on secured nodes instead of failing with 401.
+    $headers = @{}
+    if (-not [string]::IsNullOrWhiteSpace($env:KANARI_RPC_AUTH_TOKEN)) {
+        $headers["Authorization"] = "Bearer $($env:KANARI_RPC_AUTH_TOKEN)"
+    }
+
+    return Invoke-RestMethod -Uri $RpcUrl -Method Post -Body $body -ContentType "application/json" -Headers $headers -TimeoutSec 5
 }
 
 function Get-NodeHealthStatus {

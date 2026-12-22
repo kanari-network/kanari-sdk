@@ -45,18 +45,32 @@ async fn list_spendable_coins(
     owner_normalized: &str,
     token_type: &str,
 ) -> Result<Vec<(String, u64)>> {
-    let response = client
-        .get_objects(GetObjectsRequest {
-            owner: Some(owner_normalized.to_string()),
-            owner_kind: None,
-            object_type: Some(CoinModule::coin_type(token_type)),
-            min_version: None,
-            max_version: None,
-        })
-        .await
-        .context("Failed to list coin objects from API")?;
-    let mut coins: Vec<(String, u64)> = response
-        .objects
+    // Follow pages: the server caps a page (1000 here), so a single request
+    // would silently miss coins beyond the first page.
+    const PAGE: usize = 1000;
+    let mut objects = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let response = client
+            .get_objects(GetObjectsRequest {
+                owner: Some(owner_normalized.to_string()),
+                owner_kind: None,
+                object_type: Some(CoinModule::coin_type(token_type)),
+                min_version: None,
+                max_version: None,
+                limit: Some(PAGE),
+                cursor: cursor.clone(),
+            })
+            .await
+            .context("Failed to list coin objects from API")?;
+        let next = response.next_cursor.clone();
+        objects.extend(response.objects);
+        match next {
+            Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+            _ => break,
+        }
+    }
+    let mut coins: Vec<(String, u64)> = objects
         .iter()
         .filter(|object| CoinModule::is_coin_object_type(&object.type_))
         .filter_map(|object| {

@@ -37,6 +37,15 @@ use crate::config::NodeRuntimeConfig;
 const LARGE_MESSAGE_COMPRESSION_THRESHOLD: usize = 100_000;
 const MAX_DECOMPRESSED_PAYLOAD_SIZE: usize = 32 * 1024 * 1024;
 const MAX_GOSSIP_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+
+/// Bincode configuration for untrusted gossip payloads.
+///
+/// Bounded by the gossip size cap: without a limit, bincode trusts an
+/// attacker-declared container length and allocates it before checking that
+/// the payload actually holds those bytes.
+fn gossip_bincode_config() -> impl bincode::config::Config {
+    bincode::config::standard().with_limit::<MAX_GOSSIP_MESSAGE_SIZE>()
+}
 const P2P_CHUNK_SIZE: usize = 512 * 1024;
 const MAX_CHUNKED_PAYLOAD_SIZE: usize = 32 * 1024 * 1024;
 const MAX_CHUNKS_PER_PAYLOAD: usize = 64;
@@ -651,6 +660,9 @@ impl P2PNetwork {
     }
 }
 
+// Fault injection is compiled out of release builds: it must never be
+// switchable on a production node through the environment.
+#[cfg(debug_assertions)]
 fn chaos_env_u64(name: &str, max: u64) -> u64 {
     std::env::var(name)
         .ok()
@@ -659,6 +671,7 @@ fn chaos_env_u64(name: &str, max: u64) -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(debug_assertions)]
 fn maybe_apply_chaos_publish_delay() {
     let delay_ms = chaos_env_u64("KANARI_CHAOS_P2P_PUBLISH_DELAY_MS", 30_000);
     if delay_ms > 0 {
@@ -666,14 +679,29 @@ fn maybe_apply_chaos_publish_delay() {
     }
 }
 
+#[cfg(not(debug_assertions))]
+fn maybe_apply_chaos_publish_delay() {}
+
+#[cfg(debug_assertions)]
 fn chaos_duplicate_publish_count() -> usize {
     chaos_env_u64("KANARI_CHAOS_P2P_DUPLICATE_PUBLISHES", 8) as usize
 }
 
+#[cfg(not(debug_assertions))]
+fn chaos_duplicate_publish_count() -> usize {
+    0
+}
+
+#[cfg(debug_assertions)]
 fn chaos_reorder_best_effort_enabled() -> bool {
     std::env::var("KANARI_CHAOS_P2P_REORDER_BEST_EFFORT")
         .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
         .unwrap_or(false)
+}
+
+#[cfg(not(debug_assertions))]
+fn chaos_reorder_best_effort_enabled() -> bool {
+    false
 }
 
 /// Decompress a compressed UTF-8 P2P payload.
@@ -1132,7 +1160,12 @@ impl P2PEventHandler {
             warn!("[P2P] Reassembled chunk digest mismatch");
             return None;
         }
-        match bincode::decode_from_slice::<P2PMessage, _>(&encoded, bincode::config::standard()) {
+        // Bound the decoder by the chunked-payload cap (NOT the gossip cap):
+        // chunking exists precisely for messages larger than one gossip frame,
+        // so decoding the reassembled payload with the 4 MiB frame limit would
+        // reject every transfer that actually needed chunking.
+        let config = bincode::config::standard().with_limit::<MAX_CHUNKED_PAYLOAD_SIZE>();
+        match bincode::decode_from_slice::<P2PMessage, _>(&encoded, config) {
             Ok((message, consumed))
                 if consumed == encoded.len()
                     && !matches!(message, P2PMessage::Chunk(_))
@@ -1162,7 +1195,7 @@ impl P2PEventHandler {
                 message,
             })) => {
                 let authenticated_source = message.source.unwrap_or(propagation_source);
-                let config = bincode::config::standard();
+                let config = gossip_bincode_config();
                 match bincode::decode_from_slice::<P2PMessage, _>(&message.data, config) {
                     Ok((msg, _)) => {
                         if let P2PMessage::Chunk(chunk) = msg {

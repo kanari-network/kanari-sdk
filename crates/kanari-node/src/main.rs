@@ -111,6 +111,9 @@ enum Commands {
         /// List of authority IDs for DAG consensus (comma-separated)
         #[arg(long, value_delimiter = ',')]
         authorities: Option<Vec<String>>,
+        /// File with authority IDs: JSON array or comma/whitespace/newline separated
+        #[arg(long, conflicts_with = "authorities")]
+        authorities_file: Option<std::path::PathBuf>,
         /// File containing an encrypted (recommended) or development-only plaintext consensus key
         #[arg(long)]
         consensus_private_key_file: std::path::PathBuf,
@@ -129,6 +132,9 @@ enum Commands {
         /// Genesis manifest shared by the network; validated before startup
         #[arg(long)]
         genesis: Option<std::path::PathBuf>,
+        /// YAML node configuration (see NodeConfigFile); explicitly set env vars take precedence
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
     },
     /// Print the libp2p peer ID for a node data directory (used to build peer-authority maps)
     P2pPeerId {
@@ -224,34 +230,72 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread().enable_all().build()?)
 }
 
+/// Parse an authorities file: a JSON array of strings, or ids separated by
+/// commas/whitespace/newlines.
+///
+/// Malformed JSON arrays are rejected (not silently re-split into garbage ids),
+/// duplicates are removed (a duplicated authority would inflate the committee
+/// and skew quorum math), and an empty result is an error.
+fn parse_authorities_text(text: &str) -> Result<Vec<String>> {
+    let trimmed = text.trim();
+    let ids: Vec<String> = if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<String>>(trimmed).context("Invalid authorities JSON array")?
+    } else {
+        trimmed
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let ids: Vec<String> = ids.into_iter().filter(|id| seen.insert(id.clone())).collect();
+    anyhow::ensure!(!ids.is_empty(), "Authorities list is empty");
+    Ok(ids)
+}
+
+/// Normalize authority ids (`0x` prefix) and drop duplicates: a repeated
+/// authority would inflate the committee and skew quorum math.
+fn normalize_authorities(authorities: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    authorities
+        .into_iter()
+        .map(|id| normalize_0x_prefixed_id(&id))
+        .filter(|id| seen.insert(id.clone()))
+        .collect()
+}
+
 fn validate_start_authority_config(
     authority_id: &Option<String>,
     authorities: &Option<Vec<String>>,
 ) -> Result<()> {
-    match (authority_id.as_ref(), authorities.as_ref()) {
-        (Some(_), Some(authorities)) if !authorities.is_empty() => {
-            // Single-authority DAG startup is refused unconditionally: one
-            // authority can equivocate undetectably, so a networked node
-            // must run a quorum-backed authority set. The Local command
-            // remains the local-only single-validator path and is unaffected.
-            if authorities.len() == 1 {
-                anyhow::bail!(
-                    "single-authority DAG startup is not supported: configure multiple \
-                     authorities, or use the Local command for local-only mode"
-                );
-            }
-            Ok(())
-        }
-        (Some(_), Some(_)) => {
-            anyhow::bail!("DAG multi-node start requires a non-empty --authorities list")
-        }
-        (None, None) => anyhow::bail!(
-            "kanari-node start requires --authority-id and --authorities for deterministic multi-node DAG startup; use the Local command for local-only mode"
-        ),
-        _ => anyhow::bail!(
-            "kanari-node start requires both --authority-id and --authorities together"
-        ),
-    }
+    let Some(authorities) = authorities.as_ref() else {
+        anyhow::bail!(
+            "kanari-node start requires --authorities (or --authorities-file) for \
+             deterministic multi-node DAG startup; use the Local command for local-only mode"
+        );
+    };
+    anyhow::ensure!(
+        !authorities.is_empty(),
+        "DAG multi-node start requires a non-empty --authorities list"
+    );
+    let authority_id = authority_id.as_ref().context(
+        "kanari-node start requires --authority-id for deterministic multi-node DAG startup",
+    )?;
+    let normalized_id = normalize_0x_prefixed_id(authority_id);
+    anyhow::ensure!(
+        authorities.iter().any(|authority| authority == &normalized_id),
+        "authority id {authority_id} is not in the authorities list"
+    );
+    // Single-authority DAG startup is refused unconditionally: one authority
+    // can equivocate undetectably, so a networked node must run a
+    // quorum-backed authority set. The Local command remains the local-only
+    // single-validator path and is unaffected.
+    anyhow::ensure!(
+        authorities.len() > 1,
+        "single-authority DAG startup is not supported: configure multiple \
+         authorities, or use the Local command for local-only mode"
+    );
+    Ok(())
 }
 
 fn insert_peer_authority(
@@ -446,13 +490,34 @@ fn main() -> Result<()> {
             relay_server,
             authority_id,
             authorities,
+            authorities_file,
             consensus_private_key_file,
             consensus_public_keys,
             peer_authority,
             peer_authority_file,
             bootstrap,
             genesis,
+            config,
         } => {
+            if let Some(path) = &config {
+                let node_config = config::NodeConfigFile::load(path)?;
+                node_config.apply();
+                info!(path = %path.display(), "Applied node YAML configuration");
+            }
+            // `--authorities-file` is the ergonomic form for large committees
+            // (e.g. 16 authorities): one file instead of a long CLI string.
+            let authorities = match authorities_file {
+                Some(path) => Some(parse_authorities_text(
+                    &std::fs::read_to_string(&path).map_err(|error| {
+                        anyhow::anyhow!(
+                            "Failed to read authorities file {}: {error}",
+                            path.display()
+                        )
+                    })?,
+                )?),
+                None => authorities,
+            }
+            .map(normalize_authorities);
             validate_start_authority_config(&authority_id, &authorities)?;
             let data_dir_path = data_dir.clone().unwrap_or_else(default_data_dir);
             let node_label = authority_id
