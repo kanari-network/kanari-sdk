@@ -18,7 +18,13 @@ fn main() {
     let path = Path::new(&args[1]);
 
     let (_findings, summary) = if path.is_dir() {
-        audit_directory_with_summary(path)
+        match audit_directory_with_summary(path) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("audit failed: {error:#}");
+                std::process::exit(1);
+            }
+        }
     } else {
         let source = match std::fs::read_to_string(path) {
             Ok(s) => s,

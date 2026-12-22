@@ -380,8 +380,10 @@ pub fn rename_to_underscored(lines: &[&str], range: Range, name: &str) -> Option
     }
     let line_idx = range.start.line as usize;
     let line_text = lines.get(line_idx)?;
-    let start = range.start.character as usize;
-    let end = range.end.character as usize;
+    // LSP columns are UTF-16 code units; slicing needs byte offsets. Convert
+    // once so non-ASCII lines can never panic on a mid-character slice.
+    let start = utf16_col_to_byte(line_text, range.start.character as usize);
+    let end = utf16_col_to_byte(line_text, range.end.character as usize);
     let new_name = format!("_{name}");
     // Fast path: the diagnostic range exactly covers the identifier.
     if start < end && line_text.get(start..end) == Some(name) {
@@ -394,7 +396,7 @@ pub fn rename_to_underscored(lines: &[&str], range: Range, name: &str) -> Option
         }]);
     }
     // Zero-length range: insert `_` before the identifier.
-    if start == end && start <= line_text.len() && line_text[start..].starts_with(name) {
+    if start == end && line_text[start..].starts_with(name) {
         return Some(vec![TextEdit {
             range: Range::new(
                 lsp_types::Position::new(range.start.line, range.start.character),
@@ -405,13 +407,18 @@ pub fn rename_to_underscored(lines: &[&str], range: Range, name: &str) -> Option
     }
     // Fallback: search the line for `name` as an identifier token
     // near the reported column (handles off-by-one / UTF-16 units).
-    let search_from = start.min(line_text.len());
-    if let Some(pos) = find_identifier_token(&line_text[search_from..], name) {
-        let s = (search_from + pos) as u32;
+    if let Some(pos) = find_identifier_token(&line_text[start..], name) {
+        let s = (start + pos) as u32;
         return Some(vec![TextEdit {
             range: Range::new(
-                lsp_types::Position::new(range.start.line, s),
-                lsp_types::Position::new(range.start.line, s + name.len() as u32),
+                lsp_types::Position::new(
+                    range.start.line,
+                    byte_to_utf16_col(line_text, s as usize),
+                ),
+                lsp_types::Position::new(
+                    range.start.line,
+                    byte_to_utf16_col(line_text, s as usize + name.len()),
+                ),
             ),
             new_text: new_name,
         }]);
@@ -421,13 +428,38 @@ pub fn rename_to_underscored(lines: &[&str], range: Range, name: &str) -> Option
         let s = pos as u32;
         return Some(vec![TextEdit {
             range: Range::new(
-                lsp_types::Position::new(range.start.line, s),
-                lsp_types::Position::new(range.start.line, s + name.len() as u32),
+                lsp_types::Position::new(
+                    range.start.line,
+                    byte_to_utf16_col(line_text, s as usize),
+                ),
+                lsp_types::Position::new(
+                    range.start.line,
+                    byte_to_utf16_col(line_text, s as usize + name.len()),
+                ),
             ),
             new_text: new_name,
         }]);
     }
     None
+}
+
+/// Convert an LSP UTF-16 column into a byte offset, clamped to the line end
+/// and always landing on a character boundary.
+fn utf16_col_to_byte(line: &str, col: usize) -> usize {
+    let mut utf16 = 0;
+    for (byte, ch) in line.char_indices() {
+        if utf16 >= col {
+            return byte;
+        }
+        utf16 += ch.len_utf16();
+    }
+    line.len()
+}
+
+/// Convert a byte offset into an LSP UTF-16 column.
+fn byte_to_utf16_col(line: &str, byte: usize) -> u32 {
+    line.char_indices().take_while(|(b, _)| *b < byte).map(|(_, ch)| ch.len_utf16()).sum::<usize>()
+        as u32
 }
 
 fn find_identifier_token(haystack: &str, needle: &str) -> Option<usize> {
@@ -696,8 +728,17 @@ pub fn format_document(params: &lsp_types::DocumentFormattingParams, text: &str)
     }
     match kanari_move_fmt::format_source(text, &kanari_move_fmt::FormatOptions::default()) {
         Ok(out) if out != text => {
-            let last_line = text.lines().count().saturating_sub(1) as u32;
-            let last_col = text.lines().last().map(|l| l.len() as u32).unwrap_or(0);
+            // End position must cover the whole document: derive it from the
+            // last newline so a trailing newline is included, CRLF is
+            // covered, and the column is counted in UTF-16 units (LSP), not
+            // bytes.
+            let (last_line, last_col) = match text.rfind('\n') {
+                Some(idx) => (
+                    (text[..idx].matches('\n').count() + 1) as u32,
+                    text[idx + 1..].encode_utf16().count() as u32,
+                ),
+                None => (0, text.encode_utf16().count() as u32),
+            };
             vec![TextEdit {
                 range: Range::new(
                     lsp_types::Position::new(0, 0),

@@ -21,10 +21,12 @@ pub fn audit_source_with_summary(source: &str, file: &str) -> (Vec<AuditFinding>
 }
 
 /// Audit every `.move` file under `dir`, returning findings and a summary.
-pub fn audit_directory_with_summary(dir: &std::path::Path) -> (Vec<AuditFinding>, AuditSummary) {
-    let findings = audit_directory(dir);
+pub fn audit_directory_with_summary(
+    dir: &std::path::Path,
+) -> anyhow::Result<(Vec<AuditFinding>, AuditSummary)> {
+    let findings = audit_directory(dir)?;
     let summary = AuditSummary::new(count_move_files(dir), findings.clone());
-    (findings, summary)
+    Ok((findings, summary))
 }
 
 /// Count `.move` files under `dir` (recursively).

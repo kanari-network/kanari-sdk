@@ -11,48 +11,50 @@ module kanari_e2e_tests::move_e2e_basic {
     const E_BAD_MINT: u64 = 21;
 
     /// Witness type for the E2E test coin.
-    public struct TEST_COIN has drop {}
+    public struct MOVE_E2E_BASIC has drop {}
 
-    /// Create the TEST_COIN currency and fund the transaction sender.
+    /// Create the MOVE_E2E_BASIC currency and fund the transaction sender.
     public entry fun init_test_coin(ctx: &mut TxContext) {
         let (mut treasury_cap, metadata) = e2e_create(ctx);
         let sender = tx_context::sender(ctx);
-        let minted = coin::mint<TEST_COIN>(&mut treasury_cap, 1000000000000, ctx);
+        let minted = coin::mint<MOVE_E2E_BASIC>(&mut treasury_cap, 1000000000000, ctx);
         transfer::share_object(treasury_cap);
         transfer::share_object(metadata);
         transfer::public_transfer(minted, sender);
     }
 
-    /// Mint more TEST_COIN from the shared treasury cap.
+    /// Mint more MOVE_E2E_BASIC from the shared treasury cap.
     public entry fun mint_more(
-        cap: &mut coin::TreasuryCap<TEST_COIN>,
+        cap: &mut coin::TreasuryCap<MOVE_E2E_BASIC>,
         amount: u64,
         ctx: &mut TxContext
     ) {
         let sender = tx_context::sender(ctx);
         transfer::public_transfer(
-            coin::mint<TEST_COIN>(cap, amount, ctx),
+            coin::mint<MOVE_E2E_BASIC>(cap, amount, ctx),
             sender
         );
     }
 
     /// Total supply tracked by the treasury cap.
-    public fun total_supply(cap: &coin::TreasuryCap<TEST_COIN>): u64 {
+    public fun total_supply(cap: &coin::TreasuryCap<MOVE_E2E_BASIC>): u64 {
         coin::total_supply(cap)
     }
 
     /// Entry wrapper so the treasury cap supply can be read back across calls.
     public entry fun e2e_check_total_supply(
-        cap: &coin::TreasuryCap<TEST_COIN>,
+        cap: &coin::TreasuryCap<MOVE_E2E_BASIC>,
         expected: u64
     ) {
         assert!(coin::total_supply(cap) == expected, E_BAD_SUPPLY);
     }
 
-    /// Creates the TEST_COIN currency with the canonical E2E parameters.
-    fun e2e_create(ctx: &mut TxContext): (coin::TreasuryCap<TEST_COIN>, CoinMetadata<TEST_COIN>) {
-        coin::create_currency<TEST_COIN>(
-            TEST_COIN {},
+    /// Creates the MOVE_E2E_BASIC currency with the canonical E2E parameters.
+    fun e2e_create(
+        ctx: &mut TxContext
+    ): (coin::TreasuryCap<MOVE_E2E_BASIC>, CoinMetadata<MOVE_E2E_BASIC>) {
+        coin::create_currency<MOVE_E2E_BASIC>(
+            MOVE_E2E_BASIC {},
             9,
             b"TEST",
             b"Test Coin",
@@ -67,20 +69,20 @@ module kanari_e2e_tests::move_e2e_basic {
         let (mut treasury_cap, mut metadata) = e2e_create(ctx);
 
         assert!(
-            coin::total_supply<TEST_COIN>(&treasury_cap) == 0,
+            coin::total_supply<MOVE_E2E_BASIC>(&treasury_cap) == 0,
             E_BAD_SUPPLY
         );
 
-        let first = coin::mint<TEST_COIN>(&mut treasury_cap, 1000000000000, ctx);
+        let first = coin::mint<MOVE_E2E_BASIC>(&mut treasury_cap, 1000000000000, ctx);
         assert!(
-            coin::total_supply<TEST_COIN>(&treasury_cap) == 1000000000000,
+            coin::total_supply<MOVE_E2E_BASIC>(&treasury_cap) == 1000000000000,
             E_BAD_SUPPLY
         );
         assert!(coin::value(&first) == 1000000000000, E_BAD_MINT);
 
-        let second = coin::mint<TEST_COIN>(&mut treasury_cap, 7, ctx);
+        let second = coin::mint<MOVE_E2E_BASIC>(&mut treasury_cap, 7, ctx);
         assert!(
-            coin::total_supply<TEST_COIN>(&treasury_cap) == 1000000000007,
+            coin::total_supply<MOVE_E2E_BASIC>(&treasury_cap) == 1000000000007,
             E_BAD_SUPPLY
         );
 
@@ -91,16 +93,16 @@ module kanari_e2e_tests::move_e2e_basic {
         assert!(coin::value(&first_mut) == 1000000000000, E_BAD_MINT);
 
         // Burning reduces the recorded total supply.
-        let burned = coin::burn<TEST_COIN>(&mut treasury_cap, second);
+        let burned = coin::burn<MOVE_E2E_BASIC>(&mut treasury_cap, second);
         assert!(burned == 7, E_BAD_MINT);
         assert!(
-            coin::total_supply<TEST_COIN>(&treasury_cap) == 1000000000000,
+            coin::total_supply<MOVE_E2E_BASIC>(&treasury_cap) == 1000000000000,
             E_BAD_SUPPLY
         );
 
         // Metadata is mutable through the canonical setters.
-        coin::update_name<TEST_COIN>(&treasury_cap, &mut metadata, string::utf8(b"Renamed"));
-        coin::update_symbol<TEST_COIN>(&treasury_cap, &mut metadata, ascii::string(b"REN"));
+        coin::update_name<MOVE_E2E_BASIC>(&treasury_cap, &mut metadata, string::utf8(b"Renamed"));
+        coin::update_symbol<MOVE_E2E_BASIC>(&treasury_cap, &mut metadata, ascii::string(b"REN"));
 
         let sender = tx_context::sender(ctx);
         transfer::share_object(treasury_cap);

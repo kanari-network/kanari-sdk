@@ -231,6 +231,55 @@ fn format_document_empty_is_noop() {
 }
 
 #[test]
+fn format_document_edit_range_covers_whole_document() {
+    let params = lsp_types::DocumentFormattingParams {
+        text_document: TextDocumentIdentifier { uri: "file:///x.move".parse().unwrap() },
+        options: lsp_types::FormattingOptions {
+            tab_size: 4,
+            insert_spaces: true,
+            properties: Default::default(),
+            trim_trailing_whitespace: None,
+            insert_final_newline: None,
+            trim_final_newlines: None,
+        },
+        work_done_progress_params: Default::default(),
+    };
+    // Apply an edit position to an ASCII/UTF-8 document (LSP columns are
+    // UTF-16 code units; the inputs below are ASCII except where irrelevant).
+    fn apply(text: &str, edit: &lsp_types::TextEdit) -> String {
+        let offset = |pos: lsp_types::Position| -> usize {
+            let mut line_start = 0usize;
+            for _ in 0..pos.line {
+                line_start += text[line_start..].find('\n').unwrap() + 1;
+            }
+            line_start + pos.character as usize
+        };
+        let start = offset(edit.range.start);
+        let end = offset(edit.range.end);
+        format!("{}{}{}", &text[..start], edit.new_text, &text[end..])
+    }
+
+    for text in [
+        // Trailing newline: the edit must include it, otherwise applying the
+        // formatter output leaves a doubled newline. These inputs are the
+        // formatter's own fixture (it inserts blank lines and a final newline).
+        "module james::euro {\n    use kanari_system::coin;\n    use kanari_system::transfer;\n    struct EURO has drop {}\n}",
+        // CRLF input must be fully covered too.
+        "module james::euro {\r\n    use kanari_system::coin;\r\n    use kanari_system::transfer;\r\n    struct EURO has drop {}\r\n}",
+    ] {
+        let edits = format_document(&params, text);
+        assert_eq!(edits.len(), 1, "unformatted input must produce exactly one edit");
+        let applied = apply(text, &edits[0]);
+        assert_eq!(applied, edits[0].new_text, "the edit range must cover the entire document");
+        assert!(!applied.ends_with("\n\n"), "formatting must not add a blank line");
+        assert!(
+            format_document(&params, &applied).is_empty(),
+            "formatting must converge after one pass"
+        );
+    }
+}
+
+#[test]
 fn code_lenses_finds_tests() {
     let params = lsp_types::CodeLensParams {
         text_document: TextDocumentIdentifier { uri: "file:///x.move".parse().unwrap() },

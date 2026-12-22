@@ -14,12 +14,12 @@ module kanari_e2e_tests::move_e2e_comprehensive {
     const E_BAD_BALANCE: u64 = 102;
     const E_BAD_MINT: u64 = 103;
 
-    public struct COMP_COIN has drop {}
+    public struct MOVE_E2E_COMPREHENSIVE has drop {}
 
     /// Shared vault holding a single coin type.
     public struct Vault has key, store {
         id: UID,
-        balance: Balance<COMP_COIN>,
+        balance: Balance<MOVE_E2E_COMPREHENSIVE>,
         owner: address,
         label: String
     }
@@ -38,11 +38,11 @@ module kanari_e2e_tests::move_e2e_comprehensive {
         amount: u64
     }
 
-    /// Create the COMP_COIN currency and fund the sender.
+    /// Create the MOVE_E2E_COMPREHENSIVE currency and fund the sender.
     public entry fun init_comp_coin(ctx: &mut TxContext) {
         let (mut treasury_cap, metadata) = e2e_create(ctx);
         let sender = tx_context::sender(ctx);
-        let minted = coin::mint<COMP_COIN>(&mut treasury_cap, 2000000000000, ctx);
+        let minted = coin::mint<MOVE_E2E_COMPREHENSIVE>(&mut treasury_cap, 2000000000000, ctx);
         transfer::share_object(treasury_cap);
         transfer::share_object(metadata);
         transfer::public_transfer(minted, sender);
@@ -59,7 +59,7 @@ module kanari_e2e_tests::move_e2e_comprehensive {
     /// Deposit coins into the vault and emit a deposit event.
     public entry fun deposit(
         vault: &mut Vault,
-        payment: Coin<COMP_COIN>,
+        payment: Coin<MOVE_E2E_COMPREHENSIVE>,
         ctx: &mut TxContext
     ) {
         let amount = coin::value(&payment);
@@ -74,7 +74,11 @@ module kanari_e2e_tests::move_e2e_comprehensive {
     }
 
     /// Owner-only withdrawal that emits a withdraw event.
-    public fun withdraw(vault: &mut Vault, amount: u64, ctx: &mut TxContext): Coin<COMP_COIN> {
+    public fun withdraw(
+        vault: &mut Vault,
+        amount: u64,
+        ctx: &mut TxContext
+    ): Coin<MOVE_E2E_COMPREHENSIVE> {
         let sender = tx_context::sender(ctx);
         assert!(vault.owner == sender, E_NOT_OWNER);
         assert!(balance::value(&vault.balance) >= amount, E_INSUFFICIENT);
@@ -101,10 +105,12 @@ module kanari_e2e_tests::move_e2e_comprehensive {
         vault.owner
     }
 
-    /// Creates the COMP_COIN currency with the canonical E2E parameters.
-    fun e2e_create(ctx: &mut TxContext): (coin::TreasuryCap<COMP_COIN>, CoinMetadata<COMP_COIN>) {
-        coin::create_currency<COMP_COIN>(
-            COMP_COIN {},
+    /// Creates the MOVE_E2E_COMPREHENSIVE currency with the canonical E2E parameters.
+    fun e2e_create(
+        ctx: &mut TxContext
+    ): (coin::TreasuryCap<MOVE_E2E_COMPREHENSIVE>, CoinMetadata<MOVE_E2E_COMPREHENSIVE>) {
+        coin::create_currency<MOVE_E2E_COMPREHENSIVE>(
+            MOVE_E2E_COMPREHENSIVE {},
             9,
             b"COMP",
             b"Comp Coin",
@@ -118,7 +124,7 @@ module kanari_e2e_tests::move_e2e_comprehensive {
     fun e2e_new_vault(label: vector<u8>, ctx: &mut TxContext): Vault {
         Vault {
             id: object::new(ctx),
-            balance: balance::zero<COMP_COIN>(),
+            balance: balance::zero<MOVE_E2E_COMPREHENSIVE>(),
             owner: tx_context::sender(ctx),
             label: string::utf8(label)
         }
@@ -158,12 +164,12 @@ module kanari_e2e_tests::move_e2e_comprehensive {
 
         assert!(vault_balance(&vault) == 0, E_BAD_BALANCE);
 
-        let payment = coin::mint<COMP_COIN>(&mut treasury_cap, 1000, ctx);
+        let payment = coin::mint<MOVE_E2E_COMPREHENSIVE>(&mut treasury_cap, 1000, ctx);
         deposit(&mut vault, payment, ctx);
         assert!(vault_balance(&vault) == 1000, E_BAD_BALANCE);
 
         // A second deposit accumulates on top of the first.
-        let top_up = coin::mint<COMP_COIN>(&mut treasury_cap, 500, ctx);
+        let top_up = coin::mint<MOVE_E2E_COMPREHENSIVE>(&mut treasury_cap, 500, ctx);
         deposit(&mut vault, top_up, ctx);
         assert!(vault_balance(&vault) == 1500, E_BAD_BALANCE);
 
@@ -176,7 +182,7 @@ module kanari_e2e_tests::move_e2e_comprehensive {
         assert!(coin::value(&rest) == 900, E_BAD_MINT);
         assert!(vault_balance(&vault) == 0, E_BAD_BALANCE);
 
-        coin::destroy_zero(coin::zero<COMP_COIN>(ctx));
+        coin::destroy_zero(coin::zero<MOVE_E2E_COMPREHENSIVE>(ctx));
 
         transfer::share_object(treasury_cap);
         transfer::share_object(metadata);

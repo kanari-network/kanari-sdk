@@ -11,12 +11,17 @@ use kanari_types::gas_coin::GasModule;
 #[test]
 fn engine_in_memory_initialization_and_health() {
     let engine = BlockchainEngine::new_in_memory().expect("in-memory engine ต้องสร้างได้สำเร็จ");
-    // ตรวจสุขภาพ runtime (in-memory ใน testnet strict ต้องใช้ persistent) — ชี้แจงและไม่ assert hard fail
+    // ตรวจสุขภาพ runtime: in-memory อาจไม่ผ่านเฉพาะ guard ที่บังคับ persistent storage
+    // บน network ที่ strict เท่านั้น - error อื่นถือว่า test ต้อง fail
     match engine.validate_runtime_health() {
         Ok(()) => {}
-        Err(e) => eprintln!(
-            "note: validate_runtime_health returned error (expected for in-memory testnet strict): {e:#}"
-        ),
+        Err(e) => {
+            let message = format!("{e:#}");
+            assert!(
+                message.contains("persistent"),
+                "in-memory engine ต้องไม่ fail runtime health ด้วยเหตุอื่นนอกจาก persistent-storage guard: {message}"
+            );
+        }
     }
 
     let report = engine.runtime_health_report();
