@@ -526,6 +526,21 @@ module kanari_governance::governance {
     }
 
     #[test_only]
+    /// Overrides `total_supply` for tests. `execute_proposal` fails closed
+    /// when supply is unconfigured (0), which must stay the production
+    /// default, so tests that exercise execution set it explicitly.
+    public fun set_total_supply_for_testing(state: &mut GovernanceState, total_supply: u64) {
+        state.total_supply = total_supply;
+    }
+
+    #[test_only]
+    /// Overrides `voting_period` for tests, including 0 — the production
+    /// setter rejects 0, so a zero-period state can only be built directly.
+    public fun set_voting_period_for_testing(state: &mut GovernanceState, period: u64) {
+        state.voting_period = period;
+    }
+
+    #[test_only]
     /// A fresh `GovernanceCap` for tests. Has no `drop` — tests must dispose
     /// of it (e.g. `transfer::public_freeze_object`).
     public fun new_cap_for_testing(ctx: &mut TxContext): GovernanceCap {

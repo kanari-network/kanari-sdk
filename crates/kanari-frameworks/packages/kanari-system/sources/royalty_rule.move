@@ -364,7 +364,12 @@ module kanari_system::royalty_rule {
             1_000,
             object::id_from_address(@0xF00D)
         );
-        pay<ROYALTY_RULE, royalty_rule_asset::ROYALTY_RULE_ASSET>(&mut policy, &mut request, &mut donation, &mut ctx);
+        pay<ROYALTY_RULE, royalty_rule_asset::ROYALTY_RULE_ASSET>(
+            &mut policy,
+            &mut request,
+            &mut donation,
+            &mut ctx
+        );
         // 5% of 1_000 = 500bp * 1000 / 10000 = 50 left the payment.
         assert!(coin::value(&donation) == 950, 0);
         // The payout was recorded on the policy, and the hot potato is
@@ -412,7 +417,12 @@ module kanari_system::royalty_rule {
             1_000,
             object::id_from_address(@0xF00D)
         );
-        pay<ROYALTY_RULE, royalty_rule_asset::ROYALTY_RULE_ASSET>(&mut policy, &mut request, &mut payment, &mut ctx);
+        pay<ROYALTY_RULE, royalty_rule_asset::ROYALTY_RULE_ASSET>(
+            &mut policy,
+            &mut request,
+            &mut payment,
+            &mut ctx
+        );
         // Everything below is unreachable at runtime (the `pay` above aborts
         // with E_INSUFFICIENT); it exists because the compiler requires every
         // path to consume the no-`drop` locals before returning. That is the
@@ -447,11 +457,21 @@ module kanari_system::royalty_rule {
             from_id
         );
         let payment = coin::zero<royalty_rule_asset::ROYALTY_RULE_ASSET>(&mut ctx);
-        pay<ROYALTY_RULE, royalty_rule_asset::ROYALTY_RULE_ASSET>(&mut policy, &mut request, &mut payment, &mut ctx);
+        pay<ROYALTY_RULE, royalty_rule_asset::ROYALTY_RULE_ASSET>(
+            &mut policy,
+            &mut request,
+            &mut payment,
+            &mut ctx
+        );
         // Receipt is in place and authoritative; nothing was owed so no coin
         // moved. A second `pay` must abort rather than re-add the receipt.
         assert!(transfer_policy::are_receipts_complete(&policy, &request), 0);
-        pay<ROYALTY_RULE, royalty_rule_asset::ROYALTY_RULE_ASSET>(&mut policy, &mut request, &mut payment, &mut ctx);
+        pay<ROYALTY_RULE, royalty_rule_asset::ROYALTY_RULE_ASSET>(
+            &mut policy,
+            &mut request,
+            &mut payment,
+            &mut ctx
+        );
         // Runtime never reaches this point (the second `pay` aborts with the
         // duplicate-receipt abort of `vec_set::insert`, code 0); the rest of
         // the body consumes the no-`drop` locals as the compiler requires on
@@ -469,7 +489,11 @@ module kanari_system::royalty_rule {
 
 #[test_only]
 module kanari_system::royalty_rule_asset {
+
     struct ROYALTY_RULE_ASSET has key, store, drop {}
 
-    public fun new(): ROYALTY_RULE_ASSET { ROYALTY_RULE_ASSET {} }
+    public fun new(): ROYALTY_RULE_ASSET {
+        ROYALTY_RULE_ASSET {}
+    }
+
 }

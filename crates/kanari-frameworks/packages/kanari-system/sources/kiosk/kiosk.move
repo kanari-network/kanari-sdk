@@ -2187,7 +2187,12 @@ module kanari_system::kiosk {
         ctx: &mut TxContext
     ): TransferRequest<ITEM> {
         let request_ref = &mut request;
-        royalty_rule::pay<ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(policy, request_ref, payment, ctx);
+        royalty_rule::pay<ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            policy,
+            request_ref,
+            payment,
+            ctx
+        );
         request
     }
 
@@ -2195,7 +2200,11 @@ module kanari_system::kiosk {
 
 #[test_only]
 module kanari_system::kiosk_fee_witness {
+
     struct KIOSK_FEE_WITNESS has key, store, drop {}
 
-    public fun new(): KIOSK_FEE_WITNESS { KIOSK_FEE_WITNESS {} }
+    public fun new(): KIOSK_FEE_WITNESS {
+        KIOSK_FEE_WITNESS {}
+    }
+
 }

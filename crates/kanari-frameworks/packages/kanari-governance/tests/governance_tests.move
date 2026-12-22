@@ -133,6 +133,10 @@ module kanari_governance::governance_tests {
     fun test_create_proposal_rejects_zero_voting_period() {
         let ctx = tx_context::dummy();
         let state = governance::new_state_for_testing(&mut ctx);
+        // The proposer-supplied period is ignored (the admin-configured one
+        // in `state` is authoritative), so zero out the state's period to
+        // exercise the `voting_period > 0` guard in `create_proposal`.
+        governance::set_voting_period_for_testing(&mut state, 0);
         let treasury = new_treasury(&mut ctx);
 
         let deposit = coin::mint<KANARI>(&mut treasury, 10_000, &mut ctx);
@@ -381,6 +385,8 @@ module kanari_governance::governance_tests {
     fun test_execute_proposal_passes_with_majority() {
         let ctx = tx_context::dummy();
         let state = governance::new_state_for_testing(&mut ctx);
+        // 10% quorum of 1_000 is 100, well under the 900 staked below.
+        governance::set_total_supply_for_testing(&mut state, 1_000);
         let treasury = new_treasury(&mut ctx);
         let deposit = coin::mint<KANARI>(&mut treasury, 10_000, &mut ctx);
         let bob_ctx = tx_context::new_from_hint(BOB, 1, 0, 0, 0);
@@ -424,6 +430,8 @@ module kanari_governance::governance_tests {
     fun test_execute_proposal_fails_when_no_votes_win() {
         let ctx = tx_context::dummy();
         let state = governance::new_state_for_testing(&mut ctx);
+        // Quorum is met (700 >= 100), so only the no-majority is decisive.
+        governance::set_total_supply_for_testing(&mut state, 1_000);
         let treasury = new_treasury(&mut ctx);
         let deposit = coin::mint<KANARI>(&mut treasury, 10_000, &mut ctx);
         let bob_ctx = tx_context::new_from_hint(BOB, 1, 0, 0, 0);
@@ -493,6 +501,7 @@ module kanari_governance::governance_tests {
     fun test_execute_proposal_cannot_run_twice() {
         let ctx = tx_context::dummy();
         let state = governance::new_state_for_testing(&mut ctx);
+        governance::set_total_supply_for_testing(&mut state, 1_000);
         let treasury = new_treasury(&mut ctx);
         let deposit = coin::mint<KANARI>(&mut treasury, 10_000, &mut ctx);
         let proposal = governance::new_proposal_for_testing(
@@ -662,6 +671,7 @@ module kanari_governance::governance_tests {
     fun test_withdraw_deposit_returns_deposit_after_execution() {
         let ctx = tx_context::dummy();
         let state = governance::new_state_for_testing(&mut ctx);
+        governance::set_total_supply_for_testing(&mut state, 1_000);
         let treasury = new_treasury(&mut ctx);
         let sender = tx_context::sender(&ctx);
         let deposit = coin::mint<KANARI>(&mut treasury, 10_000, &mut ctx);
@@ -713,6 +723,7 @@ module kanari_governance::governance_tests {
     fun test_withdraw_deposit_only_the_creator() {
         let ctx = tx_context::dummy();
         let state = governance::new_state_for_testing(&mut ctx);
+        governance::set_total_supply_for_testing(&mut state, 1_000);
         let treasury = new_treasury(&mut ctx);
         let deposit = coin::mint<KANARI>(&mut treasury, 10_000, &mut ctx);
         let proposal = governance::new_proposal_for_testing(

@@ -146,6 +146,14 @@ impl Keystore {
         f: impl FnOnce(&mut Keystore) -> Result<(), KeystoreError>,
     ) -> Result<Keystore, KeystoreError> {
         let keystore_path = keystore_path.into();
+        // Fail fast on an existing symlink/non-regular target before parent
+        // hardening: `ensure_parent_dir` verifies the parent directory's
+        // mode/ACL first (e.g. a keystore path directly in a shared `/tmp`
+        // would report the parent-mode error instead of "must be a regular
+        // file"), and it must not chmod a shared parent for a target it is
+        // about to reject anyway. This is only a rejection pre-check — the
+        // existence decision is re-made under the lock below.
+        let _ = Self::existing_regular_keystore_file(&keystore_path)?;
         storage::ensure_parent_dir(&keystore_path)?;
         let _guard = storage::acquire_exclusive_lock(&keystore_path)?;
 

@@ -151,7 +151,16 @@ module kanari_system::dynamic_object_field {
         if (!exists_(object, name)) return option::none();
         // The stored field is keyed by `Wrapper<Name>` (see `add`): passing
         // the raw name derives a different field id and aborts.
-        option::some(object::id_from_address(field_id(object, Wrapper { name })))
+        option::some(
+            object::id_from_address(
+                field_id(
+                    object,
+                    Wrapper {
+                        name
+                    }
+                )
+            )
+        )
     }
 
     /// Live child object addresses of `object` in insertion order.
