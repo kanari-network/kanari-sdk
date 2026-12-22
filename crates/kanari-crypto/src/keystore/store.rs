@@ -146,11 +146,13 @@ impl Keystore {
         f: impl FnOnce(&mut Keystore) -> Result<(), KeystoreError>,
     ) -> Result<Keystore, KeystoreError> {
         let keystore_path = keystore_path.into();
-        let exists = Self::existing_regular_keystore_file(&keystore_path)?;
         storage::ensure_parent_dir(&keystore_path)?;
         let _guard = storage::acquire_exclusive_lock(&keystore_path)?;
 
-        let mut keystore = if exists {
+        // Decide existence only while holding the lock: a pre-lock check is
+        // stale by the time the lock is granted, and a concurrent first
+        // writer would have its keystore silently overwritten.
+        let mut keystore = if Self::existing_regular_keystore_file(&keystore_path)? {
             Self::read_locked(&keystore_path)?
         } else {
             Keystore::with_storage_path(Some(keystore_path.clone()))

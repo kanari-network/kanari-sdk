@@ -376,12 +376,17 @@ fn prop_fuzz_keystore_load_never_panics() {
 #[test]
 fn prop_fuzz_encrypt_tamper_rejects() {
     use kanari_crypto::EncryptedData;
-    proptest!(crypto_fuzz_config(), |(plaintext: Vec<u8>, tamper_idx: u8, tamper_byte: u8)| {
+    // Every case runs the deliberately-slow Argon2id KDF (encrypt + tampered
+    // decrypt), so keep the case count small; the tamper matrix, not the case
+    // count, is what this test covers.
+    let mut config = crypto_fuzz_config();
+    config.cases = config.cases.min(4);
+    proptest!(config, |(plaintext: Vec<u8>, tamper_idx: u8)| {
         prop_assume!(!plaintext.is_empty() && plaintext.len() <= 512);
         let password = "SecurePass123!xY9";
         let encrypted = encrypt_data(&plaintext, password).expect("encrypt");
-        let decrypted = decrypt_data(&encrypted, password).expect("decrypt");
-        prop_assert_eq!(&decrypted, &plaintext);
+        // Roundtrip correctness is covered by prop_fuzz_encryption_roundtrip;
+        // skip a second KDF here.
 
         // Tamper one field at a time.
         let mut v = serde_json::to_value(&encrypted).unwrap();

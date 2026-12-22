@@ -464,3 +464,18 @@ fn test_wallet_storage_record_roundtrip_preserves_fields() {
     assert_eq!(restored.private_key, wallet.private_key);
     assert_eq!(restored.seed_phrase, wallet.seed_phrase);
 }
+
+#[test]
+fn validated_curve_cache_is_invalidated_when_key_fields_change() {
+    // The key fields are public; a cache keyed only by curve would keep
+    // authorizing an old key after the wallet was mutated.
+    let (mut wallet, _password) = create_test_wallet();
+    let cached = wallet.validated_signing_curve().expect("valid wallet");
+
+    wallet.private_key = zeroize::Zeroizing::new("00".to_string());
+    let revalidated = wallet.validated_signing_curve();
+    assert!(
+        revalidated.is_err(),
+        "mutated key must be re-validated, not answered from the cache ({cached:?})"
+    );
+}

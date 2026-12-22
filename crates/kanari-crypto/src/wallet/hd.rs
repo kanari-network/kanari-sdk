@@ -2,6 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! HD-wallet and mnemonic management helpers.
+//!
+//! ## Mnemonic derivation migration
+//!
+//! `derive_keypair_from_mnemonic` (the Kotlin/Flutter FFI entry point) now
+//! derives through the HD path domain (`Kanari-HD-v2`, default Kanari path
+//! `m/44'/637'/0'/0/0`, see [`hd_wallet::derive_keypair_from_path`]), the same
+//! derivation used by [`create_hd_wallet`] and the wallet/CLI path API. It
+//! previously derived from the raw BIP39 seed under the legacy
+//! `Kanari-Mnemonic-v2` domain, so **addresses created before the migration do
+//! not reproduce from the same mnemonic**.
+//!
+//! To restore an old address, derive with the legacy domain instead: compute
+//! the BIP39 seed (`bip39::Mnemonic::to_seed("")`, 64 bytes) and call
+//! `kanari_crypto::keys::keypair_from_seed` (exposed by the Kotlin binding as
+//! `derive_keypair_from_seed_api`), or call
+//! `kanari_crypto::keys::keypair_from_mnemonic` directly. Both reproduce the
+//! pre-migration keypair; the HD path above does not.
 
 use super::{Wallet, WalletError, save_wallet, validation};
 use crate::{Keystore, compression, encryption, hd_wallet};
@@ -54,8 +71,11 @@ pub fn create_hd_wallet(
 ) -> Result<Wallet, WalletError> {
     let mnemonic_phrase = load_mnemonic(password)?;
 
+    // BIP39 passphrase is independent of the keystore password: using the
+    // password here made derived addresses change on password rotation and
+    // disagree with the Flutter/Kotlin/keytool paths, which pass "".
     let key_pair =
-        hd_wallet::derive_keypair_from_path(&mnemonic_phrase, password, derivation_path, curve)?;
+        hd_wallet::derive_keypair_from_path(&mnemonic_phrase, "", derivation_path, curve)?;
 
     let address = AccountAddress::from_str(&key_pair.address)
         .map_err(|e| WalletError::SerializationError(format!("Invalid derived address: {e}")))?;
@@ -122,8 +142,10 @@ pub fn save_mnemonic_to_keystore(
         }
     }
 
-    let compressed_data = compression::compress_data(mnemonic.as_bytes())
-        .map_err(|e| WalletError::SerializationError(format!("Compression error: {e}")))?;
+    let compressed_data = zeroize::Zeroizing::new(
+        compression::compress_data(mnemonic.as_bytes())
+            .map_err(|e| WalletError::SerializationError(format!("Compression error: {e}")))?,
+    );
 
     let encrypted_data = encryption::encrypt_data(&compressed_data, password)
         .map_err(|e| WalletError::EncryptionError(e.to_string()))?;
@@ -160,8 +182,13 @@ pub fn load_mnemonic_from_keystore(
     let mut decompressed_data = compression::decompress_data(&decrypted)
         .map_err(|e| WalletError::DecryptionError(format!("Failed to decompress mnemonic: {e}")))?;
 
-    let mnemonic = String::from_utf8(decompressed_data.clone())
-        .map_err(|e| WalletError::DecryptionError(format!("Invalid UTF-8 in mnemonic: {e}")))?;
+    let mnemonic = match std::str::from_utf8(&decompressed_data) {
+        Ok(text) => text.to_string(),
+        Err(e) => {
+            zeroize::Zeroize::zeroize(&mut decompressed_data);
+            return Err(WalletError::DecryptionError(format!("Invalid UTF-8 in mnemonic: {e}")));
+        }
+    };
     zeroize::Zeroize::zeroize(&mut decompressed_data);
     Ok(zeroize::Zeroizing::new(mnemonic))
 }

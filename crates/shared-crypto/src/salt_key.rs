@@ -83,15 +83,33 @@ pub enum SaltKeyError {
 }
 
 /// Result of loading or creating the key file.
-#[derive(Debug)]
 pub struct LoadedSaltKey {
-    /// 32-byte master key (caller owns zeroization).
+    /// 32-byte master key. Copied out by callers (the array is `Copy`) but
+    /// zeroized when this value drops.
     pub key: [u8; 32],
     /// A fresh key was generated on this call.
     pub created: bool,
     /// A legacy plaintext key file was migrated to encrypted form
     /// (same key bytes, addresses unchanged).
     pub migrated_legacy_plaintext: bool,
+}
+
+impl Drop for LoadedSaltKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key);
+    }
+}
+
+/// Never print the master key: one `{:?}` in a log line would leak the
+/// root secret of every zkLogin address.
+impl std::fmt::Debug for LoadedSaltKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedSaltKey")
+            .field("key", &"REDACTED")
+            .field("created", &self.created)
+            .field("migrated_legacy_plaintext", &self.migrated_legacy_plaintext)
+            .finish()
+    }
 }
 
 /// Default key path: `<chain data dir>/../kanari-zklogin-salt/salt-master.key`.
@@ -154,6 +172,10 @@ pub fn resolve_passphrase() -> Result<Option<Zeroizing<String>>, SaltKeyError> {
                     return Err(SaltKeyError::PassphraseFilePermissions(path));
                 }
             }
+            // Windows: the file must be owner-only too. The passphrase is the
+            // only secret protecting the master key file.
+            #[cfg(windows)]
+            verify_passphrase_file_acl(&path)?;
             let raw = std::fs::read_to_string(&path)
                 .map_err(|source| SaltKeyError::PassphraseFile { path: path.clone(), source })?;
             let trimmed = raw.trim();
@@ -164,6 +186,30 @@ pub fn resolve_passphrase() -> Result<Option<Zeroizing<String>>, SaltKeyError> {
         }
         (None, None) => Ok(None),
     }
+}
+
+/// Verify on Windows that the passphrase file is readable only by its owner.
+///
+/// Uses `icacls` (available on every supported Windows) plus the shared ACL
+/// evaluator. Fails closed on any unexpected ACE or command failure.
+#[cfg(windows)]
+fn verify_passphrase_file_acl(path: &str) -> Result<(), SaltKeyError> {
+    let output = std::process::Command::new("icacls").arg(path).output().map_err(|error| {
+        SaltKeyError::Permissions {
+            path: path.to_string(),
+            reason: format!("icacls failed to run: {error}"),
+        }
+    })?;
+    if !output.status.success() {
+        return Err(SaltKeyError::Permissions {
+            path: path.to_string(),
+            reason: "icacls returned an error".to_string(),
+        });
+    }
+    let acl_text = String::from_utf8_lossy(&output.stdout);
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    kanari_crypto::fuzz_eval_windows_icacls_acl(&acl_text, &user)
+        .map_err(|_| SaltKeyError::PassphraseFilePermissions(path.to_string()))
 }
 
 /// SHA-256 fingerprint of the master key (hex). Safe to print, log, and
@@ -212,26 +258,7 @@ pub fn load_or_create(
     passphrase: Option<&str>,
 ) -> Result<LoadedSaltKey, SaltKeyError> {
     if path.exists() {
-        let text = read_text(path)?;
-        if parse_encrypted(&text)?.is_some() {
-            let pass = passphrase.ok_or(SaltKeyError::Locked)?;
-            let key = decrypt_master_key(&text, pass)?;
-            return Ok(LoadedSaltKey { key, created: false, migrated_legacy_plaintext: false });
-        }
-        if let Some(key) = parse_plaintext_hex(&text) {
-            let pass = passphrase.ok_or_else(|| {
-                SaltKeyError::Malformed(format!(
-                    "{} is a legacy plaintext key file; set {PASSPHRASE_ENV} (or \
-                     {PASSPHRASE_FILE_ENV}) to migrate it to encrypted form (same key material, \
-                     addresses unchanged)",
-                    path.display()
-                ))
-            })?;
-            let contents = encrypt_master_key(&key, pass)?;
-            write_key_file(path, &contents)?;
-            return Ok(LoadedSaltKey { key, created: false, migrated_legacy_plaintext: true });
-        }
-        return Err(SaltKeyError::Malformed(path.display().to_string()));
+        return load_existing(path, passphrase);
     }
 
     let pass = passphrase.ok_or(SaltKeyError::MissingPassphrase)?;
@@ -242,8 +269,39 @@ pub fn load_or_create(
             .map_err(|source| SaltKeyError::Write { path: parent.display().to_string(), source })?;
     }
     let contents = encrypt_master_key(&key, pass)?;
-    write_key_file(path, &contents)?;
-    Ok(LoadedSaltKey { key, created: true, migrated_legacy_plaintext: false })
+    match write_key_file(path, &contents, KeyFileWriteMode::CreateNew)? {
+        KeyFileWriteOutcome::Created => {
+            Ok(LoadedSaltKey { key, created: true, migrated_legacy_plaintext: false })
+        }
+        // Another process created the key while we were generating ours.
+        // Never overwrite it: its derived addresses are already in use, so
+        // adopt the winner's key instead.
+        KeyFileWriteOutcome::AlreadyExists => load_existing(path, passphrase),
+    }
+}
+
+/// Load (and possibly migrate) an existing key file.
+fn load_existing(path: &Path, passphrase: Option<&str>) -> Result<LoadedSaltKey, SaltKeyError> {
+    let text = read_text(path)?;
+    if parse_encrypted(&text)?.is_some() {
+        let pass = passphrase.ok_or(SaltKeyError::Locked)?;
+        let key = decrypt_master_key(&text, pass)?;
+        return Ok(LoadedSaltKey { key, created: false, migrated_legacy_plaintext: false });
+    }
+    if let Some(key) = parse_plaintext_hex(&text) {
+        let pass = passphrase.ok_or_else(|| {
+            SaltKeyError::Malformed(format!(
+                "{} is a legacy plaintext key file; set {PASSPHRASE_ENV} (or \
+                 {PASSPHRASE_FILE_ENV}) to migrate it to encrypted form (same key material, \
+                 addresses unchanged)",
+                path.display()
+            ))
+        })?;
+        let contents = encrypt_master_key(&key, pass)?;
+        write_key_file(path, &contents, KeyFileWriteMode::Replace)?;
+        return Ok(LoadedSaltKey { key, created: false, migrated_legacy_plaintext: true });
+    }
+    Err(SaltKeyError::Malformed(path.display().to_string()))
 }
 
 fn read_text(path: &Path) -> Result<String, SaltKeyError> {
@@ -278,20 +336,46 @@ fn decrypt_master_key(text: &str, passphrase: &str) -> Result<[u8; 32], SaltKeyE
         serde_json::from_str(text.trim()).map_err(|_| SaltKeyError::WrongPassphrase)?;
     let mut bytes =
         decrypt_data(&encrypted, passphrase).map_err(|_| SaltKeyError::WrongPassphrase)?;
-    let out: [u8; 32] = bytes.as_slice().try_into().map_err(|_| SaltKeyError::WrongLength)?;
+    let parsed: Result<[u8; 32], _> = bytes.as_slice().try_into();
     zeroize::Zeroize::zeroize(&mut bytes);
-    Ok(out)
+    parsed.map_err(|_| SaltKeyError::WrongLength)
+}
+
+/// Whether the key file must be created exclusively or may be replaced.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyFileWriteMode {
+    /// Publish only if no key file exists (first-start race safety).
+    CreateNew,
+    /// Replace the existing file (legacy migration: same key material).
+    Replace,
+}
+
+enum KeyFileWriteOutcome {
+    Created,
+    AlreadyExists,
 }
 
 /// Write the encrypted document atomically with hardened permissions.
 ///
 /// A sibling temp file is written, permissions are restricted, and only
-/// then is it renamed over the target. On failure the temp file is
-/// removed and any existing key file is left untouched.
-fn write_key_file(path: &Path, contents: &str) -> Result<(), SaltKeyError> {
-    let tmp = path.with_extension("key.tmp");
+/// then is it published. On failure the temp file is removed and any
+/// existing key file is left untouched. In [`KeyFileWriteMode::CreateNew`]
+/// the publish step never overwrites a concurrent winner.
+fn write_key_file(
+    path: &Path,
+    contents: &str,
+    mode: KeyFileWriteMode,
+) -> Result<KeyFileWriteOutcome, SaltKeyError> {
+    // Unique per writer: a shared temp path lets one process delete or
+    // re-harden a sibling's temp file mid-write.
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let tmp = path.with_extension(format!("key.{unique}.tmp"));
     let write_err = |source| SaltKeyError::Write { path: tmp.display().to_string(), source };
-    let _ = std::fs::remove_file(&tmp);
 
     #[cfg(unix)]
     {
@@ -315,11 +399,54 @@ fn write_key_file(path: &Path, contents: &str) -> Result<(), SaltKeyError> {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
-    std::fs::rename(&tmp, path).map_err(|source| {
-        let _ = std::fs::remove_file(&tmp);
-        SaltKeyError::Write { path: path.display().to_string(), source }
-    })?;
-    Ok(())
+
+    if mode == KeyFileWriteMode::Replace {
+        std::fs::rename(&tmp, path).map_err(|source| {
+            let _ = std::fs::remove_file(&tmp);
+            SaltKeyError::Write { path: path.display().to_string(), source }
+        })?;
+        return Ok(KeyFileWriteOutcome::Created);
+    }
+
+    // Create-if-absent publish: a hard link appears atomically and fails
+    // when the target already exists (rename would silently overwrite).
+    match std::fs::hard_link(&tmp, path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(KeyFileWriteOutcome::Created)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(KeyFileWriteOutcome::AlreadyExists)
+        }
+        Err(_) => {
+            // Filesystem without hard links: exclusive create + copy.
+            let mut target = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Ok(KeyFileWriteOutcome::AlreadyExists);
+                }
+                Err(source) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(SaltKeyError::Write { path: path.display().to_string(), source });
+                }
+            };
+            let copy_err =
+                |source| SaltKeyError::Write { path: path.display().to_string(), source };
+            let mut source_file = std::fs::File::open(&tmp).map_err(copy_err)?;
+            std::io::copy(&mut source_file, &mut target).map_err(copy_err)?;
+            target.sync_all().map_err(copy_err)?;
+            drop(target);
+            let _ = std::fs::remove_file(&tmp);
+            harden_permissions(path)?;
+            Ok(KeyFileWriteOutcome::Created)
+        }
+    }
 }
 
 /// Restrict the key file to the owning user.

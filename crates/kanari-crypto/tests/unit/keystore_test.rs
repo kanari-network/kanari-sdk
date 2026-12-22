@@ -266,6 +266,49 @@ fn test_validate_detects_corrupted_entry_via_helper() {
 }
 
 #[test]
+fn test_keystore_transact_rechecks_existence_under_lock() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path().join("kanari-fresh.keystore");
+    assert!(!path.exists());
+
+    // Hold the exclusive lock, then let a transact() caller run: it must
+    // block on the lock, not decide "file does not exist" beforehand.
+    let guard = crate::keystore::storage::acquire_exclusive_lock(&path).unwrap();
+    let path_clone = path.clone();
+    let (started_tx, started_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let encrypted = create_test_encrypted_data();
+        Keystore::transact(&path_clone, |ks| {
+            ks.keys.insert("0x000b".to_string(), encrypted);
+            Ok(())
+        })
+    });
+    started_rx.recv().unwrap();
+    // Give the thread time to reach (and block on) the lock. If it is still
+    // encrypting, the test still passes: it only runs after the file exists.
+    thread::sleep(Duration::from_millis(100));
+
+    // Publish a keystore containing another key while the lock is held.
+    let mut keystore = Keystore::with_storage_path(Some(path.clone()));
+    keystore.keys.insert("0x000a".to_string(), create_test_encrypted_data());
+    keystore.write_locked(&path).unwrap();
+    drop(guard);
+
+    handle.join().unwrap().unwrap();
+    let loaded = Keystore::load_from_path(&path).unwrap();
+    assert!(
+        loaded.keys.contains_key("0x000a"),
+        "a concurrent first writer must not be silently overwritten"
+    );
+    assert!(loaded.keys.contains_key("0x000b"));
+}
+
+#[test]
 fn test_keystore_transact_prevents_lost_updates_and_keeps_lock_file() {
     use std::sync::{Arc, Barrier};
     use std::thread;

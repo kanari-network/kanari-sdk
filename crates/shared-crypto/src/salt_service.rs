@@ -98,11 +98,17 @@ pub fn derive_salt(master_key: &[u8; 32], iss: &str, aud: &str, sub: &str) -> [u
         let mut inner = Sha256::new();
         inner.update(ipad);
         inner.update(msg);
-        let inner_hash = inner.finalize();
+        let mut inner_hash = inner.finalize();
         let mut outer = Sha256::new();
         outer.update(opad);
         outer.update(inner_hash);
-        outer.finalize().into()
+        let result = outer.finalize().into();
+        // The pads are the key XOR public constants: key-equivalent material
+        // must not be left on the stack.
+        zeroize::Zeroize::zeroize(&mut ipad);
+        zeroize::Zeroize::zeroize(&mut opad);
+        zeroize::Zeroize::zeroize(&mut inner_hash);
+        result
     }
     let mut msg =
         Vec::with_capacity(SALT_DERIVE_DOMAIN.len() + 24 + iss.len() + aud.len() + sub.len());
@@ -137,8 +143,14 @@ impl SaltService {
         allowed_issuers: &[String],
         allowed_audiences: &[String],
         now_unix_secs: u64,
+        current_epoch: u64,
     ) -> Result<[u8; 32], SignatureError> {
         if allowed_issuers.is_empty() || allowed_audiences.is_empty() {
+            return Err(SignatureError::VerificationFailed);
+        }
+        // The ephemeral key is bound to `max_epoch`: an expired session must
+        // not be replayable just because the JWT has not expired yet.
+        if req.max_epoch < current_epoch {
             return Err(SignatureError::VerificationFailed);
         }
         // (1) JWT against chain-pinned keys, nonce bound to this session.
@@ -154,20 +166,22 @@ impl SaltService {
                     Some(&expected_nonce),
                     now_unix_secs,
                 ) {
-                    verified = Some(claims);
+                    // Keep the (issuer, audience) pair that was actually
+                    // verified: the token's `aud` may be an array and its
+                    // first element is not necessarily the allow-listed one.
+                    verified = Some((claims, aud.clone()));
                     break 'outer;
                 }
             }
         }
-        let claims = verified.ok_or(SignatureError::VerificationFailed)?;
+        let (claims, aud) = verified.ok_or(SignatureError::VerificationFailed)?;
 
         // (2) Possession of the ephemeral secret bound in the nonce.
         let msg = salt_service_signing_message(&req.jwt);
         EphemeralKeypair::verify(&req.ephemeral_pubkey, &msg, &req.ephemeral_sig)?;
 
-        // (3) Derive deterministically from the master key (stateless).
-        let aud =
-            claims.aud.as_vec().into_iter().next().ok_or(SignatureError::VerificationFailed)?;
+        // (3) Derive deterministically from the master key (stateless), from
+        // the audience that was verified - never a client-chosen array order.
         Ok(derive_salt(&self.master_key, &claims.iss, &aud, &claims.sub))
     }
 }
@@ -226,13 +240,16 @@ mod tests {
         let audiences = vec![AUD.to_string()];
         let mut svc = fixture_service();
 
-        let salt1 = svc.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000).unwrap();
-        let salt2 = svc.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000).unwrap();
+        let salt1 = svc.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000, 0).unwrap();
+        let salt2 = svc.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000, 0).unwrap();
         assert_eq!(salt1, salt2);
         // Stateless derivation: a fresh service with the same master key
         // derives the identical salt (any-device recovery).
         let mut svc2 = fixture_service();
-        assert_eq!(salt1, svc2.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000).unwrap());
+        assert_eq!(
+            salt1,
+            svc2.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000, 0).unwrap()
+        );
         // And it equals the documented HMAC derivation exactly.
         assert_eq!(salt1, derive_salt(&[3u8; 32], ISS, AUD, SUB));
     }
@@ -244,9 +261,9 @@ mod tests {
         let issuers = vec![ISS.to_string()];
         let audiences = vec![AUD.to_string()];
         let mut svc = fixture_service();
-        let salt = svc.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000).unwrap();
+        let salt = svc.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000, 0).unwrap();
         let mut wrong = SaltService::new([4u8; 32]);
-        let other = wrong.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000).unwrap();
+        let other = wrong.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000, 0).unwrap();
         assert_ne!(salt, other, "salt must be unforgeable without the master key");
     }
 
@@ -261,17 +278,17 @@ mod tests {
         // Wrong ephemeral signature (signed a different message).
         let mut bad_sig = req.clone();
         bad_sig.ephemeral_sig = kp.sign(b"not the salt message").unwrap();
-        assert!(svc.resolve_salt(&bad_sig, &jwks, &issuers, &audiences, 1_000_000).is_err());
+        assert!(svc.resolve_salt(&bad_sig, &jwks, &issuers, &audiences, 1_000_000, 0).is_err());
 
         // Wrong randomness => nonce claim mismatch.
         let mut bad_rand = req.clone();
         bad_rand.randomness = [8u8; 32];
-        assert!(svc.resolve_salt(&bad_rand, &jwks, &issuers, &audiences, 1_000_000).is_err());
+        assert!(svc.resolve_salt(&bad_rand, &jwks, &issuers, &audiences, 1_000_000, 0).is_err());
 
         // Wrong epoch => nonce mismatch.
         let mut bad_epoch = req.clone();
         bad_epoch.max_epoch = MAX_EPOCH + 1;
-        assert!(svc.resolve_salt(&bad_epoch, &jwks, &issuers, &audiences, 1_000_000).is_err());
+        assert!(svc.resolve_salt(&bad_epoch, &jwks, &issuers, &audiences, 1_000_000, 0).is_err());
 
         // Tampered JWT payload byte => RS256 verification fails.
         let mut bad_jwt = req.clone();
@@ -279,14 +296,14 @@ mod tests {
         let pos = jwt_chars.len() / 2;
         jwt_chars[pos] = if jwt_chars[pos] == 'A' { 'B' } else { 'A' };
         bad_jwt.jwt = jwt_chars.into_iter().collect();
-        assert!(svc.resolve_salt(&bad_jwt, &jwks, &issuers, &audiences, 1_000_000).is_err());
+        assert!(svc.resolve_salt(&bad_jwt, &jwks, &issuers, &audiences, 1_000_000, 0).is_err());
 
         // Non-allow-listed audience.
         let other_aud = vec!["someone-elses-client".to_string()];
-        assert!(svc.resolve_salt(&req, &jwks, &issuers, &other_aud, 1_000_000).is_err());
+        assert!(svc.resolve_salt(&req, &jwks, &issuers, &other_aud, 1_000_000, 0).is_err());
 
         // The honest request still resolves after every failing axis.
-        assert!(svc.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000).is_ok());
+        assert!(svc.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000, 0).is_ok());
     }
 
     #[test]

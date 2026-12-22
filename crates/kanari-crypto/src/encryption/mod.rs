@@ -407,9 +407,15 @@ pub fn decrypt_string_zeroizing(
     password: &str,
 ) -> Result<zeroize::Zeroizing<String>, EncryptionError> {
     let mut bytes = decrypt_data(encrypted, password)?;
-    let s = std::str::from_utf8(&bytes)
-        .map_err(|e| EncryptionError::InvalidFormat(e.to_string()))?
-        .to_owned();
+    let s = match std::str::from_utf8(&bytes) {
+        Ok(s) => s.to_owned(),
+        Err(e) => {
+            // Zeroize before the early return: the error only carries the
+            // UTF-8 diagnostic, but the buffer holds decrypted plaintext.
+            bytes.zeroize();
+            return Err(EncryptionError::InvalidFormat(e.to_string()));
+        }
+    };
     bytes.zeroize();
     Ok(zeroize::Zeroizing::new(s))
 }
