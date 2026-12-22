@@ -127,6 +127,24 @@ impl PtbCommand {
             PtbCommand::Publish { .. } | PtbCommand::Upgrade { .. } => Vec::new(),
         }
     }
+
+    /// Mutable counterpart of [`Self::all_args`], same evaluation order.
+    pub fn all_args_mut(&mut self) -> Vec<&mut PtbArg> {
+        match self {
+            PtbCommand::MoveCall(call) => call.args.iter_mut().collect(),
+            PtbCommand::TransferObjects { objects, address, .. } => {
+                objects.iter_mut().chain(std::iter::once(address)).collect()
+            }
+            PtbCommand::SplitCoins { coin, amounts, .. } => {
+                std::iter::once(coin).chain(amounts.iter_mut()).collect()
+            }
+            PtbCommand::MergeCoins { destination, sources, .. } => {
+                std::iter::once(destination).chain(sources.iter_mut()).collect()
+            }
+            PtbCommand::MakeMoveVec { elements, .. } => elements.iter_mut().collect(),
+            PtbCommand::Publish { .. } | PtbCommand::Upgrade { .. } => Vec::new(),
+        }
+    }
 }
 
 /// One Move call inside a programmable transaction block (PTB v1).
@@ -635,13 +653,50 @@ impl PtbBuilder {
     /// Finish the block as an unsigned programmable transaction. Gas
     /// payment stays unset unless provided, so the RPC build endpoint can
     /// still select it.
-    pub fn build(self) -> super::Transaction {
+    pub fn build(mut self) -> super::Transaction {
+        self.remap_input_indices();
         super::Transaction::Programmable {
             sender: self.sender,
             commands: self.commands,
             gas_payment: self.gas_payment,
             gas_limit: self.gas_limit,
             gas_price: self.gas_price,
+        }
+    }
+
+    /// `object_input` hands out *registration-order* indices, but the executor
+    /// resolves `PtbArg::Input(i)` positionally in the flattened per-command
+    /// input union, which is *first-reference* order. Remap every `Input` to
+    /// the union position of the object it was registered for, so a command
+    /// can never bind a different signed object than the one it named.
+    fn remap_input_indices(&mut self) {
+        if self.tx_object_inputs.is_empty() {
+            return;
+        }
+        let union_ids: Vec<&str> = self
+            .commands
+            .iter()
+            .flat_map(|command| command.object_inputs().iter())
+            .map(|input| input.object_ref.object_id.as_str())
+            .collect();
+        let positions: Vec<Option<u16>> = self
+            .tx_object_inputs
+            .iter()
+            .map(|input| {
+                union_ids
+                    .iter()
+                    .position(|id| *id == input.object_ref.object_id)
+                    .and_then(|position| u16::try_from(position).ok())
+            })
+            .collect();
+        for command in &mut self.commands {
+            for arg in command.all_args_mut() {
+                if let PtbArg::Input(index) = arg
+                    && let Some(Some(position)) = positions.get(*index as usize)
+                {
+                    *index = *position;
+                }
+            }
         }
     }
 }

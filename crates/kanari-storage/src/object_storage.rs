@@ -109,6 +109,10 @@ impl StoredObject {
 
 struct InnerState {
     objects: BTreeMap<String, StoredObject>,
+    /// Bumped on every mutation. `get_object` loads from the store outside
+    /// the lock; it only caches the loaded value when this counter is
+    /// unchanged, so a concurrent delete/store can never be resurrected.
+    generation: u64,
 }
 
 pub struct ObjectStorage {
@@ -135,7 +139,7 @@ impl ObjectStorage {
 
     fn new() -> Self {
         Self {
-            state: Arc::new(RwLock::new(InnerState { objects: BTreeMap::new() })),
+            state: Arc::new(RwLock::new(InnerState { objects: BTreeMap::new(), generation: 0 })),
             persistent: None,
         }
     }
@@ -165,19 +169,28 @@ impl ObjectStorage {
 
         let object_prefix = crate::keys::OBJECT_KEY_PREFIX;
         for (key, bytes) in store.logical_entries_filtered(|k| k.starts_with(object_prefix))? {
-            let id = std::str::from_utf8(&key[object_prefix.len()..])
-                .map_err(|_| anyhow::anyhow!("object key is not valid UTF-8"))?
-                .to_string();
+            let raw_id = std::str::from_utf8(&key[object_prefix.len()..])
+                .map_err(|_| anyhow::anyhow!("object key is not valid UTF-8"))?;
+            // The cache is queried by canonical id only: normalize legacy
+            // spellings so every record is reachable (a non-canonical key
+            // would otherwise be counted but never served).
+            let id = crate::ids::canonical_object_id(raw_id)
+                .ok_or_else(|| anyhow::anyhow!("object record has an invalid key: {raw_id}"))?;
             let mut object: StoredObject = bcs::from_bytes(&bytes)
                 .map_err(|e| anyhow::anyhow!("failed to decode object {id}: {e}"))?;
+            if object.id != id {
+                // The payload id must agree with its key; a raw/short spelling
+                // is normalized to the canonical one.
+                object.id = id.clone();
+            }
             object.normalize_owner();
             if objects_map.insert(id.clone(), object).is_some() {
-                anyhow::bail!("duplicate object record for {id}");
+                anyhow::bail!("duplicate object record for {id} (raw key {raw_id})");
             }
         }
 
         Ok(Self {
-            state: Arc::new(RwLock::new(InnerState { objects: objects_map })),
+            state: Arc::new(RwLock::new(InnerState { objects: objects_map, generation: 0 })),
             persistent: Some(store),
         })
     }
@@ -209,7 +222,11 @@ impl ObjectStorage {
         }
 
         // Publish to the live cache only after the persistent write succeeded.
-        crate::sync::rw_write_or_recover(&self.state).objects.insert(id, obj);
+        {
+            let mut state = crate::sync::rw_write_or_recover(&self.state);
+            state.objects.insert(id, obj);
+            state.generation = state.generation.wrapping_add(1);
+        }
 
         drop(transaction_guard);
         Ok(())
@@ -221,7 +238,11 @@ impl ObjectStorage {
     fn refresh_cached_object(&self, mut obj: StoredObject) {
         obj.normalize_owner();
         let id = obj.id.clone();
-        crate::sync::rw_write_or_recover(&self.state).objects.insert(id, obj);
+        {
+            let mut state = crate::sync::rw_write_or_recover(&self.state);
+            state.objects.insert(id, obj);
+            state.generation = state.generation.wrapping_add(1);
+        }
     }
 
     fn get_object(&self, id: &str) -> Result<Option<StoredObject>, ObjectStorageError> {
@@ -230,14 +251,15 @@ impl ObjectStorage {
         let Some(canonical_id) = crate::ids::canonical_object_id(id) else {
             return Ok(None);
         };
-        {
+        let observed_generation = {
             let state = crate::sync::rw_read_or_recover(&self.state);
             if let Some(obj) = state.objects.get(&canonical_id) {
                 let mut obj = obj.clone();
                 obj.normalize_owner();
                 return Ok(Some(obj));
             }
-        }
+            state.generation
+        };
 
         if let Some(store) = &self.persistent
             && let Some(mut obj) =
@@ -251,6 +273,11 @@ impl ObjectStorage {
                 let mut cached = cached.clone();
                 cached.normalize_owner();
                 return Ok(Some(cached));
+            }
+            // A delete/store happened while we were loading: the loaded value
+            // is stale, never cache it (it would resurrect a deleted object).
+            if write_state.generation != observed_generation {
+                return Ok(Some(obj));
             }
             write_state.objects.insert(canonical_id, obj.clone());
             return Ok(Some(obj));
@@ -287,7 +314,11 @@ impl ObjectStorage {
         }
 
         // Keep the old cache entry available if persistence failed above.
-        crate::sync::rw_write_or_recover(&self.state).objects.remove(&id);
+        {
+            let mut state = crate::sync::rw_write_or_recover(&self.state);
+            state.objects.remove(&id);
+            state.generation = state.generation.wrapping_add(1);
+        }
 
         drop(transaction_guard);
         Ok(())

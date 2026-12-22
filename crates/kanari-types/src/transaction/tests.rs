@@ -519,6 +519,33 @@ fn ptb_test_tx() -> Transaction {
 }
 
 #[test]
+fn has_shared_object_input_gates_fast_path_eligibility() {
+    // Owned-only blocks stay fast-path eligible.
+    let owned = ptb_test_tx();
+    assert!(!owned.has_shared_object_input());
+
+    // A shared object declared by any command routes the block through the
+    // shared-object (consensus) path instead.
+    let shared_input = ObjectInput {
+        object_ref: ObjectRef::new("0x5", 1, "digest".to_string()),
+        owner: Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }),
+        mutable: true,
+    };
+    let shared = Transaction::Programmable {
+        sender: "0x1".to_string(),
+        commands: vec![PtbCommand::SplitCoins {
+            coin: PtbArg::Pure(vec![5u8; 32]),
+            amounts: vec![PtbArg::Pure(vec![1, 0, 0, 0, 0, 0, 0, 0])],
+            object_inputs: vec![shared_input],
+        }],
+        gas_payment: None,
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    assert!(shared.has_shared_object_input());
+}
+
+#[test]
 fn ptb_bcs_round_trips_all_command_and_arg_kinds() {
     let tx = ptb_test_tx();
     let bytes = bcs::to_bytes(&tx).unwrap();
@@ -662,6 +689,41 @@ fn ptb_builder_tx_level_input_attaches_once_and_gas_coin_arg() {
         }
         other => panic!("expected MoveCall, got {other:?}"),
     }
+}
+
+#[test]
+fn ptb_builder_remaps_input_indices_to_first_reference_order() {
+    // Executor convention: `Input(i)` is a position in the flattened
+    // per-command input union (first-reference order), while
+    // `object_input` hands out registration-order handles. Referencing
+    // the second registered input first must not swap them.
+    let mut builder = PtbBuilder::new("0x1");
+    let first = builder.object_input(ptb_test_input("0xA")).unwrap();
+    let second = builder.object_input(ptb_test_input("0xB")).unwrap();
+    builder.move_call("0x2", "m", "use_second_first", vec![], vec![second.clone(), first.clone()]);
+    builder.move_call("0x2", "m", "use_first", vec![], vec![first.clone()]);
+
+    let Transaction::Programmable { commands, .. } = builder.build() else {
+        panic!("builder always builds a Programmable transaction");
+    };
+    let union: Vec<String> = commands
+        .iter()
+        .flat_map(|command| command.object_inputs().iter())
+        .map(|input| input.object_ref.object_id.clone())
+        .collect();
+    assert_eq!(union, vec!["0xB".to_string(), "0xA".to_string()]);
+
+    let first_command = commands[0].all_args();
+    let second_command = commands[1].all_args();
+    // Each Input index must resolve (positionally in the union) to the
+    // object the caller named.
+    let resolve = |arg: &PtbArg| match arg {
+        PtbArg::Input(index) => union[*index as usize].clone(),
+        other => panic!("expected Input, got {other:?}"),
+    };
+    assert_eq!(resolve(first_command[0]), "0xB");
+    assert_eq!(resolve(first_command[1]), "0xA");
+    assert_eq!(resolve(second_command[0]), "0xA");
 }
 
 #[test]

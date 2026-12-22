@@ -56,9 +56,9 @@ impl CoinRecord {
         Self::new(new_id, new_balance)
     }
 
-    /// Join another coin into this one (adds value)
-    pub fn join(&mut self, other: CoinRecord) {
-        self.balance.merge(other.balance);
+    /// Join another coin into this one (adds value), rejecting overflow
+    pub fn join(&mut self, other: CoinRecord) -> anyhow::Result<()> {
+        self.balance.merge(other.balance)
     }
 }
 

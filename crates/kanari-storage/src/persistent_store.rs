@@ -130,6 +130,11 @@ impl PersistentStore {
         })
     }
 
+    /// Whether this is the in-memory backend (no filesystem/RocksDB).
+    pub fn is_in_memory(&self) -> bool {
+        self.db.is_none()
+    }
+
     /// Open an in-memory-only store that performs no filesystem operations.
     /// Useful for tests and Miri where disk APIs may be unavailable.
     pub fn open_in_memory() -> Result<Self> {
@@ -434,10 +439,14 @@ impl PersistentStore {
                 };
                 let mut iter =
                     db.iterator_cf(&cf, IteratorMode::From(prefix, rocksdb::Direction::Forward));
-                if let Some(Ok((key, _))) = iter.next()
-                    && key.starts_with(prefix)
-                {
-                    return Ok(true);
+                match iter.next() {
+                    Some(Ok((key, _))) if key.starts_with(prefix) => return Ok(true),
+                    // Sorted iterator: a non-matching first key means no later
+                    // key in this CF can match either.
+                    Some(Ok(_)) | None => {}
+                    // Never report an I/O error as "prefix absent": callers
+                    // may initialize state based on absence.
+                    Some(Err(error)) => return Err(error.into()),
                 }
             }
             Ok(false)
@@ -493,6 +502,25 @@ impl PersistentStore {
             }
         }
         Ok(())
+    }
+
+    /// Like [`Self::apply_raw_changes_owned`], but fsyncs the RocksDB WAL
+    /// before returning. Checkpoint commits must survive power loss: an
+    /// acknowledged commit that lives only in the page cache is lost.
+    pub fn apply_raw_changes_owned_synced(
+        &self,
+        updates: Vec<(Vec<u8>, Vec<u8>)>,
+        deletes: Vec<Vec<u8>>,
+    ) -> std::result::Result<(), PersistentStoreError> {
+        if let Some(db) = &self.db {
+            let mut batch = WriteBatch::default();
+            self.stage_raw_changes_in_batch(&mut batch, &updates, &deletes)?;
+            let mut options = rocksdb::WriteOptions::default();
+            options.set_sync(true);
+            db.write_opt(batch, &options)?;
+            return Ok(());
+        }
+        self.apply_raw_changes_owned(updates, deletes)
     }
 
     /// Apply raw state key updates/deletes atomically where the backend supports it.

@@ -9,6 +9,14 @@ use move_core_types::account_address::AccountAddress;
 /// Prefix of every persisted canonical object record key.
 pub const OBJECT_KEY_PREFIX: &[u8] = b"object:";
 
+/// Prefix of every persisted Move module record key (`module:<address>:<name>`).
+const MODULE_KEY_PREFIX_STR: &str = "module:";
+/// Byte form of [`MODULE_KEY_PREFIX_STR`] for prefix matching on raw keys.
+pub const MODULE_KEY_PREFIX: &[u8] = MODULE_KEY_PREFIX_STR.as_bytes();
+
+/// Prefix of every persisted system record key.
+pub const SYSTEM_KEY_PREFIX: &[u8] = b"system:";
+
 #[must_use]
 pub fn object_key(id: &str) -> Vec<u8> {
     let mut key = OBJECT_KEY_PREFIX.to_vec();
@@ -18,7 +26,7 @@ pub fn object_key(id: &str) -> Vec<u8> {
 
 #[must_use]
 pub fn module_key(address: &AccountAddress, module_name: &str) -> String {
-    format!("module:{}:{}", address.to_hex_literal(), module_name)
+    format!("{}{}:{}", MODULE_KEY_PREFIX_STR, address.to_hex_literal(), module_name)
 }
 
 /// Key-family prefixes for owner index lists.
@@ -48,14 +56,19 @@ pub fn object_owned_objects_key(parent: &AccountAddress) -> Vec<u8> {
     key
 }
 
-/// The derived index key for an owned object, or `None` for shared/immutable
-/// objects which are not owned by anyone.
+/// The derived index key for an owned object, or `None` for shared objects
+/// which are not owned by anyone.
+///
+/// Must match the runtime (`kanari-move-runtime-v2::common::keys`): immutable
+/// objects are indexed under their owner's owned-objects list too.
 #[must_use]
 pub fn owned_index_key(owner: &AccountAddress, owner_kind: &ObjectOwnerKind) -> Option<Vec<u8>> {
     match owner_kind {
-        ObjectOwnerKind::AddressOwner(_) => Some(owned_objects_key(owner)),
+        ObjectOwnerKind::AddressOwner(_) | ObjectOwnerKind::Immutable => {
+            Some(owned_objects_key(owner))
+        }
         ObjectOwnerKind::ObjectOwner(_) => Some(object_owned_objects_key(owner)),
-        ObjectOwnerKind::Shared { .. } | ObjectOwnerKind::Immutable => None,
+        ObjectOwnerKind::Shared { .. } => None,
     }
 }
 
@@ -73,5 +86,19 @@ mod tests {
             owned_index_key(&owner, &ObjectOwnerKind::object_owner(owner.to_hex_literal()))
                 .expect("object owner has an index");
         assert_ne!(address_key, object_key);
+    }
+
+    #[test]
+    fn immutable_objects_are_indexed_under_their_owner_like_the_runtime() {
+        let owner = AccountAddress::new([9; 32]);
+        assert_eq!(
+            owned_index_key(&owner, &ObjectOwnerKind::Immutable),
+            Some(owned_objects_key(&owner)),
+            "must match the runtime's Sui-style immutable ownership indexing"
+        );
+        assert_eq!(
+            owned_index_key(&owner, &ObjectOwnerKind::Shared { initial_shared_version: 1 }),
+            None
+        );
     }
 }

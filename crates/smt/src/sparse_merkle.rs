@@ -3,7 +3,7 @@
 
 use crate::db::open_or_get_db;
 use crate::hash::{digest, hash_leaf, hash_node};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use once_cell::sync::Lazy;
 use rayon::prelude::*;
 use rocksdb::IteratorMode;
@@ -11,7 +11,7 @@ use rocksdb::WriteBatch;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 pub type SmtNodeOverlay = Vec<(Vec<u8>, Option<[u8; 32]>)>;
 
@@ -34,8 +34,34 @@ static DEFAULT_HASHES: Lazy<Vec<[u8; 32]>> = Lazy::new(|| {
 pub struct SparseMerkleTree {
     db: Arc<rocksdb::DB>,
     default_hashes: &'static [[u8; 32]],
-    node_cache: Mutex<HashMap<Vec<u8>, [u8; 32]>>,
-    node_cache_ready: AtomicBool,
+    /// Node index shared by every tree opened over the same DB handle: two
+    /// instances with private caches would silently diverge (one persists a
+    /// root that omits the other's entries).
+    node_index: Arc<SharedNodeIndex>,
+}
+
+/// In-memory node index over one RocksDB handle.
+#[derive(Debug, Default)]
+struct SharedNodeIndex {
+    cache: Mutex<HashMap<Vec<u8>, [u8; 32]>>,
+    ready: AtomicBool,
+}
+
+static SHARED_NODE_INDEXES: Lazy<Mutex<HashMap<usize, Weak<SharedNodeIndex>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// The node index for `db`, shared by every tree built from the same handle.
+fn shared_node_index(db: &Arc<rocksdb::DB>) -> Arc<SharedNodeIndex> {
+    let key = Arc::as_ptr(db) as usize;
+    let mut registry = SHARED_NODE_INDEXES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    // Prune entries whose tree handles are gone.
+    registry.retain(|_, weak| weak.strong_count() > 0);
+    let index = Arc::new(SharedNodeIndex::default());
+    registry.insert(key, Arc::downgrade(&index));
+    index
 }
 
 const ROOT_NODE_KEY: [u8; 4] = [b'n', b':', 0, 0];
@@ -109,12 +135,8 @@ fn hash_from_slice(bytes: &[u8]) -> Result<[u8; 32]> {
 
 impl SparseMerkleTree {
     pub fn new(db: Arc<rocksdb::DB>) -> Self {
-        Self {
-            db,
-            default_hashes: &DEFAULT_HASHES,
-            node_cache: Mutex::new(HashMap::new()),
-            node_cache_ready: AtomicBool::new(false),
-        }
+        let node_index = shared_node_index(&db);
+        Self { db, default_hashes: &DEFAULT_HASHES, node_index }
     }
 
     pub fn open(path_opt: Option<PathBuf>) -> Result<Self> {
@@ -315,25 +337,6 @@ impl SparseMerkleTree {
         }
     }
 
-    fn rebuild_node_cache_from_persisted_data(&self) -> Result<()> {
-        let mut cache = HashMap::new();
-        let base = HashMap::new();
-        let mut overlay = HashMap::new();
-        for (key_hash, value) in self.persisted_data_entries()? {
-            self.stage_leaf_node_update(
-                &base,
-                &mut overlay,
-                key_hash,
-                hash_leaf(&key_hash, &value),
-            );
-        }
-        self.apply_node_overlay_to_cache(&mut cache, overlay);
-        *self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = cache;
-        self.node_cache_ready.store(true, Ordering::Release);
-        self.purge_legacy_persisted_node_index()?;
-        Ok(())
-    }
-
     fn purge_legacy_persisted_node_index(&self) -> Result<()> {
         if self.db.get(NODE_INDEX_VERSION_KEY)?.is_none() {
             return Ok(());
@@ -352,22 +355,46 @@ impl SparseMerkleTree {
     }
 
     fn ensure_node_index(&self) -> Result<()> {
-        if self.node_cache_ready.load(Ordering::Acquire) {
+        if self.node_index.ready.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.rebuild_node_cache_from_persisted_data().context("Failed to rebuild SMT node cache")
+        // Serialize rebuilds: two concurrent rebuilds can finish out of order
+        // and drop updates applied in between (the cache is shared per DB).
+        let cache = self.node_index.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.node_index.ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut rebuilt = HashMap::new();
+        let base = HashMap::new();
+        let mut overlay = HashMap::new();
+        for (key_hash, value) in self.persisted_data_entries()? {
+            self.stage_leaf_node_update(
+                &base,
+                &mut overlay,
+                key_hash,
+                hash_leaf(&key_hash, &value),
+            );
+        }
+        self.apply_node_overlay_to_cache(&mut rebuilt, overlay);
+        let mut cache = cache;
+        *cache = rebuilt;
+        self.node_index.ready.store(true, Ordering::Release);
+        drop(cache);
+        self.purge_legacy_persisted_node_index()?;
+        Ok(())
     }
 
     pub fn root_hash(&self) -> Result<[u8; 32]> {
-        if self.node_cache_ready.load(Ordering::Acquire) {
-            let cache = self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.node_index.ready.load(Ordering::Acquire) {
+            let cache =
+                self.node_index.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             return Ok(self.node_hash_from_cache(&cache, &[0u8; 32], 0));
         }
         // root is stored at depth 0 with empty prefix
-        if let Ok(Some(v)) = self.db.get(ROOT_NODE_KEY) {
-            hash_from_slice(&v)
-        } else {
-            Ok(self.default_hashes[0])
+        match self.db.get(ROOT_NODE_KEY)? {
+            Some(v) => hash_from_slice(&v),
+            // A read error must never be reported as the empty-tree root.
+            None => Ok(self.default_hashes[0]),
         }
     }
 
@@ -401,15 +428,15 @@ impl SparseMerkleTree {
         }
         batch.delete(NODE_INDEX_VERSION_KEY);
         self.db.write(batch)?;
-        self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
-        self.node_cache_ready.store(false, Ordering::Release);
+        self.node_index.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+        self.node_index.ready.store(false, Ordering::Release);
         if !entries.is_empty() {
             self.insert(entries)?;
         } else {
             let mut batch = WriteBatch::default();
             batch.put(ROOT_NODE_KEY, self.default_hashes[0]);
             self.db.write(batch)?;
-            self.node_cache_ready.store(true, Ordering::Release);
+            self.node_index.ready.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -432,7 +459,7 @@ impl SparseMerkleTree {
         }
 
         self.ensure_node_index()?;
-        let cache = self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cache = self.node_index.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut changes = BTreeMap::new();
         for key in deletes {
             changes.insert(digest(key), None);
@@ -520,7 +547,7 @@ impl SparseMerkleTree {
             if let Some(val) = value { hash_leaf(&kh, &val) } else { self.default_hashes[256] };
 
         self.ensure_node_index()?;
-        let cache = self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cache = self.node_index.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut siblings: Vec<[u8; 32]> = Vec::with_capacity(256);
 
         // traverse from leaf depth down to 1 and collect sibling at each level
@@ -543,7 +570,8 @@ impl SparseMerkleTree {
         }
         self.ensure_node_index()?;
         let mut batch = WriteBatch::default();
-        let mut cache = self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cache =
+            self.node_index.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut keyed = kvs
             .iter()
             .map(|(key, value)| (digest(key), key.as_slice(), value.as_slice()))
@@ -579,7 +607,8 @@ impl SparseMerkleTree {
     ) -> Result<()> {
         self.ensure_node_index()?;
         let mut batch = WriteBatch::default();
-        let mut cache = self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cache =
+            self.node_index.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut changes = BTreeMap::new();
         for key in deletes {
             batch.delete(data_key(&digest(key)));
@@ -630,8 +659,13 @@ impl SparseMerkleTree {
             root,
             &node_overlay,
         )?;
+        // Hold the cache lock across the DB write and the cache update: a
+        // concurrent reader must never observe the new leaves with the old
+        // root (or vice versa).
+        let mut cache =
+            self.node_index.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.db.write(batch)?;
-        self.apply_precomputed_node_overlay(node_overlay);
+        Self::apply_node_overlay_entries_to_cache(&mut cache, node_overlay);
         Ok(())
     }
 
@@ -669,7 +703,8 @@ impl SparseMerkleTree {
     }
 
     pub fn apply_precomputed_node_overlay(&self, node_overlay: SmtNodeOverlay) {
-        let mut cache = self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cache =
+            self.node_index.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         Self::apply_node_overlay_entries_to_cache(&mut cache, node_overlay);
     }
 
@@ -685,7 +720,8 @@ impl SparseMerkleTree {
             return Ok(());
         }
         self.ensure_node_index()?;
-        let mut cache = self.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cache =
+            self.node_index.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
         // prepare key hashes
         let mut keyed: Vec<[u8; 32]> = Vec::with_capacity(keys.len());
@@ -895,7 +931,20 @@ fn compute_sparse_subtree_root_sorted(
 /// Verify a proof (membership or non-membership) against a given root.
 /// `proof` is the tuple returned by `proof()`: `(is_member, leaf_hash, siblings)`.
 pub fn verify_proof(root: &[u8; 32], key: &[u8], proof: (bool, [u8; 32], Vec<[u8; 32]>)) -> bool {
-    let (_is_member, leaf, siblings) = proof;
+    let (is_member, leaf, siblings) = proof;
+    // The tree is always 256 levels deep. Any other sibling count cannot
+    // authenticate anything: with zero siblings the leaf itself would
+    // "verify" as the root.
+    if siblings.len() != 256 {
+        return false;
+    }
+    // The membership flag must agree with the leaf: non-membership uses the
+    // default (empty) leaf, membership a real one. Otherwise flipping the flag
+    // on a valid proof would still verify.
+    let default_leaf = DEFAULT_HASHES[256];
+    if is_member == (leaf == default_leaf) {
+        return false;
+    }
     let kh = digest(key);
 
     let mut cur = leaf;
@@ -910,8 +959,6 @@ pub fn verify_proof(root: &[u8; 32], key: &[u8], proof: (bool, [u8; 32], Vec<[u8
         cur = p_arr;
     }
 
-    // After folding up, `cur` should equal the root. For non-membership proofs
-    // `is_member` should be false and the leaf used is the default leaf.
     &cur == root
 }
 
@@ -982,8 +1029,33 @@ mod tests {
         let root = smt.root_hash()?;
 
         // Verify
-        assert!(verify_proof(&root, key, (is_member, leaf_hash, siblings)));
+        assert!(verify_proof(&root, key, (is_member, leaf_hash, siblings.clone())));
 
+        // The membership flag and the proof depth are authenticated: flipping
+        // the flag or truncating siblings must never verify.
+        assert!(!verify_proof(&root, key, (false, leaf_hash, siblings.clone())));
+        assert!(!verify_proof(&root, key, (true, leaf_hash, Vec::new())));
+        assert!(!verify_proof(&root, key, (true, root, siblings)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn instances_over_one_db_share_the_node_index() -> Result<()> {
+        // Two trees on the same path must never disagree about the root:
+        // private caches let a later writer persist a root that omits
+        // earlier entries.
+        let dir = tempdir()?;
+        let a = SparseMerkleTree::open(Some(dir.path().to_path_buf()))?;
+        let b = SparseMerkleTree::open(Some(dir.path().to_path_buf()))?;
+        // Warm both caches on the empty tree first.
+        assert_eq!(a.root_hash()?, b.root_hash()?);
+
+        a.insert(&[(b"k1".to_vec(), b"v1".to_vec())])?;
+        assert_eq!(a.root_hash()?, b.root_hash()?, "b must observe a's write");
+        let (is_member, leaf, siblings) = b.proof(b"k1")?;
+        assert!(is_member);
+        assert!(verify_proof(&b.root_hash()?, b"k1", (is_member, leaf, siblings)));
         Ok(())
     }
 
@@ -1182,8 +1254,8 @@ mod tests {
 
         smt.db.put(b"n:legacy-node", [7u8; 32])?;
         smt.db.put(NODE_INDEX_VERSION_KEY, b"1")?;
-        smt.node_cache_ready.store(false, Ordering::Release);
-        smt.node_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+        smt.node_index.ready.store(false, Ordering::Release);
+        smt.node_index.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
 
         assert!(smt.proof(b"keep")?.0);
         assert_eq!(smt.db.get(ROOT_NODE_KEY)?.as_deref(), Some(root.as_slice()));
