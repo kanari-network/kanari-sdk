@@ -18,12 +18,25 @@ use kanari_rpc_client::{
     transaction_error_reason as rpc_transaction_error_reason,
 };
 use kanari_types::{
-    address::GenesisAddresses,
+    address::{Address, GenesisAddresses},
     transaction::{SignedTransaction, Transaction},
 };
 use std::env;
-use std::thread;
 use std::time::Duration;
+
+/// A faucet request must only ever move funds from the faucet wallet: its
+/// fields come from the RPC endpoint, so a compromised or malicious endpoint
+/// must not be able to make the wallet sign for another sender.
+fn ensure_sender_is_faucet_wallet(sender: &str, wallet: &Wallet) -> anyhow::Result<()> {
+    let sender_addr = Address::parse_to_account_address_lenient(sender)
+        .context("Faucet request sender is not a valid address")?;
+    ensure!(
+        sender_addr == wallet.address,
+        "Refusing to sign faucet request for sender {sender}: not the faucet wallet {}",
+        wallet.address.to_hex_literal()
+    );
+    Ok(())
+}
 
 fn sign_object_transfer_request(
     mut request: ObjectTransferData,
@@ -33,6 +46,7 @@ fn sign_object_transfer_request(
         request.signature.as_ref().map(|sig| sig.is_empty()).unwrap_or(true),
         "Refusing to overwrite existing object-transfer signature"
     );
+    ensure_sender_is_faucet_wallet(&request.sender, wallet)?;
 
     let coin_object_ref = request
         .coin_object_ref
@@ -72,6 +86,7 @@ fn sign_call_function_request(
         request.signature.as_ref().map(|sig| sig.is_empty()).unwrap_or(true),
         "Refusing to overwrite existing call-function signature"
     );
+    ensure_sender_is_faucet_wallet(&request.sender, wallet)?;
 
     let transaction = Transaction::ExecuteFunction {
         sender: request.sender.clone(),
@@ -134,7 +149,7 @@ async fn wait_for_transaction_commit(
             anyhow::bail!("Timed out waiting for faucet transaction {} to commit", tx_hash);
         }
 
-        thread::sleep(poll_interval);
+        tokio::time::sleep(poll_interval).await;
     }
 }
 
@@ -190,23 +205,33 @@ pub async fn request_from_dev_mist(
     amount_mist: u64,
     rpc_url: &str,
 ) -> anyhow::Result<TransactionStatus> {
+    // Hard ceiling independent of what the caller (or a compromised RPC
+    // client) asks for: this crate signs the amount it is handed, so the
+    // bound has to live here, not only at the web front-end.
+    const MAX_DRIP_MIST: u64 = 10_000 * kanari_types::gas_coin::GasModule::MIST_PER_KANARI;
+    anyhow::ensure!(
+        amount_mist <= MAX_DRIP_MIST,
+        "Faucet drip of {} mist exceeds the maximum of {} mist",
+        amount_mist,
+        MAX_DRIP_MIST
+    );
+
     let dev_address = match dev_address {
         Some(s) => s.to_string(),
         None => GenesisAddresses::from_env()?.dev().to_hex_literal(),
     };
 
-    if std::path::Path::new("crates/kanari-faucet/.env").exists() {
-        let _ = dotenvy::from_filename("crates/kanari-faucet/.env");
-    }
-    dotenvy::dotenv().ok();
+    // Deliberately no `.env` auto-load: searching the working directory would
+    // let an attacker-planted file supply the dev password. Callers pass the
+    // password explicitly or set KANARI_PASSWORD.
 
-    let password = if let Some(p) = dev_password {
+    let password = zeroize::Zeroizing::new(if let Some(p) = dev_password {
         p.to_string()
     } else if let Ok(envp) = env::var("KANARI_PASSWORD") {
         envp
     } else {
         anyhow::bail!("Dev password not provided to library and KANARI_PASSWORD not set")
-    };
+    });
 
     let recipient = if let Some(r) = to {
         if !r.starts_with("0x") || r.len() != 66 {
@@ -222,7 +247,7 @@ pub async fn request_from_dev_mist(
         anyhow::bail!("No recipient specified and no active_address configured")
     };
 
-    let wallet = kanari_crypto::wallet::load_wallet(&dev_address, &password)
+    let wallet = kanari_crypto::wallet::load_wallet(&dev_address, password.as_str())
         .context("Failed to load Dev wallet; check address and password")?;
 
     let client = RpcClient::new(rpc_url);
@@ -328,6 +353,36 @@ pub async fn request_from_dev_mist(
                     "  Consolidation step {}/8: joining native coin objects via API...",
                     step + 1
                 );
+                // The RPC supplied this call. Only the coin-consolidation shape
+                // is acceptable, and it must not raise the fee we budgeted.
+                ensure!(
+                    Address::parse_to_account_address_lenient(&join_request.package)?
+                        == Address::kanari_system_account_address()
+                        && join_request.module == "pay"
+                        && join_request.function == "join_vec",
+                    "Refusing unexpected consolidation call {}::{}::{}",
+                    join_request.package,
+                    join_request.module,
+                    join_request.function
+                );
+                ensure!(
+                    join_request.gas_limit <= gas_limit && join_request.gas_price <= gas_price,
+                    "Refusing consolidation with inflated gas (limit {}, price {})",
+                    join_request.gas_limit,
+                    join_request.gas_price
+                );
+                ensure!(
+                    join_request.type_args.len() == 1
+                        && kanari_types::coin::CoinModule::normalize_token_type(
+                            &join_request.type_args[0]
+                        ) == kanari_types::gas_coin::GAS_COIN,
+                    "Refusing consolidation of an unexpected coin type: {:?}",
+                    join_request.type_args
+                );
+                ensure!(
+                    join_request.object_inputs.as_ref().is_some_and(|inputs| !inputs.is_empty()),
+                    "Refusing consolidation without declared coin inputs"
+                );
                 let status = sign_and_call_function(&client, &wallet, join_request).await?;
                 eprintln!("    Join tx hash: {}", status.hash);
                 let _ = wait_for_transaction_commit(
@@ -367,6 +422,30 @@ pub async fn request_from_dev_mist(
             kanari_types::gas_coin::GasModule::format_mist_to_kanari(*part)
         );
 
+        // Bind the RPC-built transfer to the local intent before signing. A
+        // compromised endpoint must not turn a faucet drip into a transfer to
+        // itself, a different amount, or a higher fee.
+        ensure!(
+            Address::parse_to_account_address_lenient(&prepared.recipient)?
+                == Address::parse_to_account_address_lenient(&recipient)?,
+            "Refusing RPC-built transfer to {}, expected {}",
+            prepared.recipient,
+            recipient
+        );
+        ensure!(
+            prepared.amount == *part,
+            "Refusing RPC-built transfer of {}, expected {}",
+            prepared.amount,
+            part
+        );
+        ensure!(
+            prepared.gas_limit == gas_limit && prepared.gas_price == gas_price,
+            "Refusing RPC-built transfer with gas {} x {}, expected {} x {}",
+            prepared.gas_limit,
+            prepared.gas_price,
+            gas_limit,
+            gas_price
+        );
         let signed = sign_object_transfer_request(prepared, &wallet)?;
         let status = client
             .submit_object_transfer(signed)
