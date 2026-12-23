@@ -152,6 +152,73 @@ impl StateManager {
         self.try_compute_state_root().invariant("state root must be computable")
     }
 
+    /// Bounded, ordered page of canonical state-root entries.
+    ///
+    /// Reads at most a bounded number of entries per storage column family and
+    /// stops as soon as `limit` retained entries are found. With a non-empty
+    /// execution overlay it falls back to the full snapshot (the overlay is
+    /// execution-local and absent on RPC read paths).
+    pub fn try_canonical_state_entries_limit(
+        &self,
+        limit: usize,
+        prefix: Option<&[u8]>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        if !self.overlay.is_empty() {
+            return Ok(self
+                .try_canonical_state_snapshot()?
+                .into_iter()
+                .filter(|(key, _)| prefix.is_none_or(|p| key.starts_with(p)))
+                .take(limit)
+                .collect());
+        }
+
+        let module_keep = self.canonical_module_keep_keys_from_packages()?;
+        let prefix = prefix.unwrap_or(b"");
+        let page_size = limit.saturating_mul(2).max(64);
+        let mut out = Vec::with_capacity(limit);
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let page = self.store.logical_entries_page_filtered(
+                prefix,
+                after.as_deref(),
+                page_size,
+                root_collect_key,
+            )?;
+            if page.is_empty() {
+                break;
+            }
+            for (key, value) in page {
+                after = Some(key.clone());
+                if !Self::is_canonical_state_root_key(&key) && !module_keep.contains(&key) {
+                    continue;
+                }
+                out.push((key, value));
+                if out.len() == limit {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Module keys covered by canonical `Package` objects. Derived from the
+    /// package index instead of a full state scan, so paging stays bounded.
+    fn canonical_module_keep_keys_from_packages(&self) -> Result<ahash::AHashSet<Vec<u8>>> {
+        use kanari_types::package::{Package, PackageModule};
+        let mut keep = ahash::AHashSet::new();
+        for (id, object) in self.get_objects_by_type(&PackageModule::type_tag())? {
+            let package = bcs::from_bytes::<Package>(&object.data)
+                .with_context(|| format!("Malformed Package object {id}"))?;
+            for name in &package.modules {
+                keep.insert(crate::common::keys::module_key(&package.publisher, name).into_bytes());
+            }
+        }
+        Ok(keep)
+    }
+
     /// Return a stable snapshot of canonical state-root entries.
     pub fn try_canonical_state_snapshot(&self) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
         let mut entries: BTreeMap<Vec<u8>, Vec<u8>> = self

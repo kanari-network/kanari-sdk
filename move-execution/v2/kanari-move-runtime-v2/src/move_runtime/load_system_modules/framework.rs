@@ -53,36 +53,6 @@ pub fn compute_framework_manifest_and_hash(
     (manifest, root_hash)
 }
 
-pub fn verify_framework_hash(
-    framework_id: &str,
-    modules: &[DiscoveredModule],
-    expected_env_var: &str,
-) -> Result<()> {
-    // Hash is computed and checked against the operator-provided pin only;
-    // no manifest/hash is persisted (framework identity in a chain store
-    // is already pinned by the canonical genesis root check at boot).
-    let (_manifest, hash_hex) = compute_framework_manifest_and_hash(modules);
-    log::info!("{framework_id} framework hash (disk): {hash_hex}");
-    match std::env::var(expected_env_var) {
-        Ok(expected) if expected != hash_hex => Err(anyhow!(
-            "{framework_id} framework hash mismatch: expected {expected}, got {hash_hex}"
-        )),
-        Ok(_) => Ok(()),
-        Err(std::env::VarError::NotPresent) => {
-            if crate::config::RuntimeConfig::get().require_framework_hash_pin {
-                return Err(anyhow!(
-                    "{framework_id} framework hash pin is required but {expected_env_var} is not set (measured {hash_hex})"
-                ));
-            }
-            log::warn!(
-                "{framework_id} framework hash is not pinned; set {expected_env_var} in production (measured {hash_hex})"
-            );
-            Ok(())
-        }
-        Err(e) => Err(anyhow!("Invalid {expected_env_var}: {e}")),
-    }
-}
-
 pub fn prune_framework_modules(
     runtime: &super::super::MoveRuntime,
     modules: &[DiscoveredModule],
@@ -94,9 +64,15 @@ pub fn prune_framework_modules(
 
         use move_core_types::language_storage::ModuleId;
         let keep: BTreeSet<ModuleId> = modules.iter().map(|m| m.module_id.clone()).collect();
+        let stage = runtime.state.should_stage_framework_updates()?;
         for id in runtime.state.get_all_module_ids()? {
             if *id.address() == framework_addr && !keep.contains(&id) {
-                if let Err(e) = runtime.state.delete_module(&id) {
+                let result = if stage {
+                    runtime.state.stage_framework_delete(&id)
+                } else {
+                    runtime.state.delete_module(&id)
+                };
+                if let Err(e) = result {
                     warn!("Warning: Failed to prune module {}: {}", id, e);
                 } else if let Ok(mut mods) = runtime.published_modules.write() {
                     mods.remove(&id);
@@ -117,35 +93,42 @@ pub fn save_framework_modules(
     incompatible_error_prefix: &str,
 ) -> Result<usize> {
     let mut count = 0;
+    // An already-initialized store must never be mutated before a checkpoint
+    // commits the upgrade: stage writes under `meta:` and let the next
+    // checkpoint apply them atomically with its state root. A fresh genesis
+    // has no canonical modules and keeps the direct-write path it needs.
+    let stage = runtime.state.should_stage_framework_updates()?;
     for m in modules {
         let module_file = mv_filename(&m.file_name);
-        if let Some(old_bytes) = runtime.state.try_get_module(&m.module_id)?
+        if let Some(old_bytes) = runtime.state.try_get_canonical_module(&m.module_id)?
             && old_bytes != m.bytes
         {
             let old_compiled = CompiledModule::deserialize_with_defaults(&old_bytes)?;
             let old_norm = normalized::Module::new(&old_compiled);
             let new_norm = normalized::Module::new(&m.compiled);
-            if let Err(e) = Compatibility::full_check().check(&old_norm, &new_norm) {
-                // Read dynamically: integration tests toggle this override
-                // within one process, so it must not be cached.
-                if !kanari_types::env::env_exact("KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE", "1") {
-                    return Err(anyhow!(
-                        "Incompatible {} upgrade for {} (set KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE=1 to override): {:?}",
-                        incompatible_error_prefix,
-                        m.module_id,
-                        e
-                    ));
-                }
-                warn!(
-                    "Warning: Allowing incompatible {} upgrade for {}: {:?}",
-                    incompatible_error_prefix, m.module_id, e
-                );
-            }
+            Compatibility::full_check().check(&old_norm, &new_norm).map_err(|e| {
+                anyhow!(
+                    "Incompatible {} upgrade for {}: {:?}. Existing state layouts require an explicit migration; this runtime has no legacy compatibility mode.",
+                    incompatible_error_prefix,
+                    m.module_id,
+                    e
+                )
+            })?;
         }
         // A failed persist after pruning would leave a missing or stale
         // framework module while startup reports success - consensus-critical
         // divergence, so it must abort startup.
-        runtime.state.save_module(&m.module_id, &m.bytes).with_context(|| {
+        // Existing modules are upgraded atomically with a checkpoint. A
+        // genuinely new module has no old bytes to replace, but it still has
+        // to be visible to every state reader immediately (supply decoding
+        // loads system modules directly), so it keeps the direct-write path.
+        let canonical_exists = runtime.state.try_get_canonical_module(&m.module_id)?.is_some();
+        let persist = if stage && canonical_exists {
+            runtime.state.stage_framework_module(&m.module_id, &m.bytes)
+        } else {
+            runtime.state.save_module(&m.module_id, &m.bytes)
+        };
+        persist.with_context(|| {
             format!("Failed to save framework module {module_file} ({})", m.module_id)
         })?;
         if let Ok(mut mods) = runtime.published_modules.write() {
@@ -207,8 +190,6 @@ pub struct FrameworkSpec {
     /// Lowercase label used in log/error text ("stdlib", "system", "governance").
     label: &'static str,
     set: ModuleSetSpec,
-    /// Env var holding the expected framework hash (consensus check).
-    expected_hash_env: &'static str,
     /// Dependency module sets to verify against, in addition to `set`.
     deps: Vec<ModuleSetSpec>,
 }
@@ -261,21 +242,18 @@ pub fn framework_specs() -> Vec<FrameworkSpec> {
             id: KanariAddress::STD_ADDRESS,
             label: "stdlib",
             set: stdlib_set,
-            expected_hash_env: "KANARI_FRAMEWORK_EXPECTED_HASH_0X1",
             deps: Vec::new(),
         },
         FrameworkSpec {
             id: KanariAddress::KANARI_SYSTEM_ADDRESS,
             label: "system",
             set: system_set,
-            expected_hash_env: "KANARI_FRAMEWORK_EXPECTED_HASH_0X2",
             deps: vec![stdlib_set],
         },
         FrameworkSpec {
             id: KanariAddress::KANARI_GOVERNANCE_ADDRESS,
             label: "governance",
             set: governance_set,
-            expected_hash_env: "KANARI_FRAMEWORK_EXPECTED_HASH_0X3",
             deps: vec![stdlib_set, system_set],
         },
     ]
@@ -353,7 +331,22 @@ pub fn load_framework(
 
     let modules = discover_module_set(&spec.set, use_embedded, true)?;
 
-    verify_framework_hash(spec.id, &modules, spec.expected_hash_env)?;
+    // Pin disk artifacts to the framework bytecode compiled into this binary.
+    // This is intrinsic (no environment variable can disable it): a node
+    // cannot silently run a different framework than the one its release was
+    // built and audited with. Operators upgrading the framework must upgrade
+    // the binary too, as a coordinated protocol change.
+    let (_manifest, hash_hex) = compute_framework_manifest_and_hash(&modules);
+    if !use_embedded {
+        let embedded = discover_module_set(&spec.set, true, false)?;
+        let (_embedded_manifest, embedded_hash) = compute_framework_manifest_and_hash(&embedded);
+        anyhow::ensure!(
+            hash_hex == embedded_hash,
+            "{} framework hash mismatch: on-disk artifacts are {hash_hex}, but this binary was built with {embedded_hash}. Use the framework artifacts shipped with this release.",
+            spec.set.display_name
+        );
+    }
+    log::info!("{} ({}) framework hash: {hash_hex}", spec.label, spec.id);
 
     // Dependency verification against the framework's own modules plus every
     // framework it depends on (stdlib for system; stdlib + system for governance).

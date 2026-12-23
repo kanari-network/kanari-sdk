@@ -50,6 +50,14 @@ pub fn make_verify_native(gas_cost: InternalGas) -> NativeFunction {
         let n: VectorRef = pop_arg!(args, VectorRef);
         let signature: VectorRef = pop_arg!(args, VectorRef);
 
+        crate::crypto::charge_input_bytes(
+            context,
+            msg.as_bytes_ref()
+                .len()
+                .saturating_add(e.as_bytes_ref().len())
+                .saturating_add(n.as_bytes_ref().len())
+                .saturating_add(signature.as_bytes_ref().len()),
+        )?;
         let msg_bytes = msg.as_bytes_ref().to_vec();
         let e_bytes = e.as_bytes_ref().to_vec();
         let n_bytes = n.as_bytes_ref().to_vec();
@@ -83,8 +91,11 @@ pub fn make_verify_native(gas_cost: InternalGas) -> NativeFunction {
         // Hash the message with SHA256
         let hashed_msg = Sha256::digest(&msg_bytes);
 
-        // Verify RS256 signature
-        let result = verify_signature_rs256(&n_bytes, &e_bytes, &hashed_msg, &sig_bytes);
+        // Verify RS256 signature, isolated from panics in the RSA library.
+        let result = crate::crypto::verify_isolated(|| {
+            verify_signature_rs256(&n_bytes, &e_bytes, &hashed_msg, &sig_bytes)
+        })
+        .unwrap_or(false);
 
         Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(result)]))
     })
@@ -102,6 +113,14 @@ pub fn make_verify_prehash_native(gas_cost: InternalGas) -> NativeFunction {
         let n: VectorRef = pop_arg!(args, VectorRef);
         let signature: VectorRef = pop_arg!(args, VectorRef);
 
+        crate::crypto::charge_input_bytes(
+            context,
+            msg.as_bytes_ref()
+                .len()
+                .saturating_add(e.as_bytes_ref().len())
+                .saturating_add(n.as_bytes_ref().len())
+                .saturating_add(signature.as_bytes_ref().len()),
+        )?;
         let msg_bytes = msg.as_bytes_ref().to_vec();
         let e_bytes = e.as_bytes_ref().to_vec();
         let n_bytes = n.as_bytes_ref().to_vec();
@@ -137,8 +156,11 @@ pub fn make_verify_prehash_native(gas_cost: InternalGas) -> NativeFunction {
             return Ok(NativeResult::err(context.gas_used(), E_INVALID_SIGNATURE));
         }
 
-        // Verify signature with pre-hashed message
-        let result = verify_signature_rs256(&n_bytes, &e_bytes, &msg_bytes, &sig_bytes);
+        // Verify signature with pre-hashed message, isolated from panics.
+        let result = crate::crypto::verify_isolated(|| {
+            verify_signature_rs256(&n_bytes, &e_bytes, &msg_bytes, &sig_bytes)
+        })
+        .unwrap_or(false);
 
         Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(result)]))
     })

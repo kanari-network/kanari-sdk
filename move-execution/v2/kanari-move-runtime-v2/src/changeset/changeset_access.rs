@@ -72,8 +72,32 @@ impl ChangeSet {
                 )));
             }
         }
-        for (object_id, _) in &self.created_objects {
+        for (object_id, created) in &self.created_objects {
             access.write(Self::object_access_key(object_id));
+            if matches!(
+                created.owner_kind,
+                kanari_types::transaction::ObjectOwnerKind::AddressOwner(_)
+            ) {
+                access.write(format!("owner:{}", created.owner.to_hex_literal()).into_bytes());
+            }
+            // Object-owned children are maintained in the `owned_by_object`
+            // index, which apply updates in the state overlay rather than the
+            // Move changeset. Publish it as a write here so a transaction that
+            // enumerates a parent's children conflicts with one that gives it
+            // a new child.
+            if let Some(parent_id) = created.owner_kind.owner_object_id()
+                && let Some(parent) = canonical_object_id(parent_id)
+                && let Ok(parent_addr) = AccountAddress::from_hex_literal(&parent)
+            {
+                access.write(crate::common::keys::object_owned_objects_key(&parent_addr));
+            }
+        }
+        // The parent of a deleted object is not recorded in the changeset, so
+        // deletions publish a coarse fence that any child enumeration reads.
+        // Address-owned deletions also mutate the owner index.
+        if !self.deleted_objects.is_empty() {
+            access.write(object_owned_children_fence());
+            access.write(b"owner_index".to_vec());
         }
         for object_id in &self.deleted_objects {
             access.write(Self::object_access_key(object_id));
@@ -95,6 +119,11 @@ impl ChangeSet {
                 &field.name_type,
                 &field.name_bytes,
             ));
+            if let Some(parent) = canonical_object_id(&field.parent_id)
+                && let Ok(parent_addr) = AccountAddress::from_hex_literal(&parent)
+            {
+                access.write(crate::common::keys::object_owned_objects_key(&parent_addr));
+            }
         }
         for field in &self.removed_dynamic_fields {
             access.writes.extend(Self::dynamic_field_access_key(
@@ -102,6 +131,11 @@ impl ChangeSet {
                 &field.name_type,
                 &field.name_bytes,
             ));
+            if let Some(parent) = canonical_object_id(&field.parent_id)
+                && let Ok(parent_addr) = AccountAddress::from_hex_literal(&parent)
+            {
+                access.write(crate::common::keys::object_owned_objects_key(&parent_addr));
+            }
         }
         for key in self.move_writes.keys() {
             access.write(key.clone());
@@ -210,6 +244,13 @@ impl ChangeSet {
         let field_id = dynamic_field_object_id(parent_id, name_type, name);
         vec![Self::object_access_key(&field_id).into_bytes()]
     }
+}
+
+/// Coarse fence for object-owned child index changes whose parent cannot be
+/// derived from the changeset (deletions). Any child enumeration reads it.
+#[must_use]
+pub fn object_owned_children_fence() -> Vec<u8> {
+    b"object_owned_children:*".to_vec()
 }
 
 /// Coarse read/write fence used only for executions that cannot trace dynamic-field

@@ -38,6 +38,13 @@ fn make_p256_verify(gas_cost: InternalGas, verifier: Verifier) -> NativeFunction
         let msg: VectorRef = pop_arg!(arguments, VectorRef);
         let public_key: VectorRef = pop_arg!(arguments, VectorRef);
         let signature: VectorRef = pop_arg!(arguments, VectorRef);
+        crate::crypto::charge_input_bytes(
+            context,
+            msg.as_bytes_ref()
+                .len()
+                .saturating_add(public_key.as_bytes_ref().len())
+                .saturating_add(signature.as_bytes_ref().len()),
+        )?;
         let msg = msg.as_bytes_ref().to_vec();
         let public_key = public_key.as_bytes_ref().to_vec();
         let signature = signature.as_bytes_ref().to_vec();
@@ -60,16 +67,17 @@ fn make_p256_verify(gas_cost: InternalGas, verifier: Verifier) -> NativeFunction
         }
 
         let key = hex::encode(&public_key);
-        match verifier(&key, &msg, &signature) {
-            Ok(verified) => {
+        match crate::crypto::verify_isolated(|| verifier(&key, &msg, &signature)) {
+            Some(Ok(verified)) => {
                 Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(verified)]))
             }
-            Err(SignatureError::InvalidPublicKey(_)) => {
+            Some(Err(SignatureError::InvalidPublicKey(_))) => {
                 Ok(NativeResult::err(context.gas_used(), E_INVALID_PUBKEY))
             }
             // Invalid signatures (including malformed DER) are verification
             // failures, not aborts.
-            Err(_) => Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(false)])),
+            Some(Err(_)) => Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(false)])),
+            None => Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(false)])),
         }
     })
 }

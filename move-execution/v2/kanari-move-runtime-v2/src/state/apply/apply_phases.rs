@@ -7,8 +7,8 @@
 
 use super::{
     AccountAddress, BTreeSet, ChangeSet, Context, FromStr, OBJECT_INDEX_KEY, ObjectOwnerKind,
-    ObjectRef, Result, StateManager, StoredObject, StructTag, ensure, object_key,
-    object_owned_objects_key,
+    ObjectRef, PACKAGE_INDEX_KEY, Result, StateManager, StoredObject, StructTag, ensure,
+    object_key, object_owned_objects_key,
 };
 use crate::common::keys::MODULE_INDEX_KEY;
 use kanari_storage::keys::MODULE_KEY_PREFIX;
@@ -70,6 +70,15 @@ impl StateManager {
         for obj_id in &canonical_deleted {
             let (obj_key, stored_id) =
                 if let Some((stored_id, existing)) = self.load_stored_object_by_any_id(obj_id)? {
+                    match existing.owner_kind {
+                        ObjectOwnerKind::Immutable => {
+                            anyhow::bail!("Object {obj_id} is immutable and cannot be deleted")
+                        }
+                        ObjectOwnerKind::Shared { .. } => anyhow::bail!(
+                            "Shared object {obj_id} cannot be deleted by a transaction"
+                        ),
+                        _ => {}
+                    }
                     changeset.previous_object_refs.entry(obj_id.clone()).or_insert_with(|| {
                         ObjectRef::new(stored_id.clone(), existing.version, existing.digest())
                     });
@@ -81,6 +90,9 @@ impl StateManager {
                             obj_id,
                             Some(&stored_id),
                         )?;
+                    }
+                    if kanari_types::package::PackageModule::is_package_type(&existing.type_name) {
+                        self.remove_from_index_list(PACKAGE_INDEX_KEY, &stored_id)?;
                     }
                     // Durable tombstone: a deleted object id can never be reused.
                     self.save_internal(

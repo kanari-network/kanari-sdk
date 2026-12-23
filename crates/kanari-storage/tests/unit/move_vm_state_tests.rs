@@ -26,6 +26,31 @@ fn canonical_stored_object_is_visible_to_move_vm() -> Result<()> {
 }
 
 #[test]
+fn staged_framework_module_shadows_canonical_until_cleared() -> Result<()> {
+    let state = MoveVMState::new_in_memory()?;
+    let module_id = move_core_types::language_storage::ModuleId::new(
+        AccountAddress::from_hex_literal("0x2")?,
+        move_core_types::identifier::Identifier::new("staged")?,
+    );
+    state.save_module(&module_id, b"old")?;
+    assert_eq!(state.try_get_module(&module_id)?, Some(b"old".to_vec()));
+
+    state.stage_framework_module(&module_id, b"new")?;
+    assert_eq!(state.try_get_module(&module_id)?, Some(b"new".to_vec()));
+    assert_eq!(
+        state.pending_framework_updates()?,
+        vec![(
+            crate::keys::module_key(module_id.address(), module_id.name().as_str()).into_bytes(),
+            Some(b"new".to_vec())
+        )]
+    );
+
+    state.clear_pending_framework_updates()?;
+    assert_eq!(state.try_get_module(&module_id)?, Some(b"old".to_vec()));
+    Ok(())
+}
+
+#[test]
 fn corrupted_module_bytes_are_reported_as_storage_error() -> Result<()> {
     let state = MoveVMState::new_in_memory()?;
     let module_id = move_core_types::language_storage::ModuleId::new(

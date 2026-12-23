@@ -12,10 +12,14 @@ use super::{
     KanariMoveResolver, ModuleId, MoveRuntime, MoveVM, Mutex, NativeContextExtensions,
     PolicyObjectSnapshot, Result, RuntimeType, Session, TransferredObject, TransferredObjectsExt,
 };
+use anyhow::Context;
 use kanari_types::{coin::CoinModule, krc_721::Krc721Module};
 use std::collections::BTreeSet;
 
 /// Gas budget for one framework deny-policy read inside a consensus gate.
+/// The read is protocol-mandated overhead, so it is bounded here instead of
+/// being debited from the transaction meter (whose 100k protocol maximum
+/// cannot cover a populated deny list).
 pub const DENY_POLICY_GAS_BUDGET: u64 = 1_000_000;
 /// Gas limit for internal executions whose caller supplied none
 /// (publish/init/view paths).
@@ -35,15 +39,17 @@ impl MoveRuntime {
         // Register the core extensions used by object, event, and dynamic-field natives.
         let mut extensions = NativeContextExtensions::default();
         extensions.add(DynamicFieldsExt::default());
-        extensions
-            .add(self.dynamic_field_storage_ext(state_view.clone(), dynamic_field_read_trace));
+        extensions.add(
+            self.dynamic_field_storage_ext(state_view.clone(), dynamic_field_read_trace.clone()),
+        );
         extensions.add(EventsExt::default());
         extensions.add(DeletedObjectsExt::default());
         extensions.add(TransferredObjectsExt::default());
 
         // Type-convention and dynamic-object-field metadata registries.
-        extensions.add(self.claim_witness_ext(state_view.clone()));
-        extensions.add(self.child_index_ext(state_view));
+        extensions
+            .add(self.claim_witness_ext(state_view.clone(), dynamic_field_read_trace.clone()));
+        extensions.add(self.child_index_ext(state_view, dynamic_field_read_trace));
 
         vm_guard.new_session_with_extensions(resolver, extensions)
     }
@@ -63,6 +69,55 @@ impl MoveRuntime {
         self.create_session_with_resolver(vm_guard, resolver, state_view, Some(read_trace.clone()))
     }
 
+    /// Enforce the regulated-coin and KRC-721 input policies for objects that
+    /// did not go through the VM entry path (PTB native commands).
+    pub fn enforce_input_policy_for_objects(
+        &self,
+        sender: AccountAddress,
+        objects: &[(String, Vec<u8>)],
+        state_view: Option<crate::StateViewRef>,
+    ) -> Result<()> {
+        let vm_guard = self.read_vm();
+        let trace = Arc::new(Mutex::new(BTreeSet::new()));
+        let mut session = self.deny_policy_session(&vm_guard, state_view.clone(), &trace);
+        let snapshots: Vec<PolicyObjectSnapshot> = objects
+            .iter()
+            .map(|(type_name, data)| PolicyObjectSnapshot {
+                type_name: type_name.clone(),
+                data: data.clone(),
+            })
+            .collect();
+        let singleton = self
+            .get_object_for_execution(&Self::deny_list_singleton_full_id(), state_view.as_ref())?
+            .map(|object| PolicyObjectSnapshot { type_name: object.type_name, data: object.data });
+        self.enforce_coin_input_policy(
+            &mut session,
+            Some(sender),
+            &snapshots,
+            &[],
+            singleton.as_ref(),
+        )?;
+        self.enforce_krc721_input_policy(
+            &mut session,
+            Some(sender),
+            &snapshots,
+            &[],
+            singleton.as_ref(),
+        )
+    }
+
+    /// Enforce the regulated-coin output policy on a finished PTB changeset.
+    pub fn enforce_output_policy_for_changeset(
+        &self,
+        cs: &ChangeSet,
+        state_view: Option<crate::StateViewRef>,
+    ) -> Result<()> {
+        let vm_guard = self.read_vm();
+        let trace = Arc::new(Mutex::new(BTreeSet::new()));
+        self.enforce_coin_output_policy(&vm_guard, cs, &[], state_view.clone(), &trace)?;
+        self.enforce_krc721_output_policy(&vm_guard, cs, &[], state_view, &trace)
+    }
+
     /// Output-policy candidate: a coin-type object landing at a non-zero
     /// address owner.
     pub(crate) fn coin_recipient_candidate(
@@ -74,6 +129,59 @@ impl MoveRuntime {
         }
         let inner = CoinModule::inner_type(object_type)?;
         Some((inner, owner))
+    }
+
+    /// Collect every `Coin<T>`/`Balance<T>` token type embedded anywhere in a
+    /// canonical object payload. The annotated layout carries struct type
+    /// names, so this is a type-accurate walk (not a byte-pattern guess) and
+    /// catches coins inside holder structs and dynamic-field values.
+    fn collect_embedded_token_types(
+        session: &move_vm_runtime::session::Session<crate::storage::resolver::KanariMoveResolver>,
+        snapshot: &PolicyObjectSnapshot,
+        out: &mut Vec<String>,
+    ) -> Result<()> {
+        use move_core_types::annotated_value::MoveValue as AnnotatedValue;
+        use move_core_types::language_storage::StructTag;
+        use std::str::FromStr;
+
+        let tag = StructTag::from_str(&snapshot.type_name)
+            .with_context(|| format!("Malformed object type {}", snapshot.type_name))?;
+        let type_tag = move_core_types::language_storage::TypeTag::Struct(Box::new(tag));
+        let ty = session.load_type(&type_tag).with_context(|| {
+            format!("Cannot load type {} for deny-list traversal", snapshot.type_name)
+        })?;
+        let layout = session.type_to_fully_annotated_layout(&ty).map_err(|error| {
+            anyhow::anyhow!("Cannot build layout for {}: {error:?}", snapshot.type_name)
+        })?;
+        let value = AnnotatedValue::simple_deserialize(&snapshot.data, &layout)
+            .with_context(|| format!("Malformed object data for {}", snapshot.type_name))?;
+
+        fn walk(value: &AnnotatedValue, out: &mut Vec<String>) {
+            match value {
+                AnnotatedValue::Struct(s) => {
+                    if s.type_.type_params.len() == 1
+                        && s.type_.address
+                            == kanari_types::address::Address::kanari_system_account_address()
+                        && ((s.type_.module.as_str() == "coin" && s.type_.name.as_str() == "Coin")
+                            || (s.type_.module.as_str() == "balance"
+                                && s.type_.name.as_str() == "Balance"))
+                    {
+                        out.push(s.type_.type_params[0].to_string());
+                    }
+                    for (_, field) in &s.fields {
+                        walk(field, out);
+                    }
+                }
+                AnnotatedValue::Vector(elements) => {
+                    for element in elements {
+                        walk(element, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk(&value, out);
+        Ok(())
     }
 
     /// Execute a framework deny-list predicate read and decode its `bool`
@@ -191,6 +299,7 @@ impl MoveRuntime {
         arg_snapshots: &[PolicyObjectSnapshot],
         singleton_snapshot: Option<&PolicyObjectSnapshot>,
     ) -> Result<()> {
+        let mut policy_gas = crate::kanari_gas_meter::KanariGasMeter::new(DENY_POLICY_GAS_BUDGET);
         let Some(sender) = sender else {
             return Ok(());
         };
@@ -216,7 +325,6 @@ impl MoveRuntime {
             );
         };
         let sender_bytes = bcs::to_bytes(&sender)?;
-        let mut policy_gas = crate::kanari_gas_meter::KanariGasMeter::new(DENY_POLICY_GAS_BUDGET);
         for collection in collections {
             let collection_bytes = bcs::to_bytes(&collection)?;
             let paused = Self::read_krc721_deny_flag(
@@ -284,6 +392,7 @@ impl MoveRuntime {
         arg_snapshots: &[PolicyObjectSnapshot],
         singleton_snapshot: Option<&PolicyObjectSnapshot>,
     ) -> Result<()> {
+        let mut policy_gas = crate::kanari_gas_meter::KanariGasMeter::new(DENY_POLICY_GAS_BUDGET);
         use std::str::FromStr;
 
         let Some(sender) = sender else {
@@ -295,9 +404,7 @@ impl MoveRuntime {
         // through the same path, so they must be policed too).
         let mut coin_types: Vec<String> = Vec::new();
         for snapshot in input_snapshots.iter().chain(arg_snapshots.iter()) {
-            if let Some(inner) = CoinModule::inner_type(&snapshot.type_name) {
-                coin_types.push(inner);
-            }
+            Self::collect_embedded_token_types(session, snapshot, &mut coin_types)?;
         }
         coin_types.sort();
         coin_types.dedup();
@@ -320,7 +427,6 @@ impl MoveRuntime {
         );
         let coin_fns = CoinModule::function_names();
         let sender_bytes = bcs::to_bytes(&sender)?;
-        let mut policy_gas = crate::kanari_gas_meter::KanariGasMeter::new(DENY_POLICY_GAS_BUDGET);
 
         for inner in &coin_types {
             let tag = match move_core_types::language_storage::TypeTag::from_str(inner) {
@@ -419,6 +525,7 @@ impl MoveRuntime {
         state_view: Option<crate::StateViewRef>,
         read_trace: &Arc<Mutex<BTreeSet<Vec<u8>>>>,
     ) -> Result<()> {
+        let mut policy_gas = crate::kanari_gas_meter::KanariGasMeter::new(DENY_POLICY_GAS_BUDGET);
         use std::str::FromStr;
 
         let mut targets: Vec<(String, AccountAddress)> = cs
@@ -456,7 +563,6 @@ impl MoveRuntime {
             move_core_types::identifier::Identifier::new(CoinModule::COIN_MODULE)?,
         );
         let coin_fns = CoinModule::function_names();
-        let mut policy_gas = crate::kanari_gas_meter::KanariGasMeter::new(DENY_POLICY_GAS_BUDGET);
 
         for (inner, recipient) in targets {
             let tag = match move_core_types::language_storage::TypeTag::from_str(&inner) {
@@ -540,16 +646,26 @@ impl MoveRuntime {
     pub(crate) fn enforce_krc721_output_policy(
         &self,
         vm_guard: &std::sync::RwLockReadGuard<'_, MoveVM>,
-        _cs: &ChangeSet,
+        cs: &ChangeSet,
         transferred: &[TransferredObject],
         state_view: Option<crate::StateViewRef>,
         read_trace: &Arc<Mutex<BTreeSet<Vec<u8>>>>,
     ) -> Result<()> {
-        // Unlike fungible coins, a freshly minted KRC-721 object is not a
-        // transfer.  Restrict this scan to transfer-native records: that
-        // closes `public_transfer` while preserving the issuer's explicit
-        // authority to mint (including minting a replacement after a burn).
+        let mut policy_gas = crate::kanari_gas_meter::KanariGasMeter::new(DENY_POLICY_GAS_BUDGET);
+        // Transfer-native records plus final created NFT objects. The PTB
+        // native path has no `transferred` list, so scanning the changeset is
+        // what makes the recipient gate apply there.
         let mut targets: Vec<(AccountAddress, AccountAddress)> = Vec::new();
+        for (_, created) in &cs.created_objects {
+            if created.owner == AccountAddress::ZERO {
+                continue;
+            }
+            if let Some(collection) =
+                Self::krc721_collection_candidate(&created.type_name, &created.data)?
+            {
+                targets.push((collection, created.owner));
+            }
+        }
         for object in transferred
             .iter()
             .filter(|object| object.should_persist && !object.is_frozen && !object.is_shared)
@@ -578,7 +694,6 @@ impl MoveRuntime {
             );
         };
         let mut session = self.deny_policy_session(vm_guard, state_view, read_trace);
-        let mut policy_gas = crate::kanari_gas_meter::KanariGasMeter::new(DENY_POLICY_GAS_BUDGET);
         for (collection, recipient) in targets {
             let collection_bytes = bcs::to_bytes(&collection)?;
             let paused = Self::read_krc721_deny_flag(

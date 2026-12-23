@@ -25,13 +25,40 @@ pub use ecdsa_k1::{
     E_INVALID_SIGNATURE, E_INVALID_XONLY_PUBKEY, MAX_MSG_BYTES,
 };
 pub use ecdsa_r1::E_UNSUPPORTED_HASH_FOR_P256;
+use move_core_types::vm_status::StatusCode;
 use move_vm_runtime::native_functions::{NativeContext, NativeFunction};
 use move_vm_types::{
     loaded_data::runtime_types::Type,
-    natives::function::{NativeResult, PartialVMResult},
+    natives::function::{NativeResult, PartialVMError, PartialVMResult},
     values::Value,
 };
 pub use rs256::{E_INVALID_HASH_TYPE as RS256_E_INVALID_HASH_TYPE, E_INVALID_MESSAGE_LENGTH};
+
+/// Gas charged for each attacker-controlled input byte on crypto natives.
+/// Flat base fees price the cryptographic operation; this slope prices the
+/// linear hashing/copying work that grows with message, key, and signature
+/// size.
+pub(crate) const CRYPTO_PER_INPUT_BYTE_GAS: u64 = 1;
+
+/// Charge the per-byte component for one native invocation.
+pub(crate) fn charge_input_bytes(context: &mut NativeContext, bytes: usize) -> PartialVMResult<()> {
+    let gas: InternalGas = (bytes as u64).saturating_mul(CRYPTO_PER_INPUT_BYTE_GAS).into();
+    // Manual charge: the early-exit macro returns `NativeResult`, which does
+    // not match this helper's `PartialVMResult<()>`.
+    if !context.charge_gas(gas) {
+        return Err(PartialVMError::new(StatusCode::ABORTED)
+            .with_sub_status(move_core_types::vm_status::sub_status::NFE_OUT_OF_GAS));
+    }
+    Ok(())
+}
+
+/// Run a crypto verifier isolated from panics in the underlying library.
+///
+/// A malformed key/signature must make the native fail closed, never unwind
+/// into the VM (which would abort the whole node task).
+pub(crate) fn verify_isolated<R>(f: impl FnOnce() -> R) -> Option<R> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
+}
 
 /// Helper function to create native functions
 pub fn make_native<F>(f: F) -> NativeFunction

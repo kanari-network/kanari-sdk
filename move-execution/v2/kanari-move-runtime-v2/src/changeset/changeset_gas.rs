@@ -59,7 +59,9 @@ impl ChangeSet {
         let object_id = crate::common::ids::object_id_for_address(&object_address);
         // The coin's UID is its own object address. A zero UID would make every
         // fee coin share the same UID, so any Move code deriving from it would
-        // alias them.
+        // alias them. There is no legacy mode: old checkpoints must be
+        // re-synced from a snapshot/genesis rather than re-executed with
+        // different semantics.
         let mut data = Vec::with_capacity(MOVE_UID_BYTES + MOVE_U64_BYTES);
         data.extend_from_slice(object_address.as_ref());
         data.extend_from_slice(&amount.to_le_bytes());

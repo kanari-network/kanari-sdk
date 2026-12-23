@@ -418,8 +418,19 @@ mod tests {
         let new_id = format!("0x{:0>64x}", 0x22);
 
         let mut seed = ChangeSet::new();
-        seed.created_objects.push((existing_id.clone(), test_created(owner, 5)));
+        // New objects always start at INITIAL_OBJECT_VERSION; advance to 5
+        // through real applies so the test exercises stored, not producer,
+        // versions.
+        seed.created_objects
+            .push((existing_id.clone(), test_created(owner, INITIAL_OBJECT_VERSION)));
         state.apply_changeset_without_supply_validation(&seed)?;
+        for _ in 0..4 {
+            let mut bump = ChangeSet::new();
+            bump.created_objects
+                .push((existing_id.clone(), test_created(owner, INITIAL_OBJECT_VERSION)));
+            state.apply_changeset_without_supply_validation(&bump)?;
+        }
+        assert_eq!(state.get_object(&existing_id)?.unwrap().version, 5);
 
         let mut changeset = ChangeSet::new();
         // A VM write carries the placeholder version, and a PTB-sequenced

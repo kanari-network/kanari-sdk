@@ -11,6 +11,7 @@ use super::{
     ParamProbe, Result, RuntimeType, Session, SessionNativeOutputs, TypeTag, ensure,
 };
 use kanari_types::coin::CoinModule;
+use kanari_types::genesis::GenesisModule;
 use kanari_types::layout::MOVE_UID_BYTES;
 use std::collections::BTreeSet;
 
@@ -157,6 +158,11 @@ impl MoveRuntime {
         }
 
         let tx_hash = tx_hash.unwrap();
+        // One meter spans policy gate reads and entry execution, so deny-list
+        // work is charged to the transaction instead of running for free.
+        let provided_gas_limit = gas_info
+            .map_or(super::super::protocol::DEFAULT_EXECUTION_GAS_LIMIT, |(limit, _)| limit);
+        let mut metered_gas = crate::kanari_gas_meter::KanariGasMeter::new(provided_gas_limit);
         let vm_guard = self.read_vm();
         let (resolver, resolver_trace) =
             self.resolver.tracing_clone_with_overlay(state_view.clone());
@@ -176,12 +182,18 @@ impl MoveRuntime {
         let input_policy_snapshots =
             self.preload_objects_for_execution(&object_inputs, state_view.as_ref())?;
 
-        let explicit_object_ids: HashSet<String> = object_inputs
-            .iter()
-            .filter_map(|input| {
-                crate::common::ids::canonical_object_id(&input.object_ref.object_id)
-            })
-            .collect();
+        // One declared input per object: two entries for the same id would bind
+        // it twice and hand Move two copies of one object.
+        let mut explicit_object_ids: HashSet<String> = HashSet::new();
+        for input in &object_inputs {
+            let id = crate::common::ids::canonical_object_id(&input.object_ref.object_id)
+                .unwrap_or_else(|| input.object_ref.object_id.clone());
+            anyhow::ensure!(
+                explicit_object_ids.insert(id),
+                "Duplicate object input {}: an object may be declared only once per transaction",
+                input.object_ref.object_id
+            );
+        }
         let mut used_explicit_object_bindings = HashSet::new();
 
         let mut ty_args_loaded = vec![];
@@ -225,13 +237,17 @@ impl MoveRuntime {
             // only reachable from framework/system code, which does not set
             // `enforce_callable_surface`.
             if enforce_callable_surface {
-                use move_core_types::resolver::ModuleResolver as _;
-                // A module published earlier in this same PTB is not visible to
-                // the session's resolver yet: only enforce when it loads. The VM
-                // itself rejects genuinely missing modules.
+                // Resolve through the execution overlay, not just base storage:
+                // a module published earlier in this same checkpoint is visible
+                // to the VM but absent from the base resolver. Using the base
+                // resolver here silently skipped the visibility check and let
+                // transactions reach private functions of freshly published
+                // modules. The VM itself rejects genuinely missing modules.
                 if let Some(module_bytes) = self
                     .resolver
-                    .get_module(module_id)
+                    .state
+                    .with_overlay(state_view.clone())
+                    .try_get_module(module_id)
                     .map_err(|e| anyhow::anyhow!("Failed to load module {module_id}: {e:?}"))?
                 {
                     let module = move_binary_format::CompiledModule::deserialize_with_defaults(
@@ -340,7 +356,11 @@ impl MoveRuntime {
 
                 let mut bound_from_explicit_input = false;
 
-                if final_args[i].is_empty()
+                // Only `init` may receive a synthesized one-time witness.
+                // Ordinary entry calls taking `M::M` must not be handed the
+                // module's OTW: that would grant witness-gated authority.
+                if function_name == GenesisModule::INIT_FUNCTION
+                    && final_args[i].is_empty()
                     && let Some(TypeTag::Struct(struct_tag)) = probe.type_tag_for_param(param_type)
                     && struct_tag.address == *module_id.address()
                     && struct_tag.module.as_str() == module_id.name().as_str()
@@ -504,7 +524,19 @@ impl MoveRuntime {
                                         "Shared object input {object_id} must be passed by reference, not by value"
                                     );
                                 }
-                                ObjectOwnerKind::Immutable => {}
+                                ObjectOwnerKind::Immutable => {
+                                    // Immutable objects are read-only: binding one by
+                                    // value hands the callee a consumable copy whose
+                                    // delete/write-back is not rejected by the apply
+                                    // layer's immutable guard. The declared-binding
+                                    // check enforces this too, but it is skipped on
+                                    // the adapter path (`bypass_entry_check`), so the
+                                    // rule is repeated here unconditionally.
+                                    anyhow::ensure!(
+                                        matches!(param_type, RuntimeType::Reference(_)),
+                                        "Immutable object input {object_id} must be passed by immutable reference"
+                                    );
+                                }
                                 ObjectOwnerKind::AddressOwner(_) => {
                                     // Zero/system-owned objects stay readable
                                     // by anyone (framework singletons), but a
@@ -614,9 +646,6 @@ impl MoveRuntime {
         }
 
         // Extensions are already added by create_session_with_storage_ext() - no need to add again
-        let provided_gas_limit = gas_info
-            .map_or(super::super::protocol::DEFAULT_EXECUTION_GAS_LIMIT, |(limit, _)| limit);
-        let mut metered_gas = crate::kanari_gas_meter::KanariGasMeter::new(provided_gas_limit);
         let execution_result = if bypass_entry_check {
             session.execute_function_bypass_visibility(
                 module_id,
@@ -977,10 +1006,15 @@ impl MoveRuntime {
                 .with_context(|| format!("Declared coin input {object_id} was not found"))?;
             if let Some(s_addr) = sender {
                 match &stored.owner_kind {
-                    // Vector elements are bound read-only: they are recorded as
-                    // deterministic reads and never consumed/deleted, so shared
-                    // and immutable coins are safe.
-                    ObjectOwnerKind::Shared { .. } | ObjectOwnerKind::Immutable => {}
+                    // Vector elements are passed by value. Shared and
+                    // immutable objects may only be passed by reference, so
+                    // reject them here instead of relying on apply-layer
+                    // supply checks to catch the hand-off later.
+                    ObjectOwnerKind::Shared { .. } | ObjectOwnerKind::Immutable => {
+                        anyhow::bail!(
+                            "Coin input {object_id} is shared/immutable and cannot be passed by value in a vector argument"
+                        );
+                    }
                     ObjectOwnerKind::AddressOwner(_) => {
                         ensure!(
                             stored.owner == s_addr,
@@ -1053,7 +1087,7 @@ mod coin_vector_binding_owner_regression_tests {
     use std::collections::{BTreeSet, HashSet};
 
     #[test]
-    fn coin_vector_binding_allows_shared_and_immutable_owner_kinds() -> Result<()> {
+    fn coin_vector_binding_rejects_shared_and_immutable_owner_kinds() -> Result<()> {
         let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
         let sender = kanari_types::address::Address::dev_account_address();
         let shared_id = "0xc5fd69ee1ac3b3e43b0348b5c59202059404f529a23d4c054d56841193fdb45a";
@@ -1087,22 +1121,21 @@ mod coin_vector_binding_owner_regression_tests {
         let mut deterministic_reads = BTreeSet::new();
         let mut consumed_objects = BTreeSet::new();
 
-        let bound = runtime.bind_coin_vector_arg(
-            &expected_type,
-            &raw_arg,
-            &object_inputs,
-            &mut used_inputs,
-            Some(sender),
-            None,
-            &mut deterministic_reads,
-            &mut consumed_objects,
-        )?;
-
-        let mut expected = vec![2u8];
-        expected.extend(coin_data(shared_id, 11)?);
-        expected.extend(coin_data(immutable_id, 22)?);
-        assert_eq!(bound, expected);
-        assert_eq!(used_inputs, HashSet::from([0usize, 1usize]));
+        // Vector elements are handed to Move by value; shared and immutable
+        // objects may only be passed by reference.
+        let error = runtime
+            .bind_coin_vector_arg(
+                &expected_type,
+                &raw_arg,
+                &object_inputs,
+                &mut used_inputs,
+                Some(sender),
+                None,
+                &mut deterministic_reads,
+                &mut consumed_objects,
+            )
+            .expect_err("shared/immutable coins must not be passed by value");
+        assert!(format!("{error:#}").contains("shared/immutable"), "unexpected error: {error:#}");
         Ok(())
     }
 

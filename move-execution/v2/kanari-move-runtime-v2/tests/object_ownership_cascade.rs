@@ -211,24 +211,29 @@ fn incremental_indexes_match_a_rebuild() -> Result<()> {
 }
 
 #[test]
-fn object_version_overflow_is_rejected() -> Result<()> {
+fn producer_supplied_version_is_ignored_for_new_objects() -> Result<()> {
     let alice = AccountAddress::from_hex_literal("0x1111")?;
     let mut state = StateManager::new_in_memory();
 
     let mut create = ChangeSet::new();
     let mut object = address_owned(alice);
+    // A producer must not be able to seed a brand-new object at an arbitrary
+    // (here overflow-adjacent) version.
     object.version = u64::MAX;
     create.created_objects.push((PARENT_ID.to_string(), object));
     state.apply_changeset_without_supply_validation(&create)?;
+    assert_eq!(
+        state.get_object(PARENT_ID)?.expect("object").version,
+        kanari_types::object::INITIAL_OBJECT_VERSION
+    );
 
-    // Any further write would need `u64::MAX + 1`; reject instead of wrapping.
     let mut mutate = ChangeSet::new();
     mutate.created_objects.push((PARENT_ID.to_string(), address_owned(alice)));
-    let error = state
-        .apply_changeset_without_supply_validation(&mutate)
-        .expect_err("version overflow must not wrap or panic");
-    assert!(error.to_string().contains("overflow"), "unexpected error: {error}");
-    assert_eq!(state.get_object(PARENT_ID)?.expect("object").version, u64::MAX);
+    state.apply_changeset_without_supply_validation(&mutate)?;
+    assert_eq!(
+        state.get_object(PARENT_ID)?.expect("object").version,
+        kanari_types::object::INITIAL_OBJECT_VERSION + 1
+    );
     Ok(())
 }
 

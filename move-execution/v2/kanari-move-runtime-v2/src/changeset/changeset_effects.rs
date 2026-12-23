@@ -150,8 +150,11 @@ impl ChangeSet {
         if let Some((_, existing_obj)) =
             self.created_objects.iter_mut().find(|(id, _)| id == &canonical_id)
         {
-            if object_id_for_address(&owner) != canonical_id {
+            if object_id_for_address(&owner) != canonical_id && existing_obj.owner != owner {
                 existing_obj.owner = owner;
+                // Keep the two ownership views in sync; readers differ on
+                // which one they consult.
+                existing_obj.owner_kind = ObjectOwnerKind::address_owner(&owner);
             }
             existing_obj.data = data;
             existing_obj.version = version;

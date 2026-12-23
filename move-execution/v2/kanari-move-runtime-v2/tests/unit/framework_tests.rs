@@ -3,46 +3,6 @@ use crate::move_runtime::MoveRuntime;
 use kanari_types::error::KanariUnwrapExt;
 use move_binary_format::file_format::{IdentifierIndex, StructFieldInformation};
 use move_core_types::identifier::Identifier;
-use std::ffi::OsString;
-use std::sync::Mutex;
-
-const OVERRIDE_ENV: &str = "KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE";
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-/// Restores the previous value even if the assertion fails, so this test
-/// cannot leak the override into other framework-loading tests.
-struct EnvGuard {
-    previous: Option<OsString>,
-}
-
-impl EnvGuard {
-    fn remove() -> Self {
-        let previous = std::env::var_os(OVERRIDE_ENV);
-        // SAFETY: access is serialized by ENV_LOCK and reverted on drop.
-        unsafe { std::env::remove_var(OVERRIDE_ENV) };
-        Self { previous }
-    }
-
-    fn set(value: &str) -> Self {
-        let previous = std::env::var_os(OVERRIDE_ENV);
-        // SAFETY: access is serialized by ENV_LOCK and reverted on drop.
-        unsafe { std::env::set_var(OVERRIDE_ENV, value) };
-        Self { previous }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: same serialized access as the constructors above.
-        unsafe {
-            match self.previous.take() {
-                Some(value) => std::env::set_var(OVERRIDE_ENV, value),
-                None => std::env::remove_var(OVERRIDE_ENV),
-            }
-        }
-    }
-}
 
 fn incompatible_framework_module() -> DiscoveredModule {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory().invariant("runtime");
@@ -89,22 +49,10 @@ fn incompatible_framework_module() -> DiscoveredModule {
 }
 
 #[test]
-fn incompatible_framework_upgrade_requires_explicit_override() {
-    let _lock = ENV_LOCK.lock().expect("framework env lock poisoned");
-
-    {
-        let _no_override = EnvGuard::remove();
-        let runtime = MoveRuntime::new_with_kanari_natives_in_memory().invariant("runtime");
-        let err = save_framework_modules(&runtime, vec![incompatible_framework_module()], "stdlib")
-            .expect_err("incompatible framework upgrade must fail without override");
-        assert!(
-            err.to_string().contains("KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE=1"),
-            "unexpected error: {err}"
-        );
-    }
-
-    let _override = EnvGuard::set("1");
+fn incompatible_framework_upgrade_is_rejected_without_a_legacy_override() {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory().invariant("runtime");
-    save_framework_modules(&runtime, vec![incompatible_framework_module()], "stdlib")
-        .invariant("explicit override must allow the incompatible framework upgrade");
+    let err = save_framework_modules(&runtime, vec![incompatible_framework_module()], "stdlib")
+        .expect_err("incompatible framework upgrade must always fail");
+    assert!(err.to_string().contains("Incompatible"), "unexpected error: {err}");
+    assert!(err.to_string().contains("no legacy compatibility mode"), "{err}");
 }

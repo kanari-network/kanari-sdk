@@ -38,13 +38,25 @@ fn make_pqc_verify(gas_cost: InternalGas, verifier: Verifier) -> NativeFunction 
         let message: VectorRef = pop_arg!(arguments, VectorRef);
         let public_key: VectorRef = pop_arg!(arguments, VectorRef);
         let signature: VectorRef = pop_arg!(arguments, VectorRef);
+        crate::crypto::charge_input_bytes(
+            context,
+            message
+                .as_bytes_ref()
+                .len()
+                .saturating_add(public_key.as_bytes_ref().len())
+                .saturating_add(signature.as_bytes_ref().len()),
+        )?;
         let message = message.as_bytes_ref().to_vec();
         let public_key = public_key.as_bytes_ref().to_vec();
         let signature = signature.as_bytes_ref().to_vec();
         let valid = message.len() <= MAX_MESSAGE_BYTES
             && public_key.len() <= MAX_PUBLIC_KEY_BYTES
             && signature.len() <= MAX_SIGNATURE_BYTES
-            && verifier(&hex::encode(public_key), &message, &signature).unwrap_or(false);
+            && crate::crypto::verify_isolated(|| {
+                verifier(&hex::encode(public_key), &message, &signature)
+            })
+            .and_then(|result| result.ok())
+            .unwrap_or(false);
         Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(valid)]))
     })
 }
@@ -57,6 +69,15 @@ fn make_hybrid_verify(gas_cost: InternalGas, verifier: Verifier) -> NativeFuncti
         let pqc_public_key: VectorRef = pop_arg!(arguments, VectorRef);
         let classical_public_key: VectorRef = pop_arg!(arguments, VectorRef);
         let signature: VectorRef = pop_arg!(arguments, VectorRef);
+        crate::crypto::charge_input_bytes(
+            context,
+            message
+                .as_bytes_ref()
+                .len()
+                .saturating_add(pqc_public_key.as_bytes_ref().len())
+                .saturating_add(classical_public_key.as_bytes_ref().len())
+                .saturating_add(signature.as_bytes_ref().len()),
+        )?;
         let message = message.as_bytes_ref().to_vec();
         let pqc_public_key = pqc_public_key.as_bytes_ref().to_vec();
         let classical_public_key = classical_public_key.as_bytes_ref().to_vec();
@@ -73,7 +94,9 @@ fn make_hybrid_verify(gas_cost: InternalGas, verifier: Verifier) -> NativeFuncti
                     hex::encode(&classical_public_key),
                     hex::encode(&pqc_public_key)
                 );
-                verifier(&key, &message, &signature).unwrap_or(false)
+                crate::crypto::verify_isolated(|| verifier(&key, &message, &signature))
+                    .and_then(|result| result.ok())
+                    .unwrap_or(false)
             };
         Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(valid)]))
     })

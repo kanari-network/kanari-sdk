@@ -432,9 +432,11 @@ impl StateManager {
                         .insert(object_key(&stored_id), None);
                 }
             } else {
-                // A placeholder version means the producer did not assign one;
-                // canonical new objects always start at the initial version.
-                new_obj.version = new_obj.initial_version();
+                // A brand-new object always starts at the initial version. A
+                // producer-supplied version is not authoritative: PTB commands
+                // rewrite newly created objects and would otherwise leak
+                // intermediate versions into committed state.
+                new_obj.version = kanari_types::object::INITIAL_OBJECT_VERSION;
             }
             let stored_obj = new_obj.to_stored_object(&canonical_obj_id, new_obj.version);
             self.save_internal(&obj_key, &stored_obj)?;
@@ -493,6 +495,10 @@ impl StateManager {
         if gas_debit_ctx.total == 0 {
             return Ok(());
         }
+        ensure!(
+            !changeset.gas_object_refs.is_empty(),
+            "A fee coin was produced without any gas object to debit"
+        );
         let gas_coin_normalized = CoinModule::normalize_token_type(changeset.gas_coin_type());
         let is_native_gas = gas_coin_normalized == GAS_COIN;
 

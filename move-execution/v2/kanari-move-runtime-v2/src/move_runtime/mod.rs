@@ -54,7 +54,6 @@ use crate::storage::object_storage::{ObjectStorage, ObjectStore, StoredObject};
 use crate::storage::persistent_store::PersistentStore;
 use move_binary_format::compatibility::Compatibility;
 use move_binary_format::normalized;
-use move_bytecode_verifier::verifier::verify_module_unmetered;
 use move_vm_types::loaded_data::runtime_types::Type as RuntimeType;
 
 use std::collections::{HashMap, HashSet};
@@ -283,9 +282,13 @@ impl<'s, 'r, 'l> ParamProbe<'s, 'r, 'l> {
         let Some(concrete_type) = self.concrete_type_for_param(param_type) else {
             return false;
         };
-        self.session
-            .get_type_abilities(&concrete_type)
-            .is_ok_and(move_binary_format::file_format::AbilitySet::has_key)
+        match self.session.get_type_abilities(&concrete_type) {
+            Ok(abilities) => abilities.has_key(),
+            // Fail closed: if abilities cannot be resolved, treat the value as
+            // a key object so it must bind to a declared input instead of
+            // reaching Move as caller-supplied BCS.
+            Err(_) => true,
+        }
     }
 
     /// Declared-object binding requirements for a function signature, in
@@ -463,9 +466,11 @@ impl MoveRuntime {
     }
 
     fn load_object_by_ref_checked(&self, object_ref: &ObjectRef) -> Result<StoredObject> {
+        // Layered read (object cache -> persistent store -> canonical state),
+        // not the object cache alone: a view call must see the same object the
+        // execution path would, including anything already in the store.
         let stored_obj = self
-            .object_storage
-            .get_object(&object_ref.object_id)?
+            .get_object_for_execution(&object_ref.object_id, None)?
             .with_context(|| format!("Object input {} was not found", object_ref.object_id))?;
 
         if let ObjectOwnerKind::Shared { initial_shared_version } = &stored_obj.owner_kind {

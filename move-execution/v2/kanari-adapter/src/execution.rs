@@ -80,8 +80,11 @@ pub fn execute_transaction_to_changeset(
 
     gas_meter.consume(gas_op.gas_units())?;
     let base_gas_cost = gas_meter.total_cost();
-    let max_gas_cost =
-        tx.gas_limit().checked_mul(unit_price).context("Transaction maximum gas cost overflow")?;
+    // Saturate instead of returning an error: a committed transaction with an
+    // absurd price must become a deterministic failed tx, never halt the
+    // checkpoint. It cannot execute because the solvency check below compares
+    // this value against the designated gas objects.
+    let max_gas_cost = tx.gas_limit().saturating_mul(unit_price);
 
     let state = match state_arc.read() {
         Ok(guard) => guard,
@@ -112,22 +115,16 @@ pub fn execute_transaction_to_changeset(
     }
 
     if max_gas_cost > 0 {
-        // Explicit gas payment objects are the canonical source for this
-        // transaction. When they already cover the maximum charge, skip the
-        // owner-wide balance walk (which re-reads every Coin owned by the
-        // sender for every transaction). If they cannot cover it, fall back
-        // to the owner-wide check so acceptance semantics stay the same for
-        // wallets that spread funds across owned objects; the charged fee is
-        // capped by the designated object's balance at settlement.
+        // The designated gas payment objects are the only debit source the
+        // apply layer uses. Funds in other sender-owned coins are deliberately
+        // not accepted as a fallback: the fee would then be capped to the
+        // designated objects' balance at settlement, letting the transaction
+        // execute (and pay) for free. A transaction whose payment cannot
+        // cover the maximum charge fails before execution instead.
         let payment_object_balance = gas_payment_object_balance(&state, tx, &gas_coin);
-        let balance = if payment_object_balance >= max_gas_cost {
-            payment_object_balance
-        } else {
-            state.resolve_owner_token_balance(sender_addr, &gas_coin).unwrap_or(0)
-        };
-        if balance < max_gas_cost {
+        if payment_object_balance < max_gas_cost {
             let msg = format!(
-                "Insufficient balance for maximum gas: need {max_gas_cost}, have {balance}"
+                "Insufficient gas payment balance: need {max_gas_cost}, designated objects have {payment_object_balance}"
             );
             changeset.mark_failed(msg);
             apply_gas_settlement(
@@ -181,7 +178,7 @@ pub fn execute_transaction_to_changeset(
                 .iter()
                 .map(|module| (module.module_name.clone(), module.module_bytes.clone()))
                 .collect();
-            match runtime.publish_package_with_context_and_persistence(
+            match runtime.publish_package_with_context_and_persistence_and_view(
                 package_modules,
                 KanariAddress::parse_to_account_address(sender)?,
                 Some((tx.gas_limit(), unit_price)),
@@ -189,6 +186,7 @@ pub fn execute_transaction_to_changeset(
                 Some(tx.hash()),
                 persist_runtime_state,
                 epoch,
+                execution_view.clone(),
             ) {
                 Ok(move_cs) => changeset.merge(move_cs),
                 Err(e) => {
@@ -201,7 +199,7 @@ pub fn execute_transaction_to_changeset(
                 .iter()
                 .map(|module| (module.module_name.clone(), module.module_bytes.clone()))
                 .collect();
-            match runtime.upgrade_package_with_context_and_persistence(
+            match runtime.upgrade_package_with_context_and_persistence_and_view(
                 package_modules,
                 KanariAddress::parse_to_account_address(sender)?,
                 Some((tx.gas_limit(), unit_price)),
@@ -209,6 +207,7 @@ pub fn execute_transaction_to_changeset(
                 Some(tx.hash()),
                 persist_runtime_state,
                 epoch,
+                execution_view.clone(),
             ) {
                 Ok(move_cs) => changeset.merge(move_cs),
                 Err(e) => {
@@ -413,12 +412,14 @@ pub fn execute_transaction_to_changeset(
         }
         capacity
     };
-    if charged_gas_cost > gas_debit_capacity {
-        eprintln!(
-            "WARN: capping gas settlement to what the gas objects can cover: requested={charged_gas_cost} capacity={gas_debit_capacity}"
-        );
-    }
-    let charged_gas_cost = charged_gas_cost.min(gas_debit_capacity);
+    // No silent cap: undercharging would let the transaction pay less than
+    // the gas it actually consumed. The payment objects must cover the
+    // charge; otherwise this is a deterministic failure (converted to a
+    // failed transaction with a bounded fee by the executor).
+    ensure!(
+        charged_gas_cost <= gas_debit_capacity,
+        "Gas payment objects cannot cover the charged fee: requested={charged_gas_cost} capacity={gas_debit_capacity}"
+    );
     apply_gas_settlement(
         dao,
         &mut changeset,

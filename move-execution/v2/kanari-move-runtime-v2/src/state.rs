@@ -174,6 +174,22 @@ pub struct StateManager {
 }
 
 impl StateManager {
+    /// Fold staged framework module writes/deletes into this state's overlay.
+    /// Called once while preparing a checkpoint; the staging area is cleared
+    /// only after that checkpoint commits.
+    pub fn apply_pending_framework_updates(&mut self) -> Result<()> {
+        let vm_state = crate::storage::move_vm_state::MoveVMState::new(self.store.clone());
+        let updates = vm_state.pending_framework_updates()?;
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut changeset = ChangeSet::new();
+        for (key, value) in updates {
+            changeset.move_writes.insert(key, value);
+        }
+        self.apply_move_writes(&changeset)
+    }
+
     fn ensure_runtime_state_schema(&mut self) -> Result<()> {
         // Legacy persisted schema keys are still honored (a mismatched
         // version refuses boot), but current code never writes the key:
@@ -319,8 +335,9 @@ impl StateManager {
                         .apply_raw_changes(entries.as_ref(), &[])
                         .context("Failed to replay cached genesis state")?;
                 } else {
-                    crate::genesis::init_genesis(&mut state)
-                        .context("Genesis initialization failed")?;
+                    crate::genesis::init_genesis(&mut state).map_err(|error| {
+                        anyhow::anyhow!("Genesis initialization failed: {error:#}")
+                    })?;
                     // Flush genesis state to DB immediately while still holding the
                     // initialization lock, so subsequent constructors see a complete DB.
                     state.commit().context("Failed to commit genesis state")?;

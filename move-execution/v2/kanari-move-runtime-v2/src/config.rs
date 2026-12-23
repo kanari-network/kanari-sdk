@@ -22,8 +22,6 @@ pub struct RuntimeConfig {
     pub pay_split_apply_profile: bool,
     /// Run a strict supply audit after every applied changeset.
     pub post_apply_supply_audit: bool,
-    /// Refuse to start when framework hash pins are missing.
-    pub require_framework_hash_pin: bool,
     /// Verbose framework/module startup logging.
     pub verbose_startup: bool,
 }
@@ -42,7 +40,6 @@ impl RuntimeConfig {
             // Debug-only diagnostic: never active in release builds.
             post_apply_supply_audit: cfg!(debug_assertions)
                 && env_flag("KANARI_POST_APPLY_SUPPLY_AUDIT"),
-            require_framework_hash_pin: env_flag("KANARI_REQUIRE_FRAMEWORK_HASH_PIN"),
             verbose_startup: env_flag("KANARI_VERBOSE_STARTUP"),
         }
     }

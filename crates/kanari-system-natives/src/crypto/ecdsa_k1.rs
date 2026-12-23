@@ -73,6 +73,10 @@ fn make_ecrecover(gas_cost: InternalGas, recover: Recover) -> NativeFunction {
         let hash_type: u8 = pop_arg!(arguments, u8);
         let msg: VectorRef = pop_arg!(arguments, VectorRef);
         let signature: VectorRef = pop_arg!(arguments, VectorRef);
+        crate::crypto::charge_input_bytes(
+            context,
+            msg.as_bytes_ref().len().saturating_add(signature.as_bytes_ref().len()),
+        )?;
         let msg = msg.as_bytes_ref().to_vec();
         let signature = signature.as_bytes_ref().to_vec();
 
@@ -100,6 +104,7 @@ fn make_decompress_pubkey(gas_cost: InternalGas, decompress: Decompress) -> Nati
         expect_native_signature(arguments.len(), 1, ty_args.len(), 0)?;
 
         let pubkey_ref: VectorRef = pop_arg!(arguments, VectorRef);
+        crate::crypto::charge_input_bytes(context, pubkey_ref.as_bytes_ref().len())?;
         let pubkey = pubkey_ref.as_bytes_ref().to_vec();
 
         match decompress(&pubkey) {
@@ -125,6 +130,13 @@ fn make_verify_k1(
         let msg: VectorRef = pop_arg!(arguments, VectorRef);
         let public_key: VectorRef = pop_arg!(arguments, VectorRef);
         let signature: VectorRef = pop_arg!(arguments, VectorRef);
+        crate::crypto::charge_input_bytes(
+            context,
+            msg.as_bytes_ref()
+                .len()
+                .saturating_add(public_key.as_bytes_ref().len())
+                .saturating_add(signature.as_bytes_ref().len()),
+        )?;
         let msg = msg.as_bytes_ref().to_vec();
         let public_key = public_key.as_bytes_ref().to_vec();
         let signature = signature.as_bytes_ref().to_vec();
@@ -138,11 +150,18 @@ fn make_verify_k1(
 
         // Schnorr: 64-byte signature with 32-byte x-only pubkey.
         if signature.len() == 64 && public_key.len() == 32 {
-            return match schnorr_verify(&public_key, &signature, &msg) {
-                Ok(verified) => {
+            return match crate::crypto::verify_isolated(|| {
+                schnorr_verify(&public_key, &signature, &msg)
+            }) {
+                Some(Ok(verified)) => {
                     Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(verified)]))
                 }
-                Err(error) => Ok(NativeResult::err(context.gas_used(), native_error_code(error))),
+                Some(Err(error)) => {
+                    Ok(NativeResult::err(context.gas_used(), native_error_code(error)))
+                }
+                // A panic in the verifier is a verification failure, never a
+                // node-wide unwind.
+                None => Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(false)])),
             };
         }
 
@@ -161,16 +180,17 @@ fn make_verify_k1(
         }
 
         let key = hex::encode(&public_key);
-        match verifier(&key, &msg, &signature) {
-            Ok(verified) => {
+        match crate::crypto::verify_isolated(|| verifier(&key, &msg, &signature)) {
+            Some(Ok(verified)) => {
                 Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(verified)]))
             }
-            Err(SignatureError::InvalidPublicKey(_)) => {
+            Some(Err(SignatureError::InvalidPublicKey(_))) => {
                 Ok(NativeResult::err(context.gas_used(), E_INVALID_PUBKEY))
             }
             // Invalid signatures (including malformed DER) are verification
             // failures, not aborts.
-            Err(_) => Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(false)])),
+            Some(Err(_)) => Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(false)])),
+            None => Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(false)])),
         }
     })
 }

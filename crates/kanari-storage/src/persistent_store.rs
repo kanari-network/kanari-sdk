@@ -63,15 +63,29 @@ impl From<std::io::Error> for PersistentStoreError {
 /// Type alias for in-memory store to reduce complexity
 type MemoryStore = Arc<RwLock<HashMap<Vec<u8>, Vec<u8>>>>;
 type RawKeyValue = (Vec<u8>, Vec<u8>);
+/// Weak locks keyed by the shared RocksDB handle address.
+type DbLockRegistry = OnceLock<Mutex<HashMap<usize, Weak<Mutex<()>>>>>;
 
 /// One genesis lock per shared `RocksDB` handle. `open_or_get_db` returns one
 /// `Arc<DB>` for repeated opens of a path, so all wrappers around that DB share
 /// this lock without serializing unrelated databases.
-static DB_GENESIS_LOCKS: OnceLock<Mutex<HashMap<usize, Weak<Mutex<()>>>>> = OnceLock::new();
+static DB_GENESIS_LOCKS: DbLockRegistry = OnceLock::new();
 
 fn genesis_lock_for_db(db: &Arc<DB>) -> Arc<Mutex<()>> {
+    db_scoped_lock(&DB_GENESIS_LOCKS, db)
+}
+
+/// Read-modify-write index maintenance must be serialized across every
+/// `PersistentStore` wrapper opened over the same shared DB handle.
+static DB_TRANSACTION_LOCKS: DbLockRegistry = OnceLock::new();
+
+fn transaction_lock_for_db(db: &Arc<DB>) -> Arc<Mutex<()>> {
+    db_scoped_lock(&DB_TRANSACTION_LOCKS, db)
+}
+
+fn db_scoped_lock(registry: &DbLockRegistry, db: &Arc<DB>) -> Arc<Mutex<()>> {
     let key = Arc::as_ptr(db) as usize;
-    let registry = DB_GENESIS_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let registry = registry.get_or_init(|| Mutex::new(HashMap::new()));
     let mut registry = crate::sync::mutex_lock_or_recover(registry);
     registry.retain(|_, lock| lock.strong_count() > 0);
     if let Some(lock) = registry.get(&key).and_then(Weak::upgrade) {
@@ -93,7 +107,7 @@ pub struct PersistentStore {
     state_cf_names: Vec<String>,
     // In-memory store for when RocksDB is not used (e.g. tests, Miri)
     memory_store: Option<MemoryStore>,
-    transaction_lock: Mutex<()>,
+    transaction_lock: Arc<Mutex<()>>,
     // Serializes first-time genesis check, initialization, and commit for the
     // underlying database without blocking unrelated databases in this process.
     genesis_init_lock: Arc<Mutex<()>>,
@@ -121,11 +135,12 @@ impl PersistentStore {
         let (db, shard_count) = crate::movedb::open_or_get_db_with_layout(path_opt)?;
         let state_cf_names = (0..shard_count).map(crate::movedb::state_cf_name).collect();
         let genesis_init_lock = genesis_lock_for_db(&db);
+        let transaction_lock = transaction_lock_for_db(&db);
         Ok(Self {
             db: Some(db),
             state_cf_names,
             memory_store: None,
-            transaction_lock: Mutex::new(()),
+            transaction_lock,
             genesis_init_lock,
         })
     }
@@ -142,7 +157,7 @@ impl PersistentStore {
             db: None,
             state_cf_names: Vec::new(),
             memory_store: Some(Arc::new(RwLock::new(HashMap::new()))),
-            transaction_lock: Mutex::new(()),
+            transaction_lock: Arc::new(Mutex::new(())),
             genesis_init_lock: Arc::new(Mutex::new(())),
         })
     }
@@ -389,6 +404,81 @@ impl PersistentStore {
         Ok(entries)
     }
 
+    /// Bounded page of logical entries at or after `after` (exclusive) with
+    /// `prefix`, in byte order. Unlike [`Self::logical_entries_filtered`] this
+    /// never materializes the whole state: each column family is read at most
+    /// `limit` matching entries from the start cursor, then the bounded
+    /// per-CF results are merged.
+    pub fn logical_entries_page_filtered(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+        keep: impl Fn(&[u8]) -> bool,
+    ) -> std::result::Result<Vec<RawKeyValue>, PersistentStoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut start = match after {
+            Some(key) => {
+                let mut next = key.to_vec();
+                next.push(0);
+                next
+            }
+            None => prefix.to_vec(),
+        };
+        if start.as_slice() < prefix {
+            start = prefix.to_vec();
+        }
+
+        // Later column families win on a duplicate key, matching the merge
+        // order of `logical_entries_filtered` (routed copy beats stale default).
+        let mut merged: std::collections::BTreeMap<Vec<u8>, Vec<u8>> =
+            std::collections::BTreeMap::new();
+        if let Some(db) = &self.db {
+            for cf_name in self.scan_cf_names() {
+                let Some(cf) = db.cf_handle(cf_name) else {
+                    continue;
+                };
+                let mut taken = 0usize;
+                for item in
+                    db.iterator_cf(&cf, IteratorMode::From(&start, rocksdb::Direction::Forward))
+                {
+                    let (key, value) = item?;
+                    if !key.starts_with(prefix) {
+                        break;
+                    }
+                    if Self::is_internal_key(&key) || !keep(&key) {
+                        continue;
+                    }
+                    merged.insert(key.to_vec(), value.to_vec());
+                    taken += 1;
+                    if taken >= limit {
+                        break;
+                    }
+                }
+            }
+        } else if let Some(store) = &self.memory_store {
+            // The in-memory backend is a `HashMap` (test/Miri only), so keep a
+            // bounded ordered window instead of materializing every match.
+            let guard = Self::read_memory_store(store);
+            for (key, value) in guard.iter() {
+                if !key.starts_with(prefix) || key.as_slice() < start.as_slice() {
+                    continue;
+                }
+                if Self::is_internal_key(key) || !keep(key) {
+                    continue;
+                }
+                merged.insert(key.clone(), value.clone());
+                if merged.len() > limit {
+                    merged.pop_last();
+                }
+            }
+        }
+
+        Ok(merged.into_iter().take(limit).collect())
+    }
+
     /// List sorted, deduplicated logical keys with `prefix` without cloning
     /// their values. Keys are routed across column families by hash, so
     /// every CF is probed with a forward iterator starting at `prefix` and
@@ -424,6 +514,36 @@ impl PersistentStore {
                     .filter(|key| key.starts_with(prefix) && !Self::is_internal_key(key))
                     .cloned(),
             );
+        }
+        Ok(keys.into_iter().collect())
+    }
+
+    /// Like [`Self::list_keys_with_prefix`] but includes internal keys.
+    /// Maintenance namespaces (e.g. `meta:`) are stored in the same CFs and
+    /// must remain enumerable by the code that owns them.
+    pub fn list_raw_keys_with_prefix(
+        &self,
+        prefix: &[u8],
+    ) -> std::result::Result<Vec<Vec<u8>>, PersistentStoreError> {
+        let mut keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+        if let Some(db) = &self.db {
+            for cf_name in self.scan_cf_names() {
+                let Some(cf) = db.cf_handle(cf_name) else {
+                    continue;
+                };
+                let iter =
+                    db.iterator_cf(&cf, IteratorMode::From(prefix, rocksdb::Direction::Forward));
+                for item in iter {
+                    let (key, _) = item?;
+                    if !key.starts_with(prefix) {
+                        break;
+                    }
+                    keys.insert(key.to_vec());
+                }
+            }
+        } else if let Some(store) = &self.memory_store {
+            let guard = Self::read_memory_store(store);
+            keys.extend(guard.keys().filter(|key| key.starts_with(prefix)).cloned());
         }
         Ok(keys.into_iter().collect())
     }
@@ -653,7 +773,10 @@ impl PersistentStore {
     }
 
     fn is_internal_key(key: &[u8]) -> bool {
-        Self::is_internal_smt_key(key) || key == crate::movedb::STATE_CF_SHARD_COUNT_KEY
+        // `meta:` holds maintenance/protocol markers, never canonical state.
+        Self::is_internal_smt_key(key)
+            || key.starts_with(b"meta:")
+            || key == crate::movedb::STATE_CF_SHARD_COUNT_KEY
     }
 
     fn is_internal_smt_key(key: &[u8]) -> bool {
@@ -734,13 +857,7 @@ mod tests {
         assert!(db.get(b"meta:node_index_version").unwrap().is_some());
 
         let entries = store.logical_entries().unwrap();
-        assert_eq!(
-            entries,
-            vec![
-                (b"meta:node_index_version".to_vec(), b"1".to_vec()),
-                (key.clone(), bcs::to_bytes(&123u64).unwrap()),
-            ]
-        );
+        assert_eq!(entries, vec![(key.clone(), bcs::to_bytes(&123u64).unwrap())]);
         assert!(store.has_any_logical_entry().unwrap());
 
         drop(cf);
@@ -777,10 +894,7 @@ mod tests {
         assert_eq!(db.get_cf(&cf, b"object:stale").unwrap(), Some(vec![9, 8, 7]));
         assert_eq!(
             store.logical_entries().unwrap(),
-            vec![
-                (b"meta:node_index_version".to_vec(), b"1".to_vec()),
-                (b"object:stale".to_vec(), vec![9, 8, 7]),
-            ]
+            vec![(b"object:stale".to_vec(), vec![9, 8, 7])]
         );
 
         drop(cf);

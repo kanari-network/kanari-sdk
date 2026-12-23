@@ -62,7 +62,15 @@ impl StateManager {
         verified_root: Option<[u8; 32]>,
         sync: bool,
     ) -> Result<()> {
-        let _ = verified_root;
+        if let Some(expected) = verified_root {
+            let computed = self.try_compute_state_root()?;
+            anyhow::ensure!(
+                computed.as_slice() == expected,
+                "Refusing to commit: verified state root mismatch (computed {}, expected {})",
+                hex::encode(computed),
+                hex::encode(expected)
+            );
+        }
         if Self::raw_changes_affect_supply_inventory(&updates, &deletes) {
             self.invalidate_supply_inventory_cache();
         }
@@ -75,13 +83,19 @@ impl StateManager {
         // authority and indexes rebuild from them (see
         // `expected_object_indexes`). Tombstones for index keys still
         // propagate so pre-existing persisted lists are purged.
-        for (key, val_opt) in std::mem::take(std::sync::Arc::make_mut(&mut self.overlay)) {
-            if let Some(val) = val_opt {
-                if !Self::is_object_derived_index_key(&key) {
-                    updates.push((key, val));
+        // Clone the pending entries into the batch instead of taking the
+        // overlay first: a storage error must leave the pending state intact
+        // for retry, not discard it into a failed write.
+        {
+            let pending = std::sync::Arc::make_mut(&mut self.overlay);
+            for (key, val_opt) in pending.iter() {
+                if let Some(val) = val_opt {
+                    if !Self::is_object_derived_index_key(key) {
+                        updates.push((key.clone(), val.clone()));
+                    }
+                } else {
+                    deletes.push(key.clone());
                 }
-            } else {
-                deletes.push(key);
             }
         }
 

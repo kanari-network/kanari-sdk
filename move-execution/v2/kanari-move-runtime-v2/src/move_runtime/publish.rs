@@ -5,11 +5,14 @@ use super::{
     AccountAddress, ChangeSet, Compatibility, CompiledModule, Context, GasOperation, GenesisModule,
     HashMap, HashSet, IdentStr, KanariMoveResolver, KanariUnwrapExt, ModuleId, ModulePublishIntent,
     MoveRuntime, ObjectOwnerKind, Result, RuntimeType, Session, SessionNativeOutputs, blake3,
-    normalized, verify_module_unmetered,
+    normalized,
 };
 use crate::changeset::CreatedObject;
+use crate::kanari_gas_meter::KanariGasMeter;
 use kanari_types::object::{IDRecord, NEW_OBJECT_VERSION_PLACEHOLDER};
 use kanari_types::package::{Package, PackageModule};
+use move_bytecode_verifier::verify_module_with_config_metered;
+use move_vm_config::verifier::VerifierConfig;
 use std::collections::BTreeSet;
 
 impl MoveRuntime {
@@ -137,6 +140,12 @@ impl MoveRuntime {
         let publish_guard = kanari_storage::sync::mutex_lock_or_recover(&self.module_publish_lock);
         let compiled = CompiledModule::deserialize_with_defaults(&module_bytes)?;
         let module_id = compiled.self_id();
+        // Verification is CPU work that a publisher fully controls, so it is
+        // metered against the same gas limit as execution instead of running
+        // unmetered before the meter exists.
+        let provided_gas_limit =
+            gas_info.map_or(super::protocol::DEFAULT_EXECUTION_GAS_LIMIT, |(limit, _)| limit);
+        let mut metered_gas = KanariGasMeter::new(provided_gas_limit);
         self.verify_module_publish_safety(
             sender,
             &module_id,
@@ -144,6 +153,8 @@ impl MoveRuntime {
             &module_bytes,
             intent,
             &HashSet::new(),
+            &mut metered_gas,
+            None,
         )?;
 
         let mut cs = ChangeSet::new();
@@ -151,10 +162,6 @@ impl MoveRuntime {
             // Separate Lock into a variable first to prevent it from being dropped immediately
             let vm_guard = self.read_vm();
             let mut session = self.create_session_with_storage_ext(&vm_guard);
-
-            let provided_gas_limit =
-                gas_info.map_or(super::protocol::DEFAULT_EXECUTION_GAS_LIMIT, |(limit, _)| limit);
-            let mut metered_gas = crate::kanari_gas_meter::KanariGasMeter::new(provided_gas_limit);
 
             session
                 .publish_module(module_bytes.clone(), sender, &mut metered_gas)
@@ -215,6 +222,36 @@ impl MoveRuntime {
             persist_runtime_state,
             ModulePublishIntent::Publish,
             epoch,
+            None,
+        )
+    }
+
+    /// Package publish variant that validates intents against an execution
+    /// overlay as well as the canonical store. PTB publishes use this so a
+    /// module published earlier in the same block is visible to intent and
+    /// dependency checks instead of being read from stale base state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_package_with_context_and_persistence_and_view(
+        &self,
+        modules: Vec<(String, Vec<u8>)>,
+        sender: AccountAddress,
+        gas_info: Option<(u64, u64)>,
+        timestamp: Option<u64>,
+        tx_hash: Option<Vec<u8>>,
+        persist_runtime_state: bool,
+        epoch: u64,
+        state_view: Option<crate::StateViewRef>,
+    ) -> Result<ChangeSet> {
+        self.publish_package_with_intent_and_persistence(
+            modules,
+            sender,
+            gas_info,
+            timestamp,
+            tx_hash,
+            persist_runtime_state,
+            ModulePublishIntent::Publish,
+            epoch,
+            state_view,
         )
     }
 
@@ -238,9 +275,37 @@ impl MoveRuntime {
             persist_runtime_state,
             ModulePublishIntent::Upgrade,
             epoch,
+            None,
         )
     }
 
+    /// Upgrade variant with an execution overlay for intent checks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upgrade_package_with_context_and_persistence_and_view(
+        &self,
+        modules: Vec<(String, Vec<u8>)>,
+        sender: AccountAddress,
+        gas_info: Option<(u64, u64)>,
+        timestamp: Option<u64>,
+        tx_hash: Option<Vec<u8>>,
+        persist_runtime_state: bool,
+        epoch: u64,
+        state_view: Option<crate::StateViewRef>,
+    ) -> Result<ChangeSet> {
+        self.publish_package_with_intent_and_persistence(
+            modules,
+            sender,
+            gas_info,
+            timestamp,
+            tx_hash,
+            persist_runtime_state,
+            ModulePublishIntent::Upgrade,
+            epoch,
+            state_view,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn publish_package_with_intent_and_persistence(
         &self,
         modules: Vec<(String, Vec<u8>)>,
@@ -251,6 +316,7 @@ impl MoveRuntime {
         persist_runtime_state: bool,
         intent: ModulePublishIntent,
         epoch: u64,
+        state_view: Option<crate::StateViewRef>,
     ) -> Result<ChangeSet> {
         // Package publishing shares the same context rule as single modules.
         let publish_guard = kanari_storage::sync::mutex_lock_or_recover(&self.module_publish_lock);
@@ -281,6 +347,11 @@ impl MoveRuntime {
             package_modules.push((module_id, compiled, module_bytes.clone()));
         }
 
+        // One meter spans package verification and the publish session, so
+        // verification cost is charged against the transaction's gas limit.
+        let provided_gas_limit =
+            gas_info.map_or(super::protocol::DEFAULT_EXECUTION_GAS_LIMIT, |(limit, _)| limit);
+        let mut metered_gas = KanariGasMeter::new(provided_gas_limit);
         for (module_id, compiled, module_bytes) in &package_modules {
             self.verify_module_publish_safety(
                 sender,
@@ -289,6 +360,8 @@ impl MoveRuntime {
                 module_bytes,
                 intent,
                 &package_module_ids,
+                &mut metered_gas,
+                state_view.as_ref(),
             )?;
         }
 
@@ -302,9 +375,6 @@ impl MoveRuntime {
         let (move_changeset, events, vm_gas_used) = {
             let vm_guard = self.read_vm();
             let mut session = self.create_session_with_storage_ext(&vm_guard);
-            let provided_gas_limit =
-                gas_info.map_or(super::protocol::DEFAULT_EXECUTION_GAS_LIMIT, |(limit, _)| limit);
-            let mut metered_gas = crate::kanari_gas_meter::KanariGasMeter::new(provided_gas_limit);
 
             // One bundle publish: the package is all-or-nothing, and the VM
             // links sibling modules against each other as it goes.
@@ -575,6 +645,8 @@ impl MoveRuntime {
         module_bytes: &[u8],
         intent: ModulePublishIntent,
         package_modules: &HashSet<ModuleId>,
+        gas: &mut KanariGasMeter,
+        state_view: Option<&crate::StateViewRef>,
     ) -> Result<()> {
         if module_id.address() != &sender {
             anyhow::bail!(
@@ -583,9 +655,10 @@ impl MoveRuntime {
             );
         }
 
-        let old_bytes = self.verify_module_publish_intent(module_id, intent)?;
-        verify_module_unmetered(compiled).require("Module bytecode verification failed")?;
-        self.verify_module(compiled, package_modules)?;
+        let old_bytes = self.verify_module_publish_intent(module_id, intent, state_view)?;
+        verify_module_with_config_metered(&VerifierConfig::default(), compiled, gas)
+            .require("Module bytecode verification failed")?;
+        self.verify_module(compiled, package_modules, state_view)?;
         if let Some(old_bytes) = old_bytes {
             self.verify_module_upgrade_compatibility(
                 module_id,
@@ -666,8 +739,9 @@ impl MoveRuntime {
         &self,
         module_id: &ModuleId,
         intent: ModulePublishIntent,
+        state_view: Option<&crate::StateViewRef>,
     ) -> Result<Option<Vec<u8>>> {
-        let old_bytes = self.state.try_get_module(module_id)?;
+        let old_bytes = self.module_bytes_for_execution(module_id, state_view)?;
         match (intent, old_bytes) {
             (ModulePublishIntent::Bootstrap, old_bytes) => Ok(old_bytes),
             (ModulePublishIntent::Publish, Some(_)) => {

@@ -54,7 +54,7 @@ pub trait ObjectStore: Send + Sync {
     /// Backends without a local cache can no-op.
     fn refresh_cached_object(&self, _obj: StoredObject) {}
     fn count(&self) -> usize;
-    fn clear(&self) -> Result<(), ObjectStorageError>;
+    fn clear_cache(&self) -> Result<(), ObjectStorageError>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -275,9 +275,15 @@ impl ObjectStorage {
                 return Ok(Some(cached));
             }
             // A delete/store happened while we were loading: the loaded value
-            // is stale, never cache it (it would resurrect a deleted object).
+            // is stale. Re-read under the lock instead of returning it (which
+            // could resurrect a deleted object).
             if write_state.generation != observed_generation {
-                return Ok(Some(obj));
+                return Ok(store
+                    .load::<StoredObject>(&crate::keys::object_key(&canonical_id))?
+                    .map(|mut fresh| {
+                        fresh.normalize_owner();
+                        fresh
+                    }));
             }
             write_state.objects.insert(canonical_id, obj.clone());
             return Ok(Some(obj));
@@ -328,7 +334,7 @@ impl ObjectStorage {
         crate::sync::rw_read_or_recover(&self.state).objects.len()
     }
 
-    fn clear(&self) -> Result<(), ObjectStorageError> {
+    fn clear_cache(&self) -> Result<(), ObjectStorageError> {
         let mut state = crate::sync::rw_write_or_recover(&self.state);
         state.objects.clear();
         Ok(())
@@ -356,8 +362,8 @@ impl ObjectStore for ObjectStorage {
         Self::count(self)
     }
 
-    fn clear(&self) -> Result<(), ObjectStorageError> {
-        Self::clear(self)
+    fn clear_cache(&self) -> Result<(), ObjectStorageError> {
+        Self::clear_cache(self)
     }
 }
 

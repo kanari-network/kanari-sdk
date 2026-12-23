@@ -21,7 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod changeset_access;
 pub use changeset_access::{
-    deterministic_access_sets, propagate_untraced_dynamic_field_fence, untraced_dynamic_field_fence,
+    deterministic_access_sets, object_owned_children_fence, propagate_untraced_dynamic_field_fence,
+    untraced_dynamic_field_fence,
 };
 mod changeset_effects;
 mod changeset_gas;

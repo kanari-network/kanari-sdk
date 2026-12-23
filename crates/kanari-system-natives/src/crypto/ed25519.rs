@@ -32,6 +32,13 @@ fn make_ed25519_verify(gas_cost: InternalGas, verifier: Verifier) -> NativeFunct
         // Fail closed on oversized messages: check the length BEFORE copying
         // the vector (flat gas makes an unbounded copy free work).
         let msg_ref = msg.as_bytes_ref();
+        crate::crypto::charge_input_bytes(
+            context,
+            msg_ref
+                .len()
+                .saturating_add(public_key.as_bytes_ref().len())
+                .saturating_add(signature.as_bytes_ref().len()),
+        )?;
         if msg_ref.len() > MAX_MSG_BYTES {
             return Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(false)]));
         }
@@ -41,7 +48,9 @@ fn make_ed25519_verify(gas_cost: InternalGas, verifier: Verifier) -> NativeFunct
 
         // Malformed inputs fail closed.
         let key = hex::encode(&public_key);
-        let valid = verifier(&key, &msg, &signature).unwrap_or(false);
+        let valid = crate::crypto::verify_isolated(|| verifier(&key, &msg, &signature))
+            .and_then(|result| result.ok())
+            .unwrap_or(false);
         Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(valid)]))
     })
 }

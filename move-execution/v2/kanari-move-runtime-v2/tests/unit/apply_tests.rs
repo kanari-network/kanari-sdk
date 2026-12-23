@@ -335,8 +335,10 @@ fn settled_gas_coin_is_not_debited_after_native_burn() {
     sm.store.save(&object_key(&gas_id), &coin).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, gas_id.clone()).unwrap();
 
-    let mut changeset = ChangeSet::default();
-    changeset.gas_object_refs = vec![ObjectRef::new(gas_id.clone(), 1, "digest".to_string())];
+    let mut changeset = ChangeSet {
+        gas_object_refs: vec![ObjectRef::new(gas_id.clone(), 1, "digest".to_string())],
+        ..Default::default()
+    };
     changeset.deleted_objects.push(gas_id.clone());
     changeset.settled_gas_objects.insert(gas_id.clone());
     changeset.gas_fee_coins.push(fee_id.clone());
@@ -1833,8 +1835,11 @@ fn speculative_delta_matches_real_apply_under_random_changesets() {
                         created_coin(&id, parent_addr, 10, NEW_OBJECT_VERSION_PLACEHOLDER);
                     created.owner = parent_addr;
                     created.owner_kind = ObjectOwnerKind::object_owner(parent_id.clone());
+                    let deletable = created.owner_kind.is_owned();
                     changeset.created_objects.push((id.clone(), created));
-                    owned.push(id);
+                    if deletable {
+                        owned.push(id);
+                    }
                 }
                 1 if !owned.is_empty() => {
                     let idx = (rng as usize) % owned.len();
@@ -1954,8 +1959,11 @@ fn dof_speculative_delta_matches_real_apply_under_random_changesets() {
                         2 => created.owner_kind = ObjectOwnerKind::Immutable,
                         _ => {} // AddressOwner(parent_addr) by default
                     }
+                    let deletable = created.owner_kind.is_owned();
                     changeset.created_objects.push((id.clone(), created));
-                    owned.push(id);
+                    if deletable {
+                        owned.push(id);
+                    }
                 }
                 1 if !owned.is_empty() => {
                     let idx = (rng as usize) % owned.len();

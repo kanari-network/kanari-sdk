@@ -680,11 +680,15 @@ impl SparseMerkleTree {
         root: [u8; 32],
         node_overlay: &SmtNodeOverlay,
     ) -> Result<()> {
+        // The overlay must describe the root it claims to produce. Falling
+        // back to the current root here (the old behavior) made the check pass
+        // whenever a caller passed the current root with leaf updates but no
+        // root node in the overlay, writing new leaves under an unchanged root.
         let overlay_root = node_overlay
             .iter()
             .find(|(key, _)| key.as_slice() == ROOT_NODE_KEY)
             .map(|(_, value)| value.unwrap_or(self.default_hashes[0]))
-            .unwrap_or_else(|| self.root_hash().unwrap_or(self.default_hashes[0]));
+            .ok_or_else(|| anyhow::anyhow!("precomputed SMT overlay is missing its root node"))?;
         anyhow::ensure!(
             overlay_root == root,
             "precomputed SMT overlay root does not match verified root"

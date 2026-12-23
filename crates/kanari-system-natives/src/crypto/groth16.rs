@@ -40,6 +40,14 @@ fn make_verify_groth16_native(gas_cost: InternalGas) -> NativeFunction {
         let proof_ref: VectorRef = pop_arg!(arguments, VectorRef);
         let inputs_ref: VectorRef = pop_arg!(arguments, VectorRef);
         let vk_ref: VectorRef = pop_arg!(arguments, VectorRef);
+        crate::crypto::charge_input_bytes(
+            context,
+            proof_ref
+                .as_bytes_ref()
+                .len()
+                .saturating_add(inputs_ref.as_bytes_ref().len())
+                .saturating_add(vk_ref.as_bytes_ref().len()),
+        )?;
         let vk_bytes = vk_ref.as_bytes_ref().to_vec();
         let inputs_bytes = inputs_ref.as_bytes_ref().to_vec();
         let proof_bytes = proof_ref.as_bytes_ref().to_vec();

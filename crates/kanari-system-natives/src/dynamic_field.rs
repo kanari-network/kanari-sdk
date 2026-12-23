@@ -203,16 +203,18 @@ impl CachedDynamicField {
         value_bytes: Vec<u8>,
         existed_before_tx: bool,
         state: DynamicFieldState,
-    ) -> Self {
-        Self {
+    ) -> PartialVMResult<Self> {
+        // Propagate the VM error instead of panicking: hand-crafted bytecode
+        // or a corrupt stored value must abort the transaction, not unwind
+        // into the VM.
+        Ok(Self {
             location,
             value_spec,
-            wrapper: GlobalValue::cached(Value::struct_(Struct::pack([value])))
-                .expect("wrapped dynamic field value must be cacheable"),
+            wrapper: GlobalValue::cached(Value::struct_(Struct::pack([value])))?,
             last_value_bytes: value_bytes,
             existed_before_tx,
             state,
-        }
+        })
     }
 
     fn borrow_ref(&self) -> PartialVMResult<Value> {
@@ -496,16 +498,23 @@ fn ensure_field_loaded(
         return Ok(FieldLookup::TypeMismatch);
     };
 
+    let mut build_error = None;
     crate::native_ext::with_ext_mut_or_default::<DynamicFieldsExt, _>(context, |ext| {
-        ext.insert(CachedDynamicField::new(
+        match CachedDynamicField::new(
             location.clone(),
             value_spec.clone(),
             value,
             field.value_bytes,
             true,
             DynamicFieldState::Clean,
-        ));
+        ) {
+            Ok(cached) => ext.insert(cached),
+            Err(error) => build_error = Some(error),
+        }
     });
+    if let Some(error) = build_error {
+        return Err(error);
+    }
     Ok(FieldLookup::Found)
 }
 
@@ -619,16 +628,23 @@ fn native_add(
         return Ok(NR::err(context.gas_used(), E_FIELD_ALREADY_EXISTS));
     }
 
+    let mut build_error = None;
     crate::native_ext::with_ext_mut_or_default::<DynamicFieldsExt, _>(context, |ext| {
-        ext.insert(CachedDynamicField::new(
+        match CachedDynamicField::new(
             location,
             value_spec,
             value,
             value_bytes,
             false,
             DynamicFieldState::Dirty,
-        ));
+        ) {
+            Ok(cached) => ext.insert(cached),
+            Err(error) => build_error = Some(error),
+        }
     });
+    if let Some(error) = build_error {
+        return Err(error);
+    }
 
     Ok(NR::ok(context.gas_used(), smallvec![]))
 }

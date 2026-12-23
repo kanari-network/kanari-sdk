@@ -159,8 +159,13 @@ pub fn make_all(gas_params: GasParameters) -> impl Iterator<Item = (String, Nati
         native_share_object(&share_params, context, ty_args, args)
     });
     make_module_natives([
+        // Key-only variants are separate names: changing the constraints of
+        // the published natives above would be an incompatible upgrade.
+        ("transfer_with_uid_key", transfer_with_uid.clone()),
         ("transfer_with_uid", transfer_with_uid),
+        ("freeze_object_key", freeze_object.clone()),
         ("freeze_object", freeze_object),
+        ("share_object_key", share_object.clone()),
         ("share_object", share_object),
     ])
 }

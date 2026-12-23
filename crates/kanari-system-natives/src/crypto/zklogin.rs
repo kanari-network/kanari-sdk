@@ -120,6 +120,14 @@ fn make_verify_ephemeral_native(gas_cost: InternalGas) -> NativeFunction {
         let msg_ref: VectorRef = pop_arg!(arguments, VectorRef);
         let pk_ref: VectorRef = pop_arg!(arguments, VectorRef);
         let sig_ref: VectorRef = pop_arg!(arguments, VectorRef);
+        crate::crypto::charge_input_bytes(
+            context,
+            msg_ref
+                .as_bytes_ref()
+                .len()
+                .saturating_add(pk_ref.as_bytes_ref().len())
+                .saturating_add(sig_ref.as_bytes_ref().len()),
+        )?;
         let msg = msg_ref.as_bytes_ref().to_vec();
         let pk = pk_ref.as_bytes_ref().to_vec();
         let sig = sig_ref.as_bytes_ref().to_vec();
@@ -157,6 +165,15 @@ fn make_derive_address_native(gas_cost: InternalGas) -> NativeFunction {
         let sub_ref: VectorRef = pop_arg!(arguments, VectorRef);
         let aud_ref: VectorRef = pop_arg!(arguments, VectorRef);
         let iss_ref: VectorRef = pop_arg!(arguments, VectorRef);
+        crate::crypto::charge_input_bytes(
+            context,
+            salt_ref
+                .as_bytes_ref()
+                .len()
+                .saturating_add(sub_ref.as_bytes_ref().len())
+                .saturating_add(aud_ref.as_bytes_ref().len())
+                .saturating_add(iss_ref.as_bytes_ref().len()),
+        )?;
         let iss_bytes = iss_ref.as_bytes_ref().to_vec();
         let aud_bytes = aud_ref.as_bytes_ref().to_vec();
         let sub_bytes = sub_ref.as_bytes_ref().to_vec();
@@ -202,6 +219,10 @@ fn make_check_nonce_native(gas_cost: InternalGas) -> NativeFunction {
         let jwt_len = jwt_ref.as_bytes_ref().len();
         let pk_len = pk_ref.as_bytes_ref().len();
         let rand_len = rand_ref.as_bytes_ref().len();
+        crate::crypto::charge_input_bytes(
+            context,
+            jwt_len.saturating_add(pk_len).saturating_add(rand_len),
+        )?;
         if jwt_len > MAX_JWT_BYTES || pk_len > MAX_MSG_BYTES || rand_len > MAX_MSG_BYTES {
             return Ok(NR::ok(context.gas_used(), smallvec![Value::bool(false)]));
         }

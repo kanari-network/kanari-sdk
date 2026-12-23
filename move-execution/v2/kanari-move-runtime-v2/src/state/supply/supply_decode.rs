@@ -29,6 +29,26 @@ const MAX_VECTOR_BYTES: usize = 64 * 1024 * 1024;
 /// Element cap for zero-sized element layouts, where the byte budget cannot
 /// bound the number of loop iterations.
 const MAX_ZERO_SIZED_VECTOR_ELEMENTS: usize = 1_000_000;
+/// Total layout-node budget for one holder decode. Per-vector caps alone do
+/// not bound nested vectors of zero-sized elements (the product of lengths can
+/// be enormous while the serialized bytes stay small).
+const MAX_DECODE_STEPS: usize = 10_000_000;
+
+struct DecodeBudget {
+    remaining: usize,
+}
+
+impl DecodeBudget {
+    fn new() -> Self {
+        Self { remaining: MAX_DECODE_STEPS }
+    }
+
+    fn charge(&mut self) -> Result<()> {
+        ensure!(self.remaining > 0, "Move layout decode exceeded {MAX_DECODE_STEPS} steps");
+        self.remaining -= 1;
+        Ok(())
+    }
+}
 
 /// Rewrite embedded-`Balance`/mint-authority identities (raw amount bytes at
 /// decode time) into holder-scoped unique identities. Equal amounts in
@@ -69,7 +89,8 @@ impl StateManager {
         let tag = TypeTag::Struct(Box::new(struct_tag));
         let layout = self.resolve_type_tag(&tag, cache, 0)?;
         let mut values = Vec::new();
-        let consumed = self.read_layout(&layout, data, 0, &mut values)?;
+        let mut budget = DecodeBudget::new();
+        let consumed = self.read_layout(&layout, data, 0, &mut values, &mut budget)?;
         ensure!(
             consumed == data.len(),
             "Holder object {object_id} has {} trailing bytes after layout decode",
@@ -103,7 +124,9 @@ impl StateManager {
         let value_layout = self.resolve_type_tag(&struct_tag.type_params[1], cache, 0)?;
         let mut values = Vec::new();
         let name_start = read_fixed(data, 0, MOVE_UID_BYTES)?;
-        let value_start = self.read_layout(&name_layout, data, name_start, &mut values)?;
+        let mut budget = DecodeBudget::new();
+        let value_start =
+            self.read_layout(&name_layout, data, name_start, &mut values, &mut budget)?;
         // A dynamic OBJECT field's value is materialized as its own child
         // object and counted there: decoding the embedded copy here too would
         // count every embedded Balance/Coin twice (and could mask an equal
@@ -114,7 +137,7 @@ impl StateManager {
         );
         let mut discarded = Vec::new();
         let sink = if is_object_field { &mut discarded } else { &mut values };
-        let consumed = self.read_layout(&value_layout, data, value_start, sink)?;
+        let consumed = self.read_layout(&value_layout, data, value_start, sink, &mut budget)?;
         ensure!(
             consumed == data.len(),
             "Dynamic-field object {object_id} has {} trailing bytes after layout decode",
@@ -363,13 +386,15 @@ impl StateManager {
         }
     }
 
-    pub(super) fn read_layout(
+    fn read_layout(
         &self,
         layout: &ResolvedType,
         data: &[u8],
         offset: usize,
         values: &mut Vec<LockedValue>,
+        budget: &mut DecodeBudget,
     ) -> Result<usize> {
+        budget.charge()?;
         match layout {
             ResolvedType::Bool | ResolvedType::U8 | ResolvedType::U16 | ResolvedType::U32 => {
                 read_fixed(data, offset, fixed_size(layout))
@@ -385,7 +410,7 @@ impl StateManager {
                     .context("Malformed ULEB128 length")?;
                 ensure!(length <= 1, "Move Option vector length must be 0 or 1");
                 if length == 1 {
-                    cursor = self.read_layout(inner, data, cursor, values)?;
+                    cursor = self.read_layout(inner, data, cursor, values, budget)?;
                 }
                 Ok(cursor)
             }
@@ -395,7 +420,7 @@ impl StateManager {
                 let mut decoded_bytes = 0usize;
                 for index in 0..length {
                     let element_start = cursor;
-                    cursor = self.read_layout(inner, data, cursor, values)?;
+                    cursor = self.read_layout(inner, data, cursor, values, budget)?;
                     decoded_bytes = decoded_bytes.saturating_add(cursor - element_start);
                     ensure!(
                         decoded_bytes <= MAX_VECTOR_BYTES,
@@ -485,7 +510,7 @@ impl StateManager {
                 }
                 let mut cursor = offset;
                 for field in fields {
-                    cursor = self.read_layout(field, data, cursor, values)?;
+                    cursor = self.read_layout(field, data, cursor, values, budget)?;
                 }
                 Ok(cursor)
             }

@@ -110,8 +110,15 @@ pub fn verify_merkle_proof(
     if tx_hash.len() != 32 || merkle_root.len() != 32 {
         return false;
     }
-    if proof.is_empty() && tx_hash == merkle_root {
-        return true; // Single transaction tree
+    // The empty-tree root is all zeros; a zero "transaction hash" must never
+    // verify against it.
+    if tx_hash.iter().all(|byte| *byte == 0) {
+        return false;
+    }
+    if proof.is_empty() {
+        // A single-leaf tree has exactly one leaf at index 0, and its root is
+        // the leaf itself. Without the index check any index would verify.
+        return index == 0 && tx_hash == merkle_root;
     }
 
     let mut current_hash = bytes_to_hash(tx_hash);
@@ -135,6 +142,13 @@ pub fn verify_merkle_proof(
                 // Current is right, sibling is left
                 hash_node(&sibling, &current_hash)
             };
+        } else {
+            // A pass-through only exists for a lone last node, which is always
+            // a left child. An empty sibling at an odd index is malformed and
+            // would otherwise let padding extend a proof to other indices.
+            if !current_index.is_multiple_of(2) {
+                return false;
+            }
         }
         // If sibling is empty, it's a pass-through node, so we don't hash it.
         // We just move up to the next level.
@@ -147,6 +161,11 @@ pub fn verify_merkle_proof(
 /// Batch verify multiple merkle proofs efficiently
 /// Returns true only if ALL proofs are valid
 pub fn batch_verify_merkle_proofs(proofs: &[MerkleProofItem], merkle_root: &[u8]) -> bool {
+    // An empty batch proves nothing; report rejection rather than vacuous
+    // success so callers cannot mistake it for a verified block.
+    if proofs.is_empty() {
+        return false;
+    }
     for (tx_hash, index, proof) in proofs {
         if !verify_merkle_proof(tx_hash, *index, proof, merkle_root) {
             return false;
@@ -238,12 +257,17 @@ impl CompressedMerkleProof {
     }
 
     /// Verify compressed proof
-    pub fn verify(&self, tx_hash: &[u8], _index: usize, merkle_root: &[u8]) -> bool {
+    pub fn verify(&self, tx_hash: &[u8], index: usize, merkle_root: &[u8]) -> bool {
         if tx_hash.len() != 32 || merkle_root.len() != 32 {
             return false; // Malformed hashes must fail closed, not zero-fill
         }
-        if self.siblings.is_empty() && tx_hash == merkle_root {
-            return true;
+        // The empty-tree root is all zeros; a zero "transaction hash" must
+        // never verify against it.
+        if tx_hash.iter().all(|byte| *byte == 0) {
+            return false;
+        }
+        if self.siblings.is_empty() {
+            return index == 0 && tx_hash == merkle_root;
         }
 
         if self.siblings.len() != self.flags.len() {
@@ -251,8 +275,16 @@ impl CompressedMerkleProof {
         }
 
         let mut current_hash = bytes_to_hash(tx_hash);
+        let mut current_index = index;
 
         for (sibling_vec, &is_right) in self.siblings.iter().zip(self.flags.iter()) {
+            // The flag is not free metadata: at each level it must match the
+            // parity of the proven index, otherwise a proof for one index
+            // verifies as a proof for another.
+            if is_right != current_index.is_multiple_of(2) {
+                return false;
+            }
+            current_index /= 2;
             if !sibling_vec.is_empty() {
                 if sibling_vec.len() != 32 {
                     return false;
@@ -329,6 +361,13 @@ impl CompressedMerkleProof {
         let flag_bytes_needed = count.div_ceil(8);
         // Flags must fit; sibling lengths are validated per entry below.
         rest.get(4..4usize.checked_add(flag_bytes_needed)?)?;
+        // Every sibling needs at least its 4-byte length prefix. Reject a
+        // count the remaining input cannot possibly encode BEFORE reserving
+        // vectors sized from the attacker-controlled count.
+        let remaining = rest.len().checked_sub(4 + flag_bytes_needed)?;
+        if count > remaining / 4 {
+            return None;
+        }
 
         // Read flags
         let mut flags = Vec::with_capacity(count);

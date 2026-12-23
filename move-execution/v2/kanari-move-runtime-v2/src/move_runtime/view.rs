@@ -46,24 +46,60 @@ impl MoveRuntime {
         let ident = IdentStr::new(function_name).require("Invalid function name")?;
         let mut final_args = args.to_vec();
 
-        if let Ok(func) = session.load_function(&module_id, ident, &ty_args_loaded) {
-            let probe = ParamProbe::new(&session, &ty_args_loaded);
-            let binding_requirements = probe.binding_requirements(&func.parameters);
-            Self::validate_object_input_bindings(object_inputs, &binding_requirements, true)?;
+        // Loading the function is mandatory: skipping it on error (the old
+        // `if let Ok`) also skipped argument binding and visibility, and then
+        // executed with `bypass_visibility` anyway.
+        let func = session
+            .load_function(&module_id, ident, &ty_args_loaded)
+            .require("Function not found for view call")?;
+        // A view call is still an external caller: private / friend-only
+        // functions must not be reachable through it. Same rule and same
+        // resolver as the entry path.
+        if let Some(module_bytes) = self
+            .resolver
+            .state
+            .try_get_module(&module_id)
+            .map_err(|e| anyhow::anyhow!("Failed to load module {module_id}: {e:?}"))?
+        {
+            let module =
+                move_binary_format::CompiledModule::deserialize_with_defaults(&module_bytes)
+                    .map_err(|e| {
+                        anyhow::anyhow!("Module {module_id} is not valid bytecode: {e:?}")
+                    })?;
+            let function = module
+                .function_defs()
+                .iter()
+                .find(|definition| {
+                    let handle = module.function_handle_at(definition.function);
+                    module.identifier_at(handle.name).as_str() == function_name
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Function {module_id}::{function_name} not found")
+                })?;
+            let callable =
+                matches!(function.visibility, move_binary_format::file_format::Visibility::Public)
+                    || function.is_entry;
+            anyhow::ensure!(
+                callable,
+                "Function {module_id}::{function_name} is not callable from a view"
+            );
+        }
 
-            let mut explicit_object_bindings = object_inputs.iter();
-            for (i, param_type) in func.parameters.iter().enumerate() {
-                if Self::object_param_mutability(param_type, |t| probe.is_key_struct_param(t))
-                    .is_some()
-                    && !probe.is_tx_context_param(param_type)
-                    && let Some(explicit_input) = explicit_object_bindings.next()
-                {
-                    if final_args.len() <= i {
-                        final_args.resize_with(i + 1, Vec::new);
-                    }
-                    let stored_obj = self.load_object_by_ref_checked(&explicit_input.object_ref)?;
-                    final_args[i] = stored_obj.data;
+        let probe = ParamProbe::new(&session, &ty_args_loaded);
+        let binding_requirements = probe.binding_requirements(&func.parameters);
+        Self::validate_object_input_bindings(object_inputs, &binding_requirements, true)?;
+
+        let mut explicit_object_bindings = object_inputs.iter();
+        for (i, param_type) in func.parameters.iter().enumerate() {
+            if Self::object_param_mutability(param_type, |t| probe.is_key_struct_param(t)).is_some()
+                && !probe.is_tx_context_param(param_type)
+                && let Some(explicit_input) = explicit_object_bindings.next()
+            {
+                if final_args.len() <= i {
+                    final_args.resize_with(i + 1, Vec::new);
                 }
+                let stored_obj = self.load_object_by_ref_checked(&explicit_input.object_ref)?;
+                final_args[i] = stored_obj.data;
             }
         }
 
@@ -141,8 +177,16 @@ impl MoveRuntime {
     }
 
     /// Store a parsed type tag in the cache.
+    ///
+    /// The cache is pure memoization keyed by unauthenticated RPC input, so it
+    /// is hard-bounded: on overflow it is dropped wholesale (amortized O(1))
+    /// rather than growing with every distinct type spelling a caller invents.
     fn cache_type_tag(&self, type_str: String, type_tag: TypeTag) {
+        const MAX_TYPE_TAG_CACHE_ENTRIES: usize = 1_024;
         if let Ok(mut cache) = self.type_tag_cache.write() {
+            if cache.len() >= MAX_TYPE_TAG_CACHE_ENTRIES {
+                cache.clear();
+            }
             cache.insert(type_str, type_tag);
         }
     }
