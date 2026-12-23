@@ -1882,12 +1882,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dotenvy"
-version = "0.15.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
-
-[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3530,12 +3524,13 @@ name = "kanari-faucet"
 version = "0.4.2"
 dependencies = [
  "anyhow",
- "dotenvy",
  "kanari-common",
  "kanari-crypto",
  "kanari-rpc-api",
  "kanari-rpc-client",
  "kanari-types",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -3650,9 +3645,11 @@ dependencies = [
  "log",
  "move-binary-format",
  "move-bytecode-verifier",
+ "move-bytecode-verifier-meter",
  "move-core-types",
  "move-package",
  "move-stdlib-natives",
+ "move-vm-config",
  "move-vm-profiler",
  "move-vm-runtime",
  "move-vm-types",
@@ -7000,6 +6997,7 @@ name = "shared-crypto"
 version = "0.4.2"
 dependencies = [
  "base64",
+ "ed25519-dalek",
  "hex",
  "jsonwebtoken",
  "kanari-crypto",
