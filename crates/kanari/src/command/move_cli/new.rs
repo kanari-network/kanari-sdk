@@ -46,6 +46,14 @@ impl New {
         custom: &str, // anything else that needs to end up being in Move.toml (or empty string)
     ) -> anyhow::Result<()> {
         let Self { name } = self;
+        // The name becomes a path component and Move identifiers; reject
+        // separators, `..`, braces, whitespace and other injection shapes.
+        let mut chars = name.chars();
+        anyhow::ensure!(
+            chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "invalid Move package name {name:?}: expected [A-Za-z_][A-Za-z0-9_]*"
+        );
         let p: PathBuf;
 
         // Determine the root path for the new package

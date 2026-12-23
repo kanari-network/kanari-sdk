@@ -61,9 +61,9 @@ pub fn resolve_transaction_gas(gas_limit: Option<u64>, gas_price: Option<u64>) -
 pub fn get_rpc_endpoint(rpc_opt: Option<String>) -> String {
     rpc_opt
         .or_else(kanari_common::get_active_rpc)
-        // Matches the node's default RPC port; override with --rpc or the
-        // active RPC setting.
-        .unwrap_or_else(|| "http://127.0.0.1:19001".to_string())
+        // Matches the default `local` environment and `kanari node local`'s
+        // bind port; override with --rpc or the active RPC setting.
+        .unwrap_or_else(|| "http://127.0.0.1:6767".to_string())
 }
 
 /// Resolve the sender address from either an option or the selected wallet.

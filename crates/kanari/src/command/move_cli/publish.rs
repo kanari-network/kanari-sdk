@@ -118,6 +118,11 @@ impl Publish {
         let rerooted_path = reroot_path(path.or(self.package_path.clone()))?;
         let (gas_limit, gas_price) = resolve_transaction_gas(self.gas_limit, self.gas_price);
         let rpc = get_rpc_endpoint(self.rpc_endpoint.clone());
+        if crate::command::client_cli::tx_submit::is_plaintext_remote_endpoint(&rpc) {
+            eprintln!(
+                "WARNING: signing a publish prepared over plaintext remote RPC {rpc}; a network attacker can alter it"
+            );
+        }
         let sender_normalized = resolve_sender(None)?;
 
         eprintln!("Building Move package...");
