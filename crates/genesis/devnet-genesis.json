@@ -3,7 +3,7 @@
   "network": "devnet",
   "protocol_version": "0.4.2",
   "state_schema_version": "canonical-state-root-v7",
-  "genesis_checkpoint_hash": "f1bdc35c1214b51a50e2503758f6ca683eda4c395e9e313c4298b9b0b7e7a1fb",
-  "genesis_state_root": "785f24554f8d0cf020f9cb7cb57de0df662171917a9cc55f224afd010ced3e78",
-  "genesis_timestamp_ms": 1797931783311
+  "genesis_checkpoint_hash": "c984957e32b3091adf7facf5827f064d81cddf288a36708d5a597442588cc771",
+  "genesis_state_root": "54a193ba6020f5e7f82743a719af7dea9aad621f8e9c085bee913859313c96cf",
+  "genesis_timestamp_ms": 1798031055996
 }
