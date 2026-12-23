@@ -176,8 +176,10 @@ pub fn resolve_passphrase() -> Result<Option<Zeroizing<String>>, SaltKeyError> {
             // only secret protecting the master key file.
             #[cfg(windows)]
             verify_passphrase_file_acl(&path)?;
-            let raw = std::fs::read_to_string(&path)
-                .map_err(|source| SaltKeyError::PassphraseFile { path: path.clone(), source })?;
+            let raw =
+                Zeroizing::new(std::fs::read_to_string(&path).map_err(|source| {
+                    SaltKeyError::PassphraseFile { path: path.clone(), source }
+                })?);
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 return Err(SaltKeyError::EmptyPassphraseFile(path));
@@ -207,7 +209,7 @@ fn verify_passphrase_file_acl(path: &str) -> Result<(), SaltKeyError> {
         });
     }
     let acl_text = String::from_utf8_lossy(&output.stdout);
-    let user = std::env::var("USERNAME").unwrap_or_default();
+    let user = current_windows_user()?;
     kanari_crypto::fuzz_eval_windows_icacls_acl(&acl_text, &user)
         .map_err(|_| SaltKeyError::PassphraseFilePermissions(path.to_string()))
 }
@@ -262,11 +264,21 @@ pub fn load_or_create(
     }
 
     let pass = passphrase.ok_or(SaltKeyError::MissingPassphrase)?;
+    // This passphrase protects every derived account salt, so it must not be
+    // weaker than the generic encryption floor (8) just because that floor
+    // accepts it. Only new keys are checked: an existing key must stay
+    // loadable with the passphrase it was created with.
+    if pass.chars().count() < 16 {
+        return Err(SaltKeyError::Encrypt(
+            "salt master key passphrase must be at least 16 characters".to_string(),
+        ));
+    }
     let key = kanari_crypto::signatures::zklogin::generate_randomness()
         .map_err(|e| SaltKeyError::Encrypt(format!("RNG failure: {e:?}")))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|source| SaltKeyError::Write { path: parent.display().to_string(), source })?;
+        harden_directory(parent)?;
     }
     let contents = encrypt_master_key(&key, pass)?;
     match write_key_file(path, &contents, KeyFileWriteMode::CreateNew)? {
@@ -282,6 +294,22 @@ pub fn load_or_create(
 
 /// Load (and possibly migrate) an existing key file.
 fn load_existing(path: &Path, passphrase: Option<&str>) -> Result<LoadedSaltKey, SaltKeyError> {
+    // Re-assert owner-only permissions before reading the root-of-trust key:
+    // a restored backup or legacy install may carry a broader ACL.
+    if let Some(parent) = path.parent() {
+        harden_directory(parent)?;
+    }
+    // Reject the link BEFORE chmod/ACL calls: those follow links on Unix and
+    // could otherwise tighten an arbitrary target.
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|source| SaltKeyError::Read { path: path.display().to_string(), source })?;
+    if metadata.file_type().is_symlink() {
+        return Err(SaltKeyError::Permissions {
+            path: path.display().to_string(),
+            reason: "refusing to read a symlink/reparse point".to_string(),
+        });
+    }
+    harden_permissions(path)?;
     let text = read_text(path)?;
     if parse_encrypted(&text)?.is_some() {
         let pass = passphrase.ok_or(SaltKeyError::Locked)?;
@@ -297,6 +325,11 @@ fn load_existing(path: &Path, passphrase: Option<&str>) -> Result<LoadedSaltKey,
                 path.display()
             ))
         })?;
+        if pass.chars().count() < 16 {
+            return Err(SaltKeyError::Encrypt(
+                "salt master key passphrase must be at least 16 characters".to_string(),
+            ));
+        }
         let contents = encrypt_master_key(&key, pass)?;
         write_key_file(path, &contents, KeyFileWriteMode::Replace)?;
         return Ok(LoadedSaltKey { key, created: false, migrated_legacy_plaintext: true });
@@ -305,6 +338,23 @@ fn load_existing(path: &Path, passphrase: Option<&str>) -> Result<LoadedSaltKey,
 }
 
 fn read_text(path: &Path) -> Result<String, SaltKeyError> {
+    // Never follow a symlink/reparse point planted in the key directory: the
+    // caller would otherwise decrypt (or migrate) an attacker-chosen file.
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|source| SaltKeyError::Read { path: path.display().to_string(), source })?;
+    if metadata.file_type().is_symlink() {
+        return Err(SaltKeyError::Permissions {
+            path: path.display().to_string(),
+            reason: "refusing to read a symlink/reparse point".to_string(),
+        });
+    }
+    const MAX_KEY_FILE_BYTES: u64 = 1024 * 1024;
+    if metadata.len() > MAX_KEY_FILE_BYTES {
+        return Err(SaltKeyError::Malformed(format!(
+            "{} exceeds {MAX_KEY_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
     std::fs::read_to_string(path)
         .map_err(|source| SaltKeyError::Read { path: path.display().to_string(), source })
 }
@@ -392,7 +442,16 @@ fn write_key_file(
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(&tmp, format!("{contents}\n")).map_err(write_err)?;
+        use std::io::Write as _;
+        // `create_new` refuses an existing path, including a pre-planted
+        // symlink, instead of following it like `fs::write` would.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(write_err)?;
+        file.write_all(format!("{contents}\n").as_bytes()).map_err(write_err)?;
+        file.sync_all().map_err(write_err)?;
     }
 
     if let Err(err) = harden_permissions(&tmp) {
@@ -438,15 +497,63 @@ fn write_key_file(
             };
             let copy_err =
                 |source| SaltKeyError::Write { path: path.display().to_string(), source };
-            let mut source_file = std::fs::File::open(&tmp).map_err(copy_err)?;
-            std::io::copy(&mut source_file, &mut target).map_err(copy_err)?;
-            target.sync_all().map_err(copy_err)?;
+            let copied = (|| -> Result<(), SaltKeyError> {
+                let mut source_file = std::fs::File::open(&tmp).map_err(copy_err)?;
+                std::io::copy(&mut source_file, &mut target).map_err(copy_err)?;
+                target.sync_all().map_err(copy_err)?;
+                Ok(())
+            })();
+            if let Err(error) = copied {
+                drop(target);
+                // Do not leave a truncated key at the canonical path.
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(error);
+            }
             drop(target);
             let _ = std::fs::remove_file(&tmp);
             harden_permissions(path)?;
             Ok(KeyFileWriteOutcome::Created)
         }
     }
+}
+
+/// Restrict the key directory to the owning user.
+#[cfg(unix)]
+fn harden_directory(path: &Path) -> Result<(), SaltKeyError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|source| {
+        SaltKeyError::Permissions { path: path.display().to_string(), reason: source.to_string() }
+    })
+}
+
+#[cfg(windows)]
+fn harden_directory(path: &Path) -> Result<(), SaltKeyError> {
+    let user = current_windows_user()?;
+    let output = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg(format!("{user}:(OI)(CI)F"))
+        .output()
+        .map_err(|source| SaltKeyError::Permissions {
+            path: path.display().to_string(),
+            reason: format!("cannot run icacls: {source}"),
+        })?;
+    if !output.status.success() {
+        return Err(SaltKeyError::Permissions {
+            path: path.display().to_string(),
+            reason: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn harden_directory(_path: &Path) -> Result<(), SaltKeyError> {
+    Err(SaltKeyError::Permissions {
+        path: "-".to_string(),
+        reason: "unsupported platform: cannot restrict key directory permissions".to_string(),
+    })
 }
 
 /// Restrict the key file to the owning user.
@@ -486,21 +593,10 @@ fn harden_permissions(path: &Path) -> Result<(), SaltKeyError> {
 
 #[cfg(windows)]
 fn current_windows_user() -> Result<String, SaltKeyError> {
-    let name = std::env::var("USERNAME").unwrap_or_default();
-    if name.trim().is_empty() {
-        return Err(SaltKeyError::Permissions {
-            path: "-".to_string(),
-            reason: "USERNAME is not set; cannot scope the key file ACL".to_string(),
-        });
-    }
-    // Domain accounts need `DOMAIN\user` to resolve unambiguously;
-    // local accounts resolve by bare name.
-    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
-    if domain.trim().is_empty() || domain.eq_ignore_ascii_case("WORKGROUP") {
-        Ok(name)
-    } else {
-        Ok(format!("{domain}\\{name}"))
-    }
+    // Derived from the process token SID, not USERNAME/USERDOMAIN: an
+    // environment override must not redirect the key file ACL.
+    kanari_crypto::keystore::current_windows_account_name()
+        .map_err(|reason| SaltKeyError::Permissions { path: "-".to_string(), reason })
 }
 
 #[cfg(not(any(unix, windows)))]

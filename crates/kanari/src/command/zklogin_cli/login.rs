@@ -129,6 +129,8 @@ impl Login {
             )?;
         let http = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(HTTP_TIMEOUT_SECS))
+            // A redirect must not downgrade the scheme after the URL check.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("cannot build HTTP client")?;
         let max_epoch = match self.max_epoch {
@@ -545,14 +547,34 @@ fn exchange_code(
 /// the configured operator endpoint (epoch fetch): HTTPS is required
 /// except for loopback, so credentials never cross the wire in plaintext.
 fn ensure_service_scheme(base: &str) -> Result<()> {
-    let is_loopback = base.starts_with("http://127.0.0.1")
-        || base.starts_with("http://localhost")
-        || base.starts_with("http://[::1]");
+    let url = reqwest::Url::parse(base).context("invalid salt service URL")?;
     anyhow::ensure!(
-        base.starts_with("https://") || is_loopback,
+        url.username().is_empty() && url.password().is_none(),
+        "salt service URL must not embed credentials"
+    );
+    let host = url.host_str().unwrap_or_default();
+    let loopback_host = matches!(host, "localhost" | "::1" | "[::1]")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|address| match address {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        });
+    anyhow::ensure!(
+        url.scheme() == "https" || (url.scheme() == "http" && loopback_host),
         "salt service URL must be https (loopback http excepted); refusing to send the JWT in plaintext"
     );
     Ok(())
+}
+
+/// Bearer token for the node's protected RPC routes, when configured.
+/// The node requires it for `/zklogin/salt` and `kanari_getStats` whenever
+/// `KANARI_RPC_AUTH_TOKEN` is set (mandatory for non-loopback binds).
+fn rpc_auth_token() -> Option<String> {
+    std::env::var("KANARI_RPC_AUTH_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
 }
 
 /// Current chain epoch from the node's `kanari_getStats` (same host as
@@ -567,10 +589,12 @@ fn fetch_current_epoch(http: &reqwest::blocking::Client, base_url: &str) -> Resu
         "params": [],
         "id": 1,
     });
-    let http_resp = http
-        .post(base)
-        .header("Content-Type", "application/json")
-        .body(body.to_string())
+    let mut request =
+        http.post(base).header("Content-Type", "application/json").body(body.to_string());
+    if let Some(token) = rpc_auth_token() {
+        request = request.bearer_auth(token);
+    }
+    let http_resp = request
         .send()
         .with_context(|| format!("epoch fetch request to {base} failed (network?)"))?;
     let status = http_resp.status();
@@ -612,10 +636,12 @@ fn fetch_service_salt(
         "ephemeral_sig": hex::encode(sig),
     });
     let url = format!("{base}/zklogin/salt");
-    let http_resp = http
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .body(body.to_string())
+    let mut request =
+        http.post(&url).header("Content-Type", "application/json").body(body.to_string());
+    if let Some(token) = rpc_auth_token() {
+        request = request.bearer_auth(token);
+    }
+    let http_resp = request
         .send()
         .with_context(|| format!("salt service request to {url} failed (network?)"))?;
     let status = http_resp.status();

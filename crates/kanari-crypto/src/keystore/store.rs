@@ -199,10 +199,9 @@ impl Keystore {
     }
 
     fn read_locked(path: &Path) -> Result<Keystore, KeystoreError> {
-        // NOTE: no full validate() on read: legacy keystores (e.g. array-form
-        // encrypted payloads) must stay loadable; per-use operations still
-        // fail closed (decrypt/sign reject invalid entries). validate() runs
-        // on every write so corrupt state is never persisted.
+        // Parse-only on read so a corrupt/legacy entry can still be removed
+        // through the API. Every write runs full validate(), and every use of
+        // an entry (decrypt/sign) fails closed on its own shape.
         let data = storage::read_to_string(path)?;
         Ok(serde_json::from_str::<Keystore>(&data)?)
     }
@@ -367,86 +366,17 @@ impl Keystore {
             }
         }
         if let Some(enc) = &self.mnemonic.mnemonic_phrase_encryption {
-            match enc.get_ciphertext() {
-                Ok(ciphertext) if ciphertext.is_empty() => {
-                    return Err(KeystoreError::Corrupted("Empty mnemonic ciphertext".to_string()));
-                }
-                Err(e) => {
-                    return Err(KeystoreError::Corrupted(format!(
-                        "Invalid mnemonic ciphertext: {}",
-                        e
-                    )));
-                }
-                _ => {}
-            }
-            if let Err(e) = enc.get_nonce() {
-                return Err(KeystoreError::Corrupted(format!("Invalid mnemonic nonce: {}", e)));
-            }
+            crate::encryption::validate_encrypted_data(enc).map_err(|e| {
+                KeystoreError::Corrupted(format!("Invalid mnemonic encryption: {e}"))
+            })?;
         }
 
-        // Validate all encrypted data entries
+        // Validate all encrypted data entries with the same shape checks the
+        // decrypt path enforces (version, nonce length, salt bounds, base64).
         for (address, encrypted_data) in &self.keys {
-            match encrypted_data.get_ciphertext() {
-                Ok(ciphertext) if ciphertext.is_empty() => {
-                    return Err(KeystoreError::Corrupted(format!(
-                        "Empty ciphertext for address: {}",
-                        address
-                    )));
-                }
-                Err(e) => {
-                    return Err(KeystoreError::Corrupted(format!(
-                        "Invalid ciphertext for address {}: {}",
-                        address, e
-                    )));
-                }
-                _ => {}
-            }
-
-            match encrypted_data.get_nonce() {
-                Ok(nonce) if nonce.is_empty() => {
-                    return Err(KeystoreError::Corrupted(format!(
-                        "Empty nonce for address: {}",
-                        address
-                    )));
-                }
-                Err(e) => {
-                    return Err(KeystoreError::Corrupted(format!(
-                        "Invalid nonce for address {}: {}",
-                        address, e
-                    )));
-                }
-                _ => {}
-            }
-        }
-
-        // Validate mnemonic if present.
-        if let Some(mnemonic_enc) = &self.mnemonic.mnemonic_phrase_encryption {
-            match mnemonic_enc.get_ciphertext() {
-                Ok(ciphertext) if ciphertext.is_empty() => {
-                    return Err(KeystoreError::Corrupted(
-                        "Empty ciphertext for mnemonic".to_string(),
-                    ));
-                }
-                Err(e) => {
-                    return Err(KeystoreError::Corrupted(format!(
-                        "Invalid ciphertext for mnemonic: {}",
-                        e
-                    )));
-                }
-                _ => {}
-            }
-            match mnemonic_enc.get_nonce() {
-                Ok(nonce) if nonce.is_empty() => {
-                    return Err(KeystoreError::Corrupted("Empty nonce for mnemonic".to_string()));
-                }
-                Err(e) => {
-                    return Err(KeystoreError::Corrupted(format!(
-                        "Invalid nonce for mnemonic: {}",
-                        e
-                    )));
-                }
-                _ => {}
-            }
+            crate::encryption::validate_encrypted_data(encrypted_data).map_err(|e| {
+                KeystoreError::Corrupted(format!("Invalid encryption for address {address}: {e}"))
+            })?;
         }
 
         Ok(())

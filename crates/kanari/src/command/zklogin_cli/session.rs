@@ -63,14 +63,38 @@ pub fn save_session(session: &ZkLoginSession) -> Result<PathBuf> {
 
 pub(crate) fn save_session_in(dir: &std::path::Path, session: &ZkLoginSession) -> Result<PathBuf> {
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let path = session_path_in(dir, &session.address)?;
-    let json = serde_json::to_string_pretty(session).context("cannot serialize session")?;
-    std::fs::write(&path, json).with_context(|| format!("cannot write {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .context("cannot restrict session permissions")?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .context("cannot restrict session directory permissions")?;
+    }
+    let path = session_path_in(dir, &session.address)?;
+    let json = serde_json::to_string_pretty(session).context("cannot serialize session")?;
+    // Create with the restrictive mode atomically on Unix instead of writing
+    // with the umask and chmod-ing afterwards.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file =
+        options.open(&path).with_context(|| format!("cannot open {}", path.display()))?;
+    use std::io::Write as _;
+    file.write_all(json.as_bytes()).with_context(|| format!("cannot write {}", path.display()))?;
+    #[cfg(windows)]
+    {
+        let user = kanari_crypto::keystore::current_windows_account_name()
+            .map_err(|error| anyhow::anyhow!("cannot resolve Windows account: {error}"))?;
+        let status = std::process::Command::new("icacls")
+            .arg(&path)
+            .args(["/inheritance:r", "/grant:r"])
+            .arg(format!("{user}:F"))
+            .status()
+            .context("cannot run icacls for session file")?;
+        anyhow::ensure!(status.success(), "cannot restrict session file ACL");
     }
     Ok(path)
 }

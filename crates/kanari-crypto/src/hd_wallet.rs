@@ -123,6 +123,7 @@ pub fn derive_multiple_addresses(
         hex::encode(hasher.finalize()) // Full 32B (64 hex) to avoid 64-bit collision
     };
 
+    let reserved_window_start;
     {
         // Handle mutex poisoning by recovering from poisoned state
         let mut limiter = DERIVE_RATE_LIMITER.lock().unwrap_or_else(|poisoned| {
@@ -149,58 +150,71 @@ pub fn derive_multiple_addresses(
         }
 
         // Check rate limit
-        if *count_in_window + count > MAX_DERIVATIONS_PER_MINUTE {
+        if count_in_window.saturating_add(count) > MAX_DERIVATIONS_PER_MINUTE {
             return Err(HdError::RateLimitExceeded(format!(
                 "Maximum {} derivations per {} seconds exceeded",
                 MAX_DERIVATIONS_PER_MINUTE, RATE_LIMIT_WINDOW_SECS
             )));
         }
 
-        // Don't increment counter yet - wait until after validation and successful derivation
+        // Reserve the quota while still holding the lock. Checking here and
+        // incrementing after derivation (the old behavior) let concurrent
+        // callers all pass the check before any of them recorded usage, so the
+        // limit could be bypassed simply by deriving from several threads.
+        // The reservation is released below if derivation fails.
+        reserved_window_start = *window_start;
+        *count_in_window = count_in_window.saturating_add(count);
     }
 
-    // Validate inputs
-    if mnemonic_phrase.trim().is_empty() {
-        return Err(HdError::InvalidMnemonic("Empty mnemonic phrase".to_string()));
-    }
+    let result = (|| -> Result<Vec<KeyPair>, HdError> {
+        // Validate inputs
+        if mnemonic_phrase.trim().is_empty() {
+            return Err(HdError::InvalidMnemonic("Empty mnemonic phrase".to_string()));
+        }
 
-    // Password can be empty but validate it's valid UTF-8 by checking length
-    if password.len() > crate::MAX_PASSWORD_LEN {
-        return Err(HdError::DerivationFailed("Password too long".to_string()));
-    }
+        // Password can be empty but validate it's valid UTF-8 by checking length
+        if password.len() > crate::MAX_PASSWORD_LEN {
+            return Err(HdError::DerivationFailed("Password too long".to_string()));
+        }
 
-    // Validate maximum count to prevent DoS via unbounded allocation
-    const MAX_DERIVE_COUNT: usize = 10_000;
-    if count > MAX_DERIVE_COUNT {
-        return Err(HdError::DerivationFailed(format!(
-            "Count exceeds maximum allowed ({})",
-            MAX_DERIVE_COUNT
-        )));
-    }
+        // Validate maximum count to prevent DoS via unbounded allocation
+        const MAX_DERIVE_COUNT: usize = 10_000;
+        if count > MAX_DERIVE_COUNT {
+            return Err(HdError::DerivationFailed(format!(
+                "Count exceeds maximum allowed ({})",
+                MAX_DERIVE_COUNT
+            )));
+        }
 
-    if !path_template.contains("{index}") {
-        return Err(HdError::InvalidDerivationPath(
-            "path_template must include {index}".to_string(),
-        ));
-    }
+        if !path_template.contains("{index}") {
+            return Err(HdError::InvalidDerivationPath(
+                "path_template must include {index}".to_string(),
+            ));
+        }
 
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let path = path_template.replace("{index}", &i.to_string());
-        let kp = derive_keypair_from_path(mnemonic_phrase, password, &path, curve)?;
-        out.push(kp);
-    }
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let path = path_template.replace("{index}", &i.to_string());
+            let kp = derive_keypair_from_path(mnemonic_phrase, password, &path, curve)?;
+            out.push(kp);
+        }
 
-    // Increment rate limiter counter only after successful completion
-    {
+        Ok(out)
+    })();
+
+    if result.is_err() {
+        // Nothing was derived: release the quota reserved above.
         let mut limiter =
             DERIVE_RATE_LIMITER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((count_in_window, _)) = limiter.get_mut(&mnemonic_hash) {
-            *count_in_window += count;
+        if let Some((count_in_window, window_start)) = limiter.get_mut(&mnemonic_hash)
+            && *window_start == reserved_window_start
+        {
+            // Never erase a newer window's reservations.
+            *count_in_window = count_in_window.saturating_sub(count);
         }
     }
 
-    Ok(out)
+    result
 }
 
 #[cfg(test)]

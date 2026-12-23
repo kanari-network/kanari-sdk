@@ -47,9 +47,9 @@ fn legacy_array_encrypted_payload_is_rejected() {
     // test reaches the legacy-payload rejection it actually asserts.
     common::harden_with_current_user_sid(&path);
 
-    let keystore = Keystore::load_from_path(&path).unwrap();
-    let loaded = keystore.get_wallet(&keypair.address).unwrap();
-    assert!(decrypt_data(loaded, PASSWORD).is_err());
+    // Legacy payloads are rejected when the keystore is read, not only when
+    // an individual entry is decrypted.
+    assert!(Keystore::load_from_path(&path).is_err());
 }
 
 #[test]

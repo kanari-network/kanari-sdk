@@ -398,17 +398,15 @@ fn evaluate_windows_icacls_acl(acl_output: &str, user: &str) -> Result<(), Strin
     }
     let acl = acl_output.to_lowercase();
     let user_lower = user_trimmed.to_lowercase();
-    let user_ace_f = format!("{user_lower}:(f)");
-    let user_ace_oi = format!("{user_lower}:(oi)(ci)(f)");
-    let user_allowed = acl.contains(&user_ace_f) || acl.contains(&user_ace_oi);
     let inherited_present = acl.contains(":(i)") || acl.contains("(oi)(ci)(i)");
 
     let mut saw_ace = false;
+    let mut user_allowed = false;
     for line in acl.lines() {
         let trimmed = line.trim();
-        if !trimmed.contains(":(") {
+        let Some((principal, rights)) = trimmed.split_once(":(") else {
             continue;
-        }
+        };
         if trimmed.starts_with("successfully processed") || trimmed.starts_with("failed processing")
         {
             continue;
@@ -417,10 +415,20 @@ fn evaluate_windows_icacls_acl(acl_output: &str, user: &str) -> Result<(), Strin
             return Err(format!("keystore ACL contains a deny ACE: {}", trimmed));
         }
         saw_ace = true;
-        let is_user = trimmed.contains(&user_ace_f) || trimmed.contains(&user_ace_oi);
-        let is_system = trimmed.contains("nt authority\\system:(f)")
-            || trimmed.contains("nt authority\\system:(oi)(ci)(f)");
-        let is_logon_session = trimmed.contains("nt authority\\logonsessionid_");
+        let principal = principal.trim().to_ascii_lowercase();
+        // The first icacls line prefixes the ACE with the file path, so accept
+        // an exact principal or the principal as the final space-separated
+        // component. Never a bare substring: `eviluser` must not satisfy
+        // `user`.
+        let principal_is =
+            |expected: &str| principal == expected || principal.ends_with(&format!(" {expected}"));
+        let is_user = principal_is(&user_lower);
+        if is_user && (rights == "f)" || rights == "oi)(ci)(f)") {
+            user_allowed = true;
+        }
+        let is_system =
+            principal_is("nt authority\\system") && (rights == "f)" || rights == "oi)(ci)(f)");
+        let is_logon_session = principal.contains("nt authority\\logonsessionid_");
         if is_logon_session {
             if trimmed.contains(":(f)")
                 || trimmed.contains(":(m)")

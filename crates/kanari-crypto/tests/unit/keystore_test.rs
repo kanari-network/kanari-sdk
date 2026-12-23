@@ -266,6 +266,36 @@ fn test_validate_detects_corrupted_entry_via_helper() {
 }
 
 #[test]
+fn validate_rejects_entries_that_decrypt_would_reject() {
+    use base64::{Engine as _, engine::general_purpose};
+
+    fn entry(version: u32, nonce_len: usize, salt_len: usize) -> EncryptedData {
+        serde_json::from_value(serde_json::json!({
+            "ciphertext": general_purpose::STANDARD.encode([1u8, 2, 3]),
+            "nonce": general_purpose::STANDARD.encode(vec![0u8; nonce_len]),
+            "salt": general_purpose::STANDARD.encode(vec![0u8; salt_len]),
+            "version": version,
+        }))
+        .unwrap()
+    }
+
+    for (label, data) in [
+        ("legacy version", entry(1, 12, 16)),
+        ("short nonce", entry(2, 8, 16)),
+        ("short salt", entry(2, 12, 8)),
+        ("long salt", entry(2, 12, 65)),
+    ] {
+        let mut keystore = Keystore::new();
+        keystore.keys.insert("0xdeadbeef".to_string(), data);
+        assert!(keystore.validate().is_err(), "{label} must not be persisted");
+    }
+
+    let mut keystore = Keystore::new();
+    keystore.keys.insert("0xdeadbeef".to_string(), entry(2, 12, 16));
+    assert!(keystore.validate().is_ok(), "a decryptable shape must pass");
+}
+
+#[test]
 fn test_keystore_transact_rechecks_existence_under_lock() {
     use std::sync::mpsc;
     use std::thread;

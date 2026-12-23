@@ -17,8 +17,9 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation, AddAccessAllowedAceEx,
     DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid, GetTokenInformation,
-    INHERITED_ACE, InitializeAcl, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSID, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
+    INHERITED_ACE, InitializeAcl, LookupAccountSidW, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSID, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner,
+    TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -340,6 +341,51 @@ fn wide(path: &Path) -> Vec<u16> {
 
 fn perm_err(path: &Path, reason: String) -> KeystoreError {
     KeystoreError::InsecurePermissions { path: path.display().to_string(), reason }
+}
+
+/// `DOMAIN\user` for the account backing this process token.
+///
+/// Derived from the token SID, never from environment variables, so a caller
+/// cannot redirect ACL grants by spoofing `USERNAME`/`USERDOMAIN`.
+#[cfg(windows)]
+pub fn current_account_name() -> Result<String, String> {
+    let sid_bytes = current_user_sid().map_err(|error| error.to_string())?;
+    let sid = sid_bytes.as_ptr() as PSID;
+    unsafe {
+        let mut name_len: u32 = 0;
+        let mut domain_len: u32 = 0;
+        let mut sid_type = 0;
+        // First call discovers the required buffer lengths.
+        let _ = LookupAccountSidW(
+            std::ptr::null(),
+            sid,
+            std::ptr::null_mut(),
+            &mut name_len,
+            std::ptr::null_mut(),
+            &mut domain_len,
+            &mut sid_type,
+        );
+        if name_len == 0 {
+            return Err("LookupAccountSidW returned an empty account name".to_string());
+        }
+        let mut name = vec![0u16; name_len as usize];
+        let mut domain = vec![0u16; domain_len.max(1) as usize];
+        if LookupAccountSidW(
+            std::ptr::null(),
+            sid,
+            name.as_mut_ptr(),
+            &mut name_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut sid_type,
+        ) == 0
+        {
+            return Err(format!("LookupAccountSidW failed: {}", std::io::Error::last_os_error()));
+        }
+        let name = String::from_utf16_lossy(&name[..name_len as usize]);
+        let domain = String::from_utf16_lossy(&domain[..domain_len as usize]);
+        Ok(if domain.is_empty() { name } else { format!("{domain}\\{name}") })
+    }
 }
 
 fn current_user_sid() -> Result<Vec<u8>, KeystoreError> {

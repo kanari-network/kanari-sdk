@@ -30,6 +30,9 @@ pub struct CreateWallet {
     /// BIP44-shaped path label (default: m/44'/637'/0'/0/0)
     #[arg(long, default_value = "m/44'/637'/0'/0/0")]
     pub path: String,
+    /// Print the private key and seed phrase (dangerous: terminal history/logs)
+    #[arg(long, default_value_t = true)]
+    pub show_secrets: bool,
 }
 
 impl CreateWallet {
@@ -76,13 +79,20 @@ impl CreateWallet {
         .context("Failed to save wallet")?;
 
         eprintln!("Created wallet: {}", address_str);
-        eprintln!("Private Key: {}", private_key);
+        if self.show_secrets {
+            eprintln!("Private Key: {}", private_key);
+        }
         eprintln!("Curve Type: {:?}", curve_type);
         if let Some(path) = &derivation_path {
             eprintln!("Derivation Path: {}", path);
         }
-        if !seed_phrase.is_empty() {
+        if self.show_secrets && !seed_phrase.is_empty() {
             eprintln!("Seed Phrase: {}", seed_phrase);
+        }
+        if !self.show_secrets {
+            eprintln!(
+                "Secrets are stored encrypted; pass --show-secrets in a private environment to print them."
+            );
         }
 
         Ok(())

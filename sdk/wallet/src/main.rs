@@ -6,9 +6,14 @@ use kanari_crypto::keys::CurveType;
 use std::env;
 
 fn main() -> Result<(), HdError> {
-    // Example seed phrase (Mnemonic) - In production, this should be read from input or environment
-    let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-    let password = ""; // Optional password for the seed
+    // Never embed a seed phrase in the binary, even a well-known test vector:
+    // it teaches users to run the example with a public mnemonic. Read it from
+    // the environment instead.
+    let mnemonic = env::var("KANARI_WALLET_EXAMPLE_MNEMONIC").unwrap_or_else(|_| {
+        eprintln!("KANARI_WALLET_EXAMPLE_MNEMONIC is required (a BIP39 seed phrase)");
+        std::process::exit(2);
+    });
+    let password = env::var("KANARI_WALLET_EXAMPLE_PASSWORD").unwrap_or_default();
 
     // BIP44 derivation path template: m/44'/637'/0'/0/{index}
     // 637 is the assumed coin type for Kanari
@@ -24,17 +29,14 @@ fn main() -> Result<(), HdError> {
         .unwrap_or(false);
 
     eprintln!("--- HD Wallet Generation System ---");
-    if show_secrets {
-        eprintln!("Seed Phrase: {}", mnemonic);
-    } else {
-        eprintln!("Seed Phrase: <redacted; set KANARI_WALLET_EXAMPLE_SHOW_SECRETS=1 to print>");
-    }
+    // The mnemonic is never echoed, even when secrets are requested.
+    eprintln!("Seed Phrase: <redacted>");
     eprintln!("Derivation Path Template: {}", path_template);
     eprintln!("Curve Type: {:?}", curve);
     eprintln!("--------------------------------------------------");
 
     // Generate multiple KeyPairs from the template
-    let keypairs = derive_multiple_addresses(mnemonic, password, path_template, curve, count)?;
+    let keypairs = derive_multiple_addresses(&mnemonic, &password, path_template, curve, count)?;
 
     for (i, kp) in keypairs.iter().enumerate() {
         eprintln!("Wallet #{}:", i + 1);

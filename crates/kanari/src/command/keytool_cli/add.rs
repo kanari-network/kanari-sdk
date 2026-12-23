@@ -29,6 +29,9 @@ pub struct AddWallet {
     /// BIP44-shaped path label (default: m/44'/637'/0'/0/0)
     #[arg(long, default_value = "m/44'/637'/0'/0/0")]
     pub path: String,
+    /// Print the private key and seed phrase (dangerous: terminal history/logs)
+    #[arg(long, default_value_t = true)]
+    pub show_secrets: bool,
 }
 
 impl AddWallet {
@@ -69,7 +72,9 @@ impl AddWallet {
                 .context("Failed to save imported private-key wallet")?;
 
             eprintln!("Imported wallet from private key: {}", imported.address);
-            eprintln!("Private Key: {}", *imported.private_key);
+            if self.show_secrets {
+                eprintln!("Private Key: {}", *imported.private_key);
+            }
             eprintln!("Curve Type: {:?}", curve_type);
         } else if let Some(seed_phrase) = &self.seed {
             // BIP39 seed import works for all curves (classical, PQC, hybrid).
@@ -94,10 +99,12 @@ impl AddWallet {
             .context("Failed to save imported seed wallet")?;
 
             eprintln!("Imported wallet from seed phrase: {}", address_str);
-            eprintln!("Private Key: {}", privk);
+            if self.show_secrets {
+                eprintln!("Private Key: {}", privk);
+                eprintln!("Seed Phrase: {}", seed_phrase);
+            }
             eprintln!("Derivation Path: {}", self.path);
             eprintln!("Curve Type: {:?}", curve_type);
-            eprintln!("Seed Phrase: {}", seed_phrase);
         }
 
         Ok(())

@@ -14,7 +14,7 @@ pub struct WalletInfo {
     #[arg(short, long)]
     pub password: String,
     /// Show private key and seed phrase (dangerous!)
-    #[arg(long, default_value = "true")]
+    #[arg(long)]
     pub show_secrets: bool,
 }
 

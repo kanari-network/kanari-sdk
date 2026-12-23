@@ -132,6 +132,11 @@ pub fn save_mnemonic_to_keystore(
         )));
     }
 
+    // A save overwrites any stored mnemonic, so validate the BIP39 checksum
+    // and wordlist first: garbage must never replace a recoverable seed.
+    bip39::Mnemonic::parse(mnemonic)
+        .map_err(|e| WalletError::SerializationError(format!("Invalid mnemonic: {e}")))?;
+
     // Reject duplicate addresses to avoid ambiguous mnemonic metadata.
     let mut seen = std::collections::HashSet::new();
     for addr in &addresses {
@@ -142,12 +147,9 @@ pub fn save_mnemonic_to_keystore(
         }
     }
 
-    let compressed_data = zeroize::Zeroizing::new(
-        compression::compress_data(mnemonic.as_bytes())
-            .map_err(|e| WalletError::SerializationError(format!("Compression error: {e}")))?,
-    );
-
-    let encrypted_data = encryption::encrypt_data(&compressed_data, password)
+    // No compression before encryption: ciphertext length must not leak
+    // information about the mnemonic's content.
+    let encrypted_data = encryption::encrypt_data(mnemonic.as_bytes(), password)
         .map_err(|e| WalletError::EncryptionError(e.to_string()))?;
 
     keystore
@@ -179,17 +181,16 @@ pub fn load_mnemonic_from_keystore(
     let decrypted = encryption::decrypt_data_zeroizing(encrypted_data, password)
         .map_err(|_| WalletError::InvalidPassword)?;
 
-    let mut decompressed_data = compression::decompress_data(&decrypted)
+    // Current entries are plain UTF-8; older ones are zstd-compressed.
+    if let Ok(mnemonic) = std::str::from_utf8(&decrypted) {
+        return Ok(zeroize::Zeroizing::new(mnemonic.to_string()));
+    }
+    let mut decompressed = compression::decompress_data(&decrypted)
         .map_err(|e| WalletError::DecryptionError(format!("Failed to decompress mnemonic: {e}")))?;
-
-    let mnemonic = match std::str::from_utf8(&decompressed_data) {
-        Ok(text) => text.to_string(),
-        Err(e) => {
-            zeroize::Zeroize::zeroize(&mut decompressed_data);
-            return Err(WalletError::DecryptionError(format!("Invalid UTF-8 in mnemonic: {e}")));
-        }
-    };
-    zeroize::Zeroize::zeroize(&mut decompressed_data);
+    let mnemonic = std::str::from_utf8(&decompressed)
+        .map_err(|e| WalletError::DecryptionError(format!("Invalid UTF-8 in mnemonic: {e}")))?
+        .to_string();
+    zeroize::Zeroize::zeroize(&mut decompressed);
     Ok(zeroize::Zeroizing::new(mnemonic))
 }
 

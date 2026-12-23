@@ -19,6 +19,17 @@ fn temp_dir(tag: &str) -> PathBuf {
 const PASS: &str = "correct horse battery staple";
 
 #[test]
+fn refuses_to_create_a_key_with_a_short_passphrase() {
+    let dir = temp_dir("short-pass");
+    let path = dir.join(SALT_KEY_FILE_NAME);
+
+    assert!(matches!(load_or_create(&path, Some("short")), Err(SaltKeyError::Encrypt(_))));
+    assert!(!path.exists(), "a rejected passphrase must not create a key file");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn creates_encrypted_key_once_and_reloads_stable() {
     let dir = temp_dir("create");
     let path = dir.join(SALT_KEY_FILE_NAME);

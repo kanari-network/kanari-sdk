@@ -67,7 +67,7 @@ pub fn salt_identity_key(iss: &str, aud: &str, sub: &str) -> [u8; 32] {
 
 /// One authenticated salt request. All byte fields are raw (callers
 /// decode hex at their transport boundary).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SaltServiceRequest {
     /// Compact JWS from the OAuth login.
     pub jwt: String,
@@ -79,6 +79,22 @@ pub struct SaltServiceRequest {
     pub max_epoch: u64,
     /// Ephemeral signature over [`salt_service_signing_message`].
     pub ephemeral_sig: Vec<u8>,
+}
+
+impl std::fmt::Debug for SaltServiceRequest {
+    /// Redacts the bearer JWT: the request may end up in an error or debug log,
+    /// and a logged JWT replays verbatim (the salt service keeps no replay
+    /// cache) until it expires.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SaltServiceRequest")
+            .field("jwt", &"<redacted>")
+            .field("ephemeral_pubkey_len", &self.ephemeral_pubkey.len())
+            .field("randomness", &"<redacted>")
+            .field("max_epoch", &self.max_epoch)
+            .field("ephemeral_sig_len", &self.ephemeral_sig.len())
+            .finish()
+    }
 }
 
 /// Derive an account salt from the master key and JWT identity:
@@ -137,7 +153,7 @@ impl SaltService {
     /// Verify the request end-to-end, then return the identity's
     /// derived salt.
     pub fn resolve_salt(
-        &mut self,
+        &self,
         req: &SaltServiceRequest,
         pinned_jwks: &JwksDocument,
         allowed_issuers: &[String],
@@ -153,6 +169,28 @@ impl SaltService {
         if req.max_epoch < current_epoch {
             return Err(SignatureError::VerificationFailed);
         }
+        // (0) Possession of the ephemeral secret bound in the nonce, before the
+        // expensive issuer×audience RS256 loop: this check is cheap and does
+        // not depend on the claims.
+        let msg = salt_service_signing_message(&req.jwt);
+        // laza's ephemeral helper uses non-strict Ed25519 verification. Reject
+        // weak/small-order keys here so a forged possession signature cannot
+        // ride on a degenerate public key.
+        // The zkLogin ephemeral key is hybrid Ed25519 + ML-DSA-65: only the
+        // first 32 bytes are the Ed25519 public key. laza verifies both halves
+        // and the full length; here we add the strict/weak-key check it lacks.
+        let ed25519_bytes: [u8; 32] = req
+            .ephemeral_pubkey
+            .get(..32)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(SignatureError::VerificationFailed)?;
+        let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&ed25519_bytes)
+            .map_err(|_| SignatureError::VerificationFailed)?;
+        if verifying_key.is_weak() {
+            return Err(SignatureError::VerificationFailed);
+        }
+        EphemeralKeypair::verify(&req.ephemeral_pubkey, &msg, &req.ephemeral_sig)?;
+
         // (1) JWT against chain-pinned keys, nonce bound to this session.
         let expected_nonce = compute_nonce(&req.ephemeral_pubkey, req.max_epoch, &req.randomness);
         let mut verified = None;
@@ -176,11 +214,7 @@ impl SaltService {
         }
         let (claims, aud) = verified.ok_or(SignatureError::VerificationFailed)?;
 
-        // (2) Possession of the ephemeral secret bound in the nonce.
-        let msg = salt_service_signing_message(&req.jwt);
-        EphemeralKeypair::verify(&req.ephemeral_pubkey, &msg, &req.ephemeral_sig)?;
-
-        // (3) Derive deterministically from the master key (stateless), from
+        // (2) Derive deterministically from the master key (stateless), from
         // the audience that was verified - never a client-chosen array order.
         Ok(derive_salt(&self.master_key, &claims.iss, &aud, &claims.sub))
     }
@@ -238,14 +272,14 @@ mod tests {
         let (req, _) = fixture_request();
         let issuers = vec![ISS.to_string()];
         let audiences = vec![AUD.to_string()];
-        let mut svc = fixture_service();
+        let svc = fixture_service();
 
         let salt1 = svc.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000, 0).unwrap();
         let salt2 = svc.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000, 0).unwrap();
         assert_eq!(salt1, salt2);
         // Stateless derivation: a fresh service with the same master key
         // derives the identical salt (any-device recovery).
-        let mut svc2 = fixture_service();
+        let svc2 = fixture_service();
         assert_eq!(
             salt1,
             svc2.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000, 0).unwrap()
@@ -260,9 +294,9 @@ mod tests {
         let (req, _) = fixture_request();
         let issuers = vec![ISS.to_string()];
         let audiences = vec![AUD.to_string()];
-        let mut svc = fixture_service();
+        let svc = fixture_service();
         let salt = svc.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000, 0).unwrap();
-        let mut wrong = SaltService::new([4u8; 32]);
+        let wrong = SaltService::new([4u8; 32]);
         let other = wrong.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000, 0).unwrap();
         assert_ne!(salt, other, "salt must be unforgeable without the master key");
     }
@@ -273,7 +307,7 @@ mod tests {
         let (req, kp) = fixture_request();
         let issuers = vec![ISS.to_string()];
         let audiences = vec![AUD.to_string()];
-        let mut svc = fixture_service();
+        let svc = fixture_service();
 
         // Wrong ephemeral signature (signed a different message).
         let mut bad_sig = req.clone();

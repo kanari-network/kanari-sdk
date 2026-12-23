@@ -217,6 +217,22 @@ pub fn decrypt_data(encrypted: &EncryptedData, password: &str) -> Result<Vec<u8>
         ));
     }
 
+    // Cap the *encoded* salt/nonce before decoding: base64 decoding allocates,
+    // and both fields are attacker-controlled JSON strings. Valid values are
+    // salt 16..=64 bytes and nonce 12 bytes.
+    const MAX_ENCODED_SALT_SIZE: usize = 128;
+    const MAX_ENCODED_NONCE_SIZE: usize = 32;
+    if encrypted.salt.len() > MAX_ENCODED_SALT_SIZE {
+        return Err(EncryptionError::InvalidFormat(
+            "Salt size exceeds maximum allowed".to_string(),
+        ));
+    }
+    if encrypted.nonce.len() > MAX_ENCODED_NONCE_SIZE {
+        return Err(EncryptionError::InvalidFormat(
+            "Nonce size exceeds maximum allowed".to_string(),
+        ));
+    }
+
     let salt_bytes = decode_salt(&encrypted.salt)?;
 
     let version = if encrypted.version == 0 { 1 } else { encrypted.version };
@@ -246,6 +262,39 @@ pub fn decrypt_data(encrypted: &EncryptedData, password: &str) -> Result<Vec<u8>
     cipher
         .decrypt(&nonce, Payload { msg: &ciphertext, aad: &aad })
         .map_err(|_| EncryptionError::DecryptionError)
+}
+
+/// Validate the structural fields of persisted [`EncryptedData`] without a
+/// password. Write paths use this so they cannot store an entry that later
+/// fails decryption with a misleading "invalid password" error.
+pub(crate) fn validate_encrypted_data(encrypted: &EncryptedData) -> Result<(), EncryptionError> {
+    const MAX_ENCODED_SALT_SIZE: usize = 128;
+    const MAX_ENCODED_NONCE_SIZE: usize = 32;
+    if encrypted.salt.len() > MAX_ENCODED_SALT_SIZE {
+        return Err(EncryptionError::InvalidFormat(
+            "Salt size exceeds maximum allowed".to_string(),
+        ));
+    }
+    if encrypted.nonce.len() > MAX_ENCODED_NONCE_SIZE {
+        return Err(EncryptionError::InvalidFormat(
+            "Nonce size exceeds maximum allowed".to_string(),
+        ));
+    }
+    if encrypted.version < 2 {
+        return Err(EncryptionError::InvalidFormat(
+            "Unsupported legacy encryption format version".to_string(),
+        ));
+    }
+    let ciphertext = encrypted.get_ciphertext()?;
+    if ciphertext.is_empty() {
+        return Err(EncryptionError::InvalidFormat("Empty ciphertext".to_string()));
+    }
+    let _salt = decode_salt(&encrypted.salt)?;
+    let nonce = encrypted.get_nonce()?;
+    if nonce.len() != 12 {
+        return Err(EncryptionError::InvalidFormat("Invalid nonce length".to_string()));
+    }
+    Ok(())
 }
 
 pub(crate) const MIN_PASSWORD_LEN: usize = 8;
