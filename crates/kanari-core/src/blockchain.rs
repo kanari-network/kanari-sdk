@@ -408,7 +408,9 @@ impl Blockchain {
         checkpoint: &Checkpoint,
         tx_hashes: &[Vec<u8>],
     ) -> Result<()> {
-        let expected_seq = self.latest_checkpoint().sequence + 1;
+        // Saturating: a crafted store/snapshot can hold sequence u64::MAX, and
+        // the recovery path accepts it with validation disabled.
+        let expected_seq = self.latest_checkpoint().sequence.saturating_add(1);
         if checkpoint.sequence != expected_seq {
             anyhow::bail!(
                 "Invalid checkpoint sequence: expected {}, got {}",
@@ -435,7 +437,7 @@ impl Blockchain {
         vertex_set_hash: [u8; 32],
     ) -> Result<()> {
         if validate {
-            let expected_seq = self.latest_checkpoint().sequence + 1;
+            let expected_seq = self.latest_checkpoint().sequence.saturating_add(1);
             if checkpoint.sequence != expected_seq {
                 anyhow::bail!(
                     "Invalid checkpoint sequence: expected {}, got {}",
@@ -495,6 +497,15 @@ impl Blockchain {
     #[must_use]
     pub fn get_checkpoint(&self, sequence: u64) -> Option<&Checkpoint> {
         self.dag_checkpoints.iter().find(|checkpoint| checkpoint.sequence == sequence)
+    }
+
+    /// Seed the lifetime transaction counter from persisted metadata.
+    ///
+    /// Monotonic: a lower seed never reduces the count already derived from
+    /// the retained checkpoints.
+    pub fn seed_lifetime_transaction_count(&mut self, count: u64) {
+        self.total_transaction_count =
+            self.total_transaction_count.max(usize::try_from(count).unwrap_or(usize::MAX));
     }
 
     /// Returns the lifetime transaction count (monotonically increasing).

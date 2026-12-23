@@ -127,6 +127,13 @@ impl super::BlockchainEngine {
                 &gas_coin,
                 tx_hash,
             )?;
+            // Per-command annotations were stripped. Recompute once from the
+            // final merged effects so clients never see phantom fee coins or
+            // intermediate object versions.
+            {
+                let state = state_arc.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+                kanari_adapter::annotate_changeset_object_effects(&state, &mut changeset)?;
+            }
             return Ok(changeset);
         }
         kanari_adapter::execute_transaction_to_changeset(

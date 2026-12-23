@@ -97,24 +97,14 @@ impl BlockchainEngine {
         }
 
         let state = self.state_read();
-        let snapshot = state.try_canonical_state_snapshot()?;
-
-        let mut entries = Vec::with_capacity(effective_limit);
-        for (key, value) in snapshot {
-            if entries.len() >= effective_limit {
-                break;
-            }
-
-            let key_str = String::from_utf8_lossy(&key).into_owned();
-            if let Some(prefix) = prefix
-                && !key_str.starts_with(prefix)
-            {
-                continue;
-            }
-
-            entries.push(CanonicalStateEntry { key: key_str, value: hex::encode(value) });
-        }
-
+        let entries = state
+            .try_canonical_state_entries_limit(effective_limit, prefix.map(str::as_bytes))?
+            .into_iter()
+            .map(|(key, value)| CanonicalStateEntry {
+                key: String::from_utf8_lossy(&key).into_owned(),
+                value: hex::encode(value),
+            })
+            .collect();
         Ok(entries)
     }
 
@@ -158,10 +148,17 @@ impl BlockchainEngine {
             MAX_REMOTE_SNAPSHOT_ENTRIES
         );
 
-        let local_entries = self.canonical_state_snapshot_entries(None, None)?;
-        let local_map = local_entries
-            .iter()
-            .map(|entry| (entry.key.clone(), entry.value.clone()))
+        // Compare against the FULL local snapshot. The entry cap on the RPC
+        // response is a payload-size guard, not a statement about local state:
+        // applying it here reported a false "missing on left" divergence for
+        // every remote entry past the cap once local state grew larger. The
+        // state layer materializes the snapshot either way, so this adds no
+        // memory.
+        let local_map = self
+            .state_read()
+            .try_canonical_state_snapshot()?
+            .into_iter()
+            .map(|(key, value)| (String::from_utf8_lossy(&key).into_owned(), hex::encode(value)))
             .collect::<BTreeMap<_, _>>();
         let remote_map = req
             .entries
@@ -325,6 +322,14 @@ impl BlockchainEngine {
         })
     }
 
+    /// Lifetime committed transaction count. O(1): the chain keeps a
+    /// persisted counter, so callers that only need the count do not have to
+    /// walk history (or pay for the owner/supply scans in [`Self::try_get_stats`]).
+    #[must_use]
+    pub fn transaction_count(&self) -> usize {
+        self.blockchain_read().get_transaction_count()
+    }
+
     fn build_owner_info(
         &self,
         state: &StateManager,
@@ -484,19 +489,33 @@ impl BlockchainEngine {
     }
 
     /// Returns the bytecode of a module at the given address, or None if not found.
+    ///
+    /// Panics if the store read fails; callers that can report an error (the
+    /// RPC layer) must use [`Self::try_get_module_bytecode`].
     #[must_use]
     pub fn get_module_bytecode(&self, address: &str, module_name: &str) -> Option<Vec<u8>> {
+        self.try_get_module_bytecode(address, module_name)
+            .invariant(format!("failed to load module bytecode for {address}::{module_name}"))
+    }
+
+    /// Fallible form of [`Self::get_module_bytecode`]: a store read error is
+    /// returned to the caller instead of panicking a request thread.
+    pub fn try_get_module_bytecode(
+        &self,
+        address: &str,
+        module_name: &str,
+    ) -> Result<Option<Vec<u8>>> {
         use move_core_types::identifier::Identifier;
 
         let addr = match KanariAddress::parse_to_account_address(address) {
             Ok(a) => a,
-            Err(_) => return None,
+            Err(_) => return Ok(None),
         };
 
         // Validate the module name parses as an identifier (same gate the
         // runtime cache path applied) before building the storage key.
         if Identifier::new(module_name).is_err() {
-            return None;
+            return Ok(None);
         }
 
         // Single authoritative source: canonical engine state. Runtime
@@ -506,7 +525,7 @@ impl BlockchainEngine {
         let key = kanari_adapter::storage::keys::module_key(&addr, module_name);
         self.state_read()
             .load_internal::<Vec<u8>>(key.as_bytes())
-            .invariant(format!("failed to load module bytecode for {address}::{module_name}"))
+            .with_context(|| format!("failed to load module bytecode for {address}::{module_name}"))
     }
 
     /// Lists all deployed modules as (address, `module_name`) pairs.
@@ -687,9 +706,16 @@ impl BlockchainEngine {
         );
 
         if checkpoint.sequence <= stats.height {
-            let local = self.get_checkpoint_sync(checkpoint.sequence)?.ok_or_else(|| {
-                anyhow::anyhow!("Missing local checkpoint #{}", checkpoint.sequence)
-            })?;
+            let Some(local) = self.get_checkpoint_sync(checkpoint.sequence)? else {
+                // Already committed but evicted from the retained window:
+                // there is nothing to compare and nothing to apply, so a peer
+                // rebroadcasting it is a no-op, not an error.
+                log::debug!(
+                    "[SYNC] Checkpoint #{} already committed (evicted from window); ignoring",
+                    checkpoint.sequence
+                );
+                return Ok(());
+            };
             anyhow::ensure!(
                 local.checkpoint.hash()? == checkpoint.hash()?,
                 "Conflicting checkpoint #{}",
@@ -713,7 +739,32 @@ impl BlockchainEngine {
         type_args: &[String],
         args: &[Vec<u8>],
         object_inputs: &[kanari_types::transaction::ObjectInput],
+        sender: Option<&str>,
     ) -> Result<serde_json::Value> {
+        // A view call must not become an unauthenticated object reader.
+        // Shared/immutable objects are public; an address-owned object is
+        // readable only by its owner.
+        let sender = sender.map(KanariAddress::parse_to_account_address).transpose()?;
+        {
+            let state = self.state_read();
+            for input in object_inputs {
+                let Some(stored) = state.get_object(&input.object_ref.object_id)? else {
+                    anyhow::bail!(
+                        "View object input {} does not exist",
+                        input.object_ref.object_id
+                    );
+                };
+                if let ObjectOwnerKind::AddressOwner(owner) = stored.owner_kind {
+                    let owner = KanariAddress::parse_to_account_address(&owner)?;
+                    anyhow::ensure!(
+                        sender == Some(owner),
+                        "View object input {} is owned by {}, not the sender",
+                        input.object_ref.object_id,
+                        owner.to_hex_literal()
+                    );
+                }
+            }
+        }
         let runtime = &self.runtime_pool[0];
         runtime.execute_view_function(
             package_addr,

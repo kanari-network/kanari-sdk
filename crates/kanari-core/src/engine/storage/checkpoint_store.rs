@@ -228,6 +228,9 @@ impl super::BlockchainEngine {
             Self::epoch_state_key(),
             &(chain.epoch(), chain.epoch_start_timestamp_ms(), chain.epoch_duration_ms()),
         )?;
+        // Persisted separately from the (RocksDB-optional) Blockchain blob so
+        // the lifetime count survives pruning and restart.
+        store.save(Self::transaction_count_key(), &(chain.get_transaction_count() as u64))?;
 
         if Self::persist_blockchain_json_snapshot_enabled(store) {
             let mut slim = chain.clone();
@@ -278,10 +281,13 @@ impl super::BlockchainEngine {
                             store.save(&Self::pruned_checkpoint_hash_key(sequence), &hash)?;
                         }
                         Err(error) => {
-                            tracing::warn!(
-                                checkpoint = sequence,
-                                "Could not hash checkpoint before pruning it: {error}"
-                            );
+                            // Never delete payloads whose checkpoint hash was
+                            // not recorded: recovery could no longer validate
+                            // the next checkpoint's prev-hash and would refuse
+                            // to boot. Abort the prune instead of continuing.
+                            return Err(error).with_context(|| {
+                                format!("Could not hash checkpoint {sequence} before pruning it")
+                            });
                         }
                     }
                 }

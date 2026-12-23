@@ -25,24 +25,10 @@ impl super::BlockchainEngine {
             return Some((tx, location.checkpoint_sequence, location.state_root));
         }
 
-        let height = self.get_stats().height;
-
-        for sequence in (1..=height).rev() {
-            let Some(transactions) = Self::load_checkpoint_transactions(store, sequence)
-                .invariant("failed to load checkpoint transactions")
-            else {
-                continue;
-            };
-            for tx in transactions.iter().rev() {
-                if tx.transaction_hash() == tx_hash {
-                    let state_root = Self::load_checkpoint_metadata(store, sequence)
-                        .invariant("failed to load checkpoint metadata")
-                        .map_or_default(|checkpoint| checkpoint.state_root);
-                    return Some((tx.clone(), sequence, state_root));
-                }
-            }
-        }
-
+        // The permanent index is authoritative on a miss: scanning every
+        // retained checkpoint turned a random-hash query into an unauthenticated
+        // full-history read. Only the bounded in-memory chain is consulted
+        // next (for a just-committed row whose index write is in flight).
         let chain = self.blockchain_read();
         for checkpoint in chain.dag_checkpoints.iter().rev() {
             if checkpoint.sequence == 0 {
@@ -89,6 +75,37 @@ impl super::BlockchainEngine {
     /// lock is acquired once for the whole batch instead of once per hash; the
     /// persistent index lookups use one `multi_get` with the same fail-closed
     /// error handling. Result order matches the input slice.
+    /// Durable-index-only form of [`Self::try_are_transactions_committed`].
+    ///
+    /// Never takes the blockchain lock, so it is safe to call while holding the
+    /// mempool lock. The checkpoint commit writes this index before it drains
+    /// the mempool, which is what makes it authoritative for that race.
+    pub(crate) fn transaction_index_has_committed(
+        &self,
+        tx_hashes: &[Vec<u8>],
+    ) -> Result<Vec<bool>> {
+        let Some(store) = self.persistent_store.as_ref() else {
+            return Ok(vec![false; tx_hashes.len()]);
+        };
+        let keys =
+            tx_hashes.iter().map(|hash| Self::transaction_index_key(hash)).collect::<Vec<_>>();
+        let loaded = store.load_many::<PersistedTransactionLocation>(&keys);
+        ensure!(
+            loaded.len() == keys.len(),
+            "Committed transaction index batch returned {} results for {} keys",
+            loaded.len(),
+            keys.len()
+        );
+        loaded
+            .into_iter()
+            .map(|result| {
+                result.map(|location| location.is_some()).map_err(|error| {
+                    anyhow::anyhow!("Failed to load committed transaction index: {error}")
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn try_are_transactions_committed(
         &self,
         tx_hashes: &[Vec<u8>],

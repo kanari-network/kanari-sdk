@@ -21,12 +21,23 @@ impl super::BlockchainEngine {
     ) -> Result<StateSnapshot> {
         let network = network.into();
         let genesis = self.genesis_manifest(network.clone())?;
-        let checkpoint = self.blockchain_read().latest_checkpoint().clone();
+        // Take the state read guard first and keep it for the whole export:
+        // a concurrent finalize must not advance checkpoint metadata between
+        // reading the checkpoint and dumping the DB.
         let state = self.state_read();
         ensure!(
             state.overlay.is_empty(),
             "Cannot export snapshot while state has uncommitted changes"
         );
+        ensure!(
+            state
+                .store
+                .load_raw(Self::pending_checkpoint_commit_key())
+                .context("Failed to read pending checkpoint marker")?
+                .is_none(),
+            "Cannot export snapshot while a checkpoint commit is pending"
+        );
+        let checkpoint = self.blockchain_read().latest_checkpoint().clone();
         state.store.flush().context("Failed to flush state before snapshot")?;
         let current_state_root = state.try_compute_state_root()?;
         // Checkpoint zero is no exception: it carries the canonical
@@ -157,8 +168,11 @@ impl super::BlockchainEngine {
                 checkpoint.sequence == snapshot.checkpoint_height,
                 "Imported snapshot height mismatch"
             );
+            // Same normalization as the trusted-hash pin check above: the pin
+            // accepts case/`0x` variants, so the post-import check must too.
+            let normalize = |hash: &str| hash.trim().trim_start_matches("0x").to_ascii_lowercase();
             ensure!(
-                hex::encode(checkpoint.hash()?) == snapshot.checkpoint_hash,
+                normalize(&hex::encode(checkpoint.hash()?)) == normalize(&snapshot.checkpoint_hash),
                 "Imported snapshot checkpoint hash mismatch"
             );
             ensure!(
@@ -179,13 +193,20 @@ impl super::BlockchainEngine {
             // failed import can be retried without manually wiping the
             // directory. The directory was proven empty before any writes
             // above, so everything present was written by this attempt.
-            if let Ok(store) = PersistentStore::open_with_path(Some(target_dir.to_path_buf()))
-                && let Ok(entries) = store.logical_entries()
-            {
-                for (key, _) in entries {
-                    let _ = store.delete(&key);
+            // Surface a failed rollback instead of hiding it: a non-empty
+            // leftover directory makes every retry refuse.
+            let rollback = (|| -> Result<()> {
+                let store = PersistentStore::open_with_path(Some(target_dir.to_path_buf()))?;
+                for (key, _) in store.logical_entries()? {
+                    store.delete(&key)?;
                 }
-                let _ = store.flush();
+                store.flush()?;
+                Ok(())
+            })();
+            if let Err(rollback_error) = rollback {
+                return Err(error.context(format!(
+                    "additionally, rolling back the partially imported snapshot failed: {rollback_error:#}"
+                )));
             }
             return Err(error);
         }

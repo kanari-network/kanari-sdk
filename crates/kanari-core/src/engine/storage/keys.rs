@@ -55,6 +55,13 @@ impl super::BlockchainEngine {
         b"epoch_state:v2"
     }
 
+    /// Storage key for the lifetime transaction counter. The full
+    /// `Blockchain` blob is not written on RocksDB, so the counter needs its
+    /// own entry or pruning the retained window makes it fall after restart.
+    pub(super) const fn transaction_count_key() -> &'static [u8] {
+        b"transaction_count:v1"
+    }
+
     pub(super) fn history_retention_checkpoints() -> Option<u64> {
         env_u64_positive_opt("KANARI_HISTORY_RETENTION_CHECKPOINTS")
     }
@@ -67,17 +74,13 @@ impl super::BlockchainEngine {
         crate::engine::EngineConfig::get().flag(var).unwrap_or_else(|| env_flag(var))
     }
 
-    pub(super) fn persist_transaction_hash_index_enabled(store: &PersistentStore) -> bool {
-        if std::env::var("KANARI_PERSIST_TX_HASH_INDEX").is_ok() {
-            return env_flag("KANARI_PERSIST_TX_HASH_INDEX");
-        }
-
-        // Retention/pruning deletes checkpoint transaction payloads, so keep the
-        // permanent hash index when pruning is configured. In-memory tests also
-        // retain the old behavior. RocksDB production without pruning can use
-        // checkpoint transaction batches plus the in-memory blockchain index on
-        // restart, avoiding 1 write per transaction in the checkpoint critical path.
-        Self::history_retention_checkpoints().is_some() || store.get_db().is_none()
+    pub(super) fn persist_transaction_hash_index_enabled(_store: &PersistentStore) -> bool {
+        // The permanent hash index is the only replay guard that outlives the
+        // bounded in-memory window (MAX_RETAINED_TX_HASHES) and the 100k-entry
+        // persisted recent list. Without it, a restart re-admits transactions
+        // that were committed long ago. Always on: security must not be
+        // disableable by configuration.
+        true
     }
 
     pub(super) fn persist_blockchain_json_snapshot_enabled(store: &PersistentStore) -> bool {

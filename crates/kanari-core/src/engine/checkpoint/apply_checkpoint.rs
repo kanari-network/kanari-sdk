@@ -255,12 +255,25 @@ impl BlockchainEngine {
         // metadata, so preparing a retry would re-execute against advanced
         // state and could commit a second checkpoint from a stale base.
         self.ensure_checkpoint_finalization_healthy()?;
+        checkpoint.require_current_protocol()?;
+        // max_epoch is the zkLogin session's only timeliness bound. Refresh
+        // the verifier's chain clock here instead of relying on a local
+        // mempool admission having done it earlier.
+        kanari_crypto::signatures::zk_authenticator::set_zklogin_chain_epoch(
+            self.blockchain_read().epoch(),
+        );
         let profile = Self::env_flag_enabled("KANARI_CHECKPOINT_PREPARE_PROFILE");
         let started_at = std::time::Instant::now();
         // The inherited state was validated strictly at startup, and the exact
         // post-execution candidate is validated below before it can be committed.
         // A third scan here would only duplicate that canonical object pass.
-        let state_snapshot = self.state_read().clone();
+        let mut state_snapshot = self.state_read().clone();
+        // A staged framework upgrade becomes canonical only through this
+        // checkpoint: apply it to the candidate state before the root is
+        // computed, and let the normal state commit persist it atomically.
+        state_snapshot
+            .apply_pending_framework_updates()
+            .context("Failed to apply staged framework upgrade")?;
         let state_arc = Arc::new(RwLock::new(state_snapshot));
         let cloned_at = std::time::Instant::now();
         let candidate_txs =
@@ -276,6 +289,15 @@ impl BlockchainEngine {
             .zip(committed)
             .filter_map(|(tx, is_committed)| (!is_committed).then_some(tx))
             .collect::<Vec<_>>();
+
+        // The public apply path may receive a checkpoint that never passed
+        // through the DAG/mempool verifier. Authenticate every transaction
+        // before its sender field is trusted for object ownership.
+        for signed_tx in &to_execute {
+            signed_tx
+                .verified_transaction_hash()
+                .with_context(|| "Checkpoint contains a transaction with an invalid signature")?;
+        }
 
         if !consensus_ordered
             && to_execute.iter().any(|signed_tx| signed_tx.transaction.has_shared_object_input())
@@ -415,13 +437,28 @@ impl BlockchainEngine {
                             return Ok((Vec::new(), Vec::new()));
                         };
                         if inline_checkpoint_metadata {
-                            Self::checkpoint_persistence_raw_changes(
+                            let mut raw = Self::checkpoint_persistence_raw_changes(
                                 store,
                                 &checkpoint,
                                 true,
                                 Some(epoch_state_after),
                             )
-                            .context("Failed to encode checkpoint metadata for state commit")
+                            .context("Failed to encode checkpoint metadata for state commit")?;
+                            // The lifetime counter is not part of the
+                            // (RocksDB-optional) Blockchain blob, so it is
+                            // committed atomically with the checkpoint
+                            // metadata; otherwise pruning the retained window
+                            // makes it fall after a restart.
+                            let lifetime_count = self
+                                .blockchain_read()
+                                .get_transaction_count()
+                                .saturating_add(checkpoint.transactions.len());
+                            raw.0.push((
+                                Self::transaction_count_key().to_vec(),
+                                bcs::to_bytes(&(lifetime_count as u64))
+                                    .context("Failed to encode lifetime transaction count")?,
+                            ));
+                            Ok(raw)
                         } else {
                             Ok((Vec::new(), Vec::new()))
                         }
@@ -525,6 +562,13 @@ impl BlockchainEngine {
                 ordered_tx_hashes,
             )?;
             metadata_at = std::time::Instant::now();
+
+            // The checkpoint now commits the staged framework bytes. Clearing
+            // is idempotent: if it fails, the next checkpoint re-applies the
+            // same bytes and retries the clear.
+            if let Err(error) = self.runtime_pool[0].clear_pending_framework_updates() {
+                log::error!("Failed to clear staged framework upgrade after commit: {error:#}");
+            }
 
             if has_module_publish {
                 for runtime in &self.runtime_pool {
@@ -754,11 +798,22 @@ impl BlockchainEngine {
 
         let prepared = self.prepare_checkpoint_state(&checkpoint)?;
         self.ensure_checkpoint_root_matches(&checkpoint, &prepared.state_root)?;
+        anyhow::ensure!(
+            !prepared.transactions.is_empty() || checkpoint.transactions.is_empty(),
+            "Checkpoint {} contains only already-committed transactions; refusing to re-index them",
+            checkpoint.sequence
+        );
 
+        // Finalize exactly what was executed. Keeping the original transaction
+        // list would re-index filtered (already committed) hashes and inflate
+        // the lifetime count.
+        let mut committed = checkpoint;
+        committed.transactions = prepared.transactions.into();
+        committed.transaction_effects = prepared.effects.into();
         let requires_runtime_side_effect_persistence =
-            Self::requires_runtime_side_effect_persistence(&prepared.transactions);
+            Self::requires_runtime_side_effect_persistence(&committed.transactions);
         self.apply_prepared_checkpoint(
-            checkpoint,
+            committed,
             prepared.state,
             requires_runtime_side_effect_persistence,
             true,
@@ -812,6 +867,35 @@ mod tests {
         let prepared = engine.prepare_checkpoint_state(&checkpoint).unwrap();
         checkpoint.state_root = prepared.state_root.clone();
         (tx, checkpoint, prepared)
+    }
+
+    #[test]
+    fn staged_framework_upgrade_commits_with_the_next_checkpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = BlockchainEngine::new_dir(temp.path().to_str().unwrap()).unwrap();
+        let store = engine.persistent_store.as_ref().unwrap().clone();
+        let vm_state = kanari_adapter::storage::move_vm_state::MoveVMState::new(store);
+        let module_id = vm_state
+            .get_all_module_ids()
+            .unwrap()
+            .into_iter()
+            .find(|id| {
+                *id.address() == kanari_types::address::Address::kanari_system_account_address()
+            })
+            .expect("genesis has system framework modules");
+        let old = vm_state.try_get_canonical_module(&module_id).unwrap().unwrap();
+        let mut new = old.clone();
+        new.push(0); // any different payload; apply does not re-verify module bytes
+        vm_state.stage_framework_module(&module_id, &new).unwrap();
+        assert_eq!(vm_state.try_get_module(&module_id).unwrap(), Some(new.clone()));
+
+        let mut checkpoint = next_checkpoint(&engine, Vec::new());
+        let prepared = engine.prepare_checkpoint_state(&checkpoint).unwrap();
+        checkpoint.state_root = prepared.state_root.clone();
+        engine.apply_prepared_checkpoint(checkpoint, prepared.state, false, true).unwrap();
+
+        assert!(vm_state.pending_framework_updates().unwrap().is_empty());
+        assert_eq!(vm_state.try_get_canonical_module(&module_id).unwrap(), Some(new));
     }
 
     #[test]

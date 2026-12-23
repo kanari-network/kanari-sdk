@@ -183,8 +183,12 @@ impl super::BlockchainEngine {
         )
     }
 
+    /// The owned fast path bypasses parts of the normal apply pipeline, so the
+    /// canonical state-root audit is not optional: a drift there must fail the
+    /// node, not depend on an environment flag. Only the audit *frequency*
+    /// (`KANARI_OWNED_FASTPATH_AUDIT_INTERVAL`) stays tunable.
     pub(super) fn owned_fastpath_smt_audit_enabled() -> bool {
-        Self::env_flag_enabled("KANARI_OWNED_FASTPATH_AUDIT_SMT")
+        true
     }
 
     pub(super) fn is_owned_fast_path_eligible(tx: &SignedTransaction) -> bool {

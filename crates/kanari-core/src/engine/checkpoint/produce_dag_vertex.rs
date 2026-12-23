@@ -10,6 +10,7 @@
 
 use anyhow::{Context, Result};
 use kanari_types::error::{KanariUnwrapExt, RwLockExt};
+use kanari_types::protocol::{MAX_DAG_VERTEX_TRANSACTION_BYTES, MAX_DAG_VERTEX_TRANSACTIONS};
 use log::info;
 use mysticeti_consensus::{
     committer::Committer as MysticetiCommitter,
@@ -456,11 +457,17 @@ impl MysticetiBackend {
         }
         let mut batches = Vec::with_capacity(self.pending_committed_subdags.len());
         for subdag in &self.pending_committed_subdags {
-            let timestamp_ms = subdag
+            // Median, not the anchor's timestamp: one Byzantine authority
+            // controls the anchor and could otherwise jump chain time by
+            // centuries, skipping epoch committees. A median needs a majority
+            // of dishonest blocks to move.
+            let mut block_times: Vec<u64> = subdag
                 .blocks
                 .iter()
-                .find(|block| block.reference() == &subdag.anchor)
-                .map_or_default(|block| block.timestamp_ns() / NANOS_PER_MILLISECOND);
+                .map(|block| block.timestamp_ns() / NANOS_PER_MILLISECOND)
+                .collect();
+            block_times.sort_unstable();
+            let timestamp_ms = block_times.get(block_times.len() / 2).copied().unwrap_or_default();
             let mut transactions = Vec::new();
             let mut vertices = Vec::with_capacity(subdag.blocks.len());
             for block in &subdag.blocks {
@@ -1205,6 +1212,27 @@ impl DagEngine {
         if !self.authorities.contains(&vertex.author) {
             anyhow::bail!("Unknown DAG vertex author: {}", vertex.author);
         }
+        // Apply the same payload bounds as the propose path BEFORE decoding the
+        // block: a Byzantine authority could otherwise sign an oversized
+        // vertex that gets fully decoded and re-encoded here.
+        anyhow::ensure!(
+            vertex.transactions.len() <= MAX_DAG_VERTEX_TRANSACTIONS,
+            "DAG vertex carries {} transactions, exceeds limit {}",
+            vertex.transactions.len(),
+            MAX_DAG_VERTEX_TRANSACTIONS
+        );
+        let mut transaction_bytes = 0usize;
+        for transaction in vertex.transactions.iter() {
+            let size = bcs::serialized_size(transaction)
+                .context("Failed to size transported DAG transaction")?;
+            transaction_bytes = transaction_bytes
+                .checked_add(size)
+                .context("DAG vertex transaction bytes overflow")?;
+        }
+        anyhow::ensure!(
+            transaction_bytes <= MAX_DAG_VERTEX_TRANSACTION_BYTES,
+            "DAG vertex carries {transaction_bytes} transaction bytes, exceeds limit {MAX_DAG_VERTEX_TRANSACTION_BYTES}"
+        );
         anyhow::ensure!(!vertex.native_block.is_empty(), "Missing canonical Mysticeti block");
         let block = MysticetiBlockData::<Block>::from_bytes(minibytes::Bytes::copy_from_slice(
             &vertex.native_block,

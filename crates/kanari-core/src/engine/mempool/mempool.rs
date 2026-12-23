@@ -174,7 +174,10 @@ impl BlockchainEngine {
         let started_at = std::time::Instant::now();
 
         if self.is_far_behind_observed_network() {
-            let local = self.get_stats().height;
+            // Fallible read: a store error must reject admission with an error,
+            // not panic the request thread.
+            let local =
+                self.try_get_stats().context("Failed to read chain stats during admission")?.height;
             let observed = self.observed_network_height();
             anyhow::bail!(
                 "Node is catching up with network (local_height={local}, observed_height={observed}); retry after sync"
@@ -354,6 +357,23 @@ impl BlockchainEngine {
         // Account sequence is intentionally not a consensus admission rule. Object refs,
         // gas refs, and duplicate transaction hashes are the canonical replay/double-spend guards.
         let mut mempool = self.mempool_write();
+        // Close the TOCTOU with the pre-lock committed check above: a checkpoint
+        // may have committed and drained one of these transactions between that
+        // check and this lock. The durable index is written before the mempool
+        // drain, so re-checking it here (store only, no blockchain lock) is
+        // authoritative without risking lock-order inversion.
+        let committed_under_lock = {
+            let hashes = verified_txs.iter().map(|item| item.tx_hash.clone()).collect::<Vec<_>>();
+            let committed = self
+                .transaction_index_has_committed(&hashes)
+                .context("Failed to recheck committed transactions under the mempool lock")?;
+            verified_txs
+                .iter()
+                .zip(committed)
+                .filter(|(_, is_committed)| *is_committed)
+                .map(|(item, _)| item.tx_hash.clone())
+                .collect::<AHashSet<_>>()
+        };
         if mempool.pending_txs.len().saturating_add(batch_size) > MAX_MEMPOOL_SIZE {
             anyhow::bail!("Mempool is currently full. Please try again later.");
         }
@@ -387,7 +407,7 @@ impl BlockchainEngine {
                 let tx_hash_hex = hex::encode(tx_hash);
                 anyhow::bail!("Transaction {tx_hash_hex} already in pending pool");
             }
-            if executed_hashes.contains(tx_hash) {
+            if executed_hashes.contains(tx_hash) || committed_under_lock.contains(tx_hash) {
                 let tx_hash_hex = hex::encode(tx_hash);
                 anyhow::bail!("Transaction {tx_hash_hex} already executed");
             }
@@ -477,6 +497,21 @@ impl BlockchainEngine {
 
         let accepted_at = std::time::Instant::now();
 
+        // Record zkLogin admissions before anything becomes durable. The
+        // replay guard has no rollback, so this ordering has one bounded cost:
+        // if the persistence write below fails, these hashes stay admitted for
+        // the replay TTL (fail-closed, resubmission is refused). The reverse
+        // order is worse: a replayed batch was already written to disk and
+        // reappears in the pool after a restart even though admission rejected
+        // it.
+        for tx_hash in &zklogin_hashes {
+            if !record_zklogin_admission(tx_hash) {
+                anyhow::bail!(
+                    "Signature verification failed: zkLogin replay (transaction already admitted within the replay TTL)"
+                );
+            }
+        }
+
         // Persist accepted transactions before they become visible in the
         // in-memory pool, so admission is atomic with durability: a crash
         // after this point reloads exactly what was accepted here. One write
@@ -495,17 +530,6 @@ impl BlockchainEngine {
             store
                 .apply_raw_changes(&updates, &[])
                 .context("Failed to persist pending transactions")?;
-        }
-
-        // Record zkLogin admissions only after the batch is persisted: the
-        // replay guard has no rollback, so recording before a failed write
-        // would lock the transactions out of resubmission.
-        for tx_hash in &zklogin_hashes {
-            if !record_zklogin_admission(tx_hash) {
-                anyhow::bail!(
-                    "Signature verification failed: zkLogin replay (transaction already admitted within the replay TTL)"
-                );
-            }
         }
 
         // Commit admission and all derived indexes under the same lock used for checks.

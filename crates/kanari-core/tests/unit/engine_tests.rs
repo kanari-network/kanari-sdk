@@ -1289,16 +1289,19 @@ proptest! {
                 coins.sort_by_key(|(_, balance)| *balance);
                 // GasOperation::Transfer costs 100 metering units, and a price
                 // of 1 floors to 1 Mist/unit, so every hop charges 100 Mist.
-                const MIN_TRANSFER_GAS_COST: u64 = 100;
-                // Smallest coin that can still cover the gas charge pays gas;
-                // largest spendable coin that is not the gas coin is split.
-                let gas_position = coins
-                    .iter()
-                    .position(|(_, balance)| *balance >= MIN_TRANSFER_GAS_COST);
+                // The designated gas object must cover the *maximum* budget
+                // (gas_limit * price), not just the final charge: there is no
+                // owner-wide fallback to other coins.
+                const HOP_GAS_LIMIT: u64 = 100_000;
+                // Smallest coin that can still cover the maximum gas budget
+                // pays gas; largest spendable coin that is not the gas coin is
+                // split.
+                let gas_position =
+                    coins.iter().position(|(_, balance)| *balance >= HOP_GAS_LIMIT);
                 prop_assert!(
                     gas_position.is_some(),
-                    "sender must own a coin able to pay the {} Mist gas charge",
-                    MIN_TRANSFER_GAS_COST
+                    "sender must own a coin able to cover the {} Mist gas budget",
+                    HOP_GAS_LIMIT
                 );
                 let gas_position = gas_position.unwrap();
                 let gas_id = coins[gas_position].0.clone();
@@ -1327,7 +1330,7 @@ proptest! {
                     coin_ref,
                     recipient.to_string(),
                     amount,
-                    100_000,
+                    HOP_GAS_LIMIT,
                     1,
                 );
                 if let Transaction::ExecuteFunction {
@@ -1551,6 +1554,9 @@ fn pruned_checkpoint_payload_does_not_block_restart() {
         engine.submit_transactions_batch(vec![signed]).unwrap();
         drive_consensus_to_height(&engine, 1);
         assert_eq!(engine.get_stats().height, 1);
+        // The lifetime counter must survive pruning: the retained window no
+        // longer holds the only transaction.
+        assert_eq!(engine.get_stats().total_transactions, 1);
 
         // Prune exactly as retention would once the height passes it.
         let store = engine.persistent_store.as_ref().unwrap();
@@ -1560,6 +1566,11 @@ fn pruned_checkpoint_payload_does_not_block_restart() {
     let restarted = BlockchainEngine::new_dir(data_dir)
         .expect("a database with pruned payloads must still boot");
     assert_eq!(restarted.get_stats().height, 1);
+    assert_eq!(
+        restarted.get_stats().total_transactions,
+        1,
+        "lifetime transaction count must not fall after prune + restart"
+    );
 }
 
 #[test]
@@ -3423,12 +3434,14 @@ fn join_vec_and_pay_joins_many_coins_and_pays_in_one_transaction() {
         gas_payment: Some(GasPayment {
             payment_objects: vec![native_coin_object_ref(&sender.address, gas_id, 1_000_000)],
             owner: sender.address.clone(),
-            budget: 100_000,
+            // Deny-list policy reads are charged to the transaction meter, so
+            // the budget must cover execution plus the policy gates.
+            budget: 1_000_000,
             price: 1,
             coin_type: None,
             price_version: None,
         }),
-        gas_limit: 100_000,
+        gas_limit: 1_000_000,
         gas_price: 1,
     };
     let mut signed = SignedTransaction::new(tx);
@@ -4462,6 +4475,84 @@ fn programmable_transfer_rejects_shared_object() {
 }
 
 #[test]
+fn programmable_native_commands_cannot_consume_shared_coin() {
+    use kanari_types::transaction::{PtbArg, PtbCommand};
+
+    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let sender = generate_keypair(CurveType::Ed25519).unwrap();
+
+    let shared_coin = "0x000000000000000000000000000000000000000000000000000000000000bd02";
+    let owned_coin = "0x000000000000000000000000000000000000000000000000000000000000bd03";
+    let gas_s = "0x000000000000000000000000000000000000000000000000000000000000bd12";
+    fund_sender_with_coin(&engine, &sender.address, gas_s, 1_000_000);
+    fund_sender_with_coin(&engine, &sender.address, shared_coin, 500_000);
+    fund_sender_with_coin(&engine, &sender.address, owned_coin, 500_000);
+
+    // Same shared-object setup as `programmable_transfer_rejects_shared_object`:
+    // fund through the helper so the TreasuryCap total tracks the coin, then
+    // convert it to shared (stored version bumps to 2 while refs keep pinning
+    // the initial shared version, 1).
+    let owner_kind = ObjectOwnerKind::Shared { initial_shared_version: 1 };
+    let coin_data = native_coin_data(shared_coin, 500_000);
+    let digest =
+        object_digest_v1(shared_coin, 2, &owner_kind, &CoinModule::coin_type(GAS_COIN), &coin_data);
+    {
+        let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut cs = ChangeSet::new();
+        cs.created_objects.push((
+            shared_coin.to_string(),
+            CreatedObject {
+                owner: AccountAddress::ZERO,
+                owner_kind: owner_kind.clone(),
+                uid: None,
+                id: None,
+                type_name: CoinModule::coin_type(GAS_COIN),
+                data: coin_data,
+                version: 2,
+            },
+        ));
+        state.apply_changeset_without_supply_validation(&cs).unwrap();
+    }
+
+    // MergeCoins would delete the shared source coin and credit its balance to
+    // the sender's destination coin: native commands must refuse shared inputs
+    // even when they are declared mutable.
+    let merge_shared = PtbCommand::MergeCoins {
+        destination: PtbArg::Pure(AccountAddress::from_hex_literal(owned_coin).unwrap().to_vec()),
+        sources: vec![PtbArg::Pure(
+            AccountAddress::from_hex_literal(shared_coin).unwrap().to_vec(),
+        )],
+        object_inputs: vec![
+            ptb_coin_input(&sender, owned_coin, 500_000),
+            ObjectInput {
+                object_ref: ObjectRef::new(shared_coin.to_string(), 1, digest),
+                owner: Some(owner_kind.clone()),
+                mutable: true,
+            },
+        ],
+    };
+    let ptb = Transaction::Programmable {
+        sender: sender.tagged_address(),
+        commands: vec![merge_shared],
+        gas_payment: Some(ptb_gas_payment(&sender, gas_s, 1_000_000)),
+        gas_limit: 1_000_000,
+        gas_price: 1,
+    };
+    let txs = vec![ptb_sign(&sender, ptb)];
+    let (executed, failed, parallel_state) = ptb_run_both(&engine, txs);
+    assert_eq!((executed, failed), (0, 1), "native commands must not consume shared coins");
+
+    let read = parallel_state.read().unwrap_or_else(|e| e.into_inner());
+    let shared_after = read.get_object(shared_coin).unwrap().unwrap();
+    assert_eq!(shared_after.owner_kind, owner_kind);
+    assert_eq!(transaction_coin_balance(&shared_after.data), 500_000);
+    assert_eq!(
+        transaction_coin_balance(&read.get_object(owned_coin).unwrap().unwrap().data),
+        500_000
+    );
+}
+
+#[test]
 fn programmable_split_exceeds_balance_aborts_atomically() {
     use kanari_types::transaction::{PtbArg, PtbCommand};
 
@@ -5109,7 +5200,10 @@ fn programmable_call_after_separate_publish_checkpoint_loads_module() {
     let coin_p = "0x000000000000000000000000000000000000000000000000000000000000d901";
     let gas_p = "0x000000000000000000000000000000000000000000000000000000000000d911";
     fund_sender_with_coin(&engine, &sender.address, coin_p, 2_000_000);
-    fund_sender_with_coin(&engine, &sender.address, gas_p, 1_000_000);
+    // Two checkpoints each declare a 1M gas budget on this same coin; fund it
+    // so the first checkpoint's fee cannot leave it below the second budget
+    // (there is no owner-wide fallback).
+    fund_sender_with_coin(&engine, &sender.address, gas_p, 5_000_000);
 
     let sender_addr = sender_account(&sender);
     let dir = tempfile::tempdir().unwrap();
