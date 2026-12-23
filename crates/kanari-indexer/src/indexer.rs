@@ -276,6 +276,10 @@ impl Indexer {
         let height = block.header.height;
         debug!("Indexing block at height {}", height);
 
+        // `insert_block` is `INSERT OR REPLACE`: re-indexing one height deletes
+        // that row (children cascade) and re-inserts it atomically, so there is
+        // no separate pre-delete that could lose data if a later insert fails.
+
         // Insert block
         self.db
             .insert_block(block)
@@ -363,7 +367,10 @@ impl Indexer {
         info!("Starting sync from height {}", current_height);
 
         let mut synced_count = 0u64;
-        let mut height = current_height + 1;
+        // The metadata sentinel is 0 for both "fresh" and "genesis indexed".
+        // On a truly empty index start at genesis; otherwise resume after the
+        // last indexed height.
+        let mut height = if self.db.get_block_count()? == 0 { 0 } else { current_height + 1 };
 
         loop {
             match get_block_fn(height) {

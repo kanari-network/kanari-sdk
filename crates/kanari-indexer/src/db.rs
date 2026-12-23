@@ -889,9 +889,18 @@ impl IndexerDB {
         Ok(())
     }
 
-    /// Update last indexed height
+    /// Update last indexed height, never moving it backwards: a replayed or
+    /// out-of-order block must not make the indexer re-scan from a lower tip.
     pub fn update_last_indexed_height(&self, height: u64) -> Result<()> {
-        self.set_metadata("last_indexed_height", &height.to_string())
+        self.conn
+            .execute(
+                "UPDATE indexer_metadata
+                 SET value = ?1, updated_at = datetime('now')
+                 WHERE key = 'last_indexed_height' AND CAST(value AS INTEGER) < ?1",
+                params![height.to_string()],
+            )
+            .context("Failed to update last indexed height")?;
+        Ok(())
     }
 
     /// Remove all indexed chain-derived data so the index can be rebuilt cleanly.
@@ -911,7 +920,11 @@ impl IndexerDB {
                 ",
             )
             .context("Failed to clear indexed data")?;
-        self.update_last_indexed_height(0)?;
+        // Forced reset: `update_last_indexed_height` is monotonic on purpose
+        // (a replayed block must not move the tip backwards), so a rebuild
+        // must bypass it or the cleared tables would be re-scanned from the
+        // old tip and history would be skipped.
+        self.set_metadata("last_indexed_height", "0")?;
         Ok(())
     }
 
