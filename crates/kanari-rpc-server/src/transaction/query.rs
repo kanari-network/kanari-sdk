@@ -362,33 +362,13 @@ fn parse_owner_norm(params: &serde_json::Value) -> Option<String> {
 /// Enrichment (module lookups, transfer decoding, effects) is what made the
 /// count hold the blockchain read lock for an unbounded time; with no owner
 /// filter every row matches, so only distinct hashes matter.
-fn count_all_transaction_details(state: &RpcServerState, lock_context: &str) -> u64 {
-    let mut seen: HashSet<String> = HashSet::new();
+fn count_all_transaction_details(state: &RpcServerState) -> u64 {
+    // O(1) in committed history: the chain keeps a persisted lifetime count.
+    // Only the pending pool is walked (bounded by the mempool), and a pending
+    // transaction is by definition not committed, so the sets are disjoint.
+    let committed = state.engine.transaction_count() as u64;
     let (pending, _) = state.engine.filter_pending_transaction_records(usize::MAX, None, |_| true);
-    for tx in &pending {
-        seen.insert(format!("0x{}", hex::encode(tx.signed_tx.transaction_hash())));
-    }
-    {
-        // Short guard: only hashes are copied out.
-        let chain = state.engine.blockchain.read().unwrap_or_else(|p| {
-            error!("blockchain lock poisoned while {lock_context}; recovering");
-            p.into_inner()
-        });
-        for checkpoint in &chain.dag_checkpoints {
-            for tx in checkpoint.transactions.iter() {
-                seen.insert(format!("0x{}", hex::encode(tx.transaction_hash())));
-            }
-        }
-    }
-    fn any_tx(_: &kanari_types::transaction::Transaction) -> bool {
-        true
-    }
-    for (tx, _, _) in
-        state.engine.list_committed_transactions_from_history(usize::MAX, None, &any_tx)
-    {
-        seen.insert(format!("0x{}", hex::encode(tx.transaction_hash())));
-    }
-    seen.len() as u64
+    committed.saturating_add(pending.len() as u64)
 }
 
 /// Handle request to count all transactions matching the list filters
@@ -401,9 +381,17 @@ pub async fn handle_count_transactions(
     // Without an owner filter every row matches: count hashes directly
     // instead of enriching the whole chain.
     if owner_norm.is_none() {
-        let count = count_all_transaction_details(state, "counting transactions");
+        let count = count_all_transaction_details(state);
         return respond_with_serialize(request.id, count);
     }
+
+    // An owner-filtered count walks the whole committed history. Serialize it
+    // with the other expensive diagnostics so it cannot occupy every dispatch
+    // slot or hold the chain lock in parallel with itself.
+    let _permit = match crate::block::try_acquire_expensive_rpc(request.id) {
+        Ok(permit) => permit,
+        Err(response) => return *response,
+    };
 
     // Same pre-filter / post-filter pair as kanari_getAllTransactions, so
     // the count equals the number of rows a cursor walk would eventually
@@ -450,6 +438,12 @@ pub async fn handle_get_all_transactions(
         request.params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50).min(500) as usize;
 
     let owner_norm = parse_owner_norm(&request.params);
+    // Same full-history walk as the owner-filtered count; serialize it with
+    // the other expensive diagnostics.
+    let _permit = match crate::block::try_acquire_expensive_rpc(request.id) {
+        Ok(permit) => permit,
+        Err(response) => return *response,
+    };
 
     // Optional resume point: the hash of the last row the client already has
     // (with or without 0x). The page then starts strictly after it, so the
@@ -511,6 +505,10 @@ pub async fn handle_get_fungible_asset_transactions(
             Ok(data) => data,
             Err(response) => return *response,
         };
+    let _permit = match crate::block::try_acquire_expensive_rpc(request.id) {
+        Ok(permit) => permit,
+        Err(response) => return *response,
+    };
 
     let token_type = CoinModule::normalize_token_type(&req_data.token_type);
     let limit = req_data.limit.unwrap_or(50).min(500);

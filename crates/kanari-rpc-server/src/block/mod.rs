@@ -15,7 +15,7 @@ const MAX_CANONICAL_SNAPSHOT_ENTRIES: usize = 1_000;
 const MAX_CANONICAL_COMPARE_ENTRIES: usize = 1_000;
 static EXPENSIVE_RPC_PERMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-fn try_acquire_expensive_rpc(
+pub(crate) fn try_acquire_expensive_rpc(
     id: u64,
 ) -> Result<tokio::sync::SemaphorePermit<'static>, Box<RpcResponse>> {
     EXPENSIVE_RPC_PERMIT.try_acquire().map_err(|_| {
@@ -82,7 +82,15 @@ pub async fn handle_get_full_block(state: &RpcServerState, request: &RpcRequest)
 
 /// Handle get block height request
 pub async fn handle_get_block_height(state: &RpcServerState, request: &RpcRequest) -> RpcResponse {
-    let stats = state.engine.get_stats();
+    let stats = match state.engine.try_get_stats() {
+        Ok(stats) => stats,
+        Err(error) => {
+            return internal_error_response(
+                request.id,
+                format!("Failed to read chain stats: {error:#}"),
+            );
+        }
+    };
     RpcResponse {
         jsonrpc: crate::constants::JSONRPC_VERSION.to_string(),
         result: Some(serde_json::json!(stats.height)),
@@ -93,7 +101,15 @@ pub async fn handle_get_block_height(state: &RpcServerState, request: &RpcReques
 
 /// Handle get stats request
 pub async fn handle_get_stats(state: &RpcServerState, request: &RpcRequest) -> RpcResponse {
-    let stats = state.engine.get_stats();
+    let stats = match state.engine.try_get_stats() {
+        Ok(stats) => stats,
+        Err(error) => {
+            return internal_error_response(
+                request.id,
+                format!("Failed to read chain stats: {error:#}"),
+            );
+        }
+    };
     let blockchain_stats = kanari_rpc_api::BlockchainStats {
         height: stats.height,
         epoch: stats.epoch,

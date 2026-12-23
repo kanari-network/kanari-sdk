@@ -88,6 +88,33 @@ fn transaction_status_from_result(result: &serde_json::Value) -> Result<Transact
     })
 }
 
+/// A bearer token may travel only over HTTPS or plaintext to the local host.
+fn token_transport_is_safe(url: &str) -> bool {
+    // Parse, never string-split: `http://localhost:8080@evil.com/` has host
+    // `evil.com` and userinfo `localhost:8080`.
+    let Ok(url) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if url.scheme() == "https" {
+        return true;
+    }
+    if url.scheme() != "http" {
+        return false;
+    }
+    let host = url.host_str().unwrap_or_default();
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    host == "localhost"
+        || host.parse::<std::net::IpAddr>().is_ok_and(|address| match address {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        })
+}
+
 /// RPC client
 pub struct RpcClient {
     client: Client,
@@ -98,7 +125,16 @@ pub struct RpcClient {
 impl RpcClient {
     /// Create new RPC client
     pub fn new(url: impl Into<String>) -> Self {
-        Self { client: Client::new(), url: url.into(), request_id: AtomicU64::new(1) }
+        // Bounded client: an unresponsive or hostile node must not hang the
+        // caller forever.
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            // Never forward a bearer token to a redirect target.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("failed to build RPC HTTP client");
+        Self { client, url: url.into(), request_id: AtomicU64::new(1) }
     }
 
     /// Get next request ID
@@ -120,13 +156,25 @@ impl RpcClient {
         // so CLI commands work against a secured node.
         if let Ok(token) = std::env::var("KANARI_RPC_AUTH_TOKEN")
             && !token.trim().is_empty()
+            && token_transport_is_safe(&self.url)
         {
             builder = builder.bearer_auth(token.trim());
         }
-        let response = builder.send().await.context("Failed to send request")?;
+        let mut response = builder.send().await.context("Failed to send request")?;
 
+        // Cap the body while streaming: a hostile node could otherwise make
+        // the client allocate without bound.
+        const MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.context("Failed to read response")? {
+            anyhow::ensure!(
+                body.len().saturating_add(chunk.len()) <= MAX_RPC_RESPONSE_BYTES,
+                "RPC response exceeds {MAX_RPC_RESPONSE_BYTES} bytes"
+            );
+            body.extend_from_slice(&chunk);
+        }
         let rpc_response: RpcResponse =
-            response.json().await.context("Failed to parse response")?;
+            serde_json::from_slice(&body).context("Failed to parse response")?;
 
         if let Some(error) = rpc_response.error {
             return Err(RpcClientError::new(error).into());

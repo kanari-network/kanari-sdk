@@ -92,7 +92,10 @@ struct FaucetService {
     /// Tx hash reserved per cooldown key (recipient address, or `ip:<addr>`).
     /// A claim that never commits must not keep the cooldown: the reservation
     /// is released once the transaction is neither pending nor committed.
-    claim_reservations: Mutex<HashMap<String, Vec<u8>>>,
+    /// Each reservation carries the instant its cooldown log entry expires:
+    /// past that point it guards nothing, and keeping it would grow the map
+    /// forever with every successful claim.
+    claim_reservations: Mutex<HashMap<String, Reservation>>,
     /// Serializes claims across awaits (must be an async mutex: the guard is
     /// held while waiting for checkpoint commits, and a `std` guard there
     /// would make the handler future `!Send`).
@@ -102,6 +105,14 @@ struct FaucetService {
 /// Hard bound on the per-IP claim log so rotating source addresses cannot
 /// grow node memory without limit.
 const MAX_IP_LOG_ENTRIES: usize = 100_000;
+
+/// A cooldown taken by an in-flight claim before its transaction is known to
+/// be dead. `expires_at` mirrors the cooldown log entry so both are released
+/// together; after it the reservation no longer guards anything.
+struct Reservation {
+    tx_hash: Vec<u8>,
+    expires_at: Instant,
+}
 
 /// Lock a claim log, recovering the inner map if a previous holder panicked
 /// (consistent with lock handling elsewhere in the server): a poisoned
@@ -323,6 +334,12 @@ async fn execute_claim(
     // cooldown check + record is atomic: checking before this lock let
     // concurrent requests for one key all pass and mint.
     let _guard = service.claim_lock.lock().await;
+    let now = Instant::now();
+    // Drop reservations whose cooldown already elapsed: their log entry is
+    // gone too, so they neither block a claim nor need to be tracked. Without
+    // this every successful claim left two entries behind forever.
+    lock_reservations(&service.claim_reservations)
+        .retain(|_, reservation| now < reservation.expires_at);
     // Release cooldowns whose submitted transaction can no longer commit
     // (dropped from the mempool without a committed effect). Without this a
     // mint that was admitted but failed execution locks the address out for
@@ -332,7 +349,7 @@ async fn execute_claim(
             let reservations = lock_reservations(&service.claim_reservations);
             reservations
                 .iter()
-                .filter(|(_, hash)| reservation_is_dead(state, hash))
+                .filter(|(_, reservation)| reservation_is_dead(state, &reservation.tx_hash))
                 .map(|(key, _)| key.clone())
                 .collect()
         };
@@ -379,7 +396,6 @@ async fn execute_claim(
     // mint that is admitted but later fails execution therefore keeps its
     // reservation until the cooldown expires (fail-closed: a failing mint
     // cannot be used to farm free attempts).
-    let now = Instant::now();
     record_claim(
         &mut lock_claim_log(&service.last_claim),
         recipient.to_string(),
@@ -400,9 +416,21 @@ async fn execute_claim(
             // key can release it as soon as this tx is dead.
             {
                 let mut reservations = lock_reservations(&service.claim_reservations);
-                reservations.insert(recipient.to_string(), hash.clone());
+                reservations.insert(
+                    recipient.to_string(),
+                    Reservation {
+                        tx_hash: hash.clone(),
+                        expires_at: now + service.config.cooldown,
+                    },
+                );
                 if let Some(ip) = client_ip {
-                    reservations.insert(format!("ip:{ip}"), hash.clone());
+                    reservations.insert(
+                        format!("ip:{ip}"),
+                        Reservation {
+                            tx_hash: hash.clone(),
+                            expires_at: now + service.config.ip_cooldown,
+                        },
+                    );
                 }
             }
             Ok(vec![hash])
@@ -420,8 +448,8 @@ async fn execute_claim(
 }
 
 fn lock_reservations(
-    mutex: &Mutex<HashMap<String, Vec<u8>>>,
-) -> std::sync::MutexGuard<'_, HashMap<String, Vec<u8>>> {
+    mutex: &Mutex<HashMap<String, Reservation>>,
+) -> std::sync::MutexGuard<'_, HashMap<String, Reservation>> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -611,6 +639,45 @@ mod tests {
             }
             _ => panic!("a reserved address must be refused before minting"),
         }
+    }
+
+    #[tokio::test]
+    async fn expired_claim_reservations_are_pruned() {
+        use kanari_crypto::keys::generate_keypair;
+
+        let state = RpcServerState::new(Arc::new(
+            kanari_core::BlockchainEngine::new_in_memory().expect("in-memory engine"),
+        ));
+        let keypair = generate_keypair(CurveType::K256).expect("sponsor keypair");
+        let expired = Reservation {
+            tx_hash: vec![0xab; 32],
+            expires_at: Instant::now() - Duration::from_secs(1),
+        };
+        let service = FaucetService {
+            config: FaucetConfig {
+                sponsor_key: "test".to_string(),
+                cooldown: Duration::from_secs(60),
+                ip_cooldown: Duration::from_secs(60),
+            },
+            sender_tagged: keypair.tagged_address(),
+            keypair,
+            last_claim: Mutex::new(HashMap::new()),
+            last_claim_ip: Mutex::new(HashMap::new()),
+            claim_reservations: Mutex::new(HashMap::from([(
+                "ip:203.0.113.1".to_string(),
+                expired,
+            )])),
+            claim_lock: tokio::sync::Mutex::new(()),
+        };
+
+        // The reservation's cooldown already elapsed, so it guards nothing and
+        // must not accumulate in the map forever.
+        let recipient = format!("0x{}", "cd".repeat(32));
+        let _ = execute_claim(&state, &service, 1, &recipient, None).await;
+        assert!(
+            lock_reservations(&service.claim_reservations).is_empty(),
+            "an expired reservation must be released"
+        );
     }
 
     #[test]

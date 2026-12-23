@@ -13,28 +13,40 @@ use kanari_types::transaction::SignedTransaction;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(test)]
+pub(crate) use zklogin::{load_or_create_master_key_file, parse_master_key_hex};
+use zklogin::{load_salt_service, zklogin_pk_path_from_env};
+
 pub mod balance;
 pub mod block;
 pub mod constants;
 pub mod krc_1155;
 pub mod module;
 pub mod nft;
+mod rpc_bind;
+mod rpc_dispatch;
+mod rpc_health;
+mod rpc_limits;
 mod rpc_runtime;
 mod rpc_server;
 pub mod transaction;
+mod zklogin;
 
 #[cfg(test)]
 pub(crate) use constants::{
     RPC_RATE_LIMIT_PER_WINDOW, RPC_RATE_LIMIT_WINDOW, RPC_RATE_LIMITER_MAX_TRACKED_IPS,
 };
+pub use rpc_bind::{
+    start_server, start_server_on_listener, start_server_with_auth_token,
+    start_server_with_transaction_broadcaster,
+};
+#[cfg(test)]
+pub(crate) use rpc_limits::RpcRateLimiter;
 #[cfg(test)]
 pub(crate) use rpc_runtime::run_rpc_dispatch;
-#[cfg(test)]
-pub(crate) use rpc_server::RpcRateLimiter;
 pub use rpc_server::{
     create_router, create_router_with_anti_spam, create_router_with_anti_spam_and_auth_token,
-    create_router_with_auth_token, start_server, start_server_on_listener,
-    start_server_with_auth_token, start_server_with_transaction_broadcaster,
+    create_router_with_auth_token,
 };
 
 type TransactionBroadcaster = Arc<dyn Fn(SignedTransaction) -> Result<()> + Send + Sync>;
@@ -54,109 +66,7 @@ pub struct RpcServerState {
     /// service itself, separate from the chain DB (Sui/Enoki model).
     /// `None` only when the service key cannot be loaded/created:
     /// endpoint answers 404.
-    pub(crate) zklogin_salt_service:
-        Option<Arc<std::sync::Mutex<shared_crypto::salt_service::SaltService>>>,
-}
-
-/// Chain data directory (set by node startup via `KANARI_STATE_DB`),
-/// used for default zkLogin file locations. `None` in embedded/test
-/// contexts without a data dir.
-fn zklogin_data_dir_from_env() -> Option<std::path::PathBuf> {
-    std::env::var("KANARI_STATE_DB")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(std::path::PathBuf::from)
-}
-
-fn zklogin_pk_path_from_env() -> Option<std::path::PathBuf> {
-    if let Some(p) = std::env::var("KANARI_ZKLOGIN_PK_PATH").ok().filter(|s| !s.trim().is_empty()) {
-        return Some(std::path::PathBuf::from(p));
-    }
-    // Enabled from the start: serve the conventional ceremony output
-    // location when present (the handler 404s until the file exists).
-    zklogin_data_dir_from_env().map(|d| d.join("zklogin").join("ceremony.pk"))
-}
-
-#[cfg(test)]
-fn parse_master_key_hex(text: &str) -> Option<[u8; 32]> {
-    hex::decode(text.trim()).ok().and_then(|b| b.try_into().ok())
-}
-
-/// Test seam: exercises the canonical salt-key module (`kanari_crypto`)
-/// through the same entry point the node uses.
-#[cfg(test)]
-fn load_or_create_master_key_file(
-    path: &std::path::Path,
-    passphrase: Option<&str>,
-) -> Result<[u8; 32], String> {
-    shared_crypto::salt_key::load_or_create(path, passphrase)
-        .map(|loaded| loaded.key)
-        .map_err(|e| e.to_string())
-}
-
-/// Salt-service secret location: its own directory beside the chain DB
-/// (`<data_dir>/../kanari-zklogin-salt/`), deliberately separate from
-/// the chain database so wiping/recreating the chain does not rotate
-/// derived addresses — the service secret outlives chain resets, like
-/// Enoki's salt-service key.
-fn salt_master_key_path() -> Option<std::path::PathBuf> {
-    shared_crypto::salt_key::default_key_path()
-}
-
-/// Load the derived-salt service once at construction from the
-/// service-held master key (created on first start when a passphrase is
-/// configured). Fail-closed: any key error disables the endpoint
-/// instead of deriving salts from a wrong key.
-fn load_salt_service() -> Option<Arc<std::sync::Mutex<shared_crypto::salt_service::SaltService>>> {
-    use shared_crypto::salt_key::{self, SaltKeyError};
-    use shared_crypto::salt_service::SaltService;
-
-    let Some(key_path) = salt_master_key_path() else {
-        tracing::info!("zkLogin salt service disabled: no chain data dir");
-        return None;
-    };
-    let passphrase = match salt_key::resolve_passphrase() {
-        Ok(passphrase) => passphrase,
-        Err(err) => {
-            tracing::error!("{err}; salt service disabled");
-            return None;
-        }
-    };
-    match salt_key::load_or_create(&key_path, passphrase.as_deref().map(String::as_str)) {
-        Ok(loaded) => {
-            if loaded.created {
-                tracing::warn!(
-                    "generated encrypted zkLogin salt master key at {} — BACK IT UP with its \
-                     passphrase and never rotate it",
-                    key_path.display()
-                );
-            }
-            if loaded.migrated_legacy_plaintext {
-                tracing::warn!(
-                    "migrated legacy plaintext zkLogin salt master key at {} to encrypted form \
-                     (same key material — addresses unchanged; back it up with its passphrase)",
-                    key_path.display()
-                );
-            }
-            tracing::info!(
-                "zkLogin derived-salt service enabled (key fingerprint {})",
-                salt_key::key_fingerprint(&loaded.key)
-            );
-            Some(Arc::new(std::sync::Mutex::new(SaltService::new(loaded.key))))
-        }
-        Err(SaltKeyError::MissingPassphrase | SaltKeyError::Locked) => {
-            tracing::warn!(
-                "zkLogin salt service disabled: passphrase not set (configure {} or {})",
-                salt_key::PASSPHRASE_ENV,
-                salt_key::PASSPHRASE_FILE_ENV
-            );
-            None
-        }
-        Err(err) => {
-            tracing::error!("{err}; salt service disabled");
-            None
-        }
-    }
+    pub(crate) zklogin_salt_service: Option<Arc<shared_crypto::salt_service::SaltService>>,
 }
 
 impl RpcServerState {
@@ -189,7 +99,7 @@ impl RpcServerState {
         mut self,
         service: shared_crypto::salt_service::SaltService,
     ) -> Self {
-        self.zklogin_salt_service = Some(Arc::new(std::sync::Mutex::new(service)));
+        self.zklogin_salt_service = Some(Arc::new(service));
         self
     }
 
@@ -234,7 +144,53 @@ pub(crate) fn invalid_params_response(id: u64, message: impl Into<String>) -> Rp
 }
 
 pub(crate) fn internal_error_response(id: u64, message: impl Into<String>) -> RpcResponse {
-    error_response(id, RpcError::internal_error(message.into()))
+    let message = message.into();
+    // Not-found is a client-visible outcome, not an internal failure: keep
+    // the stable message so clients can recover, while never echoing storage
+    // paths or backend internals for real errors.
+    if message.to_ascii_lowercase().contains("not found") {
+        return error_response(id, RpcError::not_found(message));
+    }
+    tracing::error!(rpc_id = id, "RPC internal error: {message}");
+    error_response(id, RpcError::internal_error("Internal RPC error"))
+}
+
+/// Optional page window for list endpoints that historically returned every
+/// row: `{ "limit": N, "cursor": "<last id from the previous page>" }`.
+///
+/// The response keeps its original array shape; the client resumes by passing
+/// the id of the last element it received back as `cursor`. Cursors compare
+/// against the endpoint's sorted id order, so pages never repeat or skip rows.
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct PageParams {
+    #[serde(default)]
+    pub(crate) limit: Option<usize>,
+    #[serde(default)]
+    pub(crate) cursor: Option<String>,
+}
+
+impl PageParams {
+    /// Parse from JSON-RPC params, treating `null` (no params) as the default
+    /// unbounded-page request.
+    pub(crate) fn parse(id: u64, params: &serde_json::Value) -> Result<Self, Box<RpcResponse>> {
+        if params.is_null() { Ok(Self::default()) } else { parse_params(id, params) }
+    }
+
+    /// Effective page size, always bounded.
+    ///
+    /// A missing `limit` is a default page, not "return everything": unbounded
+    /// defaults turn one unauthenticated request into a full-state scan and
+    /// JSON serialization. Callers that need more walk `next_cursor`.
+    pub(crate) fn effective_limit(&self) -> usize {
+        self.limit
+            .unwrap_or(crate::constants::DEFAULT_OBJECT_PAGE_SIZE)
+            .clamp(1, crate::constants::MAX_OBJECT_PAGE_SIZE)
+    }
+
+    /// Whether a sorted id is at or before the cursor and must be skipped.
+    pub(crate) fn is_before_or_at_cursor(&self, id: &str) -> bool {
+        self.cursor.as_deref().is_some_and(|cursor| id <= cursor)
+    }
 }
 
 pub(crate) fn parse_params<T: serde::de::DeserializeOwned>(

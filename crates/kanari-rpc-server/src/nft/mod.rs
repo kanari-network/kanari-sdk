@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    RpcServerState, internal_error_response, invalid_params_response, parse_labeled_params,
-    respond_with_serialize,
+    PageParams, RpcServerState, internal_error_response, invalid_params_response,
+    parse_labeled_params, respond_with_serialize,
 };
 use kanari_rpc_api::{RpcRequest, RpcResponse};
 use kanari_types::address::Address;
@@ -104,45 +104,23 @@ fn move_str_vec_to_strings(vec: &[MoveString]) -> Vec<String> {
     vec.iter().map(move_str_to_string).collect()
 }
 
-/// Single-labeled-parameter tolerance: the OpenAPI shape is a bare value
-/// (`params = "0x..."`), but some clients wrap it as `{ "field": value }`.
-/// Accept both so one wire change cannot strand either caller.
-struct LabeledSingleParam {
-    value: String,
+/// Parameters of `kanari_getNftsByCollection`: a bare collection id (legacy)
+/// or `{ id, limit?, cursor? }`.
+#[derive(serde::Deserialize)]
+struct CollectionNftsParams {
+    id: String,
+    #[serde(flatten, default)]
+    page: PageParams,
 }
 
-impl<'de> Deserialize<'de> for LabeledSingleParam {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
-        let value = map
-            .values()
-            .next()
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                serde::de::Error::custom(
-                    "expected a single string param or { \"field\": \"value\" }",
-                )
-            })?
-            .to_string();
-        Ok(LabeledSingleParam { value })
-    }
-}
-
-fn parse_single_string_param(
+fn parse_collection_nfts_params(
     id: u64,
     params: &serde_json::Value,
-    field: &str,
-) -> Result<String, Box<crate::RpcResponse>> {
-    if let serde_json::Value::String(s) = params {
-        return Ok(s.clone());
+) -> Result<CollectionNftsParams, Box<crate::RpcResponse>> {
+    if let serde_json::Value::String(collection) = params {
+        return Ok(CollectionNftsParams { id: collection.clone(), page: PageParams::default() });
     }
-    match parse_labeled_params::<LabeledSingleParam>(id, params, field) {
-        Ok(labeled) => Ok(labeled.value),
-        Err(response) => Err(response),
-    }
+    parse_labeled_params::<CollectionNftsParams>(id, params, "id")
 }
 
 fn parse_collection_fields(
@@ -167,11 +145,31 @@ fn parse_collection_fields(
     (name, description, banner_url, website_url, max_supply)
 }
 
+/// Parameters of `kanari_getOwnedNfts`: a bare owner string (legacy) or
+/// `{ owner, limit?, cursor? }`.
+#[derive(serde::Deserialize)]
+struct OwnedNftsParams {
+    owner: String,
+    #[serde(flatten, default)]
+    page: PageParams,
+}
+
+fn parse_owned_nfts_params(
+    id: u64,
+    params: &serde_json::Value,
+) -> Result<OwnedNftsParams, Box<crate::RpcResponse>> {
+    if let serde_json::Value::String(owner) = params {
+        return Ok(OwnedNftsParams { owner: owner.clone(), page: PageParams::default() });
+    }
+    parse_labeled_params::<OwnedNftsParams>(id, params, "owner")
+}
+
 pub async fn handle_get_owned_nfts(state: &RpcServerState, request: &RpcRequest) -> RpcResponse {
-    let owner: String = match parse_single_string_param(request.id, &request.params, "owner") {
-        Ok(owner) => owner,
+    let params = match parse_owned_nfts_params(request.id, &request.params) {
+        Ok(params) => params,
         Err(response) => return *response,
     };
+    let owner = params.owner;
 
     let addr = match Address::parse_to_account_address_lenient(&owner) {
         Ok(a) => a,
@@ -179,40 +177,66 @@ pub async fn handle_get_owned_nfts(state: &RpcServerState, request: &RpcRequest)
     };
 
     let state_guard = state.engine.state_read();
-    let owned_ids = match state_guard.get_owned_objects(&addr) {
+    let mut owned_ids = match state_guard.get_owned_objects(&addr) {
         Ok(ids) => ids,
         Err(error) => return internal_error_response(request.id, format!("{error:#}")),
     };
+    // Sorted ids make the cursor a stable resume point across pages.
+    owned_ids.sort();
+    owned_ids.dedup();
 
+    let limit = params.page.effective_limit();
     let mut nfts = Vec::new();
-    let collection_ids = match state_guard.try_get_all_collection_ids() {
-        Ok(ids) => ids,
-        Err(error) => return internal_error_response(request.id, format!("{error:#}")),
-    };
-    let mut collection_nft_ids = HashSet::new();
-    for collection_id in collection_ids {
-        match state_guard.try_get_collection_nft_ids(&collection_id) {
-            Ok(ids) => collection_nft_ids.extend(ids),
-            Err(error) => return internal_error_response(request.id, format!("{error:#}")),
-        }
-    }
+    // Collection membership is only needed for objects whose own type does not
+    // already identify them as NFTs, so it is built at most once, on demand.
+    let mut collection_nft_ids: Option<HashSet<String>> = None;
 
     for id in owned_ids {
-        if let Ok(Some(obj)) = state_guard.get_object(&id)
-            // `owner_kind` records the current address owner. Some existing
-            // objects retain their former owner in the legacy `owner` field.
-            && matches!(&obj.owner_kind, ObjectOwnerKind::AddressOwner(owner)
-                if Address::parse_to_account_address(owner).ok() == Some(addr))
-            && (collection_nft_ids.contains(&id)
-                    || obj
-                        .type_name
-                        .ends_with(&format!(
-                        "::{}::{}",
-                        CollectionModule::NFT_MODULE,
-                        CollectionModule::NFT_STRUCT
-                    ))
-                    || Krc721Module::is_nft_object_type(&obj.type_name))
+        if params.page.is_before_or_at_cursor(&id) {
+            continue;
+        }
+        if nfts.len() >= limit {
+            break;
+        }
+        let Ok(Some(obj)) = state_guard.get_object(&id) else {
+            continue;
+        };
+        // `owner_kind` records the current address owner. Some existing
+        // objects retain their former owner in the legacy `owner` field.
+        if !matches!(&obj.owner_kind, ObjectOwnerKind::AddressOwner(owner)
+            if Address::parse_to_account_address(owner).ok() == Some(addr))
         {
+            continue;
+        }
+        let typed_as_nft = obj.type_name.ends_with(&format!(
+            "::{}::{}",
+            CollectionModule::NFT_MODULE,
+            CollectionModule::NFT_STRUCT
+        )) || Krc721Module::is_nft_object_type(&obj.type_name);
+        let is_nft = if typed_as_nft {
+            true
+        } else {
+            if collection_nft_ids.is_none() {
+                let collection_ids = match state_guard.try_get_all_collection_ids() {
+                    Ok(ids) => ids,
+                    Err(error) => {
+                        return internal_error_response(request.id, format!("{error:#}"));
+                    }
+                };
+                let mut members = HashSet::new();
+                for collection_id in collection_ids {
+                    match state_guard.try_get_collection_nft_ids(&collection_id) {
+                        Ok(ids) => members.extend(ids),
+                        Err(error) => {
+                            return internal_error_response(request.id, format!("{error:#}"));
+                        }
+                    }
+                }
+                collection_nft_ids = Some(members);
+            }
+            collection_nft_ids.as_ref().is_some_and(|members| members.contains(&id))
+        };
+        if is_nft {
             nfts.push(json!({
                 "object_id": id,
                 "type": obj.type_name,
@@ -228,14 +252,27 @@ pub async fn handle_get_owned_nfts(state: &RpcServerState, request: &RpcRequest)
 }
 
 pub async fn handle_list_collections(state: &RpcServerState, request: &RpcRequest) -> RpcResponse {
+    let page = match PageParams::parse(request.id, &request.params) {
+        Ok(page) => page,
+        Err(response) => return *response,
+    };
     let state_guard = state.engine.state_read();
-    let ids = match state_guard.try_get_all_collection_ids() {
+    let mut ids = match state_guard.try_get_all_collection_ids() {
         Ok(ids) => ids,
         Err(error) => return internal_error_response(request.id, format!("{error:#}")),
     };
+    ids.sort();
+    ids.dedup();
+    let limit = page.effective_limit();
     let mut collections = Vec::new();
 
     for id in ids {
+        if page.is_before_or_at_cursor(&id) {
+            continue;
+        }
+        if collections.len() >= limit {
+            break;
+        }
         if let Ok(Some(obj)) = state_guard.get_object(&id) {
             let (name, description, banner_url, website_url, max_supply) =
                 parse_collection_fields(&obj);
@@ -260,19 +297,28 @@ pub async fn handle_get_nfts_by_collection(
     state: &RpcServerState,
     request: &RpcRequest,
 ) -> RpcResponse {
-    let coll_id: String = match parse_single_string_param(request.id, &request.params, "id") {
-        Ok(id) => id,
+    let params = match parse_collection_nfts_params(request.id, &request.params) {
+        Ok(params) => params,
         Err(response) => return *response,
     };
 
     let state_guard = state.engine.state_read();
-    let nft_ids = match state_guard.try_get_collection_nft_ids(&coll_id) {
+    let mut nft_ids = match state_guard.try_get_collection_nft_ids(&params.id) {
         Ok(ids) => ids,
         Err(error) => return internal_error_response(request.id, format!("{error:#}")),
     };
+    nft_ids.sort();
+    nft_ids.dedup();
+    let limit = params.page.effective_limit();
     let mut nfts = Vec::new();
 
     for id in nft_ids {
+        if params.page.is_before_or_at_cursor(&id) {
+            continue;
+        }
+        if nfts.len() >= limit {
+            break;
+        }
         if let Ok(Some(obj)) = state_guard.get_object(&id) {
             nfts.push(serde_json::json!({
                 "object_id": id,

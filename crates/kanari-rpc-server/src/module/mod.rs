@@ -8,7 +8,7 @@ use kanari_types::address::{Address, normalize_object_type_name};
 use move_binary_format::CompiledModule;
 
 use crate::{
-    RpcServerState, internal_error_response, invalid_params_response, parse_params,
+    PageParams, RpcServerState, internal_error_response, invalid_params_response, parse_params,
     respond_with_serialize,
 };
 
@@ -94,8 +94,8 @@ pub async fn handle_get_module(state: &RpcServerState, request: &RpcRequest) -> 
     };
 
     // Get module bytecode from Move storage
-    match state.engine.get_module_bytecode(&canonical_address, &params.name) {
-        Some(bytecode) => {
+    match state.engine.try_get_module_bytecode(&canonical_address, &params.name) {
+        Ok(Some(bytecode)) => {
             let functions = extract_module_functions(&bytecode);
             let module_info = ModuleInfo {
                 address: canonical_address,
@@ -108,39 +108,72 @@ pub async fn handle_get_module(state: &RpcServerState, request: &RpcRequest) -> 
             };
             respond_with_serialize(request.id, module_info)
         }
-        None => internal_error_response(request.id, "Module not found"),
+        Ok(None) => internal_error_response(request.id, "Module not found"),
+        Err(error) => internal_error_response(
+            request.id,
+            format!("Failed to load module bytecode: {error:#}"),
+        ),
     }
 }
 
 /// Handle list modules
 pub async fn handle_list_modules(state: &RpcServerState, request: &RpcRequest) -> RpcResponse {
+    let page = match PageParams::parse(request.id, &request.params) {
+        Ok(page) => page,
+        Err(response) => return *response,
+    };
     // Get modules from Move storage instead of contracts
     let modules_data = state.engine.list_all_modules();
-    let modules: Vec<ModuleInfo> = modules_data
+    // Sort by the canonical cursor key first: bytecode deserialization below
+    // is the expensive part, so only the requested page is materialized.
+    let mut entries: Vec<(String, String, String)> = modules_data
         .iter()
         .map(|(address, name)| {
-            let bytecode_opt = state.engine.get_module_bytecode(address, name);
-            let functions =
-                bytecode_opt.as_deref().map(extract_module_functions).unwrap_or_default();
-            let dependencies =
-                bytecode_opt.as_deref().map(extract_module_dependencies).unwrap_or_default();
-            ModuleInfo {
-                // Canonical padded form, matching get_module/verify_module.
-                address: Address::parse_to_account_address(address)
-                    .map(|a| a.to_hex_literal())
-                    .unwrap_or_else(|_| address.clone()),
-                name: name.clone(),
-                bytecode_hash: bytecode_opt
-                    .as_ref()
-                    .map(|b| hex::encode(&blake3::hash(b).as_bytes()[..]))
-                    .unwrap_or_else(|| "unknown".to_string()),
-                size: bytecode_opt.as_ref().map(|b| b.len()).unwrap_or(0),
-                dependencies,
-                function_count: functions.len(),
-                functions,
-            }
+            let canonical = Address::parse_to_account_address(address)
+                .map(|a| a.to_hex_literal())
+                .unwrap_or_else(|_| address.clone());
+            (format!("{canonical}::{name}"), address.clone(), name.clone())
         })
         .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let limit = page.effective_limit();
+    let mut modules = Vec::new();
+    for (key, address, name) in entries {
+        if page.is_before_or_at_cursor(&key) {
+            continue;
+        }
+        if modules.len() >= limit {
+            break;
+        }
+        let bytecode_opt = match state.engine.try_get_module_bytecode(&address, &name) {
+            Ok(bytecode) => bytecode,
+            Err(error) => {
+                return internal_error_response(
+                    request.id,
+                    format!("Failed to load module bytecode: {error:#}"),
+                );
+            }
+        };
+        let functions = bytecode_opt.as_deref().map(extract_module_functions).unwrap_or_default();
+        let dependencies =
+            bytecode_opt.as_deref().map(extract_module_dependencies).unwrap_or_default();
+        modules.push(ModuleInfo {
+            // Canonical padded form, matching get_module/verify_module.
+            address: Address::parse_to_account_address(&address)
+                .map(|a| a.to_hex_literal())
+                .unwrap_or(address),
+            name,
+            bytecode_hash: bytecode_opt
+                .as_ref()
+                .map(|b| hex::encode(&blake3::hash(b).as_bytes()[..]))
+                .unwrap_or_else(|| "unknown".to_string()),
+            size: bytecode_opt.as_ref().map(|b| b.len()).unwrap_or(0),
+            dependencies,
+            function_count: functions.len(),
+            functions,
+        });
+    }
 
     respond_with_serialize(request.id, modules)
 }
@@ -245,12 +278,10 @@ pub async fn handle_get_owned_objects(state: &RpcServerState, request: &RpcReque
         .clamp(1, crate::constants::MAX_OBJECT_PAGE_SIZE);
     let mut objects = Vec::new();
     let mut next_cursor = None;
-    let mut past_cursor = req.cursor.is_none();
     for uid in owned_ids {
-        if !past_cursor {
-            if Some(uid.as_str()) == req.cursor.as_deref() {
-                past_cursor = true;
-            }
+        // Exclusive lexicographic cursor (ids are sorted): a cursor object
+        // spent between pages still positions the walk instead of stalling it.
+        if req.cursor.as_deref().is_some_and(|cursor| uid.as_str() <= cursor) {
             continue;
         }
         if let Ok(Some(obj)) = state_guard.get_object(&uid) {

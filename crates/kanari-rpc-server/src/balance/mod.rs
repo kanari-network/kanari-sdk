@@ -216,6 +216,10 @@ pub async fn handle_get_owner_balances(
 /// Handle list tokens request. Token types are derived from canonical `Coin<T>`
 /// objects plus treasury indexes; no supply cache is consulted.
 pub async fn handle_list_tokens(state: &RpcServerState, request: &RpcRequest) -> RpcResponse {
+    let page = match crate::PageParams::parse(request.id, &request.params) {
+        Ok(page) => page,
+        Err(response) => return *response,
+    };
     // Snapshot-clone and release the live state lock immediately: the two full
     // object scans below must not block checkpoint/state writes.
     let state_snapshot = {
@@ -226,7 +230,14 @@ pub async fn handle_list_tokens(state: &RpcServerState, request: &RpcRequest) ->
     let token_types = state_snapshot.known_token_types().unwrap_or_default();
 
     // Batch: one object pass for all tokens instead of one full scan each.
-    let ordered_types: Vec<String> = token_types.into_iter().collect();
+    // Sorted + paged so the response and the per-token hydration stay bounded.
+    let mut ordered_types: Vec<String> = token_types.into_iter().collect();
+    ordered_types.sort();
+    let ordered_types: Vec<String> = ordered_types
+        .into_iter()
+        .filter(|token_type| !page.is_before_or_at_cursor(token_type))
+        .take(page.effective_limit())
+        .collect();
     let summaries = match state_snapshot.token_supply_summaries(&ordered_types) {
         Ok(summaries) => summaries,
         Err(e) => {
@@ -290,13 +301,14 @@ pub async fn handle_get_fungible_asset(
         Ok(summary) => summary,
         Err(e) => return internal_error_response(request.id, e.to_string()),
     };
-    let holders_count =
-        match collect_fungible_asset_holders(&state_guard, &token_type, None, None, false)
-            .map(|(holders, _)| holders.len())
-        {
-            Ok(count) => count,
-            Err(e) => return internal_error_response(request.id, e.to_string()),
-        };
+    // Only the count is needed: skip the sort/hydration that
+    // `collect_fungible_asset_holders` does for a full page.
+    let holders_count = match state_guard.token_holder_balances(&token_type) {
+        Ok(balances) => {
+            balances.into_iter().filter(|(owner, _)| is_public_asset_holder(owner)).count()
+        }
+        Err(e) => return internal_error_response(request.id, e.to_string()),
+    };
 
     let db_symbol = state_guard.get_token_symbol(&token_type).unwrap_or(None);
     let symbol = db_symbol.unwrap_or_else(|| extract_symbol(&token_type));
