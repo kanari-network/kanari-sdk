@@ -10,6 +10,12 @@ use std::path::PathBuf;
 use tracing::info;
 
 const ONE_DAY_SECS: u64 = 24 * 60 * 60;
+/// Hard bound on persisted peers: the store is filled from untrusted network
+/// input, so without a cap a peer-churn flood grows the file (and every dial
+/// pass) without limit.
+const MAX_TRACKED_PEERS: usize = 512;
+/// Hard bound on addresses kept per peer.
+const MAX_ADDRESSES_PER_PEER: usize = 8;
 
 /// Persistent peer information
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,29 +80,48 @@ impl PeerStore {
         Ok(())
     }
 
-    /// Add or update a peer
-    pub fn add_peer(&mut self, peer_id: PeerId, addresses: Vec<Multiaddr>) {
+    /// Add or update a peer. Returns whether anything worth persisting
+    /// changed (a new peer or a changed address set), so callers can avoid
+    /// rewriting the whole JSON file on every connection/identify event.
+    ///
+    /// A non-empty address list replaces the stored one: Identify reports the
+    /// peer's current listen addresses, and retaining addresses it no longer
+    /// advertises would make every dial pass chase dead endpoints forever.
+    pub fn add_peer(&mut self, peer_id: PeerId, addresses: Vec<Multiaddr>) -> bool {
         let peer_id_str = peer_id.to_string();
-        let addr_strs: Vec<String> = addresses.iter().map(|a| a.to_string()).collect();
+        let mut addr_strs: Vec<String> =
+            addresses.iter().take(MAX_ADDRESSES_PER_PEER).map(|a| a.to_string()).collect();
+        addr_strs.sort();
+        addr_strs.dedup();
         let timestamp = Self::current_timestamp();
 
-        // If peer exists, update it. Only update addresses if we have new ones.
+        // If peer exists, update it. An empty list only refreshes liveness.
         if let Some(existing) = self.peers.get_mut(&peer_id_str) {
             existing.last_seen = timestamp;
-            if !addr_strs.is_empty() {
-                // Merge new addresses avoiding duplicates
-                for new_addr in addr_strs {
-                    if !existing.addresses.contains(&new_addr) {
-                        existing.addresses.push(new_addr);
-                    }
-                }
+            if addr_strs.is_empty() {
+                return false;
             }
+            let changed = existing.addresses != addr_strs;
+            existing.addresses = addr_strs;
+            changed
         } else {
+            // Evict the least recently seen peer before inserting beyond the
+            // cap.
+            if self.peers.len() >= MAX_TRACKED_PEERS
+                && let Some(oldest) = self
+                    .peers
+                    .iter()
+                    .min_by_key(|(_, peer)| peer.last_seen)
+                    .map(|(id, _)| id.clone())
+            {
+                self.peers.remove(&oldest);
+            }
             // New peer
             self.peers.insert(
                 peer_id_str.clone(),
                 PeerInfo { peer_id: peer_id_str, addresses: addr_strs, last_seen: timestamp },
             );
+            true
         }
     }
 

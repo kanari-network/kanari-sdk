@@ -23,7 +23,7 @@ mod sync;
 mod validator_backup;
 use app::{
     configure_consensus_signing_key, create_engine, create_engine_required,
-    create_engine_with_genesis, default_data_dir, load_or_create_p2p_identity, run_node,
+    create_engine_with_genesis, load_or_create_p2p_identity, resolve_data_dir, run_node,
 };
 use validator_backup::{export_validator_backup, import_validator_backup};
 
@@ -374,7 +374,7 @@ fn p2p_peer_id_for_data_dir(
     data_dir: &Option<std::path::PathBuf>,
     network: &NetworkMode,
 ) -> Result<String> {
-    let path = data_dir.clone().unwrap_or_else(default_data_dir);
+    let path = resolve_data_dir(data_dir.as_deref());
     let keypair = load_or_create_p2p_identity(&path, network.as_str())?;
     Ok(keypair.public().to_peer_id().to_string())
 }
@@ -519,7 +519,7 @@ fn main() -> Result<()> {
             }
             .map(normalize_authorities);
             validate_start_authority_config(&authority_id, &authorities)?;
-            let data_dir_path = data_dir.clone().unwrap_or_else(default_data_dir);
+            let data_dir_path = resolve_data_dir(data_dir.as_deref());
             let node_label = authority_id
                 .as_deref()
                 .map(|id| format!("Kanari Node {}", id))

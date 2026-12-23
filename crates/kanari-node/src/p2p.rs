@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 use futures::StreamExt;
+use libp2p_core::multiaddr::Protocol;
 use libp2p_core::{Multiaddr, PeerId, Transport, upgrade};
 use libp2p_dcutr as dcutr;
 use libp2p_gossipsub as gossipsub;
@@ -49,6 +50,91 @@ fn gossip_bincode_config() -> impl bincode::config::Config {
 const P2P_CHUNK_SIZE: usize = 512 * 1024;
 const MAX_CHUNKED_PAYLOAD_SIZE: usize = 32 * 1024 * 1024;
 const MAX_CHUNKS_PER_PAYLOAD: usize = 64;
+
+/// Whether an address learned from an untrusted peer is safe to dial
+/// automatically.
+///
+/// A peer can advertise any listen address through `identify`; persisting and
+/// redialing those turns this node into a probe for loopback, private,
+/// link-local (cloud metadata) and multicast targets. Only globally routable
+/// IP addresses qualify. Explicitly configured bootstrap addresses are dialed
+/// by the operator's choice and do not go through this filter.
+fn is_safe_dial_address(address: &Multiaddr) -> bool {
+    let mut has_ip = false;
+    for protocol in address.iter() {
+        match protocol {
+            Protocol::Ip4(ip) => {
+                has_ip = true;
+                if !is_global_ipv4(ip) {
+                    return false;
+                }
+            }
+            Protocol::Ip6(ip) => {
+                has_ip = true;
+                if !is_global_ipv6(ip) {
+                    return false;
+                }
+            }
+            // A DNS name can resolve to an internal address at dial time
+            // (rebinding), so it is not safe to follow blindly either.
+            Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_) | Protocol::Dnsaddr(_) => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    has_ip
+}
+
+fn is_global_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        // 100.64.0.0/10 carrier-grade NAT
+        || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        // 192.0.0.0/24 IETF protocol assignments
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        // 198.18.0.0/15 benchmarking
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+        // 240.0.0.0/4 reserved + 255.255.255.255
+        || octets[0] >= 240
+        // 0.0.0.0/8 "this network"
+        || octets[0] == 0)
+}
+
+fn is_global_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_global_ipv4(v4);
+    }
+    let segments = ip.segments();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_unique_local()
+        || ip.is_unicast_link_local()
+        // 6to4 embeds an IPv4 address (2002::/16).
+        || segments[0] == 0x2002
+        // Teredo (2001:0000::/32).
+        || (segments[0] == 0x2001 && segments[1] == 0)
+        // NAT64 (64:ff9b::/96) can reach embedded IPv4.
+        || (segments[0] == 0x0064
+            && segments[1] == 0xff9b
+            && segments[2] == 0
+            && segments[3] == 0
+            && segments[4] == 0
+            && segments[5] == 0)
+        // Deprecated site-local (fec0::/10).
+        || (segments[0] & 0xffc0) == 0xfec0
+        // Discard-only (100::/64).
+        || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
+        // Documentation (2001:db8::/32).
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8))
+}
 const CHUNK_TTL: Duration = Duration::from_secs(30);
 
 /// P2P message types
@@ -303,7 +389,16 @@ impl P2PNetwork {
             .boxed();
 
         let message_id_fn = |message: &gossipsub::Message| {
-            let hash = kanari_crypto::hash_data_blake3(&message.data);
+            // Bind the authenticated source (and sequence) into the id: a
+            // data-only id lets an attacker republish the same bytes under
+            // their own identity first and suppress the authentic message.
+            let mut input = Vec::with_capacity(message.data.len() + 48);
+            input.extend_from_slice(&message.data);
+            if let Some(source) = message.source {
+                input.extend_from_slice(source.to_bytes().as_slice());
+            }
+            input.extend_from_slice(&message.sequence_number.unwrap_or_default().to_le_bytes());
+            let hash = kanari_crypto::hash_data_blake3(&input);
             gossipsub::MessageId::from(hex::encode(hash))
         };
 
@@ -792,6 +887,9 @@ impl P2PEventHandler {
                 }
             }
             match address.parse::<Multiaddr>() {
+                Ok(address) if !is_safe_dial_address(&address) => {
+                    debug!(%address, "Skipping persisted P2P peer address that is not globally routable")
+                }
                 Ok(address) => match self.network.swarm.dial(address.clone()) {
                     Ok(()) => debug!(%address, "Dialing persisted P2P peer"),
                     Err(error) => debug!(%address, %error, "Could not dial persisted P2P peer"),
@@ -1194,7 +1292,17 @@ impl P2PEventHandler {
                 message_id: _,
                 message,
             })) => {
-                let authenticated_source = message.source.unwrap_or(propagation_source);
+                // Signed gossipsub always sets the source. Falling back to the
+                // forwarding peer would let it impersonate the author in the
+                // spoof checks downstream, so reject an unsigned-source frame
+                // instead of trusting the relay.
+                let Some(authenticated_source) = message.source else {
+                    warn!(
+                        "[P2P] Dropping gossipsub message without an authenticated source (relayed by {})",
+                        propagation_source
+                    );
+                    return;
+                };
                 let config = gossip_bincode_config();
                 match bincode::decode_from_slice::<P2PMessage, _>(&message.data, config) {
                     Ok((msg, _)) => {
@@ -1223,10 +1331,17 @@ impl P2PEventHandler {
                 if num_established == 0 {
                     // If no connections left to this peer, try to reconnect if it's in our peer store
                     if let Some(store_arc) = &self.peer_store {
-                        let store = store_arc.lock().await;
-                        if let Some(peer_info) = store.peers.get(&peer_id.to_string())
-                            && let Some(addr_str) = peer_info.addresses.first()
-                            && let Ok(addr) = addr_str.parse::<Multiaddr>()
+                        // Resolve the dial target under the lock, dial outside.
+                        let addr = {
+                            let store = store_arc.lock().await;
+                            store
+                                .peers
+                                .get(&peer_id.to_string())
+                                .and_then(|peer_info| peer_info.addresses.first())
+                                .and_then(|addr_str| addr_str.parse::<Multiaddr>().ok())
+                        };
+                        if let Some(addr) = addr
+                            && is_safe_dial_address(&addr)
                         {
                             info!("Attempting to reconnect to {} at {}...", peer_id, addr);
                             let _ = self.network.swarm.dial(addr);
@@ -1241,7 +1356,29 @@ impl P2PEventHandler {
                     warn!("Outgoing connection error: {}", error);
                 }
             }
-            SwarmEvent::ConnectionEstablished { peer_id, endpoint, num_established, .. } => {
+            SwarmEvent::ConnectionEstablished {
+                peer_id,
+                connection_id,
+                endpoint,
+                num_established,
+                ..
+            } => {
+                // Hard connection bounds: libp2p-swarm 0.48 has no built-in
+                // ConnectionLimits, so enforce them here and close the excess
+                // connection before it can consume queues or memory.
+                const MAX_CONNECTIONS_PER_PEER: u32 = 4;
+                const MAX_CONNECTED_PEERS: usize = 256;
+                let connected_peers = self.network.swarm.connected_peers().count();
+                if num_established.get() > MAX_CONNECTIONS_PER_PEER
+                    || connected_peers > MAX_CONNECTED_PEERS
+                {
+                    warn!(
+                        "[P2P] Connection limit reached ({} connection(s) to {}, {} peers); closing {}",
+                        num_established, peer_id, connected_peers, connection_id
+                    );
+                    self.network.swarm.close_connection(connection_id);
+                    return;
+                }
                 // Bootstrap/static peers may never arrive through mDNS. Treat
                 // every live connection as an explicit peer so the 4-node
                 // committee does not depend on a mesh tuned for 6+ peers.
@@ -1259,12 +1396,17 @@ impl P2PEventHandler {
                 // Persisting it causes a restart to redial stale ports and can
                 // destabilize a small recovery mesh.
                 if let Some(peer_store) = &self.peer_store {
-                    let mut store = peer_store.lock().await;
-                    store.add_peer(peer_id, Vec::new());
-
-                    // Save to disk (async, ignore errors)
-                    if let Err(e) = store.save() {
-                        warn!("Failed to save peer store: {}", e);
+                    // Clone under the lock, write outside it: the JSON rewrite
+                    // must not block every other peer-store user.
+                    let changed = {
+                        let mut store = peer_store.lock().await;
+                        store.add_peer(peer_id, Vec::new())
+                    };
+                    if changed {
+                        let snapshot = peer_store.lock().await.clone();
+                        if let Err(e) = snapshot.save() {
+                            warn!("Failed to save peer store: {}", e);
+                        }
                     }
                 }
             }
@@ -1291,14 +1433,23 @@ impl P2PEventHandler {
                 // Identify supplies the peer's advertised listener addresses.
                 // Unlike the remote endpoint of an inbound connection, these
                 // are safe to persist and redial after a process restart.
-                let listen_addrs = info.listen_addrs;
+                // Only globally routable addresses are kept: kademlia dials
+                // what it is given, and the peer store redials it every 5s.
+                let listen_addrs: Vec<Multiaddr> =
+                    info.listen_addrs.into_iter().filter(is_safe_dial_address).collect();
                 for addr in &listen_addrs {
                     self.network.swarm.behaviour_mut().kademlia.add_address(&peer_id, addr.clone());
                 }
                 if let Some(peer_store) = &self.peer_store {
-                    let mut store = peer_store.lock().await;
-                    store.add_peer(peer_id, listen_addrs);
-                    if let Err(error) = store.save() {
+                    // Only rewrite peers.json when a new address actually
+                    // arrived, and do the write after releasing the lock.
+                    let snapshot = {
+                        let mut store = peer_store.lock().await;
+                        store.add_peer(peer_id, listen_addrs).then(|| store.clone())
+                    };
+                    if let Some(snapshot) = snapshot
+                        && let Err(error) = snapshot.save()
+                    {
                         warn!(%error, "Failed to save identified peer addresses");
                     }
                 }

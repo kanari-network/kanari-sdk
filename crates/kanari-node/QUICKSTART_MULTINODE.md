@@ -13,7 +13,7 @@ cargo build -p kanari-node
 
 ```powershell
 cd C:\Users\Pukpuy\Desktop\kanari-sdk\crates\kanari-node
-.\setup-multi-node.ps1 -NodeCount 3 -Network devnet -ResetSourceData -ResetReplicaData -ResetConsensusKeys
+.\setup-multi-node.ps1 -NodeCount 4 -Network devnet -ResetSourceData -ResetReplicaData -ResetConsensusKeys
 ```
 
 Generated keys are stored in:

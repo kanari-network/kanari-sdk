@@ -83,7 +83,6 @@ pub(crate) struct P2pSection {
 #[serde(deny_unknown_fields)]
 pub(crate) struct StorageSection {
     pub(crate) history_retention_checkpoints: Option<u64>,
-    pub(crate) persist_tx_hash_index: Option<bool>,
     pub(crate) persist_blockchain_json: Option<bool>,
     pub(crate) state_cf_shards: Option<usize>,
 }
@@ -92,8 +91,8 @@ pub(crate) struct StorageSection {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RpcSection {
     pub(crate) auth_token: Option<String>,
-    pub(crate) allow_insecure_public: Option<bool>,
     pub(crate) cors_origin: Option<String>,
+    pub(crate) allow_insecure_public: Option<bool>,
     pub(crate) trust_proxy: Option<bool>,
 }
 
@@ -112,7 +111,6 @@ pub(crate) struct ExecutionSection {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ConsensusSection {
     pub(crate) owned_fastpath_audit_interval: Option<u64>,
-    pub(crate) owned_fastpath_audit_smt: Option<bool>,
     pub(crate) require_multi_authority: Option<bool>,
     pub(crate) hot_object_tx_cap: Option<usize>,
     pub(crate) owned_fast_checkpoint_max_txs: Option<usize>,
@@ -177,10 +175,6 @@ impl NodeConfigFile {
             self.storage.history_retention_checkpoints.map(|v| v.to_string()),
         );
         push(
-            "KANARI_PERSIST_TX_HASH_INDEX",
-            self.storage.persist_tx_hash_index.map(|v| u8::from(v).to_string()),
-        );
-        push(
             "KANARI_PERSIST_BLOCKCHAIN_JSON",
             self.storage.persist_blockchain_json.map(|v| u8::from(v).to_string()),
         );
@@ -207,10 +201,6 @@ impl NodeConfigFile {
         push(
             "KANARI_OWNED_FASTPATH_AUDIT_INTERVAL",
             self.consensus.owned_fastpath_audit_interval.map(|v| v.to_string()),
-        );
-        push(
-            "KANARI_OWNED_FASTPATH_AUDIT_SMT",
-            self.consensus.owned_fastpath_audit_smt.map(|v| u8::from(v).to_string()),
         );
         push(
             "KANARI_REQUIRE_MULTI_AUTHORITY",

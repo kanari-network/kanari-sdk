@@ -272,6 +272,7 @@ async fn test_divergent_peer_is_released_when_its_tip_becomes_canonical_history(
         "peer-1".to_string(),
         DivergentPeerInfo {
             height: historical_height,
+            last_seen_ms: 0,
             latest_checkpoint_hash: "equivalent-dag-checkpoint-hash".to_string(),
             latest_state_root: historical_root,
         },
@@ -338,6 +339,32 @@ fn test_buffered_empty_checkpoint_is_not_applied_when_gap_is_filled() {
 
     assert_eq!(engine.get_stats().height, 0);
     assert_eq!(sync.latest_buffered_sequence(), 2);
+}
+
+#[test]
+fn test_unsolicited_checkpoint_response_is_not_buffered() {
+    let sync = new_sync_manager();
+    let prev_hash = {
+        let chain = sync.engine.blockchain.read().unwrap_or_else(|e| e.into_inner());
+        chain.latest_checkpoint().hash().unwrap()
+    };
+    let unsolicited = CheckpointSyncData {
+        checkpoint: Checkpoint::new(1, vec![], vec![], vec![0u8; 32], 1, prev_hash),
+        dag_vertices: Vec::new(),
+    };
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(
+        sync.handle_checkpoint_response(
+            serde_json::to_string(&unsolicited).unwrap(),
+            Some("peer-2"),
+        ),
+    );
+
+    assert!(
+        sync.checkpoint_buffer_guard().is_empty(),
+        "a response for a sequence we never requested must be dropped"
+    );
 }
 
 #[test]

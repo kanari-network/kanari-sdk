@@ -22,6 +22,9 @@ const BACKUP_V2_MAGIC: &[u8] = b"KANARI_VALIDATOR_BACKUP_V2\n";
 const BACKUP_V2_PAYLOAD_MAGIC: &[u8] = b"KANARI_VALIDATOR_BACKUP_PAYLOAD_V2\n";
 const BACKUP_COPY_BUFFER_SIZE: usize = 128 * 1024;
 const MAX_BACKUP_V2_COMPRESSED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Total decompressed payload budget. The compressed cap alone does not bound
+/// gzip expansion.
+const MAX_BACKUP_V2_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_BACKUP_V2_ENTRY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_BACKUP_V2_RECORDS: usize = 100_000;
 
@@ -129,6 +132,34 @@ impl<R: Read> HashingReader<R> {
 
     fn digest_hex(self) -> String {
         hex::encode(self.hasher.finalize())
+    }
+}
+
+/// Caps the bytes a reader may yield, turning an over-limit stream into an
+/// error instead of letting a decompression bomb continue.
+struct BoundedReader<R: Read> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self { inner, remaining: limit }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "validator backup decompressed payload exceeds configured limit",
+            ));
+        }
+        let allowed = buf.len().min(self.remaining as usize);
+        let read = self.inner.read(&mut buf[..allowed])?;
+        self.remaining -= read as u64;
+        Ok(read)
     }
 }
 
@@ -593,7 +624,8 @@ fn import_validator_backup_v2_reader<R: Read>(
             })?;
     let mut hashing_reader = HashingReader::new(decrypting_reader, MAX_BACKUP_V2_COMPRESSED_BYTES);
     let pending_restore = {
-        let mut decoder = GzDecoder::new(&mut hashing_reader);
+        let decoder = GzDecoder::new(&mut hashing_reader);
+        let mut decoder = BoundedReader::new(decoder, MAX_BACKUP_V2_DECOMPRESSED_BYTES);
         let pending_restore =
             restore_payload_v2(&mut decoder, expected_network, data_dir, recovery_dir)?;
         io::copy(&mut decoder, &mut io::sink())?;

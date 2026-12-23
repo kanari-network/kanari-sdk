@@ -12,7 +12,7 @@ use anyhow::{Context, anyhow};
 use kanari_core::{BlockchainEngine, CheckpointSyncData, DagVertex};
 use kanari_types::transaction::SignedTransaction;
 use serde::de::DeserializeOwned;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -31,6 +31,19 @@ const MAX_TRACKED_PEERS: usize = 2_048;
 const MAX_PENDING_REQUEST_TRACKING: usize = 4_096;
 const DAG_REBROADCAST_COOLDOWN_MS: u64 = 5_000;
 const MAX_TRACKED_DAG_REBROADCASTS: usize = 4_096;
+/// Responder-side serve budget window: a peer may trigger at most
+/// `MAX_SYNC_SERVES_PER_WINDOW` checkpoint/DAG responses per window. Responses
+/// are gossip-broadcast (not unicast), so unthrottled requests amplify traffic
+/// across the whole network.
+const SYNC_SERVE_WINDOW_MS: u64 = 1_000;
+const MAX_SYNC_SERVES_PER_WINDOW: u32 = 2;
+/// Global serve budget across all peers: responses are gossip-broadcast, so
+/// per-peer limits alone let many identities multiply network-wide egress.
+const MAX_SYNC_SERVES_GLOBAL_PER_WINDOW: u32 = 32;
+/// Hard cap on one serialized DAG-vertex sync response.
+const MAX_DAG_SYNC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Unsolicited checkpoint gossip per peer per window.
+const MAX_INCOMING_CHECKPOINTS_PER_WINDOW: u32 = 8;
 
 #[derive(Clone)]
 struct BufferedCheckpointCandidate {
@@ -43,6 +56,7 @@ struct BufferedCheckpointCandidate {
 #[derive(Debug, Clone)]
 struct DivergentPeerInfo {
     height: u64,
+    last_seen_ms: u64,
     latest_checkpoint_hash: String,
     latest_state_root: String,
 }
@@ -72,6 +86,18 @@ pub struct SyncManager {
     /// Last rebroadcast attempt per vertex. Record attempts (not only success)
     /// so a full outbound queue cannot trigger a retry storm every node tick.
     dag_vertex_rebroadcasts: Mutex<BTreeMap<[u8; 32], u64>>,
+    /// Responder-side serve budget per peer: `(window_start_ms, served)`.
+    /// Bounds how many checkpoint/DAG responses one peer can make this node
+    /// broadcast per window.
+    sync_serve_budget: Mutex<BTreeMap<String, (u64, u32)>>,
+    /// Process-wide serve budget: `(window_start_ms, served)`.
+    sync_serve_global: Mutex<(u64, u32)>,
+    /// Per-peer budget for gossiped transactions: `(window_start_ms, count)`.
+    /// Every `NewTransaction` costs a JSON parse plus a mempool submission, so
+    /// one peer must not be able to drive that work unbounded.
+    incoming_tx_budget: Mutex<BTreeMap<String, (u64, u32)>>,
+    /// Per-peer budget for unsolicited checkpoint gossip.
+    incoming_checkpoint_budget: Mutex<BTreeMap<String, (u64, u32)>>,
     /// Maximum number of checkpoints to keep in buffer to prevent memory exhaustion
     max_buffer_size: usize,
     /// Byte budget for buffered checkpoint candidates.
@@ -125,6 +151,47 @@ impl SyncManager {
         self.dag_vertex_buffer.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// Counts one served checkpoint/DAG response against the peer's window
+    /// budget. Returns false when the peer already exhausted its budget, in
+    /// which case the request is dropped without doing any engine work.
+    fn allow_sync_serve(&self, peer_id: &str) -> bool {
+        let now = Self::now_ms();
+        {
+            let mut global = self.sync_serve_global.lock().unwrap_or_else(|e| e.into_inner());
+            if now.saturating_sub(global.0) >= SYNC_SERVE_WINDOW_MS {
+                *global = (now, 0);
+            }
+            if global.1 >= MAX_SYNC_SERVES_GLOBAL_PER_WINDOW {
+                return false;
+            }
+            global.1 += 1;
+        }
+        let mut budgets = self.sync_serve_budget.lock().unwrap_or_else(|e| e.into_inner());
+        if budgets.len() >= MAX_TRACKED_PEERS && !budgets.contains_key(peer_id) {
+            let oldest =
+                budgets.iter().min_by_key(|(_, (start, _))| *start).map(|(peer, _)| peer.clone());
+            if let Some(oldest) = oldest {
+                budgets.remove(&oldest);
+            }
+        }
+        let entry = budgets.entry(peer_id.to_string()).or_insert((now, 0));
+        if now.saturating_sub(entry.0) >= SYNC_SERVE_WINDOW_MS {
+            *entry = (now, 0);
+        }
+        if entry.1 >= MAX_SYNC_SERVES_PER_WINDOW {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+
     fn should_rebroadcast_dag_vertex(&self, id: [u8; 32], now: u64) -> bool {
         let mut attempts = self.dag_vertex_rebroadcasts.lock().unwrap_or_else(|e| e.into_inner());
         if attempts
@@ -167,6 +234,10 @@ impl SyncManager {
             pending_dag_vertex_requests: Mutex::new(BTreeMap::new()),
             dag_vertex_buffer: Mutex::new(VecDeque::new()),
             dag_vertex_rebroadcasts: Mutex::new(BTreeMap::new()),
+            sync_serve_budget: Mutex::new(BTreeMap::new()),
+            sync_serve_global: Mutex::new((0, 0)),
+            incoming_tx_budget: Mutex::new(BTreeMap::new()),
+            incoming_checkpoint_budget: Mutex::new(BTreeMap::new()),
             max_buffer_size: 1000, // Limit buffer to 1000 checkpoints for 200-node networks
             max_buffer_bytes: 512 * 1024 * 1024,
             max_dag_vertex_buffer_size: 2048,
@@ -223,11 +294,11 @@ impl SyncManager {
         match msg {
             P2PMessage::NewTransaction(tx_data) => {
                 info!("[P2P] Received NewTransaction");
-                self.handle_new_transaction(tx_data).await;
+                self.handle_new_transaction(tx_data, Some(&authenticated_peer_id)).await;
             }
             P2PMessage::NewCheckpoint(checkpoint_data) => {
                 info!("[P2P] Received NewCheckpoint");
-                self.handle_new_checkpoint(checkpoint_data).await;
+                self.handle_new_checkpoint(checkpoint_data, Some(&authenticated_peer_id)).await;
             }
             P2PMessage::NewDagVertex(vertex_data) => {
                 debug!("[P2P] Received NewDagVertex");
@@ -256,6 +327,13 @@ impl SyncManager {
                     "[P2P] Received DagVertexRequest for parent round {} from {}",
                     req.parent_round, req.requester_peer_id
                 );
+                if !self.allow_sync_serve(&authenticated_peer_id) {
+                    debug!(
+                        "[P2P] Dropping DagVertexRequest from {}: serve rate limit",
+                        authenticated_peer_id
+                    );
+                    return;
+                }
                 self.handle_dag_vertex_request(req).await;
             }
             P2PMessage::DagVertexResponse(resp) => {
@@ -275,6 +353,13 @@ impl SyncManager {
             }
             P2PMessage::CheckpointRequest(sequence, timestamp) => {
                 info!("[P2P] Received CheckpointRequest for sequence {}", sequence);
+                if !self.allow_sync_serve(&authenticated_peer_id) {
+                    debug!(
+                        "[P2P] Dropping CheckpointRequest for sequence {} from {}: serve rate limit",
+                        sequence, authenticated_peer_id
+                    );
+                    return;
+                }
                 self.handle_checkpoint_request(sequence, timestamp, None, None).await;
             }
             P2PMessage::TargetedCheckpointRequest(req) => {
@@ -292,6 +377,13 @@ impl SyncManager {
                     "[P2P] Received targeted CheckpointRequest for sequence {} from {}",
                     req.sequence, req.requester_peer_id
                 );
+                if !self.allow_sync_serve(&authenticated_peer_id) {
+                    debug!(
+                        "[P2P] Dropping targeted CheckpointRequest for sequence {} from {}: serve rate limit",
+                        req.sequence, authenticated_peer_id
+                    );
+                    return;
+                }
                 self.handle_checkpoint_request(
                     req.sequence,
                     req.timestamp,
@@ -519,6 +611,14 @@ impl SyncManager {
         if vertex_data.is_empty() {
             return;
         }
+        if vertex_data.len() > MAX_DAG_SYNC_RESPONSE_BYTES {
+            warn!(
+                "[DAG SYNC] Refusing {} byte response (cap {}); requester must lower its limit",
+                vertex_data.len(),
+                MAX_DAG_SYNC_RESPONSE_BYTES
+            );
+            return;
+        }
 
         let response = DagVertexResponseMsg {
             requester_peer_id: request.requester_peer_id,
@@ -535,6 +635,20 @@ impl SyncManager {
     }
 
     async fn handle_dag_vertex_response(&self, response: DagVertexResponseMsg) {
+        // Correlate with a request this node actually sent: same round, same
+        // timestamp. Otherwise any peer could inject vertices into the DAG
+        // repair path without ever being asked.
+        let correlated = {
+            let pending = self.pending_dag_vertex_requests_guard();
+            pending.get(&response.parent_round).copied() == Some(response.request_timestamp)
+        };
+        if !correlated {
+            debug!(
+                "[DAG SYNC] Ignoring uncorrelated DAG vertex response for round {}",
+                response.parent_round
+            );
+            return;
+        }
         let mut vertices = response
             .vertex_data
             .into_iter()
@@ -646,49 +760,63 @@ impl SyncManager {
             );
             return None;
         }
-        let mut buffer = self.checkpoint_buffer_guard();
-        let candidate_count: usize = buffer.values().map(VecDeque::len).sum();
-        let candidate_bytes: usize = buffer
-            .values()
-            .flat_map(|candidates| candidates.iter())
-            .map(|candidate| candidate.bytes)
-            .sum();
+        // Serialize before taking the lock: encoding the checkpoint is the
+        // expensive part of admission and needs no buffer access.
         let new_bytes = bincode::serde::encode_to_vec(&checkpoint, bincode::config::standard())
             .map(|encoded| encoded.len())
             .unwrap_or(0);
-        if candidate_count >= self.max_buffer_size
-            || candidate_bytes.saturating_add(new_bytes) > self.max_buffer_bytes
-        {
-            warn!(
-                "[SYNC] Checkpoint buffer full (max: {} entries / {} bytes). Dropping checkpoint #{}",
-                self.max_buffer_size, self.max_buffer_bytes, sequence
-            );
-            return None;
-        }
+        let checkpoint_hash = checkpoint.checkpoint.hash().ok();
+        // The guard is scoped to the map mutation only: the log lines below do
+        // formatting and I/O and must not run while sync holds the buffer lock.
+        let outcome = {
+            let mut buffer = self.checkpoint_buffer_guard();
+            let candidate_count: usize = buffer.values().map(VecDeque::len).sum();
+            let candidate_bytes: usize = buffer
+                .values()
+                .flat_map(|candidates| candidates.iter())
+                .map(|candidate| candidate.bytes)
+                .sum();
+            if candidate_count >= self.max_buffer_size
+                || candidate_bytes.saturating_add(new_bytes) > self.max_buffer_bytes
+            {
+                None
+            } else {
+                let candidates = buffer.entry(sequence).or_default();
+                let duplicate = candidates.iter().any(|candidate| {
+                    candidate.checkpoint.checkpoint.hash().ok() == checkpoint_hash
+                });
+                if !duplicate {
+                    candidates.push_back(BufferedCheckpointCandidate {
+                        checkpoint,
+                        source_peer_id: source_peer_id.map(str::to_owned),
+                        bytes: new_bytes,
+                    });
+                }
+                Some((candidate_count, duplicate, candidates.len()))
+            }
+        };
 
-        let candidates = buffer.entry(sequence).or_default();
-        if candidates.iter().any(|candidate| {
-            candidate.checkpoint.checkpoint.hash().ok() == checkpoint.checkpoint.hash().ok()
-        }) {
-            info!("[SYNC] Duplicate {} #{} already buffered, ignoring", label, sequence);
-            return Some(candidate_count);
+        match outcome {
+            None => {
+                warn!(
+                    "[SYNC] Checkpoint buffer full (max: {} entries / {} bytes). Dropping checkpoint #{}",
+                    self.max_buffer_size, self.max_buffer_bytes, sequence
+                );
+                None
+            }
+            Some((candidate_count, true, _)) => {
+                info!("[SYNC] Duplicate {} #{} already buffered, ignoring", label, sequence);
+                Some(candidate_count)
+            }
+            Some((candidate_count, false, per_sequence)) => {
+                let candidate_count = candidate_count + 1;
+                info!(
+                    "[SYNC] Buffered {} #{}. Candidates for sequence: {}, total buffered: {}/{}",
+                    label, sequence, per_sequence, candidate_count, self.max_buffer_size
+                );
+                Some(candidate_count)
+            }
         }
-
-        candidates.push_back(BufferedCheckpointCandidate {
-            checkpoint,
-            source_peer_id: source_peer_id.map(str::to_owned),
-            bytes: new_bytes,
-        });
-        let candidate_count = candidate_count + 1;
-        info!(
-            "[SYNC] Buffered {} #{}. Candidates for sequence: {}, total buffered: {}/{}",
-            label,
-            sequence,
-            candidates.len(),
-            candidate_count,
-            self.max_buffer_size
-        );
-        Some(candidate_count)
     }
 
     fn latest_buffered_sequence(&self) -> u64 {
@@ -712,6 +840,12 @@ impl SyncManager {
         let sequence = candidate.checkpoint.checkpoint.sequence;
         let mut buffer = self.checkpoint_buffer_guard();
         buffer.entry(sequence).or_default().push_front(candidate);
+    }
+
+    fn requeue_checkpoint_candidate_back(&self, candidate: BufferedCheckpointCandidate) {
+        let sequence = candidate.checkpoint.checkpoint.sequence;
+        let mut buffer = self.checkpoint_buffer_guard();
+        buffer.entry(sequence).or_default().push_back(candidate);
     }
 
     fn checkpoint_waits_for_dag_evidence(error: &anyhow::Error) -> bool {
@@ -779,7 +913,10 @@ impl SyncManager {
             let mut divergent = self.divergent_peers_guard();
             if !divergent.contains_key(&peer_info.peer_id)
                 && divergent.len() >= MAX_TRACKED_PEERS
-                && let Some(oldest) = divergent.keys().next().cloned()
+                && let Some(oldest) = divergent
+                    .iter()
+                    .min_by_key(|(_, info)| info.last_seen_ms)
+                    .map(|(id, _)| id.clone())
             {
                 divergent.remove(&oldest);
             }
@@ -787,6 +924,7 @@ impl SyncManager {
                 peer_info.peer_id.clone(),
                 DivergentPeerInfo {
                     height: peer_info.height,
+                    last_seen_ms: Self::now_ms(),
                     latest_checkpoint_hash: peer_info.latest_checkpoint_hash.clone(),
                     latest_state_root: peer_info.latest_state_root.clone(),
                 },
@@ -847,7 +985,8 @@ impl SyncManager {
             }
             _ => {
                 if pending.len() >= MAX_PENDING_REQUEST_TRACKING
-                    && let Some(oldest) = pending.keys().next().copied()
+                    && let Some(oldest) =
+                        pending.iter().min_by_key(|(_, requested)| **requested).map(|(seq, _)| *seq)
                 {
                     pending.remove(&oldest);
                 }
@@ -867,7 +1006,10 @@ impl SyncManager {
             }
             _ => {
                 if pending.len() >= MAX_PENDING_REQUEST_TRACKING
-                    && let Some(oldest) = pending.keys().next().copied()
+                    && let Some(oldest) = pending
+                        .iter()
+                        .min_by_key(|(_, requested)| **requested)
+                        .map(|(round, _)| *round)
                 {
                     pending.remove(&oldest);
                 }
@@ -1082,7 +1224,63 @@ impl SyncManager {
         }
     }
 
-    async fn handle_new_transaction(&self, tx_data: String) {
+    /// Per-peer transaction gossip budget. Returns false once a peer exceeds
+    /// [`MAX_INCOMING_TX_PER_WINDOW`] in the current window.
+    fn allow_incoming_transaction(&self, peer_id: &str, now: u64) -> bool {
+        const MAX_INCOMING_TX_PER_WINDOW: u32 = 200;
+        const INCOMING_TX_WINDOW_MS: u64 = 1_000;
+
+        let mut budgets = self.incoming_tx_budget.lock().unwrap_or_else(|e| e.into_inner());
+        if budgets.len() >= MAX_TRACKED_PEERS
+            && !budgets.contains_key(peer_id)
+            && let Some(oldest) =
+                budgets.iter().min_by_key(|(_, (start, _))| *start).map(|(id, _)| id.clone())
+        {
+            budgets.remove(&oldest);
+        }
+        let entry = budgets.entry(peer_id.to_string()).or_insert((now, 0));
+        if now.saturating_sub(entry.0) >= INCOMING_TX_WINDOW_MS {
+            *entry = (now, 0);
+        }
+        if entry.1 >= MAX_INCOMING_TX_PER_WINDOW {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+
+    /// Per-peer budget for unsolicited checkpoint gossip.
+    fn allow_incoming_checkpoint(&self, peer_id: &str) -> bool {
+        let now = Self::now_ms();
+        let mut budgets = self.incoming_checkpoint_budget.lock().unwrap_or_else(|e| e.into_inner());
+        if budgets.len() >= MAX_TRACKED_PEERS
+            && !budgets.contains_key(peer_id)
+            && let Some(oldest) =
+                budgets.iter().min_by_key(|(_, (start, _))| *start).map(|(id, _)| id.clone())
+        {
+            budgets.remove(&oldest);
+        }
+        let entry = budgets.entry(peer_id.to_string()).or_insert((now, 0));
+        if now.saturating_sub(entry.0) >= SYNC_SERVE_WINDOW_MS {
+            *entry = (now, 0);
+        }
+        if entry.1 >= MAX_INCOMING_CHECKPOINTS_PER_WINDOW {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+
+    async fn handle_new_transaction(&self, tx_data: String, source_peer_id: Option<&str>) {
+        if let Some(peer_id) = source_peer_id
+            && !self.allow_incoming_transaction(peer_id, Self::current_timestamp())
+        {
+            warn!(
+                "[P2P] Dropping NewTransaction from {}: per-peer gossip budget exhausted",
+                peer_id
+            );
+            return;
+        }
         if let Some(signed_tx) = Self::parse_message::<SignedTransaction>(&tx_data, "transaction") {
             let tx_for_submit = signed_tx.clone();
             let result = self
@@ -1101,7 +1299,15 @@ impl SyncManager {
         }
     }
 
-    async fn handle_new_checkpoint(&self, checkpoint_data: String) {
+    async fn handle_new_checkpoint(&self, checkpoint_data: String, source: Option<&str>) {
+        let Some(source) = source else {
+            warn!("[P2P] Dropping NewCheckpoint without an authenticated source");
+            return;
+        };
+        if !self.allow_incoming_checkpoint(source) {
+            warn!("[P2P] Dropping NewCheckpoint from {}: gossip budget exhausted", source);
+            return;
+        }
         if let Some(checkpoint) =
             Self::parse_message::<CheckpointSyncData>(&checkpoint_data, "new checkpoint")
         {
@@ -1117,9 +1323,11 @@ impl SyncManager {
     }
 
     fn log_buffered_gap(&self, current_height: u64) {
-        let buffer = self.checkpoint_buffer_guard();
-        if !buffer.is_empty() {
-            let buffered_heights: Vec<_> = buffer.keys().collect();
+        let buffered_heights: Vec<u64> = {
+            let buffer = self.checkpoint_buffer_guard();
+            buffer.keys().copied().collect()
+        };
+        if !buffered_heights.is_empty() {
             info!(
                 "[SYNC] Buffered checkpoints: {:?}. Next required: {}",
                 buffered_heights,
@@ -1139,6 +1347,16 @@ impl SyncManager {
 
     /// Try to apply buffered checkpoints in sequence
     async fn try_apply_buffered_checkpoints(&self) {
+        // Each candidate is tried at most once per drain. A checkpoint that is
+        // waiting for local DAG evidence is rotated to the back of its queue
+        // instead of being retried at the front forever: otherwise one forged
+        // (or merely unprovable) candidate head-of-line blocks the valid
+        // candidate for the same sequence that another peer already sent.
+        let mut tried: HashSet<Vec<u8>> = HashSet::new();
+        // Every retry costs an O(state) stats scan, so one drain may rotate
+        // only a couple of candidates before giving up until the DAG moves.
+        const MAX_DAG_WAIT_ROTATIONS_PER_DRAIN: usize = 2;
+        let mut dag_wait_rotations = 0usize;
         loop {
             let stats = match self.run_engine_blocking(|engine| Ok(engine.get_stats())).await {
                 Ok(stats) => stats,
@@ -1152,6 +1370,13 @@ impl SyncManager {
 
             if let Some(candidate) = next_candidate {
                 let checkpoint = candidate.checkpoint.clone();
+                let checkpoint_hash = checkpoint.checkpoint.hash().ok();
+                if checkpoint_hash.as_ref().is_some_and(|hash| tried.contains(hash)) {
+                    // Every candidate for this sequence has already been tried
+                    // in this drain; nothing can progress until the DAG moves.
+                    self.requeue_checkpoint_candidate_front(candidate);
+                    break;
+                }
                 info!(
                     "[SYNC] Found checkpoint #{} in buffer, attempting to apply. (current height: {})",
                     checkpoint.checkpoint.sequence, stats.height
@@ -1189,8 +1414,25 @@ impl SyncManager {
                                 checkpoint.checkpoint.sequence
                             );
                             self.request_checkpoint_commit_proof(&checkpoint.dag_vertices).await;
-                            self.requeue_checkpoint_candidate_front(candidate);
-                            break;
+                            match checkpoint_hash {
+                                Some(hash) => {
+                                    if dag_wait_rotations >= MAX_DAG_WAIT_ROTATIONS_PER_DRAIN {
+                                        self.requeue_checkpoint_candidate_front(candidate);
+                                        break;
+                                    }
+                                    dag_wait_rotations += 1;
+                                    tried.insert(hash);
+                                    self.requeue_checkpoint_candidate_back(candidate);
+                                    continue;
+                                }
+                                None => {
+                                    // No stable identity to dedupe retries: keep it
+                                    // at the front and stop until the DAG advances,
+                                    // instead of rotating it forever.
+                                    self.requeue_checkpoint_candidate_front(candidate);
+                                    break;
+                                }
+                            }
                         }
                         let has_more_candidates = {
                             let buffer = self.checkpoint_buffer_guard();
@@ -1254,14 +1496,16 @@ impl SyncManager {
                 Ok(stats) => stats,
                 Err(_) => return,
             };
-            let mut buffer = self.checkpoint_buffer_guard();
-            let initial_len = buffer.len();
-            buffer.retain(|&h, _| h > stats.height);
-            if buffer.len() < initial_len {
+            let (removed, remaining) = {
+                let mut buffer = self.checkpoint_buffer_guard();
+                let initial_len = buffer.len();
+                buffer.retain(|&h, _| h > stats.height);
+                (initial_len - buffer.len(), buffer.len())
+            };
+            if removed > 0 {
                 info!(
                     "[SYNC] Cleaned up {} old checkpoints from buffer. Current size: {}",
-                    initial_len - buffer.len(),
-                    buffer.len()
+                    removed, remaining
                 );
             }
         }
@@ -1371,6 +1615,15 @@ impl SyncManager {
         if let Some(checkpoint) =
             Self::parse_message::<CheckpointSyncData>(&checkpoint_data, "checkpoint response")
         {
+            // Correlate with an outstanding request: a response is only
+            // trusted for a sequence this node actually asked for. Without
+            // this any peer could push unsolicited (forged) checkpoints into
+            // the buffer and crowd out the real ones.
+            let sequence = checkpoint.checkpoint.sequence;
+            if !self.pending_checkpoint_requests_guard().contains_key(&sequence) {
+                debug!("[SYNC] Ignoring unsolicited checkpoint response #{}", sequence);
+                return;
+            }
             self.process_incoming_checkpoint(
                 checkpoint,
                 source_peer_id,
@@ -1480,16 +1733,26 @@ impl SyncManager {
         }
 
         if peer_info.height > stats.height {
-            info!(
-                "[SYNC] Peer {} is ahead at height {} (current: {})",
-                peer_info.peer_id, peer_info.height, stats.height
-            );
-            self.request_missing_checkpoints_from_peer(
-                &peer_info.peer_id,
-                peer_info.height,
-                stats.height,
-            )
-            .await;
+            if peer_is_validator {
+                info!(
+                    "[SYNC] Peer {} is ahead at height {} (current: {})",
+                    peer_info.peer_id, peer_info.height, stats.height
+                );
+                self.request_missing_checkpoints_from_peer(
+                    &peer_info.peer_id,
+                    peer_info.height,
+                    stats.height,
+                )
+                .await;
+            } else {
+                // An unmapped peer's height claim is unverified: do not spend
+                // sync requests on it. Checkpoint transport stays available
+                // through the gossip/response paths if the peer is useful.
+                debug!(
+                    "[SYNC] Peer {} advertises height {} but has no trusted validator mapping; not requesting checkpoints",
+                    peer_info.peer_id, peer_info.height
+                );
+            }
         } else {
             info!(
                 "[SYNC] Peer {} is at height {} (current: {}). We are synced or ahead.",

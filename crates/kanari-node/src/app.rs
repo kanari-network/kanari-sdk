@@ -37,6 +37,18 @@ pub fn default_data_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(home).join(".kanari").join("db").join("kanari-db")
 }
 
+/// One effective data directory for every node component (engine, P2P
+/// identity, peer store, indexer, DAG WAL).
+///
+/// An explicit `--data-dir` wins; otherwise an embedding application's
+/// `KANARI_STATE_DB` is authoritative; only then the CLI default.
+pub fn resolve_data_dir(data_dir: Option<&std::path::Path>) -> std::path::PathBuf {
+    data_dir
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| std::env::var_os("KANARI_STATE_DB").map(std::path::PathBuf::from))
+        .unwrap_or_else(default_data_dir)
+}
+
 fn env_write_guard() -> &'static Mutex<()> {
     static ENV_WRITE_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
     ENV_WRITE_GUARD.get_or_init(|| Mutex::new(()))
@@ -157,16 +169,30 @@ fn configure_engine_environment(
     }
 
     {
-        // Without --data-dir the chain DB still persists (movedb default), so
-        // the DAG WAL must persist too: an ephemeral WAL lets the node re-sign
-        // rounds it already signed after a restart (equivocation evidence).
-        let dir = data_dir.map(std::path::Path::to_path_buf).unwrap_or_else(default_data_dir);
+        // An explicit --data-dir is authoritative. Without it, an embedding
+        // application may already have selected the chain database through
+        // KANARI_STATE_DB; overwriting that with the CLI default would silently
+        // start the node on a different (empty) database. Resolve the base
+        // directory once and only fill in unset companion paths: the DAG WAL
+        // must persist alongside the chain DB (an ephemeral WAL lets the node
+        // re-sign rounds it already signed after a restart), and the Move VM
+        // store must not split away from chain state.
+        let dir = resolve_data_dir(data_dir);
         let dir_str = path_to_env_value(&dir)?;
         // Safety: guarded by the same startup-only contract described above.
         unsafe {
             std::env::set_var("KANARI_STATE_DB", dir_str);
-            std::env::set_var("KANARI_MOVE_VM_DB", dir_str);
-            std::env::set_var("KANARI_DAG_WAL_DIR", dir_str);
+            if data_dir.is_some() {
+                std::env::set_var("KANARI_MOVE_VM_DB", dir_str);
+                std::env::set_var("KANARI_DAG_WAL_DIR", dir_str);
+            } else {
+                if std::env::var_os("KANARI_MOVE_VM_DB").is_none() {
+                    std::env::set_var("KANARI_MOVE_VM_DB", dir_str);
+                }
+                if std::env::var_os("KANARI_DAG_WAL_DIR").is_none() {
+                    std::env::set_var("KANARI_DAG_WAL_DIR", dir_str);
+                }
+            }
         }
     }
 
@@ -562,7 +588,9 @@ fn merge_jwks(
     use kanari_crypto::signatures::zklogin::JwksDocument;
     let mut keys = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for k in fetched.keys.iter().chain(existing.keys.iter()) {
+    // Existing (pinned) keys win on a `kid` collision: a fetched key must
+    // never silently replace a configured trust root.
+    for k in existing.keys.iter().chain(fetched.keys.iter()) {
         let kid = k.kid.clone().unwrap_or_default();
         if !kid.is_empty() && !seen.insert(kid) {
             continue;
@@ -591,10 +619,20 @@ async fn refresh_zklogin_jwks_once() -> Result<()> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "https://www.googleapis.com/oauth2/v3/certs".to_string());
     let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
-    let resp = client.get(&url).send().await?;
+    let mut resp = client.get(&url).send().await?;
     anyhow::ensure!(resp.status().is_success(), "JWKS fetch HTTP {}", resp.status());
-    let bytes = resp.bytes().await?;
-    anyhow::ensure!(bytes.len() <= 256 * 1024, "JWKS response too large");
+    // Stream with a hard cap instead of buffering the whole body first: a
+    // hostile endpoint could otherwise make the node allocate without bound
+    // before the size check ran.
+    const MAX_JWKS_BYTES: usize = 256 * 1024;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        anyhow::ensure!(
+            bytes.len().saturating_add(chunk.len()) <= MAX_JWKS_BYTES,
+            "JWKS response too large"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
     let fetched: kanari_crypto::signatures::zklogin::JwksDocument =
         serde_json::from_slice(&bytes).context("fetched JWKS is not valid JSON")?;
     anyhow::ensure!(!fetched.keys.is_empty(), "fetched JWKS has no keys");
