@@ -347,6 +347,7 @@ module kanari_system::coin_tests_witness {
 
     struct COIN_TESTS_WITNESS has drop {}
 
+    /// Test-only witness constructor.
     public fun new(): COIN_TESTS_WITNESS {
         COIN_TESTS_WITNESS {}
     }
@@ -358,6 +359,7 @@ module kanari_system::coin_tests_witness_v2 {
 
     struct COIN_TESTS_WITNESS_V2 has drop {}
 
+    /// Test-only witness constructor.
     public fun new(): COIN_TESTS_WITNESS_V2 {
         COIN_TESTS_WITNESS_V2 {}
     }
@@ -369,6 +371,7 @@ module kanari_system::coin_tests_witness_nopause {
 
     struct COIN_TESTS_WITNESS_NOPAUSE has drop {}
 
+    /// Test-only witness constructor.
     public fun new(): COIN_TESTS_WITNESS_NOPAUSE {
         COIN_TESTS_WITNESS_NOPAUSE {}
     }

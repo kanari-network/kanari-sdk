@@ -189,6 +189,7 @@ module kanari_system::pay_tests_witness {
 
     struct PAY_TESTS_WITNESS has drop {}
 
+    /// Test-only witness constructor.
     public fun new(): PAY_TESTS_WITNESS {
         PAY_TESTS_WITNESS {}
     }

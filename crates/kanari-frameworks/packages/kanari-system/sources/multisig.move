@@ -1604,6 +1604,7 @@ module kanari_system::multisig_test_coin {
 
     struct MULTISIG_TEST_COIN has drop {}
 
+    /// Test-only witness constructor.
     public fun new(): MULTISIG_TEST_COIN {
         MULTISIG_TEST_COIN {}
     }

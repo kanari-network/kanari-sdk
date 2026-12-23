@@ -566,6 +566,7 @@ module kanari_system::deny_list_tests_witness {
 
     struct DENY_LIST_TESTS_WITNESS has drop {}
 
+    /// Test-only witness constructor.
     public fun new(): DENY_LIST_TESTS_WITNESS {
         DENY_LIST_TESTS_WITNESS {}
     }

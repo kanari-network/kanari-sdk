@@ -245,6 +245,7 @@ module kanari_system::krc_20_witness {
 
     struct KRC_20_WITNESS has drop {}
 
+    /// Test-only witness constructor.
     public fun new(): KRC_20_WITNESS {
         KRC_20_WITNESS {}
     }

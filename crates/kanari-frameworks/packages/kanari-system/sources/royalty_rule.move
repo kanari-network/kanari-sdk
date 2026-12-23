@@ -194,7 +194,7 @@ module kanari_system::royalty_rule {
             transfer::public_transfer(royalty, beneficiary);
         };
 
-        transfer_policy::record_payout<T>(policy, fee);
+        transfer_policy::record_payout<Rule, T>(Rule {}, policy, fee);
         transfer_policy::add_receipt<Rule, T>(Rule {}, policy, request);
     }
 
@@ -492,6 +492,7 @@ module kanari_system::royalty_rule_asset {
 
     struct ROYALTY_RULE_ASSET has key, store, drop {}
 
+    /// Test-only witness constructor.
     public fun new(): ROYALTY_RULE_ASSET {
         ROYALTY_RULE_ASSET {}
     }

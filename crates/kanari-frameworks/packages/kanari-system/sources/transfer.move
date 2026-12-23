@@ -94,7 +94,15 @@ module kanari_system::transfer {
 
     /// Freeze an object (make it immutable).
     /// The object must have `key` and `store`.
-    public native fun freeze_object<T: key>(obj: T);
+    ///
+    /// Kept with its original constraint: changing a published native
+    /// signature is a framework-upgrade incompatibility. Key-only objects use
+    /// [`freeze_object_key`] instead.
+    public native fun freeze_object<T: key + store>(obj: T);
+
+    /// Freeze a key-only object. Added as a new native name so existing
+    /// callers and object layouts stay valid across the upgrade.
+    public native fun freeze_object_key<T: key>(obj: T);
 
     /// Helper to 'freeze' a metadata object returned by currency creation.
     /// Redirects to `freeze_object` native.
@@ -111,7 +119,7 @@ module kanari_system::transfer {
     /// objects without `store` cannot be wrapped, but they can still move
     /// between addresses.
     public fun transfer_object<T: key>(obj: T, recipient: address) {
-        transfer_with_uid(obj, recipient);
+        transfer_with_uid_key(obj, recipient);
     }
 
     /// Entry wrapper for `public_transfer`.
@@ -135,13 +143,19 @@ module kanari_system::transfer {
     }
 
     /// Internal transfer that extracts UID for tracking
-    native fun transfer_with_uid<T: key>(obj: T, recipient: address);
+    native fun transfer_with_uid<T: key + store>(obj: T, recipient: address);
+
+    /// Key-only transfer primitive (new name; the original signature stays).
+    native fun transfer_with_uid_key<T: key>(obj: T, recipient: address);
 
     /// Share an object: anyone can use it as a mutable transaction input.
     /// Unlike `freeze_object` (immutable forever), shared objects stay
     /// mutable but lose single-owner control — the Sui `share_object` model.
     /// The object must have `key` and `store`.
-    public native fun share_object<T: key>(obj: T);
+    public native fun share_object<T: key + store>(obj: T);
+
+    /// Share a key-only object (new native name; original signature stays).
+    public native fun share_object_key<T: key>(obj: T);
 
     /// Helper to share an object. Redirects to `share_object` native.
     public fun public_share_object<T: key + store>(obj: T) {
