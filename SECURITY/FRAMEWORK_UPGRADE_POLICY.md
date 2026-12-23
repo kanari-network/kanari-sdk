@@ -12,27 +12,22 @@ source is retained for reference only) and is out of scope.
 
 ## 2. What is pinned
 
-`load_system_modules::framework::verify_framework_hash` computes a BLAKE3 digest
-over the sorted module manifest:
+`load_system_modules::framework` computes a BLAKE3 digest over the sorted
+module manifest:
 
 ```text
 for each module: "<address>::<name>" NUL blake3(module_bytes) NUL
 framework_hash = blake3(concatenated manifest entries)
 ```
 
-Each framework has its own expected-hash environment variable:
+The pin is **intrinsic**: the hash of framework artifacts loaded from disk is
+compared with the hash of the framework bytecode embedded in the running
+binary. There is no environment variable that can disable or replace this
+check. A node therefore cannot silently run a different framework than the
+release it was built and audited with.
 
-| Framework         | Address | Expected-hash variable               |
-| ----------------- | ------- | ------------------------------------ |
-| Move stdlib       | `0x1`   | `KANARI_FRAMEWORK_EXPECTED_HASH_0X1` |
-| Kanari system     | `0x2`   | `KANARI_FRAMEWORK_EXPECTED_HASH_0X2` |
-| Kanari governance | `0x3`   | `KANARI_FRAMEWORK_EXPECTED_HASH_0X3` |
-
-Startup fails closed when a pinned variable does not match the hash computed
-from the disk artifacts. Without a pin, a hash change is only logged as a
-warning; that is acceptable for local development but **not** for mainnet.
-Set `KANARI_REQUIRE_FRAMEWORK_HASH_PIN=1` on production validators so a missing
-pin fails startup instead of being silently accepted.
+Upgrading the framework on disk requires upgrading the binary too, as one
+coordinated protocol change. Startup fails closed on any mismatch.
 
 The loader also:
 
@@ -54,35 +49,29 @@ The loader also:
 3. **Publish the manifest.** The release manager adds the three hashes and the
    artifact digest to the release notes/`framework-hashes.json`, and the signed
    release workflow signs that file together with the binaries.
-4. **Set all three pins before starting the node.** Example:
-
-   ```powershell
-   $env:KANARI_FRAMEWORK_EXPECTED_HASH_0X1="<signed 0x1 hash>"
-   $env:KANARI_FRAMEWORK_EXPECTED_HASH_0X2="<signed 0x2 hash>"
-   $env:KANARI_FRAMEWORK_EXPECTED_HASH_0X3="<signed 0x3 hash>"
-   ```
+4. **Ship binary and framework artifacts together.** The binary's embedded
+   framework set is the pin; there are no hash environment variables to set.
 
 5. **Coordinate the rollout.** All validators in a committee must run the same
-   framework hash. Stop validators, update artifacts and pins, then restart them
+   binary/framework hash. Stop validators, deploy the release, and restart them
    together before resuming normal transaction load. Do not mix framework
    versions inside one committee: divergent module sets can produce divergent
-   state roots and checkpoint failures.
+   state roots and checkpoint failures. If the change is incompatible with
+   existing object layouts, start from a fresh database or snapshot.
 6. **Verify convergence.** Confirm every node reports the same height,
    transaction count, and state root before re-enabling client traffic.
 
 ## 4. Rollback and downgrade rules
 
-- A downgrade is treated exactly like an upgrade: it changes the hash, so pinned
+- A downgrade is treated exactly like an upgrade: it changes the hash, so
   nodes reject it. This is intentional rollback protection.
-- Rolling back is permitted only to a previously signed hash and only as a
-  coordinated committee action with a verified state snapshot from before the
-  failed upgrade. Update all three pins to that signed hash at the same time.
-- `KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE=1` is a break-glass override for
-  compatibility failures. It requires an incident record, two-operator approval,
-  and a mandatory follow-up upgrade. Never set it in mainnet service
-  configuration.
+- Rolling back is permitted only by deploying the previously signed binary and
+  a verified state snapshot from before the failed upgrade, as a coordinated
+  committee action.
+- There is no runtime override for compatibility failures. An incompatible
+  framework change requires an explicit migration or a fresh database/snapshot.
 - If a node reports a hash mismatch, leave it stopped. Do not "fix" it by
-  unsetting the pin on a production validator.
+  mixing binaries or framework artifacts.
 
 ## 5. Evidence required for audit
 

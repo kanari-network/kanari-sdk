@@ -37,10 +37,10 @@ with priority on:
   final state-root convergence.
 - Crash/restart tests for the state-commit/checkpoint-metadata window and
   snapshot export/restore.
-- Framework upgrade evidence: changed on-disk bytecode must fail startup when
-  `KANARI_FRAMEWORK_EXPECTED_HASH_0X1`, `_0X2`, or `_0X3` is pinned to the old
-  hash; validators must not silently accept a downgrade or load divergent
-  module sets. See `SECURITY/FRAMEWORK_UPGRADE_POLICY.md`.
+- Framework upgrade evidence: changed on-disk bytecode must fail startup because
+  it no longer matches the framework set embedded in the binary; validators must
+  not silently accept a downgrade or load divergent module sets. See
+  `SECURITY/FRAMEWORK_UPGRADE_POLICY.md`.
 - Release evidence: signed artifacts, SBOM, and provenance must verify to the
   tagged commit. See `SECURITY/RELEASE_SIGNING_POLICY.md`.
 

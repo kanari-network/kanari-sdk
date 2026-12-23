@@ -45,7 +45,7 @@ cargo test -p kanari-move-runtime-v2 --lib
 | 5 | Low | Mempool | zkLogin admission was recorded before the whole batch passed validation, locking valid transactions out after a later rejection. | Admission recorded only after full batch validation. |
 | 6 | Low | Mempool | Pending transactions were persisted one-by-one; a partial failure left on-disk entries for a batch reported as failed. | One atomic write batch before the in-memory commit. |
 | 7 | Medium | Consensus | A committed Mysticeti batch that failed to finalize was acked and silently dropped, diverging the node from the network. | Only the successfully finalized prefix is acked; the failed batch stays pending and is retried, with a loud error. |
-| 8 | Low | Move runtime | Framework hash pinning was opt-in with no way to require it. | `KANARI_REQUIRE_FRAMEWORK_HASH_PIN=1` fails startup when a pin is missing; documented in `FRAMEWORK_UPGRADE_POLICY.md`. |
+| 8 | Low | Move runtime | Framework hash pinning was opt-in with no way to require it. | Disk framework artifacts are pinned intrinsically to the bytecode embedded in the binary; no environment override exists. Documented in `FRAMEWORK_UPGRADE_POLICY.md`. |
 | 9 | Low | Deployment | Container runtime ran as root. | Distroless `:nonroot`, data-dir ownership seeded; compose RPC host port bound to `127.0.0.1`. |
 | 10 | Low | Supply chain | GitHub Actions were pinned by mutable tag. | Every `uses:` is pinned to a commit SHA across all workflows. |
 
@@ -62,9 +62,9 @@ cargo test -p kanari-move-runtime-v2 --lib
 - **GitHub object retention**: after a history rewrite, unreachable objects may
   remain retrievable by SHA on the hosting side until garbage collection; the
   hosting provider must be asked to purge them.
-- **Framework hash pinning** remains opt-in: production validators must set the
-  three `KANARI_FRAMEWORK_EXPECTED_HASH_0X*` variables and
-  `KANARI_REQUIRE_FRAMEWORK_HASH_PIN=1`.
+- **Framework hash pinning** is intrinsic: on-disk framework artifacts must
+  match the set embedded in the running binary. Incompatible upgrades require a
+  fresh database or snapshot; there is no runtime override.
 - **Unmaintained dependencies**: `bincode` and `chrono` carry unmaintained
   advisories (documented in `deny.toml`), not known vulnerabilities.
 
