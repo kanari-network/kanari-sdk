@@ -265,9 +265,7 @@ fn test_validate_detects_corrupted_entry_via_helper() {
     let mut keystore = Keystore::new();
     let invalid: EncryptedData = serde_json::from_value(serde_json::json!({
         "ciphertext": "not-base64",
-        "ciphertext_array": [],
         "nonce": "",
-        "nonce_array": [],
         "salt": ""
     }))
     .unwrap();

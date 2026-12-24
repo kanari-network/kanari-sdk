@@ -310,9 +310,8 @@ fn test_legacy_array_format_is_rejected() {
         "salt": "c2FsdA==",
         "version": 2
     });
-    let data: EncryptedData = serde_json::from_value(legacy).expect("shape deserializes");
-    let err = decrypt_data(&data, "password").unwrap_err();
-    assert!(matches!(err, EncryptionError::InvalidFormat(_)));
+    let err = serde_json::from_value::<EncryptedData>(legacy).unwrap_err();
+    assert!(err.to_string().contains("unknown field"));
 }
 
 #[test]
