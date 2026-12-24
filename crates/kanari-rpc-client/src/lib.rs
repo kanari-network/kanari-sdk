@@ -432,7 +432,7 @@ mod tests {
         assert!(token_transport_is_safe("https://node.example"));
         assert!(token_transport_is_safe("http://127.0.0.1:6767"));
         assert!(token_transport_is_safe("http://[::1]:6767"));
-        assert!(token_transport_is_safe("http://192.168.1.100:19001"));
+        assert!(!token_transport_is_safe("http://192.168.1.100:19001"));
         assert!(!token_transport_is_safe("http://localhost:8080@evil.com/"));
         assert!(!token_transport_is_safe("http://node.example.com"));
         assert!(!token_transport_is_safe("http://8.8.8.8:19001"));
