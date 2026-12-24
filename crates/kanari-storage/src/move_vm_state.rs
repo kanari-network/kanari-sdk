@@ -64,10 +64,13 @@ impl MoveVMState {
     /// their framework set is the embedded one and no checkpoint boundary
     /// separates the write from the state that reads it.
     pub fn should_stage_framework_updates(&self) -> Result<bool> {
-        // Disabled: restart supply validation still cannot see every staged
-        // system module reliably. Direct framework writes are correct; a
-        // half-visible staging layer is not.
-        Ok(false)
+        // A disk-backed store with an initialized module set has a checkpoint
+        // boundary and must stage replacements until that boundary commits.
+        // Fresh/in-memory stores still need direct writes during genesis.
+        if self.store.is_in_memory() {
+            return Ok(false);
+        }
+        Ok(!self.get_all_module_ids()?.is_empty())
     }
 
     /// Effective staged value for a canonical key: `Some(Some(bytes))` for a
@@ -89,8 +92,13 @@ impl MoveVMState {
     /// mutating canonical state immediately.
     pub fn stage_framework_module(&self, module_id: &ModuleId, blob: &[u8]) -> Result<()> {
         let key = Self::module_key(module_id);
-        self.store.save(&Self::pending_set_key(key.as_bytes()), blob)?;
-        self.store.delete(&Self::pending_del_key(key.as_bytes()))?;
+        // Publish the replacement and remove the opposite tombstone in one
+        // backend transaction. Two separate writes create a crash window in
+        // which recovery could observe an ambiguous staged state.
+        let set_key = Self::pending_set_key(key.as_bytes());
+        let del_key = Self::pending_del_key(key.as_bytes());
+        let encoded = bcs::to_bytes(&blob.to_vec())?;
+        self.store.apply_raw_changes(&[(set_key, encoded)], &[del_key])?;
         self.invalidate_read_cache_keys([key.as_bytes()]);
         Ok(())
     }
@@ -99,8 +107,10 @@ impl MoveVMState {
     pub fn stage_framework_delete(&self, module_id: &ModuleId) -> Result<()> {
         let key = Self::module_key(module_id);
         let marker: &[u8] = &[];
-        self.store.save(&Self::pending_del_key(key.as_bytes()), marker)?;
-        self.store.delete(&Self::pending_set_key(key.as_bytes()))?;
+        let set_key = Self::pending_set_key(key.as_bytes());
+        let del_key = Self::pending_del_key(key.as_bytes());
+        let encoded = bcs::to_bytes(&marker.to_vec())?;
+        self.store.apply_raw_changes(&[(del_key, encoded)], &[set_key])?;
         self.invalidate_read_cache_keys([key.as_bytes()]);
         Ok(())
     }
@@ -134,9 +144,7 @@ impl MoveVMState {
     pub fn clear_pending_framework_updates(&self) -> Result<()> {
         let mut keys = self.store.list_raw_keys_with_prefix(Self::PENDING_FRAMEWORK_SET_PREFIX)?;
         keys.extend(self.store.list_raw_keys_with_prefix(Self::PENDING_FRAMEWORK_DEL_PREFIX)?);
-        for key in keys {
-            self.store.delete(&key)?;
-        }
+        self.store.apply_raw_changes(&[], &keys)?;
         self.invalidate_module_read_cache();
         Ok(())
     }

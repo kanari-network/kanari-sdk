@@ -138,17 +138,9 @@ impl StateManager {
         });
         self.apply_explicit_native_burn(changeset.native_burn_amount, native_cap_updated)?;
 
-        // Optional strict object-derived audit (diagnostic only).
-        // Checkpoint prepare performs strict object-derived supply validation on
-        // the candidate before commit; keep this full scan opt-in to avoid
-        // hot-path overhead.
-        // Diagnostic-only: compiled out of release behavior (the checkpoint
-        // boundary owns strict supply validation).
-        let post_apply_audit =
-            cfg!(debug_assertions) && crate::config::RuntimeConfig::get().post_apply_supply_audit;
-        if post_apply_audit && let Err(error) = self.validate_no_lost_tokens() {
-            log::warn!("Post-apply supply audit: {error}");
-        }
+        // No post-apply supply audit here: the checkpoint boundary owns
+        // strict supply validation, and a per-apply full scan is pure
+        // hot-path overhead (removed with its env toggle).
 
         // Apply Move writes, dynamic fields and access versions.
         self.apply_move_writes(changeset)?;

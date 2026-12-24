@@ -78,6 +78,19 @@ pub struct SetupCircuit {
     pub out_transcript: Option<String>,
 }
 
+/// Write bytes to a new file without overwriting an existing path.
+fn write_new_file(path: &str, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let path_ref = std::path::Path::new(path);
+    let mut file =
+        std::fs::OpenOptions::new().write(true).create_new(true).open(path_ref).with_context(
+            || format!("cannot create {path} (refusing to overwrite existing file)"),
+        )?;
+    file.write_all(bytes).with_context(|| format!("cannot write {path}"))?;
+    file.sync_all().with_context(|| format!("cannot sync {path}"))?;
+    Ok(())
+}
+
 impl SetupCircuit {
     pub fn execute(&self) -> Result<()> {
         anyhow::ensure!(!self.aud.is_empty(), "pass --aud <oauth-client-id>");
@@ -90,11 +103,9 @@ impl SetupCircuit {
         let (pk, vk) = setup_binding_circuit(self.iss.as_bytes(), self.aud.as_bytes(), &mut rng)
             .map_err(|e| anyhow::anyhow!("setup failed: {e:?}"))?;
         let pk_bytes = proving_key_to_bytes(&pk).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        std::fs::write(&self.out_pk, &pk_bytes)
-            .with_context(|| format!("cannot write {}", self.out_pk))?;
+        write_new_file(&self.out_pk, &pk_bytes)?;
         let vk_bytes = vk_to_bytes(&vk).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        std::fs::write(&self.out_vk, &vk_bytes)
-            .with_context(|| format!("cannot write {}", self.out_vk))?;
+        write_new_file(&self.out_vk, &vk_bytes)?;
         eprintln!(
             "wrote PK ({} bytes) and VK ({} bytes); VK sha256 = {}",
             pk_bytes.len(),
@@ -175,11 +186,12 @@ impl SetupCircuit {
             .out_transcript
             .clone()
             .unwrap_or_else(|| format!("{}.transcript.json", self.out_vk));
-        std::fs::write(
+        write_new_file(
             &transcript_path,
-            serde_json::to_string_pretty(&transcript).context("cannot serialize transcript")?,
-        )
-        .with_context(|| format!("cannot write {transcript_path}"))?;
+            serde_json::to_string_pretty(&transcript)
+                .context("cannot serialize transcript")?
+                .as_bytes(),
+        )?;
         eprintln!("wrote ceremony transcript: {transcript_path}");
         Ok(())
     }
@@ -300,8 +312,7 @@ pub(crate) fn prove_for_session(
         package.vk_hash_hex = hex::encode(fp);
         package.vk_hex = hex::encode(vk_bytes);
     }
-    std::fs::write(out, serde_json::to_string_pretty(&package)?)
-        .with_context(|| format!("cannot write {out}"))?;
+    write_new_file(out, serde_json::to_string_pretty(&package)?.as_bytes())?;
     eprintln!("proof package written to {out}");
     if package.vk_hash_hex.is_empty() {
         eprintln!(

@@ -22,11 +22,8 @@ impl super::BlockchainEngine {
         serial_execution: bool,
         fail_hard: bool,
     ) -> Result<(usize, usize, Vec<TransactionEffects>)> {
-        let estimation_window = if Self::blockstm_estimation_enabled() {
-            Some(Self::blockstm_estimation_initial_window())
-        } else {
-            None
-        };
+        // Estimation is always on (fixed initial window; adapted per wave).
+        let estimation_window = Some(Self::blockstm_estimation_initial_window());
         self.execute_tx_waves_parallel_with_estimation(
             transactions,
             state_arc,

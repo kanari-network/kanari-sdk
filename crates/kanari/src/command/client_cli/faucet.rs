@@ -1,7 +1,7 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::command::common::get_rpc_endpoint;
+use crate::command::common::{get_rpc_endpoint, read_secret_opt};
 use crate::command::rpc_helpers::{should_wait_for_commit, wait_for_transaction_commit};
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -38,10 +38,16 @@ pub struct Faucet {
 impl Faucet {
     pub async fn execute(&self) -> Result<()> {
         let rpc = get_rpc_endpoint(self.rpc_endpoint.clone());
+        let dev_password = read_secret_opt(
+            self.dev_password.clone(),
+            "dev password",
+            "KANARI_PASSWORD",
+            "Dev wallet password: ",
+        )?;
 
         let status = kanari_faucet::request_from_dev(
             self.dev_address.as_deref(),
-            self.dev_password.as_deref(),
+            Some(&dev_password),
             self.to.as_deref(),
             &self.amount,
             &rpc,

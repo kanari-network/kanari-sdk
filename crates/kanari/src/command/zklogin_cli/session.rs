@@ -13,6 +13,29 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const SESSION_VERSION: u32 = 1;
+const ENCRYPTED_SESSION_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EncryptedSessionFile {
+    version: u32,
+    encrypted: kanari_crypto::encryption::EncryptedData,
+}
+
+fn session_password_from_env_or_prompt(confirm: bool) -> Result<String> {
+    if let Ok(pw) = std::env::var("KANARI_ZKLOGIN_SESSION_PASSWORD") {
+        anyhow::ensure!(!pw.is_empty(), "KANARI_ZKLOGIN_SESSION_PASSWORD is empty");
+        return Ok(pw);
+    }
+    let pw = rpassword::prompt_password("zkLogin session password: ")
+        .context("failed to read session password")?;
+    anyhow::ensure!(!pw.is_empty(), "session password cannot be empty");
+    if confirm {
+        let confirm_pw = rpassword::prompt_password("Confirm zkLogin session password: ")
+            .context("failed to read session password confirmation")?;
+        anyhow::ensure!(pw == confirm_pw, "session passwords do not match");
+    }
+    Ok(pw)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZkLoginSession {
@@ -57,11 +80,34 @@ pub(crate) fn session_path_in(dir: &std::path::Path, address: &str) -> Result<Pa
     Ok(dir.join(format!("{safe}.json")))
 }
 
-pub fn save_session(session: &ZkLoginSession) -> Result<PathBuf> {
-    save_session_in(&session_dir()?, session)
+fn read_session_file(path: &std::path::Path) -> Result<String> {
+    const MAX_SESSION_BYTES: u64 = 1024 * 1024;
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("cannot inspect {}", path.display()))?;
+    anyhow::ensure!(!metadata.file_type().is_symlink(), "session file must not be a symlink");
+    anyhow::ensure!(metadata.is_file(), "session path is not a regular file");
+    anyhow::ensure!(metadata.len() <= MAX_SESSION_BYTES, "session file is too large");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = metadata.permissions().mode();
+        anyhow::ensure!(
+            mode & 0o077 == 0,
+            "session file permissions are too open ({mode:o}); expected owner-only"
+        );
+    }
+    std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
 }
 
-pub(crate) fn save_session_in(dir: &std::path::Path, session: &ZkLoginSession) -> Result<PathBuf> {
+pub fn save_session(session: &ZkLoginSession) -> Result<PathBuf> {
+    save_session_in(&session_dir()?, session, None)
+}
+
+pub(crate) fn save_session_in(
+    dir: &std::path::Path,
+    session: &ZkLoginSession,
+    password: Option<&str>,
+) -> Result<PathBuf> {
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     #[cfg(unix)]
     {
@@ -70,9 +116,23 @@ pub(crate) fn save_session_in(dir: &std::path::Path, session: &ZkLoginSession) -
             .context("cannot restrict session directory permissions")?;
     }
     let path = session_path_in(dir, &session.address)?;
-    let json = serde_json::to_string_pretty(session).context("cannot serialize session")?;
-    // Create with the restrictive mode atomically on Unix instead of writing
-    // with the umask and chmod-ing afterwards.
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        anyhow::ensure!(!meta.file_type().is_symlink(), "session file must not be a symlink");
+        anyhow::ensure!(meta.is_file(), "session path is not a regular file");
+    }
+
+    let password = match password {
+        Some(pw) => pw.to_string(),
+        None => session_password_from_env_or_prompt(true)?,
+    };
+    let plaintext = serde_json::to_vec(session).context("cannot serialize session")?;
+    let encrypted = kanari_crypto::encryption::encrypt_data(&plaintext, &password)
+        .map_err(|e| anyhow::anyhow!("cannot encrypt session: {e}"))?;
+    let wrapper = EncryptedSessionFile { version: ENCRYPTED_SESSION_VERSION, encrypted };
+    let json =
+        serde_json::to_string_pretty(&wrapper).context("cannot serialize encrypted session")?;
+
+    let tmp = path.with_extension("json.tmp");
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -80,59 +140,113 @@ pub(crate) fn save_session_in(dir: &std::path::Path, session: &ZkLoginSession) -
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file =
-        options.open(&path).with_context(|| format!("cannot open {}", path.display()))?;
+    let mut file = options.open(&tmp).with_context(|| format!("cannot open {}", tmp.display()))?;
     use std::io::Write as _;
-    file.write_all(json.as_bytes()).with_context(|| format!("cannot write {}", path.display()))?;
+    file.write_all(json.as_bytes()).with_context(|| format!("cannot write {}", tmp.display()))?;
+    file.sync_all().with_context(|| format!("cannot sync {}", tmp.display()))?;
+    drop(file);
+
     #[cfg(windows)]
     {
         let user = kanari_crypto::keystore::current_windows_account_name()
             .map_err(|error| anyhow::anyhow!("cannot resolve Windows account: {error}"))?;
         let status = std::process::Command::new("icacls")
-            .arg(&path)
+            .arg(&tmp)
             .args(["/inheritance:r", "/grant:r"])
             .arg(format!("{user}:F"))
             .status()
             .context("cannot run icacls for session file")?;
         anyhow::ensure!(status.success(), "cannot restrict session file ACL");
     }
+
+    std::fs::rename(&tmp, &path)
+        .with_context(|| format!("cannot atomically replace {}", path.display()))?;
     Ok(path)
 }
 
 pub fn load_session(address: &str) -> Result<ZkLoginSession> {
-    load_session_in(&session_dir()?, address)
+    load_session_in(&session_dir()?, address, None)
 }
 
-pub(crate) fn load_session_in(dir: &std::path::Path, address: &str) -> Result<ZkLoginSession> {
+pub(crate) fn load_session_in(
+    dir: &std::path::Path,
+    address: &str,
+    password: Option<&str>,
+) -> Result<ZkLoginSession> {
     let path = session_path_in(dir, address)?;
-    let json = std::fs::read_to_string(&path).with_context(|| {
+    let json = read_session_file(&path).with_context(|| {
         format!("no session at {} (run `kanari zklogin login` first)", path.display())
     })?;
-    serde_json::from_str(&json).context("session file is corrupt")
+    let wrapper: EncryptedSessionFile =
+        serde_json::from_str(&json).context("session file is corrupt or unsupported")?;
+    anyhow::ensure!(
+        wrapper.version == ENCRYPTED_SESSION_VERSION,
+        "unsupported encrypted zkLogin session version {} (expected {})",
+        wrapper.version,
+        ENCRYPTED_SESSION_VERSION
+    );
+    let password = match password {
+        Some(pw) => pw.to_string(),
+        None => session_password_from_env_or_prompt(false)?,
+    };
+    let plaintext = kanari_crypto::encryption::decrypt_data(&wrapper.encrypted, &password)
+        .map_err(|_| {
+            anyhow::anyhow!("cannot decrypt zkLogin session (wrong password or corrupt file)")
+        })?;
+    let session: ZkLoginSession =
+        serde_json::from_slice(&plaintext).context("decrypted session payload is corrupt")?;
+    anyhow::ensure!(
+        session.version == SESSION_VERSION,
+        "unsupported zkLogin session payload version {}",
+        session.version
+    );
+    Ok(session)
 }
 
 /// Most recently obtained session (by `obtained_at_unix`), if any.
 pub fn latest_session() -> Result<Option<ZkLoginSession>> {
-    latest_session_in(&session_dir()?)
+    latest_session_in(&session_dir()?, None)
 }
 
-pub(crate) fn latest_session_in(dir: &std::path::Path) -> Result<Option<ZkLoginSession>> {
+pub(crate) fn latest_session_in(
+    dir: &std::path::Path,
+    password: Option<&str>,
+) -> Result<Option<ZkLoginSession>> {
     let mut best: Option<ZkLoginSession> = None;
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return Ok(None),
     };
+    let mut password: Option<String> = password.map(|p| p.to_string());
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(json) = std::fs::read_to_string(&path) else {
+        let Ok(json) = read_session_file(&path) else {
             continue;
         };
-        let Ok(session): Result<ZkLoginSession, _> = serde_json::from_str(&json) else {
+        let Ok(wrapper) = serde_json::from_str::<EncryptedSessionFile>(&json) else {
+            continue; // legacy/unknown files are ignored here
+        };
+        if wrapper.version != ENCRYPTED_SESSION_VERSION {
+            continue;
+        }
+        if password.is_none() {
+            password = Some(session_password_from_env_or_prompt(false)?);
+        }
+        let Some(pw) = password.as_deref() else {
             continue;
         };
+        let Ok(plaintext) = kanari_crypto::encryption::decrypt_data(&wrapper.encrypted, pw) else {
+            continue;
+        };
+        let Ok(session) = serde_json::from_slice::<ZkLoginSession>(&plaintext) else {
+            continue;
+        };
+        if session.version != SESSION_VERSION {
+            continue;
+        }
         let newer =
             best.as_ref().map(|b| session.obtained_at_unix > b.obtained_at_unix).unwrap_or(true);
         if newer {

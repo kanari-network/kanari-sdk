@@ -14,7 +14,6 @@ use std::sync::OnceLock;
 /// each accessor.
 #[derive(Debug, Clone, Default)]
 pub struct EngineConfig {
-    pub blockstm_estimation: bool,
     pub checkpoint_finalize_profile: bool,
     pub checkpoint_metadata_profile: bool,
     pub checkpoint_prepare_profile: bool,
@@ -35,7 +34,6 @@ impl EngineConfig {
     pub fn from_env() -> Self {
         use kanari_types::env::env_flag;
         Self {
-            blockstm_estimation: env_flag("KANARI_BLOCKSTM_ESTIMATION"),
             checkpoint_finalize_profile: env_flag("KANARI_CHECKPOINT_FINALIZE_PROFILE"),
             checkpoint_metadata_profile: env_flag("KANARI_CHECKPOINT_METADATA_PROFILE"),
             checkpoint_prepare_profile: env_flag("KANARI_CHECKPOINT_PREPARE_PROFILE"),
@@ -70,7 +68,6 @@ impl EngineConfig {
     #[allow(clippy::match_same_arms)]
     pub fn flag(&self, name: &str) -> Option<bool> {
         Some(match name {
-            "KANARI_BLOCKSTM_ESTIMATION" => self.blockstm_estimation,
             "KANARI_CHECKPOINT_FINALIZE_PROFILE" => self.checkpoint_finalize_profile,
             "KANARI_CHECKPOINT_METADATA_PROFILE" => self.checkpoint_metadata_profile,
             "KANARI_CHECKPOINT_PREPARE_PROFILE" => self.checkpoint_prepare_profile,
@@ -91,7 +88,8 @@ mod tests {
     #[test]
     fn flag_lookup_covers_known_names_and_falls_back_for_unknown() {
         let config = super::EngineConfig::default();
-        assert_eq!(config.flag("KANARI_BLOCKSTM_ESTIMATION"), Some(false));
+        // Estimation is unconditionally on; the old env toggle is gone.
+        assert_eq!(config.flag("KANARI_BLOCKSTM_ESTIMATION"), None);
         assert_eq!(config.flag("KANARI_UNKNOWN_FLAG"), None);
         // Removed safety-check bypass knobs must not be recognized.
         assert_eq!(config.flag("KANARI_OWNED_FASTPATH_STRICT_FINALIZE"), None);

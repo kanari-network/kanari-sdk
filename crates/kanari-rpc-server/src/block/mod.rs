@@ -13,6 +13,7 @@ use serde_json;
 
 const MAX_CANONICAL_SNAPSHOT_ENTRIES: usize = 1_000;
 const MAX_CANONICAL_COMPARE_ENTRIES: usize = 1_000;
+const EXPENSIVE_RPC_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 static EXPENSIVE_RPC_PERMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 pub(crate) fn try_acquire_expensive_rpc(
@@ -24,6 +25,24 @@ pub(crate) fn try_acquire_expensive_rpc(
             "Another expensive diagnostic request is already running; retry later",
         ))
     })
+}
+
+/// Wait briefly for the expensive-RPC slot. The wait is bounded to avoid an
+/// unbounded queue of parked handlers (DoS).
+pub(crate) async fn acquire_expensive_rpc(
+    id: u64,
+) -> Result<tokio::sync::SemaphorePermit<'static>, Box<RpcResponse>> {
+    if let Ok(permit) = EXPENSIVE_RPC_PERMIT.try_acquire() {
+        return Ok(permit);
+    }
+    match tokio::time::timeout(EXPENSIVE_RPC_WAIT, EXPENSIVE_RPC_PERMIT.acquire()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) => Err(Box::new(internal_error_response(id, "expensive RPC limiter is closed"))),
+        Err(_) => Err(Box::new(invalid_params_response(
+            id,
+            "Another expensive diagnostic request is already running; retry later",
+        ))),
+    }
 }
 
 fn parse_height(id: u64, params: &serde_json::Value) -> Result<u64, Box<RpcResponse>> {
@@ -101,6 +120,10 @@ pub async fn handle_get_block_height(state: &RpcServerState, request: &RpcReques
 
 /// Handle get stats request
 pub async fn handle_get_stats(state: &RpcServerState, request: &RpcRequest) -> RpcResponse {
+    let _permit = match acquire_expensive_rpc(request.id).await {
+        Ok(permit) => permit,
+        Err(response) => return *response,
+    };
     let stats = match state.engine.try_get_stats() {
         Ok(stats) => stats,
         Err(error) => {

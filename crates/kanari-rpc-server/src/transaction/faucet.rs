@@ -7,18 +7,20 @@
 //! 5 USD mint through `kanari_buildCallFunction`, signs it with the sponsor
 //! key, then submits it through `kanari_callFunction`. One transaction mints
 //! exactly 100 USD as a single `Coin<USD>` object straight to that address
-//! through the permissionless `0x2::usd::mint` entry (shared
-//! `TreasuryCap`, no allowlist).
+//! through the issuer-gated `0x2::usd::mint` entry: the `TreasuryCap<USD>`
+//! is owned by the genesis dev wallet, so the sponsor key below must BE
+//! that wallet's key — `build_object_input` fails fast otherwise.
 //!
 //! Gas reality check: every transaction needs gas, so a node-side sponsor
 //! pays execution gas from its own KANARI (funded once by the operator).
-//! That is the ONLY key involved — claimants hold no key and enter no
-//! password. This module never touches `kanari-faucet` (no dev wallet, no
-//! transfer/consolidation logic).
+//! Claimants hold no key and enter no password. This module never touches
+//! `kanari-faucet` (no transfer/consolidation logic).
 //!
 //! Environment (on the node process):
 //! - `FAUCET_SPONSOR_KEY` (required to enable): K256 private key that pays
-//!   gas. Fund it once with a little KANARI.
+//!   gas AND owns the `TreasuryCap<USD>` (the genesis dev wallet on
+//!   devnet — any other key fails cap-input ownership). Fund it once with
+//!   a little KANARI.
 //! - `FAUCET_COOLDOWN_SECS` (optional): per-address cooldown, default `86400` (24h).
 //! - `FAUCET_IP_COOLDOWN_SECS` (optional): per-IP cooldown, defaults to the
 //!   per-address cooldown. Both must expire before the same client can claim
@@ -199,16 +201,17 @@ fn valid_address(address: &str) -> bool {
         && address[2..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Shared `TreasuryCap<USD>` object id (the permissionless mint authority).
-fn shared_cap_id(state: &RpcServerState) -> Result<kanari_rpc_api::ObjectInfo> {
-    // Canonical shared-cap object type gating the permissionless mint.
+/// Owned `TreasuryCap<USD>` object (the issuer mint authority, held by the
+/// genesis dev wallet — the same wallet `FAUCET_SPONSOR_KEY` must belong to).
+fn treasury_cap_id(state: &RpcServerState) -> Result<kanari_rpc_api::ObjectInfo> {
+    // Canonical cap object type gating the issuer mint.
     let wanted = CoinModule::treasury_cap_type(USD_COIN);
     let objects = state
         .engine
         .query_objects(None, None, Some(&wanted), None, None)
         .context("Failed to query USD treasury cap")?;
     objects.into_iter().next().with_context(|| {
-        format!("No shared {wanted} object found (was usd::init run at genesis on a fresh devnet?)")
+        format!("No {wanted} object found (was usd::init run at genesis on a fresh devnet?)")
     })
 }
 
@@ -330,7 +333,7 @@ async fn execute_claim(
     recipient: &str,
     client_ip: Option<&str>,
 ) -> Result<Vec<Vec<u8>>, ClaimError> {
-    // Serialize claims because they mutate the same shared cap AND so the
+    // Serialize claims because they mutate the same treasury cap AND so the
     // cooldown check + record is atomic: checking before this lock let
     // concurrent requests for one key all pass and mint.
     let _guard = service.claim_lock.lock().await;
@@ -380,7 +383,7 @@ async fn execute_claim(
             )));
         }
     }
-    let cap = shared_cap_id(state).map_err(ClaimError::Failed)?;
+    let cap = treasury_cap_id(state).map_err(ClaimError::Failed)?;
     // Reserve the cooldown before minting: the claim lock serializes claims,
     // so a concurrent request must observe the reservation even while the
     // first submission is still in flight. Released again if the mint fails.

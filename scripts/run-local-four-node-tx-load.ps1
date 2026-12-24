@@ -21,6 +21,9 @@ param(
     [ValidateRange(1, 300)]
     [int]$RootSyncTimeoutSec = 60,
 
+    [ValidateSet('release', 'debug')]
+    [string]$BuildProfile = 'release',
+
     [switch]$SkipBuild
 )
 
@@ -33,7 +36,7 @@ $KeystorePath = $envConfig.KeystorePath
 $Password = $envConfig.Password
 
 $repoRoot = Resolve-KanariFourNodeRoot -ScriptDirectory $PSScriptRoot
-$exePaths = Get-KanariFourNodeExePaths -RepoRoot $repoRoot
+$exePaths = Get-KanariFourNodeExePaths -RepoRoot $repoRoot -BuildProfile $BuildProfile
 $nodeExe = $exePaths.NodeExe
 $kanariExe = $exePaths.KanariExe
 $run = New-KanariFourNodeRunRoot -RepoRoot $repoRoot -Prefix 'four-node-tx-load'

@@ -79,6 +79,25 @@ impl super::BlockchainEngine {
         // advances at checkpoint commit, so executions in a checkpoint
         // all observe the previous checkpoint's epoch.
         let epoch = self.blockchain_read().epoch();
+        // Consensus-committed txs never pass through mempool admission.
+        // Re-check gas shape here so a Byzantine authority cannot submit
+        // gas_price=0 (free, unbounded VM work) or an absurd gas limit.
+        // The limit bound mirrors mempool admission exactly (audit #1).
+        if tx.gas_price() > kanari_types::gas::MAX_GAS_PRICE
+            || !kanari_types::gas::gas_price_is_valid(tx.gas_price())
+            || tx.gas_limit() > kanari_types::protocol::MAX_TRANSACTION_GAS_LIMIT
+        {
+            return kanari_adapter::failed_changeset_for_error(
+                self.genesis_addresses.dao(),
+                tx,
+                state_arc,
+                &anyhow::anyhow!(
+                    "invalid gas parameters: limit={} price={}",
+                    tx.gas_limit(),
+                    tx.gas_price()
+                ),
+            );
+        }
         if let Transaction::Programmable { commands, .. } = tx {
             let mut changeset = kanari_adapter::execute_programmable_commands(
                 runtime,

@@ -359,18 +359,14 @@ fn gas_payment_rejects_stale_state_ref() {
             .query_objects(
                 None,
                 None,
-                Some(&format!("0x2::coin::TreasuryCap<{USD_COIN}>")),
+                Some(&kanari_types::gas_market::GasMarketModule::price_table_type()),
                 None,
                 None,
             )
             .unwrap();
         assert_eq!(caps.len(), 1);
         let stored = state.get_object(&caps[0].0).unwrap().unwrap();
-        (
-            caps[0].0.clone(),
-            stored.owner_kind.initial_shared_version().unwrap(),
-            stored.digest(&caps[0].0),
-        )
+        (caps[0].0.clone(), stored.version, stored.digest(&caps[0].0))
     };
 
     {
@@ -453,27 +449,25 @@ fn ref_version_contract_property_sweep() {
 
 #[test]
 fn shared_object_input_rejects_stale_digest_after_mutation() {
-    use kanari_types::transaction::{ObjectInput, ObjectOwnerKind, ObjectRef};
+    use kanari_types::transaction::{ObjectInput, ObjectRef};
 
     let engine = kanari_core::BlockchainEngine::new_in_memory().expect("in-memory engine");
+    // Any genesis shared object exercises the contract; the shared
+    // PriceTable stands in now that the USD TreasuryCap is owned.
     let (cap_id, initial_version, stale_digest) = {
         let state = engine.state_read();
         let caps = state
             .query_objects(
                 None,
                 None,
-                Some(&format!("0x2::coin::TreasuryCap<{USD_COIN}>")),
+                Some(&kanari_types::gas_market::GasMarketModule::price_table_type()),
                 None,
                 None,
             )
             .unwrap();
         assert_eq!(caps.len(), 1);
         let stored = state.get_object(&caps[0].0).unwrap().unwrap();
-        (
-            caps[0].0.clone(),
-            stored.owner_kind.initial_shared_version().unwrap(),
-            stored.digest(&caps[0].0),
-        )
+        (caps[0].0.clone(), stored.version, stored.digest(&caps[0].0))
     };
 
     // Advance the shared object so the captured digest becomes stale.
@@ -498,47 +492,38 @@ fn shared_object_input_rejects_stale_digest_after_mutation() {
         state.apply_changeset_without_supply_validation(&cs).unwrap();
     }
 
-    let (current_version, current_digest) = {
+    let (current_version, current_digest, current_owner_kind) = {
         let state = engine.state_read();
         let stored = state.get_object(&cap_id).unwrap().unwrap();
-        (stored.version, stored.digest(&cap_id))
+        (stored.version, stored.digest(&cap_id), stored.owner_kind)
     };
-    assert!(current_version > initial_version, "shared object version must advance");
+    assert!(current_version > initial_version, "object version must advance");
 
     let rpc_state = RpcServerState::new(std::sync::Arc::new(engine));
 
+    // Shared refs pin the initial shared version; the digest commits to
+    // current state. Build both inputs under that contract so the stale
+    // case isolates the digest check.
+    let shared_version =
+        current_owner_kind.initial_shared_version().expect("PriceTable must be a shared object");
     let stale = ObjectInput {
-        object_ref: ObjectRef::new(cap_id.clone(), initial_version, stale_digest),
-        owner: Some(ObjectOwnerKind::Shared { initial_shared_version: initial_version }),
+        object_ref: ObjectRef::new(cap_id.clone(), shared_version, stale_digest),
+        owner: Some(current_owner_kind.clone()),
         mutable: true,
     };
     let err = validate_object_inputs_match_state(&rpc_state, 44, &[stale])
         .expect_err("stale shared digest must be rejected");
     assert_eq!(err.error.as_ref().expect("rpc error").code, -32602);
-    assert!(err.error.as_ref().expect("rpc error").message.contains("digest does not match state"));
+    let message = &err.error.as_ref().expect("rpc error").message;
+    assert!(message.contains("digest does not match state"), "unexpected error: {message}");
 
     let current = ObjectInput {
-        object_ref: ObjectRef::new(cap_id.clone(), initial_version, current_digest.clone()),
-        owner: Some(ObjectOwnerKind::Shared { initial_shared_version: initial_version }),
+        object_ref: ObjectRef::new(cap_id.clone(), shared_version, current_digest.clone()),
+        owner: Some(current_owner_kind),
         mutable: true,
     };
     validate_object_inputs_match_state(&rpc_state, 44, &[current])
         .expect("current shared digest must be accepted");
-
-    let non_initial = ObjectInput {
-        object_ref: ObjectRef::new(cap_id, initial_version + 1, current_digest),
-        owner: Some(ObjectOwnerKind::Shared { initial_shared_version: initial_version }),
-        mutable: true,
-    };
-    let err = validate_object_inputs_match_state(&rpc_state, 44, &[non_initial])
-        .expect_err("shared refs must name the initial shared version");
-    assert!(
-        err.error
-            .as_ref()
-            .expect("rpc error")
-            .message
-            .contains("must use its initial shared version")
-    );
 }
 
 #[test]

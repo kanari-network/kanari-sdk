@@ -499,6 +499,21 @@ impl Blockchain {
         self.dag_checkpoints.iter().find(|checkpoint| checkpoint.sequence == sequence)
     }
 
+    /// Merge additional cert signatures into an in-memory checkpoint.
+    /// Returns true when new signatures were added.
+    pub fn merge_checkpoint_cert(
+        &mut self,
+        sequence: u64,
+        cert: &crate::consensus::CheckpointCert,
+    ) -> bool {
+        if let Some(cp) = self.dag_checkpoints.iter_mut().find(|c| c.sequence == sequence) {
+            let before = cp.cert.signatures.len();
+            cp.cert.merge_from(cert);
+            return cp.cert.signatures.len() != before;
+        }
+        false
+    }
+
     /// Seed the lifetime transaction counter from persisted metadata.
     ///
     /// Monotonic: a lower seed never reduces the count already derived from

@@ -310,15 +310,42 @@ pub(crate) async fn enforce_loopback_host(
 /// Whether the request carries the configured bearer token (constant-time).
 /// `false` when no token is configured: then only loopback Hosts are allowed.
 fn request_has_valid_bearer(request: &Request, expected: Option<&str>) -> bool {
-    let Some(expected) = expected else {
+    bearer_token_is_valid(
+        request.headers().get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()),
+        expected,
+    )
+}
+
+/// Check a raw `Authorization` header value against the configured token
+/// (constant-time). `false` when no token is configured.
+pub(crate) fn bearer_token_is_valid(presented: Option<&str>, expected: Option<&str>) -> bool {
+    let (Some(expected), Some(value)) = (expected, presented) else {
         return false;
     };
-    request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|presented| tokens_equal(expected.as_bytes(), presented.as_bytes()))
+    let Some((scheme, token)) = value.split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer")
+        && tokens_equal(expected.as_bytes(), token.trim().as_bytes())
+}
+
+/// JSON-RPC methods that require the bearer token when one is configured.
+///
+/// Everything else is public, following Sui's public-fullnode model: reads
+/// and signed-transaction submits/builds need no credential, so CLI and app
+/// clients work with zero token configuration. The token gates only the
+/// methods that mint (faucet), dump full state (canonical snapshots), or
+/// expose node internals (SMT status). With no token configured these fall
+/// back to the bind gate: non-loopback binds refuse to start without a
+/// token or the explicit insecure-public opt-in.
+pub(crate) fn is_privileged_rpc(method: &str) -> bool {
+    matches!(
+        method,
+        methods::REQUEST_USD_FAUCET
+            | methods::GET_CANONICAL_STATE_SNAPSHOT
+            | methods::COMPARE_CANONICAL_STATE_SNAPSHOT
+            | methods::GET_SMT_STATUS
+    )
 }
 
 pub(crate) fn cors_layer() -> CorsLayer {
@@ -359,15 +386,34 @@ fn tokens_equal(expected: &[u8], presented: &[u8]) -> bool {
 
 /// Reject requests without the configured bearer token.
 ///
-/// With `KANARI_RPC_AUTH_TOKEN` unset the layer is a no-op: exposure to
-/// non-loopback interfaces is already gated by [`ensure_rpc_bind_safe`].
+/// Applied only to privileged routes (`/metrics`, `/zklogin/salt`, `/zklogin/pk`);
+/// privileged JSON-RPC methods are checked in dispatch via
+/// [`is_privileged_rpc`]. Public methods/routes stay open like Sui's
+/// public RPC. With no token configured, privileged routes are limited to
+/// loopback peers (defense in depth; non-loopback binds are also gated).
 pub(crate) async fn require_bearer_token(
     State(expected): State<Option<std::sync::Arc<str>>>,
     request: Request,
     next: Next,
 ) -> Response {
     let Some(expected) = expected else {
-        return next.run(request).await;
+        let loopback_peer = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_none_or(|connect_info| connect_info.0.ip().is_loopback());
+        if loopback_peer {
+            return next.run(request).await;
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(jsonrpc_error_body(
+                DEFAULT_RPC_ID,
+                UNAUTHORIZED_ERROR_CODE,
+                "Unauthorized: privileged endpoint requires bearer token",
+            )),
+        )
+            .into_response();
     };
     let presented = request
         .headers()

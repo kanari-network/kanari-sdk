@@ -11,9 +11,9 @@ use kanari_types::error::KanariUnwrapExt;
 use super::{
     Arc, BTreeMap, Blockchain, BlockchainEngine, CHECKPOINT_METADATA_JSON_KEY_PREFIX,
     CHECKPOINT_METADATA_KEY_PREFIX, CHECKPOINT_TRANSACTIONS_KEY_PREFIX, Checkpoint, Context,
-    DEFAULT_AUTHORITY_ID, DEFAULT_MAX_RUNTIME_WORKERS, DEFAULT_PROOF_CACHE_CAPACITY,
-    GenesisAddresses, LruCache, MAX_RUNTIME_WORKERS, MempoolState, MoveRuntime, NonZeroUsize,
-    PersistentStore, Result, RwLock, StateManager, ensure, info, num_cpus,
+    DEFAULT_MAX_RUNTIME_WORKERS, DEFAULT_PROOF_CACHE_CAPACITY, GenesisAddresses, LruCache,
+    MAX_RUNTIME_WORKERS, MempoolState, MoveRuntime, NonZeroUsize, PersistentStore, Result, RwLock,
+    StateManager, ensure, info, num_cpus,
 };
 
 impl BlockchainEngine {
@@ -573,8 +573,13 @@ impl BlockchainEngine {
             .ok_or_else(|| anyhow::anyhow!("proof cache capacity must be non-zero"))?;
         let proof_cache = Arc::new(RwLock::new(LruCache::new(proof_cache_capacity)));
 
-        let authority_id = DEFAULT_AUTHORITY_ID.to_string();
+        // Deterministic dev signing key so single-authority checkpoints are cert-signed.
+        let dev_signing = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let dev_pk = dev_signing.verifying_key().to_bytes().to_vec();
+        let authority_id = format!("0x{}", hex::encode(&dev_pk));
         let authorities = vec![authority_id.clone()];
+        let mut consensus_public_keys = BTreeMap::new();
+        consensus_public_keys.insert(authority_id.clone(), dev_pk);
 
         tracing::warn!(
             "SINGLE-AUTHORITY MODE: Only one authority configured. This is suitable for \
@@ -604,8 +609,9 @@ impl BlockchainEngine {
             dag_engine_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             authority_id,
             authorities,
-            consensus_signing_key: None,
-            consensus_public_keys: BTreeMap::new(),
+            consensus_signing_key: Some(dev_signing),
+            consensus_public_keys,
+            pending_quorum_checkpoint: Arc::new(RwLock::new(None)),
             epoch_committees: Arc::new(RwLock::new(Vec::new())),
             observed_network_height: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
@@ -671,8 +677,7 @@ impl BlockchainEngine {
                 let genesis_restored = blockchain.ensure_genesis_retained();
                 // A stale JSON snapshot must not shadow newer per-checkpoint
                 // metadata (the JSON blob is only refreshed on the snapshot
-                // path, so toggling KANARI_PERSIST_BLOCKCHAIN_JSON can leave it
-                // behind the real height).
+                // path, so it can lag behind the real height).
                 let metadata_height = Self::recover_checkpoint_sequences_from_store(store)?
                     .last()
                     .copied()

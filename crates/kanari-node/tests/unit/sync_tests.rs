@@ -10,12 +10,28 @@ fn new_sync_manager() -> SyncManager {
     new_sync_manager_with_peer_authorities(&[("peer-1", "0x1"), ("peer-2", "0x2")])
 }
 
+fn test_signing_key(authority: &str) -> ed25519_dalek::SigningKey {
+    let seed = match authority {
+        "0x1" => [11u8; 32],
+        "0x2" => [12u8; 32],
+        "0x3" => [13u8; 32],
+        "0x4" => [14u8; 32],
+        _ => [99u8; 32],
+    };
+    ed25519_dalek::SigningKey::from_bytes(&seed)
+}
+
 fn new_sync_manager_with_peer_authorities(peers: &[(&str, &str)]) -> SyncManager {
     let mut engine = BlockchainEngine::new_in_memory().unwrap();
-    engine.set_authorities(
-        "0x1".to_string(),
-        vec!["0x1".to_string(), "0x2".to_string(), "0x3".to_string()],
-    );
+    let authorities = vec!["0x1".to_string(), "0x2".to_string(), "0x3".to_string()];
+    engine.set_authorities("0x1".to_string(), authorities.clone());
+    let local_key = test_signing_key("0x1");
+    let mut public_keys = BTreeMap::new();
+    for auth in &authorities {
+        public_keys
+            .insert(auth.clone(), test_signing_key(auth).verifying_key().to_bytes().to_vec());
+    }
+    engine.set_consensus_signing_key(local_key, public_keys).unwrap();
     let engine = Arc::new(engine);
     let peer_authorities = peers
         .iter()
@@ -110,7 +126,10 @@ fn apply_empty_checkpoint(engine: &BlockchainEngine, sequence: u64) {
         chain.latest_checkpoint().hash().unwrap()
     };
     let state_root = engine.state.read().unwrap_or_else(|e| e.into_inner()).compute_state_root();
-    let checkpoint = Checkpoint::new(sequence, vec![], vec![], state_root, sequence, prev_hash);
+    let mut checkpoint = Checkpoint::new(sequence, vec![], vec![], state_root, sequence, prev_hash);
+    // Provide an extra quorum signature for multi-authority test committees.
+    // finalize_checkpoint() also signs with the local key (idempotent).
+    let _ = checkpoint.sign_cert("0x2", &test_signing_key("0x2"));
     engine.apply_checkpoint(checkpoint).unwrap();
 }
 
@@ -136,6 +155,7 @@ fn checkpoint_waiting_for_dag_evidence_is_retained_for_retry() {
         },
         source_peer_id: Some("peer-1".to_string()),
         bytes: 0,
+        checkpoint_hash: None,
     };
 
     sync.requeue_checkpoint_candidate_front(candidate);
@@ -395,4 +415,102 @@ fn test_handle_checkpoint_response_keeps_earlier_pending_requests_until_apply() 
     let pending_heights: BTreeSet<_> =
         sync.pending_checkpoint_requests_guard().keys().copied().collect();
     assert_eq!(pending_heights, BTreeSet::from([1, 2, 3]));
+}
+
+#[tokio::test]
+async fn four_node_quorum_cert_gossip_promotes_pending_via_sync_handler() {
+    let authorities =
+        vec!["0x1".to_string(), "0x2".to_string(), "0x3".to_string(), "0x4".to_string()];
+    let mut engine = BlockchainEngine::new_in_memory().unwrap();
+    engine.set_authorities("0x1".to_string(), authorities.clone());
+    let mut pks = BTreeMap::new();
+    for auth in ["0x1", "0x2", "0x3", "0x4"] {
+        let k = test_signing_key(auth);
+        pks.insert(auth.to_string(), k.verifying_key().to_bytes().to_vec());
+    }
+    engine.set_consensus_signing_key(test_signing_key("0x1"), pks.clone()).unwrap();
+    let engine = Arc::new(engine);
+
+    let prev_hash = hex::decode(engine.latest_checkpoint_hash_hex()).unwrap();
+    let state_root = hex::decode(engine.latest_checkpoint_state_root_hex()).unwrap();
+    let cp = Checkpoint::new(1, vec![], Vec::new(), state_root, 1, prev_hash);
+    let err = engine.apply_checkpoint(cp.clone()).unwrap_err().to_string();
+    assert!(err.contains("quorum not met"));
+    assert_eq!(engine.get_stats().height, 0);
+
+    let (network_tx, _network_rx) = mpsc::channel(128);
+    let peer2 = Keypair::generate_ed25519();
+    let peer3 = Keypair::generate_ed25519();
+    let peer4 = Keypair::generate_ed25519();
+    let peer2_id = peer2.public().to_peer_id();
+    let peer3_id = peer3.public().to_peer_id();
+    let peer4_id = peer4.public().to_peer_id();
+    let peer_authorities = BTreeMap::from([
+        (peer2_id.to_string(), "0x2".to_string()),
+        (peer3_id.to_string(), "0x3".to_string()),
+        (peer4_id.to_string(), "0x4".to_string()),
+    ]);
+    let sync = SyncManager::new(
+        engine.clone(),
+        network_tx,
+        "local-peer".to_string(),
+        None,
+        peer_authorities,
+    );
+
+    let make_msg = |authority: &str| {
+        let mut signed = cp.clone();
+        signed.cert = kanari_core::consensus::CheckpointCert::default();
+        signed.sign_cert(authority, &test_signing_key(authority)).unwrap();
+        let data = kanari_core::CheckpointSyncData { checkpoint: signed, dag_vertices: Vec::new() };
+        serde_json::to_string(&data).unwrap()
+    };
+
+    // Malformed message must not crash or promote.
+    let bad = AuthenticatedP2PMessage {
+        source: peer2_id,
+        message: P2PMessage::NewCheckpoint("{not-json".to_string()),
+    };
+    sync.handle_message(bad).await;
+    assert_eq!(engine.get_stats().height, 0);
+
+    // Conflicting proposal (different hash) same sequence must be rejected.
+    let mut wrong = cp.clone();
+    wrong.state_root = vec![9u8; 32];
+    wrong.sign_cert("0x2", &test_signing_key("0x2")).unwrap();
+    let wrong_data =
+        kanari_core::CheckpointSyncData { checkpoint: wrong, dag_vertices: Vec::new() };
+    sync.handle_message(AuthenticatedP2PMessage {
+        source: peer2_id,
+        message: P2PMessage::NewCheckpoint(serde_json::to_string(&wrong_data).unwrap()),
+    })
+    .await;
+    assert_eq!(engine.get_stats().height, 0);
+
+    // Reordered gossip: authority 3 arrives before authority 2. The node
+    // must retain the partial certificate rather than depending on order.
+    sync.handle_message(AuthenticatedP2PMessage {
+        source: peer3_id,
+        message: P2PMessage::NewCheckpoint(make_msg("0x3")),
+    })
+    .await;
+    assert_eq!(engine.load_pending_quorum_checkpoint().unwrap().unwrap().cert.signatures.len(), 2);
+    assert_eq!(engine.get_stats().height, 0);
+
+    // Partition/recovery: authority 2 arrives later and completes quorum.
+    sync.handle_message(AuthenticatedP2PMessage {
+        source: peer2_id,
+        message: P2PMessage::NewCheckpoint(make_msg("0x2")),
+    })
+    .await;
+    assert_eq!(engine.get_stats().height, 1);
+    assert!(engine.load_pending_quorum_checkpoint().unwrap().is_none());
+
+    // Delayed duplicate after promotion cannot regress the committed height.
+    sync.handle_message(AuthenticatedP2PMessage {
+        source: peer3_id,
+        message: P2PMessage::NewCheckpoint(make_msg("0x3")),
+    })
+    .await;
+    assert_eq!(engine.get_stats().height, 1);
 }

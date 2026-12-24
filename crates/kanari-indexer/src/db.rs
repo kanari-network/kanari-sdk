@@ -903,6 +903,22 @@ impl IndexerDB {
         Ok(())
     }
 
+    /// Begin one immediate write transaction on this connection.
+    pub fn begin_immediate(&self) -> Result<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        Ok(())
+    }
+
+    pub fn commit(&self) -> Result<()> {
+        self.conn.execute_batch("COMMIT;")?;
+        Ok(())
+    }
+
+    pub fn rollback(&self) -> Result<()> {
+        self.conn.execute_batch("ROLLBACK;")?;
+        Ok(())
+    }
+
     /// Remove all indexed chain-derived data so the index can be rebuilt cleanly.
     pub fn clear_all_indexed_data(&self) -> Result<()> {
         self.conn

@@ -51,6 +51,64 @@ fn staged_framework_module_shadows_canonical_until_cleared() -> Result<()> {
 }
 
 #[test]
+fn framework_stage_replacement_is_single_state_transition() -> Result<()> {
+    let state = MoveVMState::new_in_memory()?;
+    let module_id = move_core_types::language_storage::ModuleId::new(
+        AccountAddress::from_hex_literal("0x2")?,
+        move_core_types::identifier::Identifier::new("atomic_stage")?,
+    );
+    state.save_module(&module_id, b"old")?;
+
+    state.stage_framework_module(&module_id, b"new")?;
+    let key = crate::keys::module_key(module_id.address(), module_id.name().as_str());
+    let set_key = {
+        let mut k = b"meta:pending_framework:set:".to_vec();
+        k.extend_from_slice(key.as_bytes());
+        k
+    };
+    let del_key = {
+        let mut k = b"meta:pending_framework:del:".to_vec();
+        k.extend_from_slice(key.as_bytes());
+        k
+    };
+    assert!(state.store.load::<Vec<u8>>(&set_key)?.is_some());
+    assert!(state.store.load_raw(&del_key)?.is_none());
+    assert_eq!(state.pending_framework_updates()?.len(), 1);
+
+    // A delete replaces the staged write atomically; recovery can never see
+    // both a write and a tombstone for the same module.
+    state.stage_framework_delete(&module_id)?;
+    assert!(state.store.load::<Vec<u8>>(&set_key)?.is_none());
+    assert!(state.store.load_raw(&del_key)?.is_some());
+    assert_eq!(state.pending_framework_updates()?, vec![(key.into_bytes(), None)]);
+    Ok(())
+}
+
+#[test]
+fn framework_stage_cleanup_removes_multiple_modules_as_one_batch() -> Result<()> {
+    let state = MoveVMState::new_in_memory()?;
+    let first = move_core_types::language_storage::ModuleId::new(
+        AccountAddress::from_hex_literal("0x2")?,
+        move_core_types::identifier::Identifier::new("atomic_first")?,
+    );
+    let second = move_core_types::language_storage::ModuleId::new(
+        AccountAddress::from_hex_literal("0x2")?,
+        move_core_types::identifier::Identifier::new("atomic_second")?,
+    );
+    state.save_module(&first, b"old-first")?;
+    state.save_module(&second, b"old-second")?;
+    state.stage_framework_module(&first, b"new-first")?;
+    state.stage_framework_delete(&second)?;
+    assert_eq!(state.pending_framework_updates()?.len(), 2);
+
+    state.clear_pending_framework_updates()?;
+    assert!(state.pending_framework_updates()?.is_empty());
+    assert_eq!(state.try_get_module(&first)?, Some(b"old-first".to_vec()));
+    assert_eq!(state.try_get_module(&second)?, Some(b"old-second".to_vec()));
+    Ok(())
+}
+
+#[test]
 fn corrupted_module_bytes_are_reported_as_storage_error() -> Result<()> {
     let state = MoveVMState::new_in_memory()?;
     let module_id = move_core_types::language_storage::ModuleId::new(

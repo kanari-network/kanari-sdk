@@ -47,5 +47,5 @@ inventory fields, `validate_no_lost_tokens()` result.
   metering, unlike the generic path.
 - Storage fee is denominated in Mist but charged in the settlement coin's base
   units.
-- `KANARI_FAIL_FAST_ON_SUPPLY_MISMATCH` exists only in the legacy v1 crate;
-  v2 always fails fast.
+- Supply invariant violations fail fast in both legacy v1 and v2 runtimes;
+  there is no environment override.

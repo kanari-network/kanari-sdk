@@ -10,6 +10,7 @@ use super::{
     PersistedTransactionLocation, PersistentStore, RawCheckpointDeletes, RawCheckpointUpdates,
     Result, SignedTransaction,
 };
+use kanari_types::error::KanariUnwrapExt;
 
 impl super::BlockchainEngine {
     pub(super) fn checkpoint_without_transactions(checkpoint: &Checkpoint) -> Checkpoint {
@@ -25,6 +26,7 @@ impl super::BlockchainEngine {
         .with_object_changes(checkpoint.object_changes.clone())
         .with_object_graph_edges(checkpoint.object_graph_edges.clone());
         stripped.hash_version = checkpoint.hash_version;
+        stripped.cert = checkpoint.cert.clone();
         stripped
     }
 
@@ -150,6 +152,152 @@ impl super::BlockchainEngine {
             })
             .transpose()
             .map(std::option::Option::unwrap_or_default)
+    }
+
+    fn pending_quorum_checkpoint_key() -> &'static [u8] {
+        b"kanari/pending_quorum_checkpoint"
+    }
+
+    pub(super) fn save_pending_quorum_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
+        let Some(store) = self.persistent_store.as_ref() else {
+            *self
+                .pending_quorum_checkpoint
+                .write()
+                .invariant("pending_quorum_checkpoint lock poisoned") = Some(checkpoint.clone());
+            return Ok(());
+        };
+        let bytes =
+            bcs::to_bytes(checkpoint).context("Failed to encode pending quorum checkpoint")?;
+        store
+            .apply_raw_changes(&[(Self::pending_quorum_checkpoint_key().to_vec(), bytes)], &[])
+            .context("Failed to persist pending quorum checkpoint")?;
+        *self
+            .pending_quorum_checkpoint
+            .write()
+            .invariant("pending_quorum_checkpoint lock poisoned") = Some(checkpoint.clone());
+        Ok(())
+    }
+
+    pub fn load_pending_quorum_checkpoint(&self) -> Result<Option<Checkpoint>> {
+        if let Some(cp) = self
+            .pending_quorum_checkpoint
+            .read()
+            .invariant("pending_quorum_checkpoint lock poisoned")
+            .clone()
+        {
+            return Ok(Some(cp));
+        }
+        let Some(store) = self.persistent_store.as_ref() else {
+            return Ok(None);
+        };
+        let cp = store
+            .load::<Checkpoint>(Self::pending_quorum_checkpoint_key())
+            .context("Failed to load pending quorum checkpoint")?;
+        if let Some(cp) = cp.clone() {
+            *self
+                .pending_quorum_checkpoint
+                .write()
+                .invariant("pending_quorum_checkpoint lock poisoned") = Some(cp);
+        }
+        Ok(cp)
+    }
+
+    pub(super) fn clear_pending_quorum_checkpoint(&self) -> Result<()> {
+        if let Some(store) = self.persistent_store.as_ref() {
+            store
+                .apply_raw_changes(&[], &[Self::pending_quorum_checkpoint_key().to_vec()])
+                .context("Failed to clear pending quorum checkpoint")?;
+        }
+        *self
+            .pending_quorum_checkpoint
+            .write()
+            .invariant("pending_quorum_checkpoint lock poisoned") = None;
+        Ok(())
+    }
+
+    pub fn merge_checkpoint_cert(
+        &self,
+        sequence: u64,
+        expected_hash: &[u8],
+        cert: &crate::consensus::CheckpointCert,
+    ) -> Result<bool> {
+        let mut merged_any = false;
+        // Merge into persisted/in-memory committed checkpoint.
+        if let Some(store) = self.persistent_store.as_ref() {
+            if let Some(mut checkpoint) = Self::load_checkpoint_metadata(store, sequence)? {
+                let local = checkpoint.hash()?;
+                anyhow::ensure!(local == expected_hash, "checkpoint hash mismatch");
+                let before = checkpoint.cert.signatures.len();
+                checkpoint.cert.merge_from(cert);
+                if checkpoint.cert.signatures.len() != before {
+                    let meta = Self::checkpoint_without_transactions(&checkpoint);
+                    let bytes = bcs::to_bytes(&meta)
+                        .context("Failed to encode merged checkpoint metadata")?;
+                    store
+                        .apply_raw_changes(&[(Self::checkpoint_metadata_key(sequence), bytes)], &[])
+                        .context("Failed to persist merged checkpoint cert")?;
+                    let mut chain = self.blockchain_write();
+                    let _ = chain.merge_checkpoint_cert(sequence, cert);
+                    merged_any = true;
+                }
+            } else {
+                let mut chain = self.blockchain_write();
+                if let Some(cp) = chain.get_checkpoint(sequence) {
+                    let local = cp.hash()?;
+                    anyhow::ensure!(local == expected_hash, "checkpoint hash mismatch");
+                }
+                if chain.merge_checkpoint_cert(sequence, cert) {
+                    merged_any = true;
+                }
+            }
+        } else {
+            let mut chain = self.blockchain_write();
+            if let Some(cp) = chain.get_checkpoint(sequence) {
+                let local = cp.hash()?;
+                anyhow::ensure!(local == expected_hash, "checkpoint hash mismatch");
+                if chain.merge_checkpoint_cert(sequence, cert) {
+                    merged_any = true;
+                }
+            }
+        }
+
+        // Merge into pending quorum checkpoint (local-produced, not finalized).
+        if let Some(mut pending) = self.load_pending_quorum_checkpoint()?
+            && pending.sequence == sequence
+        {
+            let local = pending.hash()?;
+            anyhow::ensure!(local == expected_hash, "checkpoint hash mismatch");
+            let before = pending.cert.signatures.len();
+            pending.cert.merge_from(cert);
+            if pending.cert.signatures.len() != before {
+                self.save_pending_quorum_checkpoint(&pending)?;
+                merged_any = true;
+            }
+        }
+        Ok(merged_any)
+    }
+
+    pub fn sign_checkpoint_cert(&self, checkpoint: &mut Checkpoint) -> Result<bool> {
+        let Some(key) = &self.consensus_signing_key else {
+            return Ok(false);
+        };
+        let before = checkpoint.cert.signatures.len();
+        checkpoint.sign_cert(&self.authority_id, key)?;
+        Ok(checkpoint.cert.signatures.len() != before)
+    }
+
+    pub fn pending_quorum_checkpoint_quorum_met(&self) -> Result<Option<Checkpoint>> {
+        let Some(pending) = self.load_pending_quorum_checkpoint()? else {
+            return Ok(None);
+        };
+        let (committee, cert_public_keys) = {
+            let chain = self.blockchain_read();
+            let epoch = chain.epoch();
+            self.effective_committee(epoch)
+        };
+        let valid = pending.verify_cert_signatures(&committee, &cert_public_keys)?;
+        let quorum = crate::consensus::Checkpoint::quorum_threshold(committee.len());
+        if valid >= quorum { Ok(Some(pending)) } else { Ok(None) }
     }
 
     pub(super) fn load_checkpoint_metadata(
@@ -334,5 +482,270 @@ impl super::BlockchainEngine {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod adversarial_pending_cert_tests {
+    use crate::consensus::Checkpoint;
+    use crate::engine::BlockchainEngine;
+    use std::collections::BTreeMap;
+
+    fn key(seed: u8) -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn three_authority_keys() -> (Vec<String>, BTreeMap<String, ed25519_dalek::SigningKey>) {
+        let authorities = vec!["0x1".to_string(), "0x2".to_string(), "0x3".to_string()];
+        let mut keys = BTreeMap::new();
+        keys.insert("0x1".to_string(), key(11));
+        keys.insert("0x2".to_string(), key(12));
+        keys.insert("0x3".to_string(), key(13));
+        (authorities, keys)
+    }
+
+    fn configure(engine: &mut BlockchainEngine, local: &str) {
+        let (authorities, keys) = three_authority_keys();
+        engine.set_authorities(local.to_string(), authorities.clone());
+        let mut pks = BTreeMap::new();
+        for (id, k) in &keys {
+            pks.insert(id.clone(), k.verifying_key().to_bytes().to_vec());
+        }
+        engine.set_consensus_signing_key(keys.get(local).unwrap().clone(), pks).unwrap();
+    }
+
+    fn make_checkpoint(engine: &BlockchainEngine, sequence: u64) -> Checkpoint {
+        let prev_hash = hex::decode(engine.latest_checkpoint_hash_hex()).unwrap();
+        let state_root = hex::decode(engine.latest_checkpoint_state_root_hex()).unwrap();
+        Checkpoint::new(
+            sequence,
+            vec![],
+            Vec::<kanari_types::transaction::SignedTransaction>::new(),
+            state_root,
+            sequence,
+            prev_hash,
+        )
+    }
+
+    #[test]
+    fn partial_gossip_merge_then_promote_persists_across_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_str().unwrap();
+        let (authorities, keys) = three_authority_keys();
+
+        // Node A (local 0x1) produces/applies a checkpoint but only has its own sig -> pending.
+        {
+            let mut engine = BlockchainEngine::new_dir(dir).unwrap();
+            configure(&mut engine, "0x1");
+            let cp = make_checkpoint(&engine, 1);
+            let err = engine.apply_checkpoint(cp).unwrap_err().to_string();
+            assert!(err.contains("quorum not met"), "expected pending quorum: {err}");
+            assert_eq!(engine.get_stats().height, 0, "must not commit without quorum");
+            let pending = engine.load_pending_quorum_checkpoint().unwrap().expect("pending saved");
+            assert_eq!(pending.sequence, 1);
+            let mut pks = BTreeMap::new();
+            for (id, k) in &keys {
+                pks.insert(id.clone(), k.verifying_key().to_bytes().to_vec());
+            }
+            let valid = pending.verify_cert_signatures(&authorities, &pks).unwrap();
+            assert_eq!(valid, 1);
+        }
+
+        // Restart: pending cert must survive.
+        {
+            let mut engine = BlockchainEngine::new_dir(dir).unwrap();
+            configure(&mut engine, "0x1");
+            let pending =
+                engine.load_pending_quorum_checkpoint().unwrap().expect("pending survives restart");
+            let hash = pending.hash().unwrap();
+
+            // Stale/wrong-hash cert merge must be rejected.
+            let mut wrong = pending.clone();
+            wrong.state_root = vec![9u8; 32];
+            let wrong_hash = wrong.hash().unwrap();
+            // sign wrong checkpoint with authority 0x2
+            let mut wrong_signed = wrong.clone();
+            wrong_signed.sign_cert("0x2", keys.get("0x2").unwrap()).unwrap();
+            let wrong_cert = wrong_signed.cert.clone();
+            let err =
+                engine.merge_checkpoint_cert(1, &wrong_hash, &wrong_cert).unwrap_err().to_string();
+            assert!(
+                err.contains("hash mismatch") || err.contains("mismatch"),
+                "wrong hash must be rejected: {err}"
+            );
+
+            // Partial gossip: merge valid cert from authority 0x2 (same checkpoint hash).
+            let mut from2 = pending.clone();
+            from2.cert = crate::consensus::CheckpointCert::default();
+            from2.sign_cert("0x2", keys.get("0x2").unwrap()).unwrap();
+            let merged = engine.merge_checkpoint_cert(1, &hash, &from2.cert).unwrap();
+            assert!(merged, "should merge new signature");
+
+            // Promote now that quorum is met.
+            let promoted = engine.try_finalize_pending_quorum_checkpoint().unwrap();
+            assert!(promoted, "quorum met should promote pending checkpoint");
+            assert_eq!(engine.get_stats().height, 1);
+            assert!(engine.load_pending_quorum_checkpoint().unwrap().is_none());
+
+            // Replaying/merging stale cert for an already-finalized sequence is harmless (no-op).
+            let merged_again = engine.merge_checkpoint_cert(1, &hash, &from2.cert).unwrap();
+            // may be false (no new info) or true depending on path; must not error or regress state
+            let _ = merged_again;
+            assert_eq!(engine.get_stats().height, 1);
+        }
+    }
+
+    #[test]
+    fn pending_cert_rejects_stale_sequence_merge() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_str().unwrap();
+        let (_authorities, keys) = three_authority_keys();
+        let mut engine = BlockchainEngine::new_dir(dir).unwrap();
+        configure(&mut engine, "0x1");
+
+        let cp = make_checkpoint(&engine, 1);
+        let err = engine.apply_checkpoint(cp).unwrap_err().to_string();
+        assert!(err.contains("quorum not met"));
+        let pending = engine.load_pending_quorum_checkpoint().unwrap().unwrap();
+        let hash = pending.hash().unwrap();
+
+        // Merge cert for a different (stale/future) sequence should not promote or corrupt pending.
+        let mut other = pending.clone();
+        other.sequence = 99;
+        other.cert = crate::consensus::CheckpointCert::default();
+        other.sign_cert("0x2", keys.get("0x2").unwrap()).unwrap();
+        let merged = engine.merge_checkpoint_cert(99, &other.hash().unwrap(), &other.cert).unwrap();
+        assert!(!merged, "stale sequence must not merge into current pending");
+        assert_eq!(engine.get_stats().height, 0);
+        assert!(engine.load_pending_quorum_checkpoint().unwrap().is_some());
+        // Correct sequence but wrong hash must error.
+        let err =
+            engine.merge_checkpoint_cert(1, &[0u8; 32], &pending.cert).unwrap_err().to_string();
+        assert!(err.contains("mismatch") || err.contains("hash"));
+        // Sanity: real hash still pending, not promoted.
+        let _ = hash;
+        assert_eq!(engine.get_stats().height, 0);
+    }
+
+    #[test]
+    fn four_node_quorum_cert_gossip_merge_promote_end_to_end() {
+        let authorities =
+            vec!["0x1".to_string(), "0x2".to_string(), "0x3".to_string(), "0x4".to_string()];
+        let keys = BTreeMap::from([
+            ("0x1".to_string(), key(11)),
+            ("0x2".to_string(), key(12)),
+            ("0x3".to_string(), key(13)),
+            ("0x4".to_string(), key(14)),
+        ]);
+        let mut pks = BTreeMap::new();
+        for (id, k) in &keys {
+            pks.insert(id.clone(), k.verifying_key().to_bytes().to_vec());
+        }
+
+        let engines: Vec<BlockchainEngine> = authorities
+            .iter()
+            .map(|local| {
+                let mut e = BlockchainEngine::new_in_memory().unwrap();
+                e.set_authorities(local.clone(), authorities.clone());
+                e.set_consensus_signing_key(keys.get(local).unwrap().clone(), pks.clone()).unwrap();
+                e
+            })
+            .collect();
+
+        // Node 1 creates checkpoint; only local sig (0x1) => quorum not met (1 < 3).
+        let cp = make_checkpoint(&engines[0], 1);
+        let err = engines[0].apply_checkpoint(cp.clone()).unwrap_err().to_string();
+        assert!(err.contains("quorum not met"), "{err}");
+        assert_eq!(engines[0].get_stats().height, 0);
+        let pending = engines[0].load_pending_quorum_checkpoint().unwrap().expect("pending saved");
+        let hash = pending.hash().unwrap();
+        assert_eq!(pending.verify_cert_signatures(&authorities, &pks).unwrap(), 1);
+
+        // Gossip partial cert from node 2 (still below quorum).
+        let mut sig2 = pending.clone();
+        sig2.cert = crate::consensus::CheckpointCert::default();
+        sig2.sign_cert("0x2", keys.get("0x2").unwrap()).unwrap();
+        engines[0].merge_checkpoint_cert(1, &hash, &sig2.cert).unwrap();
+        let pending2 = engines[0].load_pending_quorum_checkpoint().unwrap().unwrap();
+        assert_eq!(pending2.verify_cert_signatures(&authorities, &pks).unwrap(), 2);
+        assert!(!engines[0].try_finalize_pending_quorum_checkpoint().unwrap());
+        assert_eq!(engines[0].get_stats().height, 0);
+
+        // Gossip cert from node 3 => quorum reached (3 of 4), promote.
+        let mut sig3 = pending.clone();
+        sig3.cert = crate::consensus::CheckpointCert::default();
+        sig3.sign_cert("0x3", keys.get("0x3").unwrap()).unwrap();
+        engines[0].merge_checkpoint_cert(1, &hash, &sig3.cert).unwrap();
+        assert!(engines[0].try_finalize_pending_quorum_checkpoint().unwrap());
+        assert_eq!(engines[0].get_stats().height, 1);
+        assert!(engines[0].load_pending_quorum_checkpoint().unwrap().is_none());
+
+        // Build a quorum-certified checkpoint for other nodes.
+        let mut certified = cp.clone();
+        certified.sign_cert("0x1", keys.get("0x1").unwrap()).unwrap();
+        certified.sign_cert("0x2", keys.get("0x2").unwrap()).unwrap();
+        certified.sign_cert("0x3", keys.get("0x3").unwrap()).unwrap();
+        assert!(certified.verify_cert_signatures(&authorities, &pks).unwrap() >= 3);
+
+        // Node 4 must reject without quorum cert.
+        let mut no_quorum = cp.clone();
+        no_quorum.sign_cert("0x1", keys.get("0x1").unwrap()).unwrap();
+        let err = engines[3].apply_checkpoint(no_quorum).unwrap_err().to_string();
+        assert!(err.contains("quorum not met"), "{err}");
+        assert_eq!(engines[3].get_stats().height, 0);
+
+        // Nodes 2,3,4 apply certified checkpoint and converge.
+        for engine in engines.iter().skip(1).take(3) {
+            engine.apply_checkpoint(certified.clone()).unwrap();
+            assert_eq!(engine.get_stats().height, 1);
+        }
+
+        let roots: Vec<String> =
+            (0..4).map(|i| engines[i].latest_checkpoint_state_root_hex()).collect();
+        assert!(roots.windows(2).all(|w| w[0] == w[1]), "state roots diverged: {:?}", roots);
+        let hashes: Vec<String> = (0..4).map(|i| engines[i].latest_checkpoint_hash_hex()).collect();
+        assert!(
+            hashes.windows(2).all(|w| w[0] == w[1]),
+            "checkpoint hashes diverged: {:?}",
+            hashes
+        );
+    }
+
+    #[test]
+    fn pending_cert_cache_matches_durable_state_across_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_str().unwrap();
+        let mut engine = BlockchainEngine::new_dir(dir).unwrap();
+        configure(&mut engine, "0x1");
+
+        let checkpoint = make_checkpoint(&engine, 1);
+        let error = engine.apply_checkpoint(checkpoint).unwrap_err().to_string();
+        assert!(error.contains("quorum not met"));
+
+        let cached = engine
+            .load_pending_quorum_checkpoint()
+            .unwrap()
+            .expect("pending cache must be populated after durable save");
+        assert_eq!(cached.sequence, 1);
+        assert!(
+            engine
+                .persistent_store
+                .as_ref()
+                .unwrap()
+                .load::<Checkpoint>(b"kanari/pending_quorum_checkpoint")
+                .unwrap()
+                .is_some()
+        );
+        drop(engine);
+
+        let restarted = BlockchainEngine::new_dir(dir).unwrap();
+        assert_eq!(
+            restarted
+                .load_pending_quorum_checkpoint()
+                .unwrap()
+                .expect("restart must reload durable pending")
+                .sequence,
+            1
+        );
     }
 }

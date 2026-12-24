@@ -596,7 +596,7 @@ impl PersistentStore {
             Ok(false)
         } else if let Some(store) = &self.memory_store {
             let guard = Self::read_memory_store(store);
-            Ok(guard.keys().any(|k| !k.starts_with(b"n:") && !k.starts_with(b"d:")))
+            Ok(guard.keys().any(|k| !Self::is_internal_key(k)))
         } else {
             Ok(false)
         }
@@ -787,6 +787,15 @@ impl PersistentStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_meta_keys_are_not_logical_state() {
+        let store = PersistentStore::open_in_memory().unwrap();
+        store.write_raw(b"meta:framework_root_schema", vec![1]).unwrap();
+        assert!(!store.has_any_logical_entry().unwrap());
+        store.write_raw(b"object:real", vec![1]).unwrap();
+        assert!(store.has_any_logical_entry().unwrap());
+    }
 
     #[test]
     fn memory_logical_entries_are_sorted_and_exclude_internal_keys() {

@@ -10,7 +10,8 @@
 
 use crate::command::common::{
     get_rpc_endpoint, get_sender_for_tx, load_wallet_for, native_transfer_policy_hint,
-    normalize_addr, resolve_sender, resolve_transaction_gas, transaction_error_reason,
+    normalize_addr, read_secret_opt, resolve_sender, resolve_transaction_gas,
+    transaction_error_reason,
 };
 use crate::command::rpc_helpers::{sign_object_transfer_request, wait_for_transaction_commit};
 use anyhow::{Context, Result, bail};
@@ -259,6 +260,12 @@ impl StressTest {
         eprintln!("  Node height: {}", last_observed_height);
 
         if self.faucet {
+            let dev_password = read_secret_opt(
+                self.dev_password.clone(),
+                "dev password",
+                "KANARI_PASSWORD",
+                "Dev wallet password: ",
+            )?;
             let faucet_mist = match &self.faucet_amount {
                 Some(explicit) => kanari_types::gas_coin::GasModule::parse_kanari_to_mist(explicit)
                     .with_context(|| format!("Invalid --faucet-amount {explicit:?}"))?,
@@ -274,7 +281,7 @@ impl StressTest {
             );
             match kanari_faucet::request_from_dev_mist(
                 self.dev_address.as_deref(),
-                self.dev_password.as_deref(),
+                Some(&dev_password),
                 Some(&from_addr),
                 faucet_mist,
                 &rpc,

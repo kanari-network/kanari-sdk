@@ -77,8 +77,8 @@ cargo build -p kanari-benchmarks --release
 | `KANARI_BENCH_ROCKSDB_COMPACT_PROFILE` | Enable compaction metrics                  | `run-persistent-rocksdb-benchmark-profile.ps1`              |
 
 Owned-fastpath strict finalize and owned fastpath supply validation are always
-on; debug-only diagnostics (`KANARI_POST_APPLY_SUPPLY_AUDIT`,
-`KANARI_VERBOSE_STARTUP`) only apply in debug builds.
+on; Block-STM estimation is always on with a fixed initial window.
+`KANARI_VERBOSE_STARTUP` only applies in debug builds.
 
 ### Default development wallets
 

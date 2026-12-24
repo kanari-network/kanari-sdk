@@ -16,8 +16,7 @@
 # The RPC auth token below is a placeholder: replace it (or set
 # KANARI_RPC_AUTH_TOKEN) before exposing RPC outside loopback.
 rpc:
-  auth_token: "change-me"
-  allow_insecure_public: false
+  # auth_token: ""
 
 p2p:
   channel_capacity: 1024
@@ -29,4 +28,3 @@ storage:
 
 consensus:
   require_multi_authority: true
-  owned_fastpath_audit_interval: 100

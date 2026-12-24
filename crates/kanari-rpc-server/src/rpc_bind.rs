@@ -8,21 +8,15 @@ use crate::rpc_limits::rpc_auth_token_from_env;
 use std::net::SocketAddr;
 use tracing::info;
 
-fn ensure_rpc_bind_safe(addr: &str) -> Result<()> {
+fn ensure_rpc_bind_safe(addr: &str, auth_token: Option<&str>) -> Result<()> {
     let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
-    let auth_configured =
-        std::env::var("KANARI_RPC_AUTH_TOKEN").ok().is_some_and(|v| !v.trim().is_empty());
-    let allow_insecure_public = match std::env::var("KANARI_RPC_ALLOW_INSECURE_PUBLIC") {
-        Ok(v) => kanari_types::env::parse_bool_flag(v.trim())
-            .unwrap_or_else(|| panic!("Invalid KANARI_RPC_ALLOW_INSECURE_PUBLIC: {v}")),
-        Err(std::env::VarError::NotPresent) => false,
-        Err(e) => panic!("Invalid KANARI_RPC_ALLOW_INSECURE_PUBLIC: {e}"),
-    };
-    if !is_loopback && !auth_configured && !allow_insecure_public {
+    // Use the token actually installed on this router, not the process env.
+    let auth_configured = auth_token.is_some_and(|v| !v.trim().is_empty());
+    if !is_loopback && !auth_configured {
         anyhow::bail!(
-            "Refusing to bind RPC to non-loopback address without KANARI_RPC_AUTH_TOKEN; set KANARI_RPC_AUTH_TOKEN or KANARI_RPC_ALLOW_INSECURE_PUBLIC=1 for an explicitly insecure deployment"
+            "Refusing to bind RPC to non-loopback address without KANARI_RPC_AUTH_TOKEN; set KANARI_RPC_AUTH_TOKEN (gates privileged RPC endpoints; public reads/submits stay open)"
         );
     }
     Ok(())
@@ -33,17 +27,17 @@ pub async fn start_server(engine: Arc<BlockchainEngine>, addr: &str) -> Result<(
     start_server_with_auth_token(engine, addr, rpc_auth_token_from_env()).await
 }
 
-/// Start RPC server with an explicit bearer token (tests). `None` keeps the
-/// server open; production callers use [`start_server`] which reads
-/// `KANARI_RPC_AUTH_TOKEN`.
+/// Start RPC server with an explicit bearer token (tests). `None` leaves
+/// privileged endpoints ungated (the bind gate still applies); production
+/// callers use [`start_server`] which reads `KANARI_RPC_AUTH_TOKEN`.
 pub async fn start_server_with_auth_token(
     engine: Arc<BlockchainEngine>,
     addr: &str,
     auth_token: Option<std::sync::Arc<str>>,
 ) -> Result<()> {
     let state = RpcServerState::new(engine);
-    let app = create_router_with_anti_spam_and_auth_token(state, auth_token);
-    ensure_rpc_bind_safe(addr)?;
+    let app = create_router_with_anti_spam_and_auth_token(state, auth_token.clone());
+    ensure_rpc_bind_safe(addr, auth_token.as_deref())?;
 
     info!("Starting RPC server on {}", addr);
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -60,7 +54,8 @@ pub async fn start_server_with_transaction_broadcaster(
 ) -> Result<()> {
     let state = RpcServerState::with_transaction_broadcaster(engine, broadcaster);
     let app = create_router_with_anti_spam(state);
-    ensure_rpc_bind_safe(addr)?;
+    let env_token = rpc_auth_token_from_env();
+    ensure_rpc_bind_safe(addr, env_token.as_deref())?;
 
     info!("Starting RPC server on {}", addr);
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -82,7 +77,8 @@ pub async fn start_server_on_listener(
     // an embedded caller could otherwise expose a fully open RPC on a public
     // interface without a token.
     let local_addr = listener.local_addr()?;
-    ensure_rpc_bind_safe(&local_addr.to_string())?;
+    let env_token = rpc_auth_token_from_env();
+    ensure_rpc_bind_safe(&local_addr.to_string(), env_token.as_deref())?;
     let state = RpcServerState::with_transaction_broadcaster(engine, broadcaster);
     let app = create_router_with_anti_spam(state);
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;

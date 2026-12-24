@@ -100,10 +100,11 @@ pub fn save_framework_modules(
     let stage = runtime.state.should_stage_framework_updates()?;
     for m in modules {
         let module_file = mv_filename(&m.file_name);
-        if let Some(old_bytes) = runtime.state.try_get_canonical_module(&m.module_id)?
-            && old_bytes != m.bytes
+        let canonical_bytes = runtime.state.try_get_canonical_module(&m.module_id)?;
+        if let Some(old_bytes) = &canonical_bytes
+            && old_bytes != &m.bytes
         {
-            let old_compiled = CompiledModule::deserialize_with_defaults(&old_bytes)?;
+            let old_compiled = CompiledModule::deserialize_with_defaults(old_bytes)?;
             let old_norm = normalized::Module::new(&old_compiled);
             let new_norm = normalized::Module::new(&m.compiled);
             Compatibility::full_check().check(&old_norm, &new_norm).map_err(|e| {
@@ -122,8 +123,8 @@ pub fn save_framework_modules(
         // genuinely new module has no old bytes to replace, but it still has
         // to be visible to every state reader immediately (supply decoding
         // loads system modules directly), so it keeps the direct-write path.
-        let canonical_exists = runtime.state.try_get_canonical_module(&m.module_id)?.is_some();
-        let persist = if stage && canonical_exists {
+        let needs_upgrade = canonical_bytes.as_ref().is_some_and(|old| old != &m.bytes);
+        let persist = if stage && needs_upgrade {
             runtime.state.stage_framework_module(&m.module_id, &m.bytes)
         } else {
             runtime.state.save_module(&m.module_id, &m.bytes)

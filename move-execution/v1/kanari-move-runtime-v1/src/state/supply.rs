@@ -650,18 +650,12 @@ impl StateManager {
         Ok(true)
     }
 
-    /// Check whether supply invariant violations should fail fast.
+    /// Supply invariant violations always fail fast.
     ///
-    /// Fail-closed everywhere by default: a corrupt supply must never boot
-    /// or commit silently on any network. Explicit opt-out only via
-    /// `KANARI_FAIL_FAST_ON_SUPPLY_MISMATCH=0/false/no/off` (for emergency
-    /// recovery of a legacy-corrupt DB, then re-enable).
+    /// This is deliberately not configurable: a corrupt supply must never
+    /// boot or commit silently on any network.
     pub fn supply_invariant_fail_fast_enabled() -> bool {
-        std::env::var("KANARI_FAIL_FAST_ON_SUPPLY_MISMATCH")
-            .map(|value| {
-                !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
-            })
-            .unwrap_or(true)
+        true
     }
 
     /// Log and optionally bail on a supply invariant violation.
@@ -671,11 +665,7 @@ impl StateManager {
     ) -> Result<()> {
         log::error!("[StateManager] Supply invariant check failed {}: {}", context, error);
 
-        if Self::supply_invariant_fail_fast_enabled() {
-            anyhow::bail!("Supply invariant check failed {}: {}", context, error);
-        }
-
-        Ok(())
+        anyhow::bail!("Supply invariant check failed {}: {}", context, error);
     }
     fn save_token_metadata_field<T: Serialize + ?Sized>(
         &mut self,

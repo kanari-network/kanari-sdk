@@ -601,6 +601,9 @@ module kanari_governance::governance_tests {
 
         // Advance the test clock past the voting window end (t=100).
         tx_context::increment_epoch_timestamp(&mut ctx, 100);
+        // Withdrawals are locked until the proposal is executed.
+        governance::set_total_supply_for_testing(&mut state, 1_000_000);
+        governance::execute_proposal(&state, &mut proposal, &mut ctx);
         governance::withdraw_stake(&mut proposal, &mut ctx);
 
         // The stake (and its weight) is gone...
@@ -633,6 +636,8 @@ module kanari_governance::governance_tests {
             &mut ctx
         );
 
+        governance::set_total_supply_for_testing(&mut state, 1_000_000);
+        governance::execute_proposal(&state, &mut proposal, &mut ctx);
         governance::withdraw_stake(&mut proposal, &mut ctx);
 
         transfer::public_freeze_object(proposal);
@@ -656,6 +661,8 @@ module kanari_governance::governance_tests {
             &mut ctx
         );
 
+        governance::set_total_supply_for_testing(&mut state, 1_000_000);
+        governance::execute_proposal(&state, &mut proposal, &mut ctx);
         governance::withdraw_stake(&mut proposal, &mut ctx);
 
         transfer::public_freeze_object(proposal);

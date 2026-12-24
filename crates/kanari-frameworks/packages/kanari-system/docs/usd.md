@@ -8,11 +8,11 @@ USD stablecoin for the Kanari network (<code><a href="usd.md#0x2_usd_USD">0x2::u
 - 6 decimals (USDC-style); the smallest unit is 10^-6 USD.
 - Whitelisted for gas settlement (see <code>kanari_system::gas_market</code> and the
 <code>GasPriceTable</code> client default of $1.00).
-- Permissionless mint: the <code>TreasuryCap</code> is a shared object, so anyone
-can call <code>mint</code> with their own wallet (paying their own gas). No fixed
-supply, no dev allocation, no custodian key or password.
+- Issuer mint: the <code>TreasuryCap</code> is owned by the genesis dev wallet
+(same pattern as <code>kanari</code>), so only the cap owner's own transactions
+can call <code>mint</code>. No fixed supply at genesis; supply starts at zero.
 
-Anyone with a funded wallet mints with one call, e.g.:
+The cap owner mints with one call, e.g.:
 <code><a href="kanari.md#0x2_kanari">kanari</a> <b>move</b> call --<a href="package.md#0x2_package">package</a> 0x2 --<b>module</b> <a href="usd.md#0x2_usd">usd</a> --function mint \
 --args &lt;treasury_cap_object_id&gt; 100000000 &lt;recipient&gt;</code>
 
@@ -99,7 +99,7 @@ Base units per whole USD (6 decimals).
         6,
         b"<a href="usd.md#0x2_usd_USD">USD</a>",
         b"Kanari <a href="usd.md#0x2_usd_USD">USD</a> Stablecoin",
-        b"Permissionless <a href="usd.md#0x2_usd_USD">USD</a>: anyone can mint via <a href="usd.md#0x2_usd_mint">usd::mint</a> <b>with</b> the shared TreasuryCap",
+        b"Issuer-minted <a href="usd.md#0x2_usd_USD">USD</a>: only the TreasuryCap owner (genesis dev wallet) can mint via <a href="usd.md#0x2_usd_mint">usd::mint</a>",
         <a href="dependencies/move-stdlib/option.md#0x1_option_some">option::some</a>(
             <a href="url.md#0x2_url_new_unsafe_from_bytes">url::new_unsafe_from_bytes</a>(
                 b"https://avatars.githubusercontent.com/u/127471673?s=200&v=4"

@@ -572,15 +572,14 @@ impl SparseMerkleTree {
         let mut batch = WriteBatch::default();
         let mut cache =
             self.node_index.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut keyed = kvs
-            .iter()
-            .map(|(key, value)| (digest(key), key.as_slice(), value.as_slice()))
-            .collect::<Vec<_>>();
-        keyed.sort_by_key(|entry| entry.0);
-        keyed.dedup_by(|left, right| left.0 == right.0);
+        // Last write wins for a repeated key, matching every other write path.
+        let mut keyed = std::collections::BTreeMap::new();
+        for (key, value) in kvs {
+            keyed.insert(digest(key), (key.as_slice(), value.as_slice()));
+        }
 
         let mut overlay = HashMap::new();
-        for (kh, _key, value) in keyed {
+        for (kh, (_key, value)) in keyed {
             let data_key = data_key(&kh);
             batch.put(data_key, value);
             self.stage_leaf_node_update(&cache, &mut overlay, kh, hash_leaf(&kh, value));
@@ -1012,6 +1011,18 @@ mod tests {
                 "borrowed-entries root diverged for {len} entries"
             );
         }
+    }
+
+    #[test]
+    fn duplicate_key_batch_keeps_the_last_value() -> Result<()> {
+        let dir = tempdir()?;
+        let smt = open_test_db(dir.path());
+        smt.insert(&[
+            (b"same".to_vec(), b"first".to_vec()),
+            (b"same".to_vec(), b"second".to_vec()),
+        ])?;
+        assert_eq!(smt.get(b"same")?, Some(b"second".to_vec()));
+        Ok(())
     }
 
     #[test]

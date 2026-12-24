@@ -291,6 +291,9 @@ module kanari_governance::governance {
             tx_context::epoch_timestamp_ms(ctx) >= proposal.created_at + proposal.voting_period,
             E_VOTING_NOT_ENDED
         );
+        // No withdrawals between window close and execution: they mutate the
+        // tallies `execute_proposal` reads, so a voter could flip the result.
+        assert!(proposal.executed, E_PROPOSAL_NOT_EXECUTED);
         let voter = tx_context::sender(ctx);
         let idx = find_stake_index(&proposal.stakes, voter);
         assert!(idx < vector::length(&proposal.stakes), E_NO_STAKE);

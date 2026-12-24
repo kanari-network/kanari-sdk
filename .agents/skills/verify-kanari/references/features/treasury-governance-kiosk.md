@@ -3,7 +3,7 @@
 ## Sub-features
 
 - `TreasuryCap<T>` supply: mint, burn, total supply vs object inventory
-- USD coin (`0x2::usd::USD`): shared cap, permissionless mint, faucet drip
+- USD coin (`0x2::usd::USD`): owned cap (genesis dev wallet), issuer mint, faucet drip
 - Governance: proposals, voting, quorum, execution, pause, stake withdrawal
 - Kiosk: owner caps, listings, lockout, purchase, personal witness, profits
 - Transfer policy: rules, caps, collection withdrawal, owed balance
@@ -29,9 +29,11 @@ state, proposal tally, policy rule set, DAO/fee objects.
 
 ## Gotchas
 
-- `usd::init` shares the USD `TreasuryCap` and `mint` is a permissionless
-  entry point: USD is a devnet settlement coin with no economic backing. Treat
-  it as a faucet asset, not as collateral.
+- `usd::init` transfers the USD `TreasuryCap` to the genesis dev wallet
+  (retargeted by Rust genesis, like `TreasuryCap<KANARI>`): only the cap
+  owner's transactions can mint. The web faucet therefore needs
+  `FAUCET_SPONSOR_KEY` to be that wallet's key. USD is a devnet settlement
+  coin with no economic backing; treat it as a faucet asset, not collateral.
 - `coin::create_currency` / `balance::new_supply` accept any `drop` value as a
   witness (`claim_witness` is a permanent per-type registry). Unlike Sui there
   is no one-time-witness check on these paths, so a first claimant can block

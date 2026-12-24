@@ -327,15 +327,18 @@ fn count_transaction_details<F, G>(
     matches_tx: F,
     matches_details: G,
     lock_context: &str,
-) -> u64
+) -> anyhow::Result<u64>
 where
     F: Fn(&Transaction) -> bool,
     G: Fn(&Transaction, &TransactionDetails) -> bool,
 {
+    const MAX_COUNT_SCAN: usize = 100_000;
     let mut count: u64 = 0;
     walk_transaction_details(
         state,
-        usize::MAX,
+        // Bound the materializing history API. A count that would need more
+        // rows is rejected rather than turned into an OOM.
+        MAX_COUNT_SCAN.saturating_add(1),
         None,
         matches_tx,
         matches_details,
@@ -345,7 +348,11 @@ where
             true
         },
     );
-    count
+    anyhow::ensure!(
+        count <= MAX_COUNT_SCAN as u64,
+        "owner-filtered transaction count exceeds {MAX_COUNT_SCAN} rows; page through kanari_getAllTransactions"
+    );
+    Ok(count)
 }
 
 /// Owner filter shared by the list and count handlers: normalized without
@@ -388,7 +395,7 @@ pub async fn handle_count_transactions(
     // An owner-filtered count walks the whole committed history. Serialize it
     // with the other expensive diagnostics so it cannot occupy every dispatch
     // slot or hold the chain lock in parallel with itself.
-    let _permit = match crate::block::try_acquire_expensive_rpc(request.id) {
+    let _permit = match crate::block::acquire_expensive_rpc(request.id).await {
         Ok(permit) => permit,
         Err(response) => return *response,
     };
@@ -396,7 +403,7 @@ pub async fn handle_count_transactions(
     // Same pre-filter / post-filter pair as kanari_getAllTransactions, so
     // the count equals the number of rows a cursor walk would eventually
     // produce for identical filters.
-    let count = count_transaction_details(
+    let count = match count_transaction_details(
         state,
         |tx| {
             tx_matches_owner(tx, owner_norm.as_deref())
@@ -411,7 +418,10 @@ pub async fn handle_count_transactions(
                 || details_involve_owner(details, owner_norm.as_deref())
         },
         "counting transactions",
-    );
+    ) {
+        Ok(count) => count,
+        Err(error) => return invalid_params_response(request.id, error.to_string()),
+    };
     respond_with_serialize(request.id, count)
 }
 
@@ -440,7 +450,7 @@ pub async fn handle_get_all_transactions(
     let owner_norm = parse_owner_norm(&request.params);
     // Same full-history walk as the owner-filtered count; serialize it with
     // the other expensive diagnostics.
-    let _permit = match crate::block::try_acquire_expensive_rpc(request.id) {
+    let _permit = match crate::block::acquire_expensive_rpc(request.id).await {
         Ok(permit) => permit,
         Err(response) => return *response,
     };
@@ -505,7 +515,7 @@ pub async fn handle_get_fungible_asset_transactions(
             Ok(data) => data,
             Err(response) => return *response,
         };
-    let _permit = match crate::block::try_acquire_expensive_rpc(request.id) {
+    let _permit = match crate::block::acquire_expensive_rpc(request.id).await {
         Ok(permit) => permit,
         Err(response) => return *response,
     };

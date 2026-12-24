@@ -15,21 +15,12 @@ use kanari_types::genesis::GenesisModule;
 use kanari_types::layout::MOVE_UID_BYTES;
 use std::collections::BTreeSet;
 
-/// Whether a layout describes an object identity: a bare address, or a
-/// single-field struct wrapping one (the `UID`/`ID` shape). By Move's
-/// rules only `key` structs may contain a `UID` field, so this identifies
-/// object types without depending on ability sets of generic
-/// instantiations (which do not reliably report `key` here).
-fn layout_is_uid_shaped(layout: &MoveTypeLayout) -> bool {
-    match layout {
-        MoveTypeLayout::Address => true,
-        // Objects lead with their UID field (itself a single-field wrapper
-        // around the address); only the first field is inspected.
-        MoveTypeLayout::Struct(struct_layout) => {
-            !struct_layout.0.is_empty() && layout_is_uid_shaped(&struct_layout.0[0])
-        }
-        _ => false,
-    }
+fn return_can_materialize_object(
+    resolved_key_type: bool,
+    type_tag: Option<&TypeTag>,
+    bytes: &[u8],
+) -> bool {
+    resolved_key_type && type_tag.is_some() && bytes.len() >= MOVE_UID_BYTES
 }
 
 /// Depth bound for walking a parameter's type tree when proving that it
@@ -230,6 +221,7 @@ impl MoveRuntime {
         let mut return_value_elements: Vec<Vec<Vec<u8>>> = Vec::new();
         let mut returned_object_candidates: Vec<(Vec<u8>, TypeTag)> = Vec::new();
         let mut return_type_tags: Vec<Option<TypeTag>> = Vec::new();
+        let mut return_type_is_key: Vec<bool> = Vec::new();
 
         if let Ok(func) = session.load_function(module_id, ident, &ty_args_loaded) {
             // Callable surface for transactions: `public` functions and entry
@@ -628,20 +620,18 @@ impl MoveRuntime {
                     }
                 }
             }
-            // Capture per-return type tags (unwrapping vectors to their
-            // element type) while the function signature and probe are
-            // still in scope; used after execution to split vector returns
-            // and materialize by-value objects. Object-ness itself is
-            // decided from the return *layout* after execution (see
-            // `layout_is_uid_shaped`): abilities of a generic instantiation
-            // such as `Coin<T>` do not reliably report `key` here because
-            // the type argument is still a type parameter at this point.
+            // Capture per-return type tags and resolved key abilities
+            // (unwrapping vectors to their element type) while the function
+            // signature and probe are still in scope. Only a resolved Move
+            // `key` type may later be materialized as an object; byte prefixes
+            // and compound layouts are never used as an object heuristic.
             for return_type in &func.return_ {
                 let tag_ty = match return_type {
                     RuntimeType::Vector(inner) => Some(inner.as_ref()),
                     ty => Some(ty),
                 };
                 return_type_tags.push(tag_ty.and_then(|ty| probe.type_tag_for_param(ty)));
+                return_type_is_key.push(tag_ty.is_some_and(|ty| probe.is_key_struct_param(ty)));
             }
         }
 
@@ -685,15 +675,20 @@ impl MoveRuntime {
                 for (idx, (bytes, layout)) in return_values.return_values.iter().enumerate() {
                     let parsed = MoveValue::simple_deserialize(bytes, layout);
                     match (layout, &parsed) {
-                        (MoveTypeLayout::Vector(inner_layout), Ok(MoveValue::Vector(values))) => {
+                        (MoveTypeLayout::Vector(_inner_layout), Ok(MoveValue::Vector(values))) => {
                             let elements: Vec<Vec<u8>> = values
                                 .iter()
                                 .filter_map(|value| value.simple_serialize())
                                 .collect();
-                            if layout_is_uid_shaped(inner_layout)
-                                && let Some(Some(tag)) = return_type_tags.get(idx)
-                            {
+                            if let Some(Some(tag)) = return_type_tags.get(idx) {
                                 for element in &elements {
+                                    if !return_can_materialize_object(
+                                        return_type_is_key.get(idx).copied().unwrap_or(false),
+                                        Some(tag),
+                                        element,
+                                    ) {
+                                        continue;
+                                    }
                                     returned_object_candidates.push((element.clone(), tag.clone()));
                                 }
                             }
@@ -701,8 +696,12 @@ impl MoveRuntime {
                         }
                         (MoveTypeLayout::Struct(_), _) => {
                             return_value_elements.push(Vec::new());
-                            if layout_is_uid_shaped(layout)
-                                && let Some(Some(tag)) = return_type_tags.get(idx)
+                            if let Some(Some(tag)) = return_type_tags.get(idx)
+                                && return_can_materialize_object(
+                                    return_type_is_key.get(idx).copied().unwrap_or(false),
+                                    Some(tag),
+                                    bytes,
+                                )
                             {
                                 returned_object_candidates.push((bytes.clone(), tag.clone()));
                             }
@@ -753,10 +752,18 @@ impl MoveRuntime {
                         }) {
                             continue;
                         }
-                        if self.get_object_for_execution(&object_id, state_view.as_ref())?.is_some()
-                        {
-                            continue;
-                        }
+                        // A by-value object parameter can be returned with new
+                        // contents. That is a write-back, not a no-op: upsert
+                        // the returned bytes at the next version instead of
+                        // discarding them (which lost the consumed counterpart
+                        // and broke supply accounting).
+                        let existing =
+                            self.get_object_for_execution(&object_id, state_view.as_ref())?;
+                        let version = existing
+                            .as_ref()
+                            .map_or(kanari_types::object::INITIAL_OBJECT_VERSION, |object| {
+                                object.version.saturating_add(1)
+                            });
                         cs.created_objects.push((
                             canonical_id,
                             crate::changeset::CreatedObject {
@@ -766,7 +773,7 @@ impl MoveRuntime {
                                 id: None,
                                 type_name: type_tag.to_string(),
                                 data: obj_bytes.clone(),
-                                version: kanari_types::object::INITIAL_OBJECT_VERSION,
+                                version,
                             },
                         ));
                     }
@@ -1085,6 +1092,40 @@ mod coin_vector_binding_owner_regression_tests {
     use crate::storage::object_storage::StoredObject;
     use crate::test_support::{coin_data, coin_object_input, store_coin};
     use std::collections::{BTreeSet, HashSet};
+
+    #[test]
+    fn return_materialization_rejects_compound_address_value() {
+        let tag: TypeTag = "0x2::coin::Coin<0x2::kanari::KANARI>".parse().unwrap();
+        let bytes = vec![0u8; MOVE_UID_BYTES + 8];
+        assert!(!return_can_materialize_object(false, Some(&tag), &bytes));
+    }
+
+    #[test]
+    fn return_materialization_rejects_scalar_address_even_with_object_bytes() {
+        let tag: TypeTag = "0x2::coin::Coin<0x2::kanari::KANARI>".parse().unwrap();
+        let bytes = vec![0u8; MOVE_UID_BYTES + 8];
+        assert!(!return_can_materialize_object(false, Some(&tag), &bytes));
+    }
+
+    #[test]
+    fn return_materialization_rejects_missing_type_tag() {
+        let bytes = vec![0u8; MOVE_UID_BYTES + 8];
+        assert!(!return_can_materialize_object(true, None, &bytes));
+    }
+
+    #[test]
+    fn return_materialization_accepts_resolved_key_object() {
+        let tag: TypeTag = "0x2::coin::Coin<0x2::kanari::KANARI>".parse().unwrap();
+        let bytes = vec![0u8; MOVE_UID_BYTES + 8];
+        assert!(return_can_materialize_object(true, Some(&tag), &bytes));
+    }
+
+    #[test]
+    fn return_materialization_rejects_truncated_uid_bytes() {
+        let tag: TypeTag = "0x2::coin::Coin<0x2::kanari::KANARI>".parse().unwrap();
+        let bytes = vec![0u8; MOVE_UID_BYTES - 1];
+        assert!(!return_can_materialize_object(true, Some(&tag), &bytes));
+    }
 
     #[test]
     fn coin_vector_binding_rejects_shared_and_immutable_owner_kinds() -> Result<()> {

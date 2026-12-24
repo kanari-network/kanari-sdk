@@ -27,23 +27,40 @@ pub fn create_router(state: RpcServerState) -> Router {
 
 /// Create the router with an explicit bearer token (tests) instead of
 /// reading `KANARI_RPC_AUTH_TOKEN`.
+///
+/// Sui-style public RPC: reads and signed-transaction submits/builds are
+/// open and need no credential from CLI/app clients. When a token is
+/// configured it gates only privileged endpoints: the faucet mint,
+/// canonical-state snapshots and SMT status (checked in dispatch, see
+/// `is_privileged_rpc`), plus the `/metrics` and `/zklogin/salt` routes
+/// below. Operators wanting a fully private node get that at the network
+/// layer (bind address / proxy / firewall), not from a client token.
 pub fn create_router_with_auth_token(
-    state: RpcServerState,
+    mut state: RpcServerState,
     auth_token: Option<std::sync::Arc<str>>,
 ) -> Router {
+    // Dispatch checks privileged methods against the token installed on
+    // the state; the loopback-Host exemption uses the same source.
+    state.rpc_auth_token = auth_token.clone();
     let cors = cors_layer();
-    // Same token source as the auth layer (router state), not the env.
     let host_check_token = auth_token.clone();
+
+    // /zklogin/pk is public material but large egress (~42 MiB); gate it
+    // with the same privileged-route policy as /metrics and /zklogin/salt
+    // (bearer token required when configured) to prevent unauthenticated
+    // bandwidth/memory abuse.
+    let privileged_routes = Router::new()
+        .route(RPC_ROUTE_METRICS, get(handle_metrics))
+        .route(RPC_ROUTE_ZKLOGIN_SALT, post(handle_zklogin_salt))
+        .route(RPC_ROUTE_ZKLOGIN_PK, get(handle_zklogin_pk))
+        .route_layer(middleware::from_fn_with_state(auth_token, require_bearer_token));
 
     Router::new()
         .route(RPC_ROUTE_ROOT, post(handle_rpc))
         .route(RPC_ROUTE_RPC, post(handle_rpc))
-        .route(RPC_ROUTE_METRICS, get(handle_metrics))
-        .route(RPC_ROUTE_ZKLOGIN_PK, get(handle_zklogin_pk))
-        .route(RPC_ROUTE_ZKLOGIN_SALT, post(handle_zklogin_salt))
+        .merge(privileged_routes)
         .layer(middleware::from_fn_with_state(host_check_token, enforce_loopback_host))
         .layer(middleware::from_fn(security_headers))
-        .layer(middleware::from_fn_with_state(auth_token, require_bearer_token))
         .layer(RequestBodyLimitLayer::new(MAX_RPC_BODY_BYTES))
         .layer(tower::limit::ConcurrencyLimitLayer::new(RPC_CONCURRENCY_LIMIT))
         .layer(TimeoutLayer::with_status_code(

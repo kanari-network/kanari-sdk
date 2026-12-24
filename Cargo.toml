@@ -127,7 +127,7 @@ sha2 = "0.11.3"
 sha3 = "0.12.0"
 blake2 = "0.11.0"
 blake3 = { version = "1.8.9" }
-laza-crypto = { git = "https://github.com/kanari-network/lazacrypto.git", tag = "v0.1.4" }
+laza-crypto = { git = "https://github.com/kanari-network/lazacrypto.git", rev = "2c8859dc8e03f21bed7b26aadf2d804f6a55e02b" }
 ## Elliptic Curve Cryptography (ECC)
 ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }                     # Ed25519 signatures
 rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15"] }          # RSA signature verification (0.10 moved hash algos out of features; pkcs1v15 needed for SignEngine)
@@ -177,7 +177,7 @@ ahash = "0.8.17"                                                                
 # Error Handling & Result Types
 # ============================================================================
 anyhow = "1.0.105"
-thiserror = { version = "2.0.21", default-features = true }
+thiserror = { version = "2.0.24", default-features = true }
 better_any = { version = "0.2.1", features = ["derive"] }
 
 # ============================================================================

@@ -223,6 +223,23 @@ pub fn execute_transaction_to_changeset(
                 amount,
             }) = native_call.clone()
             {
+                let mut policy_ids = vec![coin_object_id.clone()];
+                if let Some(payment) = tx.gas_payment() {
+                    policy_ids.extend(
+                        payment.payment_objects.iter().map(|object| object.object_id.clone()),
+                    );
+                }
+                let mut policy_objects = Vec::new();
+                for id in policy_ids {
+                    if let Some(object) = state.get_object(&id)? {
+                        policy_objects.push((object.type_name, object.data));
+                    }
+                }
+                runtime.enforce_input_policy_for_objects(
+                    sender_addr,
+                    &policy_objects,
+                    execution_view.clone(),
+                )?;
                 match execute_backend_native_transfer(
                     &state,
                     tx,
@@ -247,10 +264,24 @@ pub fn execute_transaction_to_changeset(
                     tx_hash,
                 )?;
                 annotate_changeset_object_effects(&state, &mut changeset)?;
+                runtime.enforce_output_policy_for_changeset(&changeset, execution_view)?;
                 return Ok(changeset);
             }
 
             if let Some(kanari_types::transaction::NativeCall::Burn { amount }) = native_call {
+                let mut policy_objects = Vec::new();
+                if let Some(payment) = tx.gas_payment() {
+                    for object_ref in &payment.payment_objects {
+                        if let Some(object) = state.get_object(&object_ref.object_id)? {
+                            policy_objects.push((object.type_name, object.data));
+                        }
+                    }
+                }
+                runtime.enforce_input_policy_for_objects(
+                    sender_addr,
+                    &policy_objects,
+                    execution_view.clone(),
+                )?;
                 let burn_succeeded = match execute_backend_native_burn(
                     &state,
                     tx,

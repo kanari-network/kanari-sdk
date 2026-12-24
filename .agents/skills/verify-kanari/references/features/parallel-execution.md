@@ -5,8 +5,7 @@
 - Speculative parallel execution with per-tx version deltas (MVCC)
 - Read-version validation: `(writer index, generation)` per observed key
 - Dependency-aware invalidation (changed-key intersection)
-- Optional adaptive estimation window (`KANARI_BLOCKSTM_ESTIMATION`,
-  `KANARI_BLOCKSTM_ESTIMATION_WINDOW`)
+- Adaptive estimation window, always on (fixed initial size, no env knob)
 - Serial fallback and serial retry
 - Metrics: `blockstm_reexecuted_txs_total`, `blockstm_serial_retry_txs_total`
 - Deterministic result: parallel output must equal strict serial execution

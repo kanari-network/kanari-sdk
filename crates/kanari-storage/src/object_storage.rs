@@ -336,6 +336,8 @@ impl ObjectStorage {
 
     fn clear_cache(&self) -> Result<(), ObjectStorageError> {
         let mut state = crate::sync::rw_write_or_recover(&self.state);
+        // Invalidate in-flight loads: they must not re-cache pre-clear values.
+        state.generation = state.generation.wrapping_add(1);
         state.objects.clear();
         Ok(())
     }

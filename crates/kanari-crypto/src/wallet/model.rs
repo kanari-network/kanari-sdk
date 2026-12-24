@@ -177,13 +177,27 @@ impl Wallet {
 
     /// Bind an in-memory password verifier. Signing requires a matching password.
     pub fn bind_password(&mut self, password: &str) -> Result<(), WalletError> {
+        super::validation::validate_storage_password(password)?;
+        self.bind_password_without_policy(password)
+    }
+
+    /// Bind a password whose correctness was already proven by decryption.
+    /// Legacy keystores may have passwords that do not meet today's creation
+    /// policy; they must remain loadable and usable.
+    pub(crate) fn bind_password_after_decrypt(
+        &mut self,
+        password: &str,
+    ) -> Result<(), WalletError> {
+        self.bind_password_without_policy(password)
+    }
+
+    fn bind_password_without_policy(&mut self, password: &str) -> Result<(), WalletError> {
         if self.is_locked() {
             return Err(WalletError::SigningError(
                 "Cannot bind password on a locked wallet (private key material is cleared)"
                     .to_string(),
             ));
         }
-        super::validation::validate_storage_password(password)?;
         let hash = laza_crypto::hashs::argon2::hash_password(password.as_bytes())
             .map_err(|e| WalletError::EncryptionError(e.to_string()))?;
         self.password_verifier = Some(zeroize::Zeroizing::new(hash));
@@ -586,7 +600,7 @@ pub fn load_wallet_from_keystore(
         ));
     };
     let mut wallet_data = Wallet::from(record);
-    wallet_data.bind_password(password)?;
+    wallet_data.bind_password_after_decrypt(password)?;
     // The keystore entry key is not authenticated by the AEAD: a swapped blob
     // must not be returned as the requested address (it would sign as a
     // different wallet).

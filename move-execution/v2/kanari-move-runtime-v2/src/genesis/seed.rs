@@ -12,6 +12,7 @@ use kanari_types::gas_coin::GAS_COIN;
 use kanari_types::gas_market::{GasMarketModule, GasPriceTable};
 use kanari_types::layout::MOVE_UID_BYTES;
 use kanari_types::transaction::ObjectOwnerKind;
+use kanari_types::usd_coin::USD_COIN;
 use move_core_types::account_address::AccountAddress;
 use serde::{Deserialize, Serialize};
 
@@ -22,11 +23,12 @@ fn set_created_owner(obj: &mut crate::changeset::CreatedObject, owner: AccountAd
     obj.owner_kind = ObjectOwnerKind::address_owner(&owner);
 }
 
-/// Move the genesis `Coin<KANARI>` objects and `TreasuryCap<KANARI>` from
-/// the genesis sender placeholder ownership used inside `kanari::init`
-/// (the module address, because no wallet is baked into the bytecode) to
-/// this deployment's genesis dev wallet. Only objects owned by the
-/// placeholder with those exact types are touched.
+/// Move the genesis `Coin<KANARI>` objects, `TreasuryCap<KANARI>`, and
+/// `TreasuryCap<USD>` from the genesis sender placeholder ownership used
+/// inside `kanari::init` / `usd::init` (the module address, because no
+/// wallet is baked into the bytecode) to this deployment's genesis dev
+/// wallet. Only objects owned by the placeholder with those exact types
+/// are touched.
 pub(super) fn retarget_genesis_dev_ownership(
     cs: &mut ChangeSet,
     placeholder_owner: AccountAddress,
@@ -38,9 +40,12 @@ pub(super) fn retarget_genesis_dev_ownership(
     }
     let coin_type = CoinModule::coin_type(GAS_COIN);
     let treasury_type = CoinModule::treasury_cap_type(GAS_COIN);
+    let usd_treasury_type = CoinModule::treasury_cap_type(USD_COIN);
     for (_, obj) in &mut cs.created_objects {
         if obj.owner == placeholder_owner
-            && (obj.type_name == coin_type || obj.type_name == treasury_type)
+            && (obj.type_name == coin_type
+                || obj.type_name == treasury_type
+                || obj.type_name == usd_treasury_type)
         {
             set_created_owner(obj, dev);
         }

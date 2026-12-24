@@ -482,8 +482,8 @@ module kanari_system::kiosk {
     /// it until `epoch_timestamp_ms + lockout_ms`. It answers "what if the
     /// seller yanks the listing the instant I pay the royalty" with a timing
     /// commitment instead of asking the buyer to trust one. `lockout_end_ms`
-    /// is `0`-cleared on purchase and on `reserve`, so a later re-listing of
-    /// the same handle starts clean.
+    /// is cleared on purchase; `reserve` preserves it so a reservation cannot
+    /// shorten the buyer-protection window.
     public fun lock_with_lockout<K: key, T: key + store>(
         kiosk: &mut Kiosk,
         cap: &KioskOwnerCap<K>,

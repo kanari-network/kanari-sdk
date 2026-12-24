@@ -88,7 +88,8 @@ fn transaction_status_from_result(result: &serde_json::Value) -> Result<Transact
     })
 }
 
-/// A bearer token may travel only over HTTPS or plaintext to the local host.
+/// A bearer token may travel only over HTTPS or plaintext to loopback.
+/// Plaintext LAN is not considered safe (token sniffing).
 fn token_transport_is_safe(url: &str) -> bool {
     // Parse, never string-split: `http://localhost:8080@evil.com/` has host
     // `evil.com` and userinfo `localhost:8080`.
@@ -106,13 +107,15 @@ fn token_transport_is_safe(url: &str) -> bool {
     }
     let host = url.host_str().unwrap_or_default();
     let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
-    host == "localhost"
-        || host.parse::<std::net::IpAddr>().is_ok_and(|address| match address {
-            std::net::IpAddr::V4(v4) => v4.is_loopback(),
-            std::net::IpAddr::V6(v6) => {
-                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-            }
-        })
+    if host == "localhost" {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>().is_ok_and(|address| match address {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    })
 }
 
 /// RPC client
@@ -422,6 +425,18 @@ mod tests {
     async fn test_client_creation() {
         let client = RpcClient::new("http://localhost:19001");
         assert_eq!(client.url, "http://localhost:19001");
+    }
+
+    #[test]
+    fn token_transport_rejects_userinfo_and_non_loopback_http() {
+        assert!(token_transport_is_safe("https://node.example"));
+        assert!(token_transport_is_safe("http://127.0.0.1:6767"));
+        assert!(token_transport_is_safe("http://[::1]:6767"));
+        assert!(token_transport_is_safe("http://192.168.1.100:19001"));
+        assert!(!token_transport_is_safe("http://localhost:8080@evil.com/"));
+        assert!(!token_transport_is_safe("http://node.example.com"));
+        assert!(!token_transport_is_safe("http://8.8.8.8:19001"));
+        assert!(!token_transport_is_safe("ftp://127.0.0.1"));
     }
 
     #[test]

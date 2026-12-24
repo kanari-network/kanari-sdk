@@ -10,11 +10,11 @@
 
 use super::{
     AHashMap, AccountAddress, CoinModule, Context, DEFAULT_MAX_DAG_VERTEX_TXS_PER_HOT_OBJECT,
-    DEFAULT_MAX_OWNED_FAST_CHECKPOINT_TRANSACTIONS, DEFAULT_OWNED_FASTPATH_AUDIT_INTERVAL,
-    DEFAULT_SYNC_ADMISSION_LAG, HashSet, IntoParallelRefIterator, MAX_DAG_VERTEX_TRANSACTION_BYTES,
-    MAX_DAG_VERTEX_TRANSACTIONS, MAX_QUERY_RESULTS, ObjectInfo, ObjectOwnerKind, Ordering,
-    ParallelIterator, PendingTransactionRecord, Result, SignedTransaction, StateManager,
-    Transaction, env_u64_interval, env_u64_positive, env_usize_positive,
+    DEFAULT_MAX_OWNED_FAST_CHECKPOINT_TRANSACTIONS, DEFAULT_SYNC_ADMISSION_LAG, HashSet,
+    IntoParallelRefIterator, MAX_DAG_VERTEX_TRANSACTION_BYTES, MAX_DAG_VERTEX_TRANSACTIONS,
+    MAX_QUERY_RESULTS, ObjectInfo, ObjectOwnerKind, Ordering, ParallelIterator,
+    PendingTransactionRecord, Result, SignedTransaction, StateManager, Transaction,
+    env_u64_positive, env_usize_positive,
 };
 use kanari_types::error::KanariUnwrapExt;
 
@@ -175,34 +175,15 @@ impl super::BlockchainEngine {
         )
     }
 
-    pub(super) fn owned_fastpath_audit_interval() -> Option<u64> {
-        // Default periodic strict audit for owned-fastpath checkpoints.
-        env_u64_interval(
-            "KANARI_OWNED_FASTPATH_AUDIT_INTERVAL",
-            DEFAULT_OWNED_FASTPATH_AUDIT_INTERVAL,
-        )
-    }
-
-    /// The owned fast path bypasses parts of the normal apply pipeline, so the
-    /// canonical state-root audit is not optional: a drift there must fail the
-    /// node, not depend on an environment flag. Only the audit *frequency*
-    /// (`KANARI_OWNED_FASTPATH_AUDIT_INTERVAL`) stays tunable.
-    pub(super) fn owned_fastpath_smt_audit_enabled() -> bool {
-        true
-    }
-
     pub(super) fn is_owned_fast_path_eligible(tx: &SignedTransaction) -> bool {
         !tx.transaction.has_shared_object_input()
     }
 
-    /// Opt-in until the adaptive window is benchmarked on production shapes.
-    pub(super) fn blockstm_estimation_enabled() -> bool {
-        Self::env_flag_enabled("KANARI_BLOCKSTM_ESTIMATION")
-    }
-
     /// Initial speculative window; adapted per wave by the executor.
+    /// Fixed protocol constant (no env override): scheduling must not
+    /// depend on operator environment.
     pub(super) fn blockstm_estimation_initial_window() -> usize {
-        env_usize_positive("KANARI_BLOCKSTM_ESTIMATION_WINDOW", 16)
+        16
     }
 
     /// Returns conflict-free owned-fast-path transactions suitable for single-authority checkpoints.

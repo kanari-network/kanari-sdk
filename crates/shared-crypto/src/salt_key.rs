@@ -522,6 +522,16 @@ fn write_key_file(
 #[cfg(unix)]
 fn harden_directory(path: &Path) -> Result<(), SaltKeyError> {
     use std::os::unix::fs::PermissionsExt as _;
+    let metadata = std::fs::symlink_metadata(path).map_err(|source| SaltKeyError::Permissions {
+        path: path.display().to_string(),
+        reason: source.to_string(),
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(SaltKeyError::Permissions {
+            path: path.display().to_string(),
+            reason: "refusing to chmod a symlink/reparse point".to_string(),
+        });
+    }
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|source| {
         SaltKeyError::Permissions { path: path.display().to_string(), reason: source.to_string() }
     })
@@ -529,6 +539,16 @@ fn harden_directory(path: &Path) -> Result<(), SaltKeyError> {
 
 #[cfg(windows)]
 fn harden_directory(path: &Path) -> Result<(), SaltKeyError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|source| SaltKeyError::Permissions {
+        path: path.display().to_string(),
+        reason: source.to_string(),
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(SaltKeyError::Permissions {
+            path: path.display().to_string(),
+            reason: "refusing to chmod a symlink/reparse point".to_string(),
+        });
+    }
     let user = current_windows_user()?;
     let output = std::process::Command::new("icacls")
         .arg(path)
@@ -565,6 +585,16 @@ fn harden_directory(_path: &Path) -> Result<(), SaltKeyError> {
 #[cfg(unix)]
 fn harden_permissions(path: &Path) -> Result<(), SaltKeyError> {
     use std::os::unix::fs::PermissionsExt as _;
+    let metadata = std::fs::symlink_metadata(path).map_err(|source| SaltKeyError::Permissions {
+        path: path.display().to_string(),
+        reason: source.to_string(),
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(SaltKeyError::Permissions {
+            path: path.display().to_string(),
+            reason: "refusing to chmod a symlink/reparse point".to_string(),
+        });
+    }
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|source| {
         SaltKeyError::Permissions { path: path.display().to_string(), reason: source.to_string() }
     })
@@ -572,6 +602,16 @@ fn harden_permissions(path: &Path) -> Result<(), SaltKeyError> {
 
 #[cfg(windows)]
 fn harden_permissions(path: &Path) -> Result<(), SaltKeyError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|source| SaltKeyError::Permissions {
+        path: path.display().to_string(),
+        reason: source.to_string(),
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(SaltKeyError::Permissions {
+            path: path.display().to_string(),
+            reason: "refusing to chmod a symlink/reparse point".to_string(),
+        });
+    }
     let user = current_windows_user()?;
     let output = std::process::Command::new("icacls")
         .arg(path)

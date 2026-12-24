@@ -1835,10 +1835,19 @@ pub fn execute_programmable_commands(
         .iter()
         .filter_map(|id| kanari_types::object::canonical_object_id(id))
         .collect();
+    let mut orphaned_field = false;
     merged.added_dynamic_fields.retain(|field| {
-        kanari_types::object::canonical_object_id(&field.parent_id)
-            .is_none_or(|parent| !deleted_canonical.contains(&parent))
+        let keep = kanari_types::object::canonical_object_id(&field.parent_id)
+            .is_none_or(|parent| !deleted_canonical.contains(&parent));
+        orphaned_field |= !keep;
+        keep
     });
+    // Silently dropping the field left its child/value effects in the merged
+    // changeset, which then failed at final apply and halted the checkpoint.
+    anyhow::ensure!(
+        !orphaned_field,
+        "Programmable transaction added a dynamic field to an object it later deleted"
+    );
 
     // Compact cross-command object churn before the caller applies the
     // merged changeset once: keep only the last write per object and

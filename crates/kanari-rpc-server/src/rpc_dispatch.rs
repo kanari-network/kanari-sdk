@@ -4,7 +4,9 @@
 //! JSON-RPC request dispatch: parse, guard, route by method name.
 
 use super::*;
-use crate::constants::{DEFAULT_RPC_ID, JSON_MEDIA_TYPE, MAX_RPC_BODY_BYTES};
+use crate::constants::{
+    DEFAULT_RPC_ID, JSON_MEDIA_TYPE, MAX_RPC_BODY_BYTES, UNAUTHORIZED_ERROR_CODE,
+};
 use crate::rpc_health::{handle_gas_info, handle_health, handle_network_status};
 use crate::rpc_limits::*;
 use crate::rpc_runtime::{VM_RPC_PERMIT, is_vm_heavy_rpc, run_rpc_dispatch};
@@ -59,7 +61,6 @@ pub(crate) async fn handle_rpc(
     // Always carry a bucket: when connect info is missing every request shares
     // the zero-address bucket (same as the rate limiter), so a deployment
     // without `ConnectInfo` cannot silently disable the faucet's IP cooldown.
-    let client_ip = client_ip(&req).to_string();
     let is_json =
         req.headers().get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).is_some_and(
             |value| {
@@ -79,6 +80,15 @@ pub(crate) async fn handle_rpc(
         )
             .into_response();
     }
+    let client_ip = client_ip(&req).to_string();
+    // Captured before the body is consumed: privileged methods (faucet
+    // mint, snapshots) are authorized against it after parsing, while
+    // public methods ignore it entirely (Sui-style open RPC).
+    let authorization = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let body = match to_bytes(req.into_body(), MAX_RPC_BODY_BYTES).await {
         Ok(body) => body,
         Err(error) => {
@@ -123,6 +133,42 @@ pub(crate) async fn handle_rpc(
             Json(jsonrpc_error_body(request.id, error.code, error.message)),
         )
             .into_response();
+    }
+
+    // Privileged methods require the server-configured bearer token when
+    // one is set; with no token configured allow only loopback/embedded
+    // (unspecified) peers as defense in depth.
+    if is_privileged_rpc(&request.method) {
+        if let Some(expected) = state.rpc_auth_token.as_deref() {
+            if !bearer_token_is_valid(authorization.as_deref(), Some(expected)) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::WWW_AUTHENTICATE, "Bearer")],
+                    Json(jsonrpc_error_body(
+                        request.id,
+                        UNAUTHORIZED_ERROR_CODE,
+                        "Unauthorized: missing or invalid bearer token",
+                    )),
+                )
+                    .into_response();
+            }
+        } else {
+            let peer_ip = client_ip.parse::<std::net::IpAddr>().ok();
+            let loopback_or_unset =
+                peer_ip.is_none_or(|ip| ip.is_loopback() || ip.is_unspecified());
+            if !loopback_or_unset {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::WWW_AUTHENTICATE, "Bearer")],
+                    Json(jsonrpc_error_body(
+                        request.id,
+                        UNAUTHORIZED_ERROR_CODE,
+                        "Unauthorized: privileged endpoint requires bearer token",
+                    )),
+                )
+                    .into_response();
+            }
+        }
     }
 
     let request_id = request.id;

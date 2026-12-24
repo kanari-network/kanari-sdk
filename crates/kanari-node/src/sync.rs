@@ -42,6 +42,8 @@ const MAX_SYNC_SERVES_PER_WINDOW: u32 = 2;
 const MAX_SYNC_SERVES_GLOBAL_PER_WINDOW: u32 = 32;
 /// Hard cap on one serialized DAG-vertex sync response.
 const MAX_DAG_SYNC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Hard cap on one serialized checkpoint sync response.
+const MAX_CHECKPOINT_SYNC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// Unsolicited checkpoint gossip per peer per window.
 const MAX_INCOMING_CHECKPOINTS_PER_WINDOW: u32 = 8;
 
@@ -51,6 +53,9 @@ struct BufferedCheckpointCandidate {
     source_peer_id: Option<String>,
     /// BCS size of `checkpoint`, for the byte budget.
     bytes: usize,
+    /// Hash computed once at admission; never re-hash the whole checkpoint
+    /// for every incoming duplicate check.
+    checkpoint_hash: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +103,8 @@ pub struct SyncManager {
     incoming_tx_budget: Mutex<BTreeMap<String, (u64, u32)>>,
     /// Per-peer budget for unsolicited checkpoint gossip.
     incoming_checkpoint_budget: Mutex<BTreeMap<String, (u64, u32)>>,
+    /// Per-peer budget for DAG vertex gossip/rebroadcast.
+    incoming_dag_vertex_budget: Mutex<BTreeMap<String, (u64, u32)>>,
     /// Maximum number of checkpoints to keep in buffer to prevent memory exhaustion
     max_buffer_size: usize,
     /// Byte budget for buffered checkpoint candidates.
@@ -163,16 +170,8 @@ impl SyncManager {
     /// which case the request is dropped without doing any engine work.
     fn allow_sync_serve(&self, peer_id: &str) -> bool {
         let now = Self::now_ms();
-        {
-            let mut global = self.sync_serve_global.lock().unwrap_or_else(|e| e.into_inner());
-            if now.saturating_sub(global.0) >= SYNC_SERVE_WINDOW_MS {
-                *global = (now, 0);
-            }
-            if global.1 >= MAX_SYNC_SERVES_GLOBAL_PER_WINDOW {
-                return false;
-            }
-            global.1 += 1;
-        }
+        // Check per-peer budget first so a rate-limited peer cannot burn the
+        // global budget.
         let mut budgets = self.sync_serve_budget.lock().unwrap_or_else(|e| e.into_inner());
         if budgets.len() >= MAX_TRACKED_PEERS && !budgets.contains_key(peer_id) {
             let oldest =
@@ -188,7 +187,17 @@ impl SyncManager {
         if entry.1 >= MAX_SYNC_SERVES_PER_WINDOW {
             return false;
         }
+
+        let mut global = self.sync_serve_global.lock().unwrap_or_else(|e| e.into_inner());
+        if now.saturating_sub(global.0) >= SYNC_SERVE_WINDOW_MS {
+            *global = (now, 0);
+        }
+        if global.1 >= MAX_SYNC_SERVES_GLOBAL_PER_WINDOW {
+            return false;
+        }
+
         entry.1 += 1;
+        global.1 += 1;
         true
     }
 
@@ -238,6 +247,7 @@ impl SyncManager {
             sync_serve_global: Mutex::new((0, 0)),
             incoming_tx_budget: Mutex::new(BTreeMap::new()),
             incoming_checkpoint_budget: Mutex::new(BTreeMap::new()),
+            incoming_dag_vertex_budget: Mutex::new(BTreeMap::new()),
             max_buffer_size: 1000, // Limit buffer to 1000 checkpoints for 200-node networks
             max_buffer_bytes: 512 * 1024 * 1024,
             max_dag_vertex_buffer_size: 2048,
@@ -301,6 +311,13 @@ impl SyncManager {
                 self.handle_new_checkpoint(checkpoint_data, Some(&authenticated_peer_id)).await;
             }
             P2PMessage::NewDagVertex(vertex_data) => {
+                if !self.allow_incoming_dag_vertex(&authenticated_peer_id) {
+                    debug!(
+                        "[P2P] Dropping NewDagVertex from {}: per-peer budget exhausted",
+                        authenticated_peer_id
+                    );
+                    return;
+                }
                 debug!("[P2P] Received NewDagVertex");
                 self.handle_new_dag_vertex(vertex_data).await;
             }
@@ -310,6 +327,13 @@ impl SyncManager {
                     return;
                 }
                 if msg.sender_peer_id == self.local_peer_id {
+                    return;
+                }
+                if !self.allow_incoming_dag_vertex(&authenticated_peer_id) {
+                    debug!(
+                        "[P2P] Dropping DagVertexRebroadcast from {}: per-peer budget exhausted",
+                        authenticated_peer_id
+                    );
                     return;
                 }
                 debug!("[P2P] Received DagVertexRebroadcast from {}", msg.sender_peer_id);
@@ -782,14 +806,14 @@ impl SyncManager {
                 None
             } else {
                 let candidates = buffer.entry(sequence).or_default();
-                let duplicate = candidates.iter().any(|candidate| {
-                    candidate.checkpoint.checkpoint.hash().ok() == checkpoint_hash
-                });
+                let duplicate =
+                    candidates.iter().any(|candidate| candidate.checkpoint_hash == checkpoint_hash);
                 if !duplicate {
                     candidates.push_back(BufferedCheckpointCandidate {
                         checkpoint,
                         source_peer_id: source_peer_id.map(str::to_owned),
                         bytes: new_bytes,
+                        checkpoint_hash,
                     });
                 }
                 Some((candidate_count, duplicate, candidates.len()))
@@ -1035,14 +1059,28 @@ impl SyncManager {
     }
 
     fn buffer_dag_vertex(&self, vertex: DagVertex, reason: &str) {
+        const MAX_BUFFERED_DAG_VERTEX_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_BUFFERED_DAG_VERTICES: usize = 128;
         let vertex_id = vertex.id;
+        let encoded_len = bincode::serde::encode_to_vec(&vertex, bincode::config::standard())
+            .map(|bytes| bytes.len())
+            .unwrap_or(usize::MAX);
+        if encoded_len > MAX_BUFFERED_DAG_VERTEX_BYTES {
+            warn!(
+                "[DAG SYNC] Dropping oversized DAG vertex {} ({} bytes) instead of buffering it",
+                hex::encode(vertex_id),
+                encoded_len
+            );
+            return;
+        }
+        let limit = self.max_dag_vertex_buffer_size.min(MAX_BUFFERED_DAG_VERTICES);
         let mut buffer = self.dag_vertex_buffer_guard();
 
         if buffer.iter().any(|buffered| buffered.id == vertex_id) {
             return;
         }
 
-        if buffer.len() >= self.max_dag_vertex_buffer_size
+        if buffer.len() >= limit
             && let Some(evicted) = buffer.pop_front()
         {
             warn!(
@@ -1188,6 +1226,20 @@ impl SyncManager {
                 );
                 return;
             }
+            // Merge cert signatures for same-hash checkpoint (quorum aggregation).
+            if let Ok(remote_hash) = checkpoint.hash() {
+                let cert = checkpoint.cert.clone();
+                let seq = checkpoint.sequence;
+                let _ = self
+                    .run_engine_blocking(move |engine| {
+                        let merged = engine.merge_checkpoint_cert(seq, &remote_hash, &cert)?;
+                        if merged {
+                            let _ = engine.try_finalize_pending_quorum_checkpoint()?;
+                        }
+                        Ok::<_, anyhow::Error>(merged)
+                    })
+                    .await;
+            }
             debug!(
                 "[SYNC] Received old {} #{} (current: {}) - ignoring",
                 received_label, checkpoint.sequence, stats.height
@@ -1196,6 +1248,23 @@ impl SyncManager {
         }
 
         let sequence = checkpoint.sequence;
+        // A same-hash checkpoint may already be buffered while its quorum
+        // certificate is still incomplete. Merge newly gossiped signatures
+        // before deduplicating the buffered payload, then promote immediately
+        // when quorum is reached.
+        if let Ok(remote_hash) = checkpoint.hash() {
+            let cert = checkpoint.cert.clone();
+            let seq = checkpoint.sequence;
+            let _ = self
+                .run_engine_blocking(move |engine| {
+                    let merged = engine.merge_checkpoint_cert(seq, &remote_hash, &cert)?;
+                    if merged {
+                        let _ = engine.try_finalize_pending_quorum_checkpoint()?;
+                    }
+                    Ok::<_, anyhow::Error>(merged)
+                })
+                .await;
+        }
         if self.buffer_checkpoint(checkpoint_data, source_peer_id, buffered_label).is_none() {
             return;
         }
@@ -1265,6 +1334,29 @@ impl SyncManager {
             *entry = (now, 0);
         }
         if entry.1 >= MAX_INCOMING_CHECKPOINTS_PER_WINDOW {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+
+    /// Per-peer budget for DAG vertex gossip/rebroadcast.
+    fn allow_incoming_dag_vertex(&self, peer_id: &str) -> bool {
+        const MAX_INCOMING_DAG_VERTICES_PER_WINDOW: u32 = 256;
+        let now = Self::now_ms();
+        let mut budgets = self.incoming_dag_vertex_budget.lock().unwrap_or_else(|e| e.into_inner());
+        if budgets.len() >= MAX_TRACKED_PEERS
+            && !budgets.contains_key(peer_id)
+            && let Some(oldest) =
+                budgets.iter().min_by_key(|(_, (start, _))| *start).map(|(id, _)| id.clone())
+        {
+            budgets.remove(&oldest);
+        }
+        let entry = budgets.entry(peer_id.to_string()).or_insert((now, 0));
+        if now.saturating_sub(entry.0) >= SYNC_SERVE_WINDOW_MS {
+            *entry = (now, 0);
+        }
+        if entry.1 >= MAX_INCOMING_DAG_VERTICES_PER_WINDOW {
             return false;
         }
         entry.1 += 1;
@@ -1381,9 +1473,30 @@ impl SyncManager {
                     "[SYNC] Found checkpoint #{} in buffer, attempting to apply. (current height: {})",
                     checkpoint.checkpoint.sequence, stats.height
                 );
-                let checkpoint_for_sync = checkpoint.clone();
+                let mut checkpoint_for_sync = checkpoint.clone();
                 let sync_result = self
                     .run_engine_blocking(move |engine| {
+                        // Add our own authority signature to help form quorum cert.
+                        let _ = engine.sign_checkpoint_cert(&mut checkpoint_for_sync.checkpoint);
+                        if let Ok(hash) = checkpoint_for_sync.checkpoint.hash() {
+                            let _ = engine.merge_checkpoint_cert(
+                                checkpoint_for_sync.checkpoint.sequence,
+                                &hash,
+                                &checkpoint_for_sync.checkpoint.cert,
+                            );
+                            // Use merged pending cert (may include signatures from prior gossip).
+                            if let Ok(Some(pending)) = engine.load_pending_quorum_checkpoint()
+                                && pending.sequence == checkpoint_for_sync.checkpoint.sequence
+                                && pending.hash().ok().as_deref() == Some(hash.as_slice())
+                            {
+                                checkpoint_for_sync.checkpoint.cert.merge_from(&pending.cert);
+                                let _ = engine.merge_checkpoint_cert(
+                                    checkpoint_for_sync.checkpoint.sequence,
+                                    &hash,
+                                    &checkpoint_for_sync.checkpoint.cert,
+                                );
+                            }
+                        }
                         engine.sync_checkpoint_from_data(&checkpoint_for_sync)
                     })
                     .await;
@@ -1403,17 +1516,23 @@ impl SyncManager {
                         );
                     }
                     Err(e) => {
-                        if Self::checkpoint_waits_for_dag_evidence(&e) {
-                            // The checkpoint is valid but its signed DAG
-                            // evidence is not committable yet. Keep it until
-                            // ancestry recovery advances the local DAG;
-                            // dropping it here caused repeated requests and
-                            // slow recovery after restart.
-                            warn!(
-                                "[SYNC] Checkpoint #{} is waiting for local DAG evidence; retaining it for retry.",
-                                checkpoint.checkpoint.sequence
-                            );
-                            self.request_checkpoint_commit_proof(&checkpoint.dag_vertices).await;
+                        let pending_quorum = e.to_string().contains("cert quorum not met");
+                        if Self::checkpoint_waits_for_dag_evidence(&e) || pending_quorum {
+                            // The checkpoint is valid but waiting for local DAG
+                            // evidence or quorum cert aggregation. Keep for retry.
+                            if pending_quorum {
+                                warn!(
+                                    "[SYNC] Checkpoint #{} is waiting for quorum cert; retaining it for retry.",
+                                    checkpoint.checkpoint.sequence
+                                );
+                            } else {
+                                warn!(
+                                    "[SYNC] Checkpoint #{} is waiting for local DAG evidence; retaining it for retry.",
+                                    checkpoint.checkpoint.sequence
+                                );
+                                self.request_checkpoint_commit_proof(&checkpoint.dag_vertices)
+                                    .await;
+                            }
                             match checkpoint_hash {
                                 Some(hash) => {
                                     if dag_wait_rotations >= MAX_DAG_WAIT_ROTATIONS_PER_DRAIN {
@@ -1579,6 +1698,15 @@ impl SyncManager {
                 );
                 match serde_json::to_string(&checkpoint_sync) {
                     Ok(data_str) => {
+                        if data_str.len() > MAX_CHECKPOINT_SYNC_RESPONSE_BYTES {
+                            warn!(
+                                "[SYNC] Refusing oversized checkpoint #{} response ({} bytes, cap {})",
+                                sequence,
+                                data_str.len(),
+                                MAX_CHECKPOINT_SYNC_RESPONSE_BYTES
+                            );
+                            return;
+                        }
                         let msg = if let (Some(requester_peer_id), Some(responder_peer_id)) =
                             (requester_peer_id, responder_peer_id)
                         {

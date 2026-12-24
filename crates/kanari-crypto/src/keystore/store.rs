@@ -174,7 +174,14 @@ impl Keystore {
 
     /// Save keystore to disk with atomic write.
     pub fn save(&mut self) -> Result<(), KeystoreError> {
-        let keystore_path = self.storage_path_or_default();
+        // A fresh `Keystore::new()` has no path. Falling back to the default
+        // path here would overwrite the user's real keystore with an empty one.
+        let keystore_path = self.storage_path.clone().ok_or_else(|| {
+            KeystoreError::InvalidPath(
+                "keystore has no storage path; load it or use transact(path)".to_string(),
+            )
+        })?;
+        storage::ensure_parent_dir(&keystore_path)?;
         let _guard = storage::acquire_exclusive_lock(&keystore_path)?;
         self.write_locked(&keystore_path)?;
         Ok(())
@@ -227,15 +234,18 @@ impl Keystore {
             Err(e) => Err(KeystoreError::IoError(e)),
         }
     }
-    fn storage_path_or_default(&self) -> PathBuf {
-        self.storage_path.clone().unwrap_or_else(get_keystore_path)
-    }
-
     fn mutate(
         &mut self,
         f: impl FnOnce(&mut Keystore) -> Result<(), KeystoreError>,
     ) -> Result<(), KeystoreError> {
-        let updated = Keystore::transact(self.storage_path_or_default(), f)?;
+        // A fresh `Keystore::new()` has no path. Falling back to the default
+        // path would silently mutate the user's real keystore.
+        let keystore_path = self.storage_path.clone().ok_or_else(|| {
+            KeystoreError::InvalidPath(
+                "keystore has no storage path; load it or use transact(path)".to_string(),
+            )
+        })?;
+        let updated = Keystore::transact(keystore_path, f)?;
         *self = updated;
         Ok(())
     }

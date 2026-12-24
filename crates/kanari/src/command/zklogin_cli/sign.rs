@@ -41,6 +41,16 @@ impl Sign {
             None => session::latest_session()?
                 .context("no zkLogin session found (run `kanari zklogin login` first)")?,
         };
+        if let Some(expires_at) = session.id_token_expires_at_unix {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(u64::MAX);
+            anyhow::ensure!(
+                now < expires_at,
+                "zkLogin session expired at {expires_at}; run `kanari zklogin login` again"
+            );
+        }
         let secret =
             hex::decode(&session.ephemeral_secret_hex).context("session secret is corrupt")?;
         let public =
@@ -94,11 +104,15 @@ mod tests {
             obtained_at_unix: 1,
             id_token_expires_at_unix: None,
         };
-        let path = session::save_session_in(&dir, &session).unwrap();
+        let path = session::save_session_in(&dir, &session, Some("test-password-1234")).unwrap();
         assert!(path.exists());
-        let back = session::load_session_in(&dir, "0xdeadbeef").unwrap();
+        let back =
+            session::load_session_in(&dir, "0xdeadbeef", Some("test-password-1234")).unwrap();
         assert_eq!(back.sub, "u1");
-        assert_eq!(session::latest_session_in(&dir).unwrap().unwrap().address, "0xdeadbeef");
+        assert_eq!(
+            session::latest_session_in(&dir, Some("test-password-1234")).unwrap().unwrap().address,
+            "0xdeadbeef"
+        );
         assert!(session::delete_session_in(&dir, "0xdeadbeef").unwrap());
         assert!(!session::delete_session_in(&dir, "0xdeadbeef").unwrap());
         std::fs::remove_dir_all(&dir).ok();

@@ -52,6 +52,26 @@ fn sign_object_transfer_request(
         .coin_object_ref
         .clone()
         .context("coin_object_ref is required to sign faucet transfer transaction")?;
+    ensure!(
+        kanari_types::object::canonical_object_id(&request.coin_object_id)
+            == kanari_types::object::canonical_object_id(&coin_object_ref.object_id),
+        "Refusing transfer: displayed coin {} differs from signed ref {}",
+        request.coin_object_id,
+        coin_object_ref.object_id
+    );
+    if let Some(payment) = request.gas_payment.as_ref() {
+        ensure!(!payment.payment_objects.is_empty(), "Refusing empty gas payment");
+        ensure!(
+            payment.budget == request.gas_limit && payment.price == request.gas_price,
+            "Refusing gas payment metadata that does not match the signed gas limit/price"
+        );
+        ensure!(
+            kanari_types::coin::CoinModule::normalize_token_type(&payment.gas_coin_type())
+                == kanari_types::gas_coin::GAS_COIN,
+            "Refusing non-native gas settlement coin {}",
+            payment.gas_coin_type()
+        );
+    }
 
     let mut transaction = Transaction::new_transfer_with_object_ref_and_gas(
         request.sender.clone(),
@@ -87,6 +107,19 @@ fn sign_call_function_request(
         "Refusing to overwrite existing call-function signature"
     );
     ensure_sender_is_faucet_wallet(&request.sender, wallet)?;
+    if let Some(payment) = request.gas_payment.as_ref() {
+        ensure!(!payment.payment_objects.is_empty(), "Refusing empty gas payment");
+        ensure!(
+            payment.budget == request.gas_limit && payment.price == request.gas_price,
+            "Refusing gas payment metadata that does not match the signed gas limit/price"
+        );
+        ensure!(
+            kanari_types::coin::CoinModule::normalize_token_type(&payment.gas_coin_type())
+                == kanari_types::gas_coin::GAS_COIN,
+            "Refusing non-native gas settlement coin {}",
+            payment.gas_coin_type()
+        );
+    }
 
     let transaction = Transaction::ExecuteFunction {
         sender: request.sender.clone(),

@@ -333,8 +333,10 @@ impl BlockchainEngine {
         {
             let mut state_write =
                 state_arc.write().invariant("state lock poisoned after checkpoint execution");
+            // Always rescan at checkpoint boundary: cached inventory is only as
+            // trustworthy as every invalidation path, so do not rely on it here.
             state_write
-                .validate_no_lost_tokens_cached()
+                .validate_no_lost_tokens_and_cache()
                 .context("Supply invariant check failed after checkpoint state execution")?;
         }
         let supply_validated_at = std::time::Instant::now();
@@ -392,7 +394,44 @@ impl BlockchainEngine {
                 "Checkpoint finalization is halted on this engine: {fatal}. Restart the node to recover committed metadata from the durable checkpoint commit marker."
             );
         }
+        let mut checkpoint = checkpoint;
+        // Contribute the local authority's signature (idempotent) so a
+        // single-authority node satisfies quorum immediately; multi-authority
+        // nodes collect the remaining signatures via gossip/pending merge.
+        if checkpoint.sequence != 0
+            && let Some(key) = &self.consensus_signing_key
+        {
+            checkpoint.sign_cert(&self.authority_id, key)?;
+        }
         let checkpoint_sequence = checkpoint.sequence;
+        let (committee, cert_public_keys) = {
+            let chain = self.blockchain_read();
+            let epoch = chain.epoch();
+            self.effective_committee(epoch)
+        };
+        let valid_sigs = checkpoint.verify_cert_signatures(&committee, &cert_public_keys)?;
+        let quorum = crate::consensus::Checkpoint::quorum_threshold(committee.len());
+        if checkpoint.sequence != 0 && valid_sigs < quorum {
+            // Do not overwrite an existing pending cert for the same sequence with a
+            // different checkpoint hash (conflicting proposal / equivocation).
+            let dominated = match self.load_pending_quorum_checkpoint()? {
+                Some(existing) if existing.sequence == checkpoint.sequence => {
+                    existing.hash()? == checkpoint.hash()?
+                }
+                Some(existing) if existing.sequence > checkpoint.sequence => false,
+                _ => true,
+            };
+            if dominated {
+                self.save_pending_quorum_checkpoint(&checkpoint)?;
+            }
+            anyhow::bail!(
+                "checkpoint {} cert quorum not met: valid={} quorum={} committee={} (saved as pending cert)",
+                checkpoint.sequence,
+                valid_sigs,
+                quorum,
+                committee.len()
+            );
+        }
         let profile = Self::env_flag_enabled("KANARI_CHECKPOINT_FINALIZE_PROFILE");
         let started_at = std::time::Instant::now();
         let inspected_at = std::time::Instant::now();
@@ -421,9 +460,9 @@ impl BlockchainEngine {
         let (validation_result, (metadata_result, marker_result)) = rayon::join(
             || {
                 if validate_supply {
-                    // Reuse the validated inventory only when every intervening
-                    // object effect proved conservation; otherwise this rescans.
-                    new_state.validate_no_lost_tokens_cached().context(
+                    // Always rescan at checkpoint boundary: cached inventory is
+                    // only as trustworthy as every invalidation path.
+                    new_state.validate_no_lost_tokens_and_cache().context(
                         "Supply invariants failed before checkpoint commit (lost/overcount/index mismatch)",
                     )
                 } else {
@@ -788,6 +827,22 @@ impl BlockchainEngine {
         self.finalize_checkpoint(checkpoint, verified_state, validate_supply)
     }
 
+    /// Try to finalize a pending quorum checkpoint if cert now meets quorum.
+    pub fn try_finalize_pending_quorum_checkpoint(&self) -> Result<bool> {
+        let Some(pending) = self.pending_quorum_checkpoint_quorum_met()? else {
+            return Ok(false);
+        };
+        // Ensure we are still at the expected previous height: the pending
+        // checkpoint must be the next one after the current height.
+        let current_height = self.blockchain_read().height();
+        if pending.sequence != current_height + 1 {
+            return Ok(false);
+        }
+        self.apply_checkpoint(pending)?;
+        self.clear_pending_quorum_checkpoint()?;
+        Ok(true)
+    }
+
     /// Applies a checkpoint end-to-end, preparing state and finalizing it.
     pub fn apply_checkpoint(&self, checkpoint: Checkpoint) -> Result<()> {
         info!(
@@ -896,6 +951,60 @@ mod tests {
 
         assert!(vm_state.pending_framework_updates().unwrap().is_empty());
         assert_eq!(vm_state.try_get_canonical_module(&module_id).unwrap(), Some(new));
+    }
+
+    #[test]
+    fn staged_framework_upgrade_survives_restart_without_becoming_canonical_early() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().to_str().unwrap();
+        let (module_id, staged_bytes) = {
+            let engine = BlockchainEngine::new_dir(data_dir).unwrap();
+            let store = engine.persistent_store.as_ref().unwrap().clone();
+            let vm_state = kanari_adapter::storage::move_vm_state::MoveVMState::new(store);
+            let module_id = vm_state
+                .get_all_module_ids()
+                .unwrap()
+                .into_iter()
+                .find(|id| {
+                    *id.address() == kanari_types::address::Address::kanari_system_account_address()
+                })
+                .expect("genesis has system framework modules");
+            let old = vm_state.try_get_canonical_module(&module_id).unwrap().unwrap();
+            let mut staged = old.clone();
+            staged.push(0xA5);
+            vm_state.stage_framework_module(&module_id, &staged).unwrap();
+            assert_eq!(vm_state.try_get_module(&module_id).unwrap(), Some(staged.clone()));
+            assert_eq!(vm_state.try_get_canonical_module(&module_id).unwrap(), Some(old));
+            (module_id, staged)
+        };
+
+        // A restart must preserve the staged overlay, but must not silently
+        // promote it into the canonical framework without a checkpoint.
+        let engine = BlockchainEngine::new_dir(data_dir).unwrap();
+        let store = engine.persistent_store.as_ref().unwrap().clone();
+        let vm_state = kanari_adapter::storage::move_vm_state::MoveVMState::new(store);
+        assert_eq!(
+            vm_state.pending_framework_updates().unwrap().len(),
+            1,
+            "staged framework update must survive restart"
+        );
+        assert_eq!(vm_state.try_get_module(&module_id).unwrap(), Some(staged_bytes.clone()));
+        assert_ne!(
+            vm_state.try_get_canonical_module(&module_id).unwrap(),
+            Some(staged_bytes.clone()),
+            "staged bytes must not become canonical before checkpoint commit"
+        );
+
+        let mut checkpoint = next_checkpoint(&engine, Vec::new());
+        let prepared = engine.prepare_checkpoint_state(&checkpoint).unwrap();
+        checkpoint.state_root = prepared.state_root.clone();
+        engine.apply_prepared_checkpoint(checkpoint, prepared.state, false, true).unwrap();
+
+        assert!(
+            vm_state.pending_framework_updates().unwrap().is_empty(),
+            "staging must clear only after checkpoint commit"
+        );
+        assert_eq!(vm_state.try_get_canonical_module(&module_id).unwrap(), Some(staged_bytes));
     }
 
     #[test]

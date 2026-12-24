@@ -847,6 +847,14 @@ impl DagEngine {
                         first_error = Some(halted);
                         break;
                     }
+                    // A missing quorum cert is different: nothing was
+                    // committed (the checkpoint stays pending in the engine
+                    // and is promoted once the quorum signatures arrive),
+                    // so keep the batch pending and continue with the rest.
+                    if format!("{error:#}").contains("cert quorum not met") {
+                        ack_count += 1;
+                        continue;
+                    }
                     // Otherwise the failure is not provably deterministic:
                     // transient I/O errors and local state inconsistencies are
                     // indistinguishable from a genuinely poisoned batch by
@@ -927,6 +935,9 @@ impl DagEngine {
         let prepared = self.engine.prepare_consensus_checkpoint_state(&checkpoint)?;
         checkpoint.state_root = prepared.state_root;
         checkpoint.transaction_effects = prepared.effects.into();
+        if let Some(key) = &self.engine.consensus_signing_key {
+            checkpoint.sign_cert(&self.engine.authority_id, key)?;
+        }
         let requires_runtime_side_effect_persistence =
             BlockchainEngine::requires_runtime_side_effect_persistence(&prepared.transactions);
         let checkpoint_info = CheckpointInfo {

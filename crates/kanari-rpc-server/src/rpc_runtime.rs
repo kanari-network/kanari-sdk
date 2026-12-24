@@ -87,5 +87,8 @@ pub(super) fn is_vm_heavy_rpc(method: &str) -> bool {
             | methods::BUILD_PROGRAMMABLE_TRANSACTION
             | methods::SUBMIT_PROGRAMMABLE_TRANSACTION
             | methods::DRY_RUN_PROGRAMMABLE_TRANSACTION
+            // Both can execute the VM immediately.
+            | methods::SUBMIT_OBJECT_TRANSFER
+            | methods::REQUEST_USD_FAUCET
     )
 }

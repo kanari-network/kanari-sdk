@@ -133,12 +133,22 @@ impl Login {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("cannot build HTTP client")?;
+        let current_epoch = fetch_current_epoch(&http, &salt_service_url)?;
         let max_epoch = match self.max_epoch {
             Some(explicit) => explicit,
-            None => fetch_current_epoch(&http, &salt_service_url)?
+            None => current_epoch
                 .checked_add(DEFAULT_SESSION_EPOCH_WINDOW)
                 .context("current epoch overflow")?,
         };
+        const MAX_ZKLOGIN_EPOCH_WINDOW: u64 = 30;
+        anyhow::ensure!(
+            max_epoch >= current_epoch,
+            "max_epoch must not be in the past (current epoch {current_epoch})"
+        );
+        anyhow::ensure!(
+            max_epoch <= current_epoch.saturating_add(MAX_ZKLOGIN_EPOCH_WINDOW),
+            "max_epoch is too far in the future (max window {MAX_ZKLOGIN_EPOCH_WINDOW} epochs)"
+        );
 
         // --- 1-2. Ephemeral key + randomness + nonce ---
         // NOTE: no salt here on purpose. The random per-account salt is
@@ -187,7 +197,17 @@ impl Login {
                     return Err(e);
                 }
                 let secret = match &self.client_secret {
-                    Some(s) => s.clone(),
+                    Some(s) if s == "-" => {
+                        use std::io::Read as _;
+                        let mut buf = String::new();
+                        std::io::stdin().read_to_string(&mut buf).context("cannot read client secret from stdin")?;
+                        buf.trim().to_string()
+                    }
+                    Some(_) => {
+                        return Err(anyhow::anyhow!(
+                            "refusing --client-secret passed as a command-line argument (process args can leak). Use --client-secret - (stdin), KANARI_ZKLOGIN_CLIENT_SECRET, or the prompt"
+                        ));
+                    }
                     None => match std::env::var("KANARI_ZKLOGIN_CLIENT_SECRET")
                         .ok()
                         .filter(|s| !s.is_empty())
@@ -203,6 +223,7 @@ impl Login {
                         }
                     },
                 };
+                anyhow::ensure!(!secret.is_empty(), "client secret is empty");
                 exchange_code(
                     &http,
                     &client_id,

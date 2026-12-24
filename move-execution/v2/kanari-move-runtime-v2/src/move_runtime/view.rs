@@ -103,8 +103,9 @@ impl MoveRuntime {
             }
         }
 
-        const MAX_VIEW_GAS_UNITS: u64 = 1_000_000;
-        let mut metered_gas = crate::kanari_gas_meter::KanariGasMeter::new(MAX_VIEW_GAS_UNITS);
+        let mut metered_gas = crate::kanari_gas_meter::KanariGasMeter::new(
+            super::protocol::DEFAULT_EXECUTION_GAS_LIMIT,
+        );
         let execution_result = session.execute_function_bypass_visibility(
             &module_id,
             ident,

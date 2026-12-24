@@ -1,6 +1,7 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::command::common::read_secret_opt;
 use anyhow::{Context, Result};
 use clap::Parser;
 use kanari_crypto::wallet::load_wallet;
@@ -10,9 +11,9 @@ pub struct WalletInfo {
     /// Wallet address
     #[arg(short, long)]
     pub address: String,
-    /// Password to decrypt wallet
+    /// Password to decrypt wallet (use '-' for stdin; literal argv is rejected)
     #[arg(short, long)]
-    pub password: String,
+    pub password: Option<String>,
     /// Show private key and seed phrase (dangerous!)
     #[arg(long)]
     pub show_secrets: bool,
@@ -20,7 +21,13 @@ pub struct WalletInfo {
 
 impl WalletInfo {
     pub fn execute(&self) -> Result<()> {
-        let wallet = load_wallet(&self.address, &self.password).context("Failed to load wallet")?;
+        let password = read_secret_opt(
+            self.password.clone(),
+            "password",
+            "KANARI_WALLET_PASSWORD",
+            "Wallet password: ",
+        )?;
+        let wallet = load_wallet(&self.address, &password).context("Failed to load wallet")?;
 
         eprintln!("\n╔════════════════════════════════════════════════════════════════╗");
         eprintln!("║              KANARI WALLET INFORMATION                         ║");

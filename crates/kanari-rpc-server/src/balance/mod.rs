@@ -216,6 +216,10 @@ pub async fn handle_get_owner_balances(
 /// Handle list tokens request. Token types are derived from canonical `Coin<T>`
 /// objects plus treasury indexes; no supply cache is consulted.
 pub async fn handle_list_tokens(state: &RpcServerState, request: &RpcRequest) -> RpcResponse {
+    let _permit = match crate::block::acquire_expensive_rpc(request.id).await {
+        Ok(permit) => permit,
+        Err(response) => return *response,
+    };
     let page = match crate::PageParams::parse(request.id, &request.params) {
         Ok(page) => page,
         Err(response) => return *response,
@@ -288,6 +292,11 @@ pub async fn handle_get_fungible_asset(
         Ok(data) => data,
         Err(response) => return *response,
     };
+    // Full-state supply + holder scan.
+    let _permit = match crate::block::acquire_expensive_rpc(request.id).await {
+        Ok(permit) => permit,
+        Err(response) => return *response,
+    };
 
     // Snapshot-clone the state (cheap: Arc-shared overlay/caches) so a
     // full holder scan never holds the live state read lock against
@@ -343,6 +352,10 @@ pub async fn handle_get_fungible_asset_holders(
 ) -> RpcResponse {
     let req_data: GetFungibleAssetHoldersRequest = match parse_params(request.id, &request.params) {
         Ok(data) => data,
+        Err(response) => return *response,
+    };
+    let _permit = match crate::block::acquire_expensive_rpc(request.id).await {
+        Ok(permit) => permit,
         Err(response) => return *response,
     };
 

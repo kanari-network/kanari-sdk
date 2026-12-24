@@ -105,6 +105,14 @@ pub fn compile_package(
             .as_secs(),
     };
 
+    // `version` becomes a path component: never allow separators or ..
+    anyhow::ensure!(
+        !version.is_empty()
+            && version != "."
+            && version != ".."
+            && version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+        "invalid package version {version:?}"
+    );
     // Create output directory structure: output_dir/version/address/
     let version_dir = output_dir.join(version);
     let address_dir = version_dir.join(address);

@@ -80,25 +80,80 @@ pub fn resolve_sender(from_opt: Option<String>) -> Result<String> {
 
 /// Load a wallet for the given normalized address.
 ///
-/// An explicit password takes precedence. For non-interactive, local automation
-/// (for example an isolated devnet test harness), `KANARI_WALLET_PASSWORD` may
-/// be set. Interactive clients retain the secure password prompt by default.
+/// Password source: `--password -` (stdin), `KANARI_WALLET_PASSWORD` env,
+/// interactive prompt. Literal passwords on argv are rejected to avoid
+/// process-argument leakage.
 pub fn load_wallet_for(
     address_normalized: &str,
     password_opt: Option<String>,
 ) -> Result<kanari_crypto::wallet::Wallet> {
-    let password = password_opt
-        .or_else(|| {
-            std::env::var("KANARI_WALLET_PASSWORD").ok().filter(|password| !password.is_empty())
-        })
-        .map(Ok)
-        .unwrap_or_else(|| rpassword::prompt_password("Wallet password: "))
-        .context("Password required for signing")?;
+    let password = match password_opt {
+        Some(pw) if pw == "-" => {
+            use std::io::Read as _;
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf).context("Failed to read password from stdin")?;
+            let pw = buf.trim_end_matches(['\r', '\n']).to_string();
+            anyhow::ensure!(!pw.is_empty(), "password from stdin is empty");
+            Ok(pw)
+        }
+        Some(_) => Err(anyhow::anyhow!(
+            "refusing password passed as a command-line argument (process args can leak). Use --password - to read from stdin, set KANARI_WALLET_PASSWORD, or omit --password for an interactive prompt"
+        )),
+        None => std::env::var("KANARI_WALLET_PASSWORD")
+            .ok()
+            .filter(|password| !password.is_empty())
+            .map(Ok)
+            .unwrap_or_else(|| {
+                rpassword::prompt_password("Wallet password: ").map_err(anyhow::Error::from)
+            }),
+    }
+    .context("Password required for signing")?;
 
     let w = load_wallet(address_normalized, &password)
         .context("Failed to load wallet. Make sure the wallet exists and password is correct")?;
 
     Ok(w)
+}
+
+/// Read a secret supplied via a CLI argument.
+///
+/// `-` reads the secret from stdin. Literal secrets on argv are rejected
+/// to avoid process-argument leakage.
+pub fn read_secret_arg(value: &str, label: &str) -> Result<String> {
+    if value == "-" {
+        use std::io::Read as _;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .with_context(|| format!("failed to read {label} from stdin"))?;
+        let trimmed = buf.trim().to_string();
+        anyhow::ensure!(!trimmed.is_empty(), "{label} from stdin is empty");
+        Ok(trimmed)
+    } else {
+        anyhow::bail!(
+            "refusing {label} passed as a command-line argument (process args can leak). Use '-' to read from stdin instead"
+        );
+    }
+}
+
+/// Read a secret from an optional CLI arg (`-` = stdin), env var, or prompt.
+pub fn read_secret_opt(
+    value: Option<String>,
+    label: &str,
+    env_var: &str,
+    prompt: &str,
+) -> Result<String> {
+    match value {
+        Some(v) if v == "-" => read_secret_arg(&v, label),
+        Some(_) => anyhow::bail!(
+            "refusing {label} passed as a command-line argument (process args can leak). Use '-' to read from stdin, set {env_var}, or omit the flag for an interactive prompt"
+        ),
+        None => std::env::var(env_var)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(Ok)
+            .unwrap_or_else(|| rpassword::prompt_password(prompt).map_err(Into::into)),
+    }
 }
 
 /// Build a blocking HTTP client with optional timeout (seconds)

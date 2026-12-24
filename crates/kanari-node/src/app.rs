@@ -832,15 +832,9 @@ pub async fn run_node(
     let is_loopback_host = matches!(rpc_host.as_str(), "127.0.0.1" | "localhost" | "::1");
     let auth_configured =
         std::env::var("KANARI_RPC_AUTH_TOKEN").ok().is_some_and(|v| !v.trim().is_empty());
-    let allow_insecure_public = match std::env::var("KANARI_RPC_ALLOW_INSECURE_PUBLIC") {
-        Ok(v) => kanari_types::env::parse_bool_flag(v.trim())
-            .unwrap_or_else(|| panic!("Invalid KANARI_RPC_ALLOW_INSECURE_PUBLIC: {v}")),
-        Err(std::env::VarError::NotPresent) => false,
-        Err(e) => panic!("Invalid KANARI_RPC_ALLOW_INSECURE_PUBLIC: {e}"),
-    };
-    if !is_loopback_host && !auth_configured && !allow_insecure_public {
+    if !is_loopback_host && !auth_configured {
         anyhow::bail!(
-            "Refusing to bind RPC to non-loopback address without KANARI_RPC_AUTH_TOKEN; set KANARI_RPC_AUTH_TOKEN or KANARI_RPC_ALLOW_INSECURE_PUBLIC=1 for an explicitly insecure deployment"
+            "Refusing to bind RPC to non-loopback address without KANARI_RPC_AUTH_TOKEN; set KANARI_RPC_AUTH_TOKEN (gates privileged RPC endpoints; public reads/submits stay open)"
         );
     }
 
@@ -893,6 +887,7 @@ pub async fn run_node(
     let mut pending_gossip_ready_at: Option<Instant> = None;
     let mut last_dag_attempt = Instant::now() - Duration::from_secs(1);
     let mut last_dag_rebroadcast = Instant::now() - Duration::from_secs(1);
+    let mut last_pending_cert_check = Instant::now() - Duration::from_secs(1);
 
     loop {
         let stats = engine.get_stats();
@@ -943,6 +938,33 @@ pub async fn run_node(
             // switches back to the low-latency cadence immediately.
             Duration::from_secs(2)
         };
+        if last_pending_cert_check.elapsed() >= Duration::from_secs(1) {
+            last_pending_cert_check = Instant::now();
+            // Try to finalize pending quorum checkpoint if cert became complete.
+            match engine.try_finalize_pending_quorum_checkpoint() {
+                Ok(true) => {
+                    did_work = true;
+                    tracing::info!("Finalized pending checkpoint after quorum cert reached");
+                }
+                Ok(false) => {}
+                Err(e) => tracing::debug!("Pending quorum checkpoint not finalized: {e:#}"),
+            }
+            // Re-announce pending checkpoint cert for aggregation.
+            if let Ok(Some(pending)) = engine.load_pending_quorum_checkpoint() {
+                let sync_data = kanari_core::CheckpointSyncData {
+                    checkpoint: pending,
+                    dag_vertices: Vec::new(),
+                };
+                let _ = serialize_and_queue_message(
+                    &network_tx,
+                    &sync_data,
+                    P2PMessage::NewCheckpoint,
+                    "Failed to serialize pending checkpoint cert for broadcast",
+                    "Failed to queue pending checkpoint cert broadcast",
+                );
+            }
+        }
+
         let should_produce_pending =
             pending_gossip_ready && last_dag_attempt.elapsed() >= dag_attempt_interval;
 

@@ -84,14 +84,11 @@ impl super::BlockchainEngine {
     }
 
     pub(super) fn persist_blockchain_json_snapshot_enabled(store: &PersistentStore) -> bool {
-        if std::env::var("KANARI_PERSIST_BLOCKCHAIN_JSON").is_ok() {
-            return env_flag("KANARI_PERSIST_BLOCKCHAIN_JSON");
-        }
-
-        // RocksDB production already persists per-checkpoint metadata and tx
-        // batches. Rewriting the whole retained chain snapshot every checkpoint
-        // duplicates large effect/object metadata on the hot path. In-memory
-        // stores keep the full snapshot behavior for unit tests and embedding.
+        // Fixed by store type (no env toggle): RocksDB production already
+        // persists per-checkpoint metadata and tx batches. Rewriting the
+        // whole retained chain snapshot every checkpoint duplicates large
+        // effect/object metadata on the hot path. In-memory stores keep the
+        // full snapshot behavior for unit tests and embedding.
         store.get_db().is_none()
     }
 }

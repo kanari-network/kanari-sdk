@@ -175,10 +175,13 @@ object ObjectOwnerKindSerializer : KSerializer<ObjectOwnerKind> {
 
 @Serializable
 data class EventInfo(
-    @SerialName("key") val key: String,
-    @SerialName("sequence_number") val sequenceNumber: Long,
+    // Move event key is bytes and arrives as a JSON array.
+    @SerialName("key") val key: JsonElement,
+    @Serializable(with = LenientULongSerializer::class)
+    @SerialName("sequence_number") val sequenceNumber: ULong,
     @SerialName("type_tag") val typeTag: String,
-    @SerialName("event_data") val eventData: String,
+    // RPC serializes Move event bytes as a JSON array; tolerate string too.
+    @SerialName("event_data") val eventData: JsonElement,
 )
 
 @Serializable

@@ -114,11 +114,10 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-/// Serve the zkLogin Groth16 proving key (public material — proving keys
-/// are not secret). The operator points `KANARI_ZKLOGIN_PK_PATH` at the
-/// ceremony PK file; unset/missing yields 404 so clients fall back to the
-/// linkable JWT bundle path. This is the distribution leg of the prover
-/// infrastructure (clients cache the ~42 MiB file locally).
+/// Serve the zkLogin Groth16 proving key. Proving keys are not secret, but
+/// the endpoint is privileged-route gated (bearer token required when
+/// configured) to limit unauthenticated egress. The operator points
+/// `KANARI_ZKLOGIN_PK_PATH` at the ceremony PK file; unset/missing yields 404.
 /// Cached proving key bytes: the file is immutable public material and can be
 /// tens of MiB, so re-reading it per request (×128 concurrent) was an
 /// unauthenticated memory-exhaustion vector.
@@ -303,13 +302,6 @@ pub(crate) async fn handle_zklogin_salt(
             }
         };
 
-    let salt_req = SaltServiceRequest {
-        jwt: req.jwt,
-        ephemeral_pubkey,
-        randomness,
-        max_epoch: req.max_epoch,
-        ephemeral_sig,
-    };
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -325,6 +317,26 @@ pub(crate) async fn handle_zklogin_salt(
             )
                 .into_response();
         }
+    };
+
+    // Bound max_epoch to a small window: prevents unbounded-validity
+    // sessions/proofs and rejects absurd future epochs.
+    const MAX_ZKLOGIN_EPOCH_WINDOW: u64 = 30;
+    if req.max_epoch > current_epoch.saturating_add(MAX_ZKLOGIN_EPOCH_WINDOW) {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "max_epoch is too far in the future",
+        )
+            .into_response();
+    }
+
+    let salt_req = SaltServiceRequest {
+        jwt: req.jwt,
+        ephemeral_pubkey,
+        randomness,
+        max_epoch: req.max_epoch,
+        ephemeral_sig,
     };
 
     // Bound concurrency: this unauthenticated route shares the blocking pool

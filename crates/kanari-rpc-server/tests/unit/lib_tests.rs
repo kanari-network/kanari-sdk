@@ -539,12 +539,44 @@ async fn metrics_endpoint_exports_prometheus_text() {
 }
 
 #[tokio::test]
-async fn bearer_token_gates_every_route_when_configured() {
+async fn bearer_token_gates_privileged_endpoints_when_configured() {
     let guard = test_guard().await;
     let app = create_router_with_auth_token(
         RpcServerState::new(build_test_engine()),
         Some(std::sync::Arc::from("secret-token")),
     );
+
+    // Public methods stay open without a token (Sui-style public RPC), so
+    // CLI/app clients need no credential for reads or signed submits.
+    let health = rpc_call_response(app.clone(), methods::HEALTH, serde_json::json!([]), 1).await;
+    assert!(health.get("result").is_some(), "public health failed: {health}");
+
+    // Privileged methods (here the USD faucet mint) require the token.
+    let faucet = |auth: Option<&str>| {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/rpc")
+            .header("content-type", "application/json");
+        if let Some(token) = auth {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        builder
+            .body(Body::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": methods::REQUEST_USD_FAUCET,
+                    "params": {},
+                    "id": 1
+                })
+                .to_string(),
+            ))
+            .invariant("build faucet request")
+    };
+    let response: Response = app.clone().oneshot(faucet(None)).await.invariant("rpc response");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response: Response =
+        app.clone().oneshot(faucet(Some("secret-token"))).await.invariant("rpc response");
+    assert_eq!(response.status(), StatusCode::OK);
 
     let metrics = || {
         Request::builder()
@@ -990,18 +1022,9 @@ async fn anti_spam_router_rejects_over_budget_requests_with_429() {
 
     let build_request = || {
         Request::builder()
-            .method("POST")
-            .uri("/rpc")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": methods::GET_GAS_INFO,
-                    "params": [],
-                    "id": 1
-                })
-                .to_string(),
-            ))
+            .method(Method::GET)
+            .uri("/metrics")
+            .body(Body::empty())
             .invariant("build rpc request")
     };
 
@@ -1237,4 +1260,14 @@ fn salt_master_key_file_is_created_once_and_stable() {
     assert!(load_or_create_master_key_file(&path, Some(pass)).is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn page_params_default_is_bounded() {
+    let default = PageParams::default();
+    assert_eq!(default.effective_limit(), crate::constants::DEFAULT_OBJECT_PAGE_SIZE);
+    let too_large = PageParams { limit: Some(usize::MAX), cursor: None };
+    assert_eq!(too_large.effective_limit(), crate::constants::MAX_OBJECT_PAGE_SIZE);
+    let zero = PageParams { limit: Some(0), cursor: None };
+    assert_eq!(zero.effective_limit(), 1);
 }

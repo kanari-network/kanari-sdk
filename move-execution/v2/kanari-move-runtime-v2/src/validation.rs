@@ -110,16 +110,18 @@ pub fn validate_gas_info(gas_limit: u64, gas_price: u64) -> Result<()> {
         anyhow::bail!("Gas calculation would overflow: limit={gas_limit}, price={gas_price}");
     }
 
-    // Reasonable limits
-    const MAX_GAS_LIMIT: u64 = 10_000_000_000; // 10B gas
-    const MAX_GAS_PRICE: u64 = 10_000_000_000; // 10B price
-
-    if gas_limit > MAX_GAS_LIMIT {
-        anyhow::bail!("Gas limit too high: {gas_limit} > {MAX_GAS_LIMIT}");
+    if gas_limit > crate::move_runtime::protocol::MAX_GAS_LIMIT {
+        anyhow::bail!(
+            "Gas limit too high: {gas_limit} > {}",
+            crate::move_runtime::protocol::MAX_GAS_LIMIT
+        );
     }
 
-    if gas_price > MAX_GAS_PRICE {
-        anyhow::bail!("Gas price too high: {gas_price} > {MAX_GAS_PRICE}");
+    if gas_price > crate::move_runtime::protocol::MAX_GAS_PRICE {
+        anyhow::bail!(
+            "Gas price too high: {gas_price} > {}",
+            crate::move_runtime::protocol::MAX_GAS_PRICE
+        );
     }
 
     Ok(())

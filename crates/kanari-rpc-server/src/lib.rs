@@ -67,30 +67,38 @@ pub struct RpcServerState {
     /// `None` only when the service key cannot be loaded/created:
     /// endpoint answers 404.
     pub(crate) zklogin_salt_service: Option<Arc<shared_crypto::salt_service::SaltService>>,
+    /// Bearer token protecting privileged RPC methods/routes only (faucet
+    /// mint, canonical snapshots, SMT status, metrics, zkLogin salt).
+    /// Public reads and signed-transaction submits are open, like Sui's
+    /// public fullnode RPC, so CLI/app clients need no token for them.
+    /// Installed by the router constructors; `None` = not configured.
+    pub(crate) rpc_auth_token: Option<std::sync::Arc<str>>,
 }
 
 impl RpcServerState {
-    pub fn new(engine: Arc<BlockchainEngine>) -> Self {
+    fn build(
+        engine: Arc<BlockchainEngine>,
+        transaction_broadcaster: Option<TransactionBroadcaster>,
+    ) -> Self {
         Self {
             engine,
-            transaction_broadcaster: None,
+            transaction_broadcaster,
             started_at: Instant::now(),
             zklogin_pk_path: zklogin_pk_path_from_env(),
             zklogin_salt_service: load_salt_service(),
+            rpc_auth_token: None,
         }
+    }
+
+    pub fn new(engine: Arc<BlockchainEngine>) -> Self {
+        Self::build(engine, None)
     }
 
     pub fn with_transaction_broadcaster(
         engine: Arc<BlockchainEngine>,
         broadcaster: impl Fn(SignedTransaction) -> Result<()> + Send + Sync + 'static,
     ) -> Self {
-        Self {
-            engine,
-            transaction_broadcaster: Some(Arc::new(broadcaster)),
-            started_at: Instant::now(),
-            zklogin_pk_path: zklogin_pk_path_from_env(),
-            zklogin_salt_service: load_salt_service(),
-        }
+        Self::build(engine, Some(Arc::new(broadcaster)))
     }
 
     /// Install a salt service directly (tests / embedded operators).

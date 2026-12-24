@@ -39,8 +39,11 @@ pub(super) fn read_to_string(path: &Path) -> Result<String, KeystoreError> {
 }
 
 pub(super) fn ensure_parent_dir(path: &Path) -> Result<(), KeystoreError> {
-    let Some(dir) = path.parent() else {
-        return Err(KeystoreError::InvalidPath("Invalid keystore path".to_string()));
+    // A bare relative filename has an empty parent; that means the current
+    // directory, not an invalid path.
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     };
 
     if !dir.exists() {
@@ -53,10 +56,9 @@ pub(super) fn ensure_parent_dir(path: &Path) -> Result<(), KeystoreError> {
                 harden_directory_permissions(&current)?;
             }
         }
-    } else {
-        // Best-effort harden for existing dirs (legacy installs), then verify fail-closed.
-        let _ = harden_directory_permissions(dir);
     }
+    // Never rewrite the permissions of a directory we did not create: it may
+    // be a shared home/project directory. Verify and fail with guidance.
     verify_directory_permissions(dir)?;
     Ok(())
 }

@@ -20,8 +20,6 @@ pub struct RuntimeConfig {
     pub state_apply_profile: bool,
     /// Print timing for the pay-split fast apply.
     pub pay_split_apply_profile: bool,
-    /// Run a strict supply audit after every applied changeset.
-    pub post_apply_supply_audit: bool,
     /// Verbose framework/module startup logging.
     pub verbose_startup: bool,
 }
@@ -37,9 +35,6 @@ impl RuntimeConfig {
             state_root_profile: env_flag("KANARI_STATE_ROOT_PROFILE"),
             state_apply_profile: env_flag("KANARI_STATE_APPLY_PROFILE"),
             pay_split_apply_profile: env_flag("KANARI_PAY_SPLIT_APPLY_PROFILE"),
-            // Debug-only diagnostic: never active in release builds.
-            post_apply_supply_audit: cfg!(debug_assertions)
-                && env_flag("KANARI_POST_APPLY_SUPPLY_AUDIT"),
             verbose_startup: env_flag("KANARI_VERBOSE_STARTUP"),
         }
     }

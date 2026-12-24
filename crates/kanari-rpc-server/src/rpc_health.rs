@@ -46,6 +46,11 @@ pub(crate) async fn handle_metrics(State(state): State<RpcServerState>) -> Respo
 
 /// Handle health check
 pub(crate) async fn handle_health(state: &RpcServerState, request: &RpcRequest) -> RpcResponse {
+    // Full-state supply/owner scan: serialize with other expensive reads.
+    let _permit = match crate::block::acquire_expensive_rpc(request.id).await {
+        Ok(permit) => permit,
+        Err(response) => return *response,
+    };
     let report = state.engine.runtime_health_report();
 
     let health = HealthStatus {

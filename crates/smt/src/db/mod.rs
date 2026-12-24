@@ -18,11 +18,20 @@ fn default_smt_db_path() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    // Keep SMT DB separate from Move/state DB by default.
-    // Use a temp location to avoid polluting the workspace when no path is provided.
-    let mut pb = std::env::temp_dir();
-    pb.push("kanari-db-smt");
-    pb
+    // Keep the SMT DB separate but NOT in the shared temp directory: that
+    // path is world-writable and shared by every process/user on the host.
+    if let Ok(state_db) = std::env::var("KANARI_STATE_DB") {
+        let state_db = state_db.trim();
+        if !state_db.is_empty() {
+            let path = PathBuf::from(state_db);
+            let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("kanari-db");
+            return path.with_file_name(format!("{file_name}-smt"));
+        }
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".kanari").join("db").join("kanari-db-smt")
 }
 
 fn resolve_smt_db_path(path_opt: Option<PathBuf>) -> PathBuf {

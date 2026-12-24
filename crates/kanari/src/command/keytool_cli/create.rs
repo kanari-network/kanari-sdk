@@ -5,6 +5,7 @@
 //
 // This command generates a new wallet with a secure private key and a seed phrase.
 // The wallet is encrypted with the provided password and saved to disk.
+use crate::command::common::read_secret_opt;
 use anyhow::{Context, Result};
 use clap::Parser;
 use kanari_crypto::hd_wallet::derive_keypair_from_path;
@@ -16,9 +17,9 @@ use std::str::FromStr;
 
 #[derive(Parser, Debug)]
 pub struct CreateWallet {
-    /// Password for wallet encryption
+    /// Password for wallet encryption (use '-' to read from stdin; literal argv is rejected)
     #[arg(short, long)]
-    pub password: String,
+    pub password: Option<String>,
     /// Curve type (ed25519, k256, p256, ed25519+dilithium3, k256+dilithium3,
     /// dilithium2, dilithium3, dilithium5, fndsa512, fndsa1024,
     /// sphincs-plus-sha256-robust)
@@ -31,12 +32,18 @@ pub struct CreateWallet {
     #[arg(long, default_value = "m/44'/637'/0'/0/0")]
     pub path: String,
     /// Print the private key and seed phrase (dangerous: terminal history/logs)
-    #[arg(long, default_value_t = true)]
+    #[arg(long, default_value_t = false)]
     pub show_secrets: bool,
 }
 
 impl CreateWallet {
     pub fn execute(&self) -> Result<()> {
+        let password = read_secret_opt(
+            self.password.clone(),
+            "password",
+            "KANARI_WALLET_PASSWORD",
+            "Wallet password: ",
+        )?;
         let curve_type = match self.curve.to_lowercase().as_str() {
             "ed25519" => CurveType::Ed25519,
             "k256" | "secp256k1" => CurveType::K256,
@@ -73,7 +80,7 @@ impl CreateWallet {
             &private_key,
             &seed_phrase,
             derivation_path.as_deref(),
-            &self.password,
+            &password,
             curve_type,
         )
         .context("Failed to save wallet")?;
@@ -96,5 +103,19 @@ impl CreateWallet {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_secrets_is_opt_in() {
+        let default = CreateWallet::try_parse_from(["create", "--password", "pw"]).unwrap();
+        assert!(!default.show_secrets);
+        let explicit =
+            CreateWallet::try_parse_from(["create", "--password", "pw", "--show-secrets"]).unwrap();
+        assert!(explicit.show_secrets);
     }
 }

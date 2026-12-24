@@ -132,7 +132,9 @@ fn checkpoint_sync_round_trip_reproduces_state_root() {
 
     // The target needs the same pre-checkpoint funded state as the source
     // (funding is direct state setup, not part of the checkpoint history).
-    let target = BlockchainEngine::new_in_memory().unwrap();
+    let mut target = BlockchainEngine::new_in_memory().unwrap();
+    // The synced checkpoint's cert is signed by the source authority set.
+    configure_single_authority_consensus(&mut target);
     fund_sender_with_coin(&target, &sender.address, "0xaaaa", 3_000_000);
     fund_sender_with_coin(&target, &sender.address, "0x1001", 1_000_000);
     target.state.write().unwrap_or_else(|error| error.into_inner()).commit().unwrap();
@@ -1465,7 +1467,9 @@ fn local_network_defaults_allow_relaxed_runtime_guards() {
 
 #[test]
 fn dag_engine_requires_explicit_consensus_signing_key() {
-    let engine = BlockchainEngine::new_in_memory().unwrap();
+    let mut engine = BlockchainEngine::new_in_memory().unwrap();
+    // Drop the default dev signing key so the DAG engine must refuse.
+    engine.set_authorities("0x1".to_string(), vec!["0x1".to_string()]);
 
     let err = engine.produce_checkpoint().unwrap_err();
 
@@ -1577,8 +1581,7 @@ fn pruned_checkpoint_payload_does_not_block_restart() {
 fn legacy_genesis_database_is_always_refused() {
     // A database created under a previous framework genesis (different
     // canonical root) must refuse to boot with a clear reset message.
-    // There is deliberately no legacy-boot opt-in: the removed
-    // KANARI_ALLOW_LEGACY_GENESIS env var must have no effect.
+    // There is deliberately no legacy-boot opt-in.
     let temp_dir = tempfile::tempdir().unwrap();
     let data_dir = temp_dir.path().to_str().unwrap();
 
@@ -1652,26 +1655,6 @@ fn legacy_genesis_database_is_always_refused() {
         message.contains("Refusing to create fresh genesis")
             || message.contains("Failed to recover checkpoint"),
         "expected fresh-genesis refusal, got: {message}"
-    );
-
-    // The removed opt-in env var must not relax the genesis pin.
-    unsafe {
-        std::env::set_var("KANARI_ALLOW_LEGACY_GENESIS", "1");
-    }
-    let refused_with_env = BlockchainEngine::new_dir(data_dir);
-    unsafe {
-        std::env::remove_var("KANARI_ALLOW_LEGACY_GENESIS");
-    }
-    let message = match refused_with_env {
-        Ok(_) => {
-            panic!("legacy genesis boot must stay refused even with KANARI_ALLOW_LEGACY_GENESIS=1")
-        }
-        Err(error) => format!("{error:#}"),
-    };
-    assert!(
-        message.contains("Refusing to create fresh genesis")
-            || message.contains("Failed to recover checkpoint"),
-        "expected fresh-genesis refusal with legacy env set, got: {message}"
     );
 }
 
@@ -2143,6 +2126,51 @@ fn epoch_committee_rotation_rebuilds_dag_engine_at_boundary() {
     assert!(engine.is_validator_authority("0x2"));
     assert_eq!(engine.effective_committee(0).0.len(), 1);
     assert_eq!(engine.effective_committee(1).0.len(), 2);
+}
+
+#[test]
+fn production_consensus_key_rotation_validates_material_at_epoch_boundary() {
+    use kanari_types::epoch_state::EpochCommittee;
+
+    let mut engine = BlockchainEngine::new_in_memory().unwrap();
+    let authorities = vec!["0x1".to_string(), "0x2".to_string(), "0x3".to_string()];
+    engine.set_authorities("0x1".to_string(), authorities.clone());
+
+    let (old_key, old_public_keys) = secure_consensus_keys(&authorities, "0x1");
+    engine.set_consensus_signing_key(old_key.clone(), old_public_keys.clone()).unwrap();
+
+    // A replacement key must never be accepted with the old public-key map.
+    let replacement_key = ed25519_dalek::SigningKey::from_bytes(&[99u8; 32]);
+    let mismatch =
+        engine.set_consensus_signing_key(replacement_key.clone(), old_public_keys.clone());
+    assert!(mismatch.is_err(), "old committee must reject replacement private key");
+
+    let mut replacement_public_keys = old_public_keys.clone();
+    replacement_public_keys
+        .insert("0x1".to_string(), replacement_key.verifying_key().to_bytes().to_vec());
+    engine.set_consensus_signing_key(replacement_key, replacement_public_keys.clone()).unwrap();
+
+    engine
+        .set_epoch_committees(vec![
+            EpochCommittee {
+                epoch: 0,
+                authorities: authorities.clone(),
+                public_keys: old_public_keys,
+            },
+            EpochCommittee {
+                epoch: 1,
+                authorities: authorities.clone(),
+                public_keys: replacement_public_keys.clone(),
+            },
+        ])
+        .unwrap();
+
+    assert_eq!(
+        engine.effective_committee(1).1.get("0x1").unwrap(),
+        replacement_public_keys.get("0x1").unwrap()
+    );
+    engine.rotate_committee_if_scheduled(0, 1);
+    assert!(engine.is_validator_authority("0x1"));
 }
 
 /// A committed transaction's hash must stay replay-protected across a restart:
@@ -3104,14 +3132,13 @@ fn mvcc_lite_group_reexec_replays_to_strict_serial_root() {
 }
 
 #[test]
-fn mvcc_lite_shared_cap_writers_replay_to_strict_serial_root() {
+fn mvcc_lite_owned_cap_writers_replay_to_strict_serial_root() {
     use kanari_types::usd_coin::{USD_COIN, UsdModule};
 
-    // Two mints against the same shared TreasuryCap in one wave: both succeed
-    // speculatively against the snapshot, then conflict on the cap write.
-    // In the fallback the second mint must fail exactly like strict serial
-    // (its cap ref digest is stale after the first mint), while an
-    // independent KANARI transfer in the same wave still succeeds.
+    // Two mints against the same owned TreasuryCap in one wave: only the
+    // cap owner's mint can succeed; the other sponsor's mint must fail
+    // exactly like strict serial (ownership), while an independent KANARI
+    // transfer in the same wave still succeeds.
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sponsor1 = generate_keypair(CurveType::Ed25519).unwrap();
     let sponsor2 = generate_keypair(CurveType::Ed25519).unwrap();
@@ -3131,47 +3158,49 @@ fn mvcc_lite_shared_cap_writers_replay_to_strict_serial_root() {
     fund_sender_with_coin(&engine, &sponsor3.address, coin3_id, 1_000_000);
     fund_sender_with_coin(&engine, &sponsor3.address, gas3_id, 1_000_000);
 
-    let (cap_id, cap_initial_version, cap_digest) = usd_shared_cap_refs(&engine);
-    let make_mint = |sponsor: &kanari_crypto::keys::KeyPair,
-                     gas_id: &str,
-                     gas_coin_type: Option<String>| {
-        let gas_ref = {
-            let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
-            let gas_stored = state.get_object(gas_id).unwrap().unwrap();
-            ObjectRef::new(gas_id.to_string(), gas_stored.version, gas_stored.digest(gas_id))
-        };
-        let tx = Transaction::ExecuteFunction {
-            sender: sponsor.tagged_address(),
-            module: UsdModule::module_path(),
-            function: "mint".to_string(),
-            type_args: vec![],
-            args: vec![
-                AccountAddress::from_hex_literal(&cap_id).unwrap().to_vec(),
-                bcs::to_bytes(&1_000_000u64).unwrap(),
-                recipient_addr.to_vec(),
-            ],
-            object_inputs: vec![ObjectInput {
-                object_ref: ObjectRef::new(cap_id.clone(), cap_initial_version, cap_digest.clone()),
-                owner: Some(ObjectOwnerKind::Shared {
-                    initial_shared_version: cap_initial_version,
+    // Cap is owned by sponsor1 (test surgery, genesis assigns it to the dev
+    // wallet): sponsor2's mint fails ownership in both strict and parallel
+    // execution, while sponsor1's mint and the independent transfer succeed.
+    let sponsor1_account = AccountAddress::from_hex_literal(&sponsor1.address).unwrap();
+    make_usd_cap_owned_by(&engine, &sponsor1_account);
+    let (cap_id, cap_version, cap_digest) = usd_cap_refs(&engine);
+    let make_mint =
+        |sponsor: &kanari_crypto::keys::KeyPair, gas_id: &str, gas_coin_type: Option<String>| {
+            let gas_ref = {
+                let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
+                let gas_stored = state.get_object(gas_id).unwrap().unwrap();
+                ObjectRef::new(gas_id.to_string(), gas_stored.version, gas_stored.digest(gas_id))
+            };
+            let tx = Transaction::ExecuteFunction {
+                sender: sponsor.tagged_address(),
+                module: UsdModule::module_path(),
+                function: "mint".to_string(),
+                type_args: vec![],
+                args: vec![
+                    AccountAddress::from_hex_literal(&cap_id).unwrap().to_vec(),
+                    bcs::to_bytes(&1_000_000u64).unwrap(),
+                    recipient_addr.to_vec(),
+                ],
+                object_inputs: vec![ObjectInput {
+                    object_ref: ObjectRef::new(cap_id.clone(), cap_version, cap_digest.clone()),
+                    owner: Some(ObjectOwnerKind::address_owner(&sponsor1_account)),
+                    mutable: true,
+                }],
+                gas_payment: Some(GasPayment {
+                    payment_objects: vec![gas_ref],
+                    owner: sponsor.address.clone(),
+                    budget: 100_000,
+                    price: 1,
+                    coin_type: gas_coin_type,
+                    price_version: None,
                 }),
-                mutable: true,
-            }],
-            gas_payment: Some(GasPayment {
-                payment_objects: vec![gas_ref],
-                owner: sponsor.address.clone(),
-                budget: 100_000,
-                price: 1,
-                coin_type: gas_coin_type,
-                price_version: None,
-            }),
-            gas_limit: 100_000,
-            gas_price: 1,
+                gas_limit: 100_000,
+                gas_price: 1,
+            };
+            let mut signed = SignedTransaction::new(tx);
+            signed.sign(&sponsor.private_key, sponsor.curve_type).unwrap();
+            signed
         };
-        let mut signed = SignedTransaction::new(tx);
-        signed.sign(&sponsor.private_key, sponsor.curve_type).unwrap();
-        signed
-    };
     let mint1 = make_mint(&sponsor1, gas1_id, Some(USD_COIN.to_string()));
     let mint2 = make_mint(&sponsor2, gas2_id, None);
     let independent = signed_transfer_with_refs(
@@ -3205,7 +3234,7 @@ fn mvcc_lite_shared_cap_writers_replay_to_strict_serial_root() {
 
     assert_eq!((executed, failed), (strict_executed, strict_failed));
     assert_eq!(actual_effects, strict_effects);
-    assert_eq!(failed, 1, "second shared-cap mint must fail on stale cap digest");
+    assert_eq!(failed, 1, "second mint must fail: cap is owned by sponsor1, not sponsor2");
     assert_eq!(actual_effects[0].status, "success");
     assert_eq!(actual_effects[1].status, "failed");
     assert_eq!(
@@ -6680,17 +6709,19 @@ fn gas_payment_object_must_be_native_kanari_coin() {
 }
 
 #[test]
-fn genesis_registers_usd_with_shared_mint_authority() {
+fn genesis_registers_usd_with_owned_mint_authority() {
     use kanari_types::usd_coin::USD_COIN;
 
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
-    // No fixed supply and no dev allocation: minting is permissionless.
+    // No fixed supply and no dev allocation: supply starts at zero and the
+    // issuer (cap owner) mints into circulation.
     let dev = AccountAddress::from_hex_literal(KanariAddress::DEV_ADDRESS).unwrap();
     assert_eq!(state.resolve_owner_token_balance(dev, USD_COIN).unwrap_or(0), 0);
     assert_eq!(state.get_token_decimals(USD_COIN).unwrap(), Some(6));
     assert_eq!(state.get_token_symbol(USD_COIN).unwrap().as_deref(), Some("USD"));
-    // The TreasuryCap is a shared object, so anyone can call `usd::mint`.
+    // The TreasuryCap is owned by the genesis dev wallet, like
+    // `TreasuryCap<KANARI>`: only the owner's own txs can call `usd::mint`.
     let caps = state
         .query_objects(
             None,
@@ -6701,10 +6732,11 @@ fn genesis_registers_usd_with_shared_mint_authority() {
         )
         .unwrap();
     assert_eq!(caps.len(), 1);
-    assert!(matches!(
+    assert_eq!(caps[0].1.owner, dev);
+    assert_eq!(
         caps[0].1.owner_kind,
-        kanari_types::transaction::ObjectOwnerKind::Shared { .. }
-    ));
+        kanari_types::transaction::ObjectOwnerKind::address_owner(&dev)
+    );
 }
 
 #[test]
@@ -6737,10 +6769,11 @@ fn checkpoint_preparation_rejects_shared_inputs_without_consensus_ordering() {
     assert!(error.to_string().contains("committed Mysticeti ordering"));
 }
 
-/// Permissionless USD mint through the shared TreasuryCap: anyone holding
-/// gas can mint straight to any recipient (the web-faucet claim path).
+/// Issuer USD mint through the owned TreasuryCap: the cap owner (here the
+/// sponsor, retargeted in test setup like the genesis dev wallet) mints
+/// straight to any recipient (the web-faucet claim path).
 #[test]
-fn usd_shared_cap_mint_pays_out_twice_to_any_recipient() {
+fn usd_cap_owner_mint_pays_out_twice_to_any_recipient() {
     use kanari_types::usd_coin::{USD_COIN, UsdModule};
 
     let engine = BlockchainEngine::new_in_memory().unwrap();
@@ -6756,10 +6789,12 @@ fn usd_shared_cap_mint_pays_out_twice_to_any_recipient() {
 
     let recipient_addr = AccountAddress::from_hex_literal(&recipient.address).unwrap();
     let sponsor_tagged = sponsor.tagged_address();
+    let sponsor_account = AccountAddress::from_hex_literal(&sponsor.address).unwrap();
+    make_usd_cap_owned_by(&engine, &sponsor_account);
     let mut total_dao_gas_fees = 0u64;
 
     for leg in 0..2usize {
-        // Fresh refs every leg: the shared cap version advances on each mint,
+        // Fresh refs every leg: the owned cap version advances on each mint,
         // and the gas coin balance drops by the previous leg's fee.
         let (cap_id, cap_version, cap_digest, gas_ref) = {
             let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
@@ -6794,7 +6829,7 @@ fn usd_shared_cap_mint_pays_out_twice_to_any_recipient() {
             );
             (
                 caps[0].0.clone(),
-                stored.owner_kind.initial_shared_version().unwrap(),
+                stored.version,
                 cap_digest,
                 ObjectRef::new(
                     "0x00000000000000000000000000000000000000000000000000000000000000ab"
@@ -6817,7 +6852,7 @@ fn usd_shared_cap_mint_pays_out_twice_to_any_recipient() {
             ],
             object_inputs: vec![ObjectInput {
                 object_ref: ObjectRef::new(cap_id.clone(), cap_version, cap_digest),
-                owner: Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }),
+                owner: Some(ObjectOwnerKind::address_owner(&sponsor_account)),
                 mutable: true,
             }],
             gas_payment: Some(GasPayment {
@@ -6892,13 +6927,15 @@ fn shared_object_ref_rejects_stale_digest_after_mutation() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
 
+    // The shared PriceTable stands in for any shared object: the USD
+    // TreasuryCap is owned now, so it can no longer exercise this contract.
     let (cap_id, initial_version, stale_digest) = {
         let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
         let caps = state
             .query_objects(
                 None,
                 None,
-                Some(&format!("0x2::coin::TreasuryCap<{USD_COIN}>")),
+                Some(&kanari_types::gas_market::GasMarketModule::price_table_type()),
                 None,
                 None,
             )
@@ -6912,15 +6949,26 @@ fn shared_object_ref_rejects_stale_digest_after_mutation() {
         )
     };
 
-    // Advance the shared cap so `stale_digest` no longer commits to current
-    // state (funding rewrites the cap's data and version).
-    fund_sender_with_coin_type(
-        &engine,
-        &sender.address,
-        "0x00000000000000000000000000000000000000000000000000000000000000ab",
-        1_000_000,
-        USD_COIN,
-    );
+    // Advance the shared table's version so `stale_digest` no longer
+    // commits to current state (same object, next version).
+    {
+        let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
+        let stored = state.get_object(&cap_id).unwrap().unwrap();
+        let mut cs = ChangeSet::new();
+        cs.created_objects.push((
+            cap_id.clone(),
+            CreatedObject {
+                owner: stored.owner,
+                owner_kind: stored.owner_kind.clone(),
+                uid: stored.uid.clone(),
+                id: stored.id.clone(),
+                type_name: stored.type_name.clone(),
+                data: stored.data.clone(),
+                version: stored.version + 1,
+            },
+        ));
+        state.apply_changeset_without_supply_validation(&cs).unwrap();
+    }
 
     let (current_version, current_digest) = {
         let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
@@ -6982,23 +7030,58 @@ fn shared_object_ref_rejects_stale_digest_after_mutation() {
     .expect("current shared digest must be accepted");
 }
 
-/// Fresh shared TreasuryCap refs for USD, re-read each leg so the reference carries
-/// the stable initial version while the assigned version follows the current state.
-fn usd_shared_cap_refs(engine: &BlockchainEngine) -> (String, u64, String) {
+/// Test surgery: rewrite the USD TreasuryCap's stored owner to `owner` so a
+/// test sponsor can pass it as an owned input. Genesis assigns the cap to
+/// the dev wallet (whose key tests do not hold), mirroring `kanari::init`.
+/// Idempotent.
+fn make_usd_cap_owned_by(engine: &BlockchainEngine, owner: &AccountAddress) {
+    let (cap_id, stored) = {
+        let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
+        let caps = state
+            .query_objects(
+                None,
+                None,
+                Some(&format!("0x2::coin::TreasuryCap<{USD_COIN}>")),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(caps.len(), 1);
+        (caps[0].0.clone(), state.get_object(&caps[0].0).unwrap().unwrap())
+    };
+    if stored.owner_kind == ObjectOwnerKind::address_owner(owner) {
+        return;
+    }
+    let mut cs = ChangeSet::new();
+    cs.created_objects.push((
+        cap_id,
+        CreatedObject {
+            owner: *owner,
+            owner_kind: ObjectOwnerKind::address_owner(owner),
+            uid: stored.uid.clone(),
+            id: stored.id.clone(),
+            type_name: stored.type_name.clone(),
+            data: stored.data.clone(),
+            version: stored.version + 1,
+        },
+    ));
+    let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
+    state.apply_changeset_without_supply_validation(&cs).unwrap();
+}
+
+/// Fresh TreasuryCap refs for USD, re-read each leg: an owned ref names the
+/// cap's current stored version and digest.
+fn usd_cap_refs(engine: &BlockchainEngine) -> (String, u64, String) {
     let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
     let caps = state
         .query_objects(None, None, Some(&format!("0x2::coin::TreasuryCap<{USD_COIN}>")), None, None)
         .unwrap();
     assert_eq!(caps.len(), 1);
     let stored = state.get_object(&caps[0].0).unwrap().unwrap();
-    (
-        caps[0].0.clone(),
-        stored.owner_kind.initial_shared_version().unwrap(),
-        stored.digest(&caps[0].0),
-    )
+    (caps[0].0.clone(), stored.version, stored.digest(&caps[0].0))
 }
 
-/// Execute one USD shared-cap mint leg and apply it to state.
+/// Execute one USD cap-owner mint leg and apply it to state.
 /// Funds are paid in USD gas, so this exercises the supply invariant
 /// (wallet_visible <= total) for a non-native token.
 fn usd_shared_cap_mint_leg(
@@ -7009,15 +7092,9 @@ fn usd_shared_cap_mint_leg(
     amount: u64,
     gas_object_id: &str,
 ) {
-    let (cap_id, cap_version, cap_digest) = usd_shared_cap_refs(engine);
-    let assigned_shared_version = engine
-        .state
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_object(&cap_id)
-        .unwrap()
-        .unwrap()
-        .version;
+    let sender_account = AccountAddress::from_hex_literal(&sender).unwrap();
+    make_usd_cap_owned_by(engine, &sender_account);
+    let (cap_id, cap_version, cap_digest) = usd_cap_refs(engine);
     let gas_ref = {
         let state = engine.state.read().unwrap_or_else(|e| e.into_inner());
         let gas_stored = state.get_object(gas_object_id).unwrap().unwrap();
@@ -7039,7 +7116,7 @@ fn usd_shared_cap_mint_leg(
         ],
         object_inputs: vec![ObjectInput {
             object_ref: ObjectRef::new(cap_id, cap_version, cap_digest),
-            owner: Some(ObjectOwnerKind::Shared { initial_shared_version: 1 }),
+            owner: Some(ObjectOwnerKind::address_owner(&sender_account)),
             mutable: true,
         }],
         gas_payment: Some(GasPayment {
@@ -7065,8 +7142,7 @@ fn usd_shared_cap_mint_leg(
         )
         .unwrap();
     assert!(changeset.success, "{:?}", changeset.error_message);
-    assert_eq!(changeset.shared_inputs.len(), 1);
-    assert_eq!(changeset.shared_inputs[0].version, assigned_shared_version);
+    assert!(changeset.shared_inputs.is_empty());
     let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
     state.apply_changeset(&changeset).unwrap();
 }

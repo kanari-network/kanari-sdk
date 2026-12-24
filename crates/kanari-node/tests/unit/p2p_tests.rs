@@ -170,10 +170,7 @@ proptest! {
     }
 }
 
-/// Explicitly opt-in because this exercises 2k attacker-controlled payloads.
-/// It is intended for the adversarial soak runner, not ordinary developer CI.
 #[test]
-#[ignore = "long-running P2P decompression/DoS soak test"]
 fn long_run_malformed_compressed_payloads_are_bounded() {
     use proptest::test_runner::{Config, TestRunner};
 

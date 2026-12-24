@@ -397,6 +397,12 @@ fn generate_p256_test_vectors() {
 }
 
 #[test]
+fn verify_isolated_catches_panics_and_returns_values() {
+    assert_eq!(super::verify_isolated(|| 7), Some(7));
+    assert_eq!(super::verify_isolated(|| panic!("boom")), None::<()>);
+}
+
+#[test]
 fn test_move_p256_vector() {
     // Exact vector from `crypto::ecdsa_r1` Move tests.
     let msg = b"hello world";

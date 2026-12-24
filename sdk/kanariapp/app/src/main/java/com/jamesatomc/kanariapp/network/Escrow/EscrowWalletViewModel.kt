@@ -179,6 +179,34 @@ suspend fun WalletViewModel.createEscrowDealAndGetId(
 // ---------------------------------------------------------------------------
 
 
+private suspend fun WalletViewModel.fetchObjectsPaged(
+    method: String,
+    baseParams: kotlinx.serialization.json.JsonObject
+): List<ObjectInfo> {
+    val out = mutableListOf<ObjectInfo>()
+    var cursor: String? = null
+    do {
+        val params = kotlinx.serialization.json.buildJsonObject {
+            baseParams.forEach { (key, value) -> put(key, value) }
+            put("limit", JsonPrimitive(1000))
+            cursor?.let { put("cursor", JsonPrimitive(it)) }
+        }
+        val request = com.jamesatomc.kanariapp.network.models.RpcRequest(
+            method = method,
+            params = params
+        )
+        val response = if (method == "kanari_getOwnedObjects") {
+            client.rpcService.getOwnedObjects(request)
+        } else {
+            client.rpcService.getObjects(request)
+        }
+        val page = response.result ?: break
+        out += page.objects
+        cursor = page.nextCursor
+    } while (cursor != null)
+    return out
+}
+
 private suspend fun WalletViewModel.ownedEscrowObjects(owner: String): List<ObjectInfo> {
     val byId = mutableMapOf<String, ObjectInfo>()
     fun addAll(list: List<ObjectInfo>) {
@@ -186,39 +214,39 @@ private suspend fun WalletViewModel.ownedEscrowObjects(owner: String): List<Obje
             if (obj.id.isNotEmpty()) byId[obj.id.lowercase()] = obj
         }
     }
-    // kanari_getOwnedObjects
+    // The node now bounds every page: walk next_cursor instead of assuming
+    // the whole index fits in one response.
     try {
-        val request = com.jamesatomc.kanariapp.network.models.RpcRequest(
-            method = "kanari_getOwnedObjects",
-            params = kotlinx.serialization.json.buildJsonObject {
-                put("owner", JsonPrimitive(client.normalizeAddress(owner)))
-            }
+        addAll(
+            fetchObjectsPaged(
+                "kanari_getOwnedObjects",
+                kotlinx.serialization.json.buildJsonObject {
+                    put("owner", JsonPrimitive(client.normalizeAddress(owner)))
+                }
+            )
         )
-        val response = client.rpcService.getOwnedObjects(request)
-        addAll(response.result?.objects ?: emptyList())
     } catch (_: Exception) {
     }
-    // kanari_getObjects
     try {
-        val request = com.jamesatomc.kanariapp.network.models.RpcRequest(
-            method = "kanari_getObjects",
-            params = kotlinx.serialization.json.buildJsonObject {
-                put("owner", JsonPrimitive(client.normalizeAddress(owner)))
-            }
+        addAll(
+            fetchObjectsPaged(
+                "kanari_getObjects",
+                kotlinx.serialization.json.buildJsonObject {
+                    put("owner", JsonPrimitive(client.normalizeAddress(owner)))
+                }
+            )
         )
-        val response = client.rpcService.getObjects(request)
-        addAll(response.result?.objects ?: emptyList())
     } catch (_: Exception) {
     }
     // Shared EscrowDeal/EscrowProof objects have no address owner. Include
     // the global object index; the type filter below keeps only Escrow data.
     try {
-        val request = com.jamesatomc.kanariapp.network.models.RpcRequest(
-            method = "kanari_getObjects",
-            params = kotlinx.serialization.json.buildJsonObject { }
+        addAll(
+            fetchObjectsPaged(
+                "kanari_getObjects",
+                kotlinx.serialization.json.buildJsonObject { }
+            )
         )
-        val response = client.rpcService.getObjects(request)
-        addAll(response.result?.objects ?: emptyList())
     } catch (_: Exception) {
     }
     return byId.values.toList()

@@ -5,8 +5,8 @@
 //! This module contains the logic for producing checkpoints, verifying state roots, and managing DAG consensus.
 //! It is used by the blockchain engine to coordinate checkpoint production and validation across authorities in the network.
 use super::{
-    Arc, BTreeMap, Checkpoint, CheckpointInfo, CheckpointProductionInfo, Context,
-    DagProductionPolicy, DagVertex, Ordering, Result, RwLock, SignedTransaction, ensure,
+    Arc, BTreeMap, Checkpoint, CheckpointInfo, CheckpointProductionInfo, DagProductionPolicy,
+    DagVertex, Ordering, Result, RwLock, SignedTransaction, ensure,
     normalize_consensus_authority_id,
 };
 use kanari_types::epoch_state::{EpochCommittee, committee_for_epoch};
@@ -160,6 +160,9 @@ impl super::BlockchainEngine {
         let requires_runtime_side_effect_persistence =
             Self::requires_runtime_side_effect_persistence(&prepared.transactions);
         checkpoint.transactions = prepared.transactions.into();
+        if let Some(key) = &self.consensus_signing_key {
+            checkpoint.sign_cert(&self.authority_id, key)?;
+        }
         let aggregated_at = std::time::Instant::now();
 
         let executed = checkpoint
@@ -176,16 +179,16 @@ impl super::BlockchainEngine {
         };
 
         // Owned-fastpath prepare already executed conflict-free txs with
-        // cached supply validation inside the executor. Always run the full
-        // canonical supply scan at finalize; periodic strict audits still
-        // run via maybe_audit_owned_fastpath_checkpoint.
+        // cached supply validation inside the executor; finalize re-validates
+        // against the cached inventory (full scan only on cache miss). The
+        // former periodic uncached audit was removed for CPU cost — any
+        // future direct-overlay write path must re-audit or invalidate.
         self.apply_prepared_checkpoint(
             checkpoint,
             prepared.state,
             requires_runtime_side_effect_persistence,
             true,
         )?;
-        self.maybe_audit_owned_fastpath_checkpoint(checkpoint_info.sequence)?;
         let applied_at = std::time::Instant::now();
         if profile {
             eprintln!(
@@ -209,40 +212,6 @@ impl super::BlockchainEngine {
             checkpoint: Some(checkpoint_info),
             vertex: None,
         })
-    }
-
-    pub(super) fn maybe_audit_owned_fastpath_checkpoint(&self, sequence: u64) -> Result<()> {
-        let Some(interval) = Self::owned_fastpath_audit_interval() else {
-            return Ok(());
-        };
-        if !sequence.is_multiple_of(interval) {
-            return Ok(());
-        }
-
-        // Read chain metadata first so the two locks are never nested.
-        let expected_root = {
-            let chain = self.blockchain_read();
-            chain.latest_checkpoint().state_root.clone()
-        };
-        let state = self.state_read();
-        state
-            .validate_no_lost_tokens()
-            .context("Owned-fastpath periodic strict supply audit failed")?;
-        if Self::owned_fastpath_smt_audit_enabled() {
-            // DB-backed SMT nodes are no longer part of the hot path. Audit the
-            // same safety property directly: the committed state must still
-            // reproduce the canonical root recorded by the latest checkpoint.
-            let computed_root = state
-                .try_compute_state_root()
-                .context("Owned-fastpath periodic canonical state-root audit failed")?;
-            ensure!(
-                computed_root == expected_root,
-                "Owned-fastpath periodic state-root mismatch: computed={} checkpoint={}",
-                hex::encode(&computed_root),
-                hex::encode(&expected_root)
-            );
-        }
-        Ok(())
     }
 
     /// Returns the current DAG production policy for this authority.
@@ -302,6 +271,7 @@ impl super::BlockchainEngine {
             authorities: self.authorities.clone(),
             consensus_signing_key: self.consensus_signing_key.clone(),
             consensus_public_keys: self.consensus_public_keys.clone(),
+            pending_quorum_checkpoint: self.pending_quorum_checkpoint.clone(),
             epoch_committees: self.epoch_committees.clone(),
             observed_network_height: self.observed_network_height.clone(),
         }

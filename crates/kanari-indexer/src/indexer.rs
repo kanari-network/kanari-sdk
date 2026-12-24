@@ -271,8 +271,20 @@ impl Indexer {
         &self.db
     }
 
-    /// Index a single block and all its transactions and events
+    /// Index a single block atomically: either the block, its transactions,
+    /// events and metadata all land, or the transaction is rolled back.
     pub fn index_block(&self, block: &Block) -> Result<()> {
+        self.db.begin_immediate().context("Failed to begin index transaction")?;
+        match self.index_block_inner(block) {
+            Ok(()) => self.db.commit().context("Failed to commit index transaction"),
+            Err(error) => {
+                let _ = self.db.rollback();
+                Err(error)
+            }
+        }
+    }
+
+    fn index_block_inner(&self, block: &Block) -> Result<()> {
         let height = block.header.height;
         debug!("Indexing block at height {}", height);
 

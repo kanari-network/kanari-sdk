@@ -16,6 +16,7 @@ use kanari_types::gas_coin::GasModule;
 use kanari_types::gas_market::GasMarketModule;
 use kanari_types::genesis::GenesisModule;
 use kanari_types::hash::blake3;
+use kanari_types::usd_coin::UsdModule;
 use move_core_types::account_address::AccountAddress;
 
 /// Publish every module of a framework bundle, logging each change and running
@@ -128,10 +129,11 @@ fn execute_framework_init(
         Ok(mut init_changeset) => {
             // `kanari::init` mints the supply and TreasuryCap to the genesis
             // sender (the module address, `0x2`) because no wallet address
-            // is baked into framework bytecode. Rust genesis owns the
-            // target: retarget those exact objects to this deployment's
-            // genesis dev wallet here, before commit.
-            if module_name == GasModule::GAS_MODULE {
+            // is baked into framework bytecode; `usd::init` likewise
+            // transfers its TreasuryCap to the genesis sender. Rust genesis
+            // owns the target: retarget those exact objects to this
+            // deployment's genesis dev wallet here, before commit.
+            if module_name == GasModule::GAS_MODULE || module_name == UsdModule::USD_MODULE {
                 retarget_genesis_dev_ownership(
                     &mut init_changeset,
                     module_addr,
