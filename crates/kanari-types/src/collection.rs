@@ -74,8 +74,7 @@ impl CollectionModule {
 
     /// Abort codes from `collection.move`.
     pub const E_NO_SUPPLY: u64 = 1;
-    pub const E_NOT_COLLECTION_CREATOR: u64 = 2;
-    pub const E_CAP_COLLECTION_MISMATCH: u64 = 3;
+    pub const E_CAP_COLLECTION_MISMATCH: u64 = 2;
 
     /// Fully qualified `NftCap` object type. The cap is a normal Move object,
     /// not a scalar `nft:` record.

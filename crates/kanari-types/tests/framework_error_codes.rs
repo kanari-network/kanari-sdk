@@ -65,7 +65,6 @@ const MIRRORED: &[(&str, &[(&str, u64)])] = &[
         "collection.move",
         &[
             ("E_NO_SUPPLY", CollectionModule::E_NO_SUPPLY),
-            ("E_NOT_COLLECTION_CREATOR", CollectionModule::E_NOT_COLLECTION_CREATOR),
             ("E_CAP_COLLECTION_MISMATCH", CollectionModule::E_CAP_COLLECTION_MISMATCH),
         ],
     ),
