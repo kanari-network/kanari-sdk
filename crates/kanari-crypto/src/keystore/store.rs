@@ -206,11 +206,14 @@ impl Keystore {
     }
 
     fn read_locked(path: &Path) -> Result<Keystore, KeystoreError> {
-        // Parse-only on read so a corrupt/legacy entry can still be removed
-        // through the API. Every write runs full validate(), and every use of
-        // an entry (decrypt/sign) fails closed on its own shape.
+        // Validate persisted entries during load so legacy or malformed
+        // encrypted payloads cannot enter the runtime as apparently valid
+        // keystore state. This is deliberately fail-closed at the file
+        // boundary; every write also runs full validate().
         let data = storage::read_to_string(path)?;
-        Ok(serde_json::from_str::<Keystore>(&data)?)
+        let keystore = serde_json::from_str::<Keystore>(&data)?;
+        keystore.validate()?;
+        Ok(keystore)
     }
 
     fn existing_regular_keystore_file(path: &Path) -> Result<bool, KeystoreError> {
