@@ -77,6 +77,7 @@ pub enum EncryptionError {
 
 /// Structure representing encrypted data (v2+ only; legacy formats rejected).
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EncryptedData {
     #[serde(default)]
     #[serde(skip_serializing_if = "String::is_empty")]
