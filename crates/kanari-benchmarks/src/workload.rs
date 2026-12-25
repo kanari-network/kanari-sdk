@@ -42,14 +42,10 @@ pub fn prepare_engine(use_persistent_state: bool) -> Result<PreparedEngine> {
         BlockchainEngine::new_in_memory()?
     };
 
-    let keypair = kanari_crypto::keys::generate_keypair(CurveType::Ed25519)?;
-    let hex_part = kanari_crypto::keys::extract_raw_key(keypair.private_key.as_str());
-    let signing_key_bytes_vec =
-        hex::decode(hex_part).context("Failed to decode private key hex")?;
-    let signing_key_bytes: [u8; 32] = signing_key_bytes_vec
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Invalid private key length: expected 32 bytes"))?;
-    let signing_key = ed25519_dalek::SigningKey::from_bytes(&signing_key_bytes);
+    // Keep the benchmark authority material aligned with the single-authority
+    // dev engine bootstrap. The authority ID is derived from this public key;
+    // replacing the key with an unrelated one makes cert verification fail.
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
 
     let mut authority_public_keys = std::collections::BTreeMap::new();
     authority_public_keys

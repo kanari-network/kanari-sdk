@@ -148,7 +148,7 @@ ethnum = { version = "1.5.3", default-features = true }                         
 # Memory Security & Timing Attack Prevention
 # ============================================================================
 zeroize = { version = "1.9.2", features = ["derive"] }                              # Secure memory zeroing
-rpassword = "7.5.5"                                                                 # Secure password input
+rpassword = "8.0.0"                                                                 # Secure password input
 fs2 = "0.4.3"                                                                       # File locking for key files
 libc = "0.2.192"                                                                    # POSIX APIs (O_NOFOLLOW, etc.)
 windows-sys = { version = "0.101.0", features = [
@@ -195,7 +195,7 @@ dirs = "7.0.0"                                                                  
 tree-sitter = "0.27.3"                                                              # Incremental parsing (Move formatter)
 pretty = "0.12.5"                                                                   # Wadler-style pretty printing (Move formatter)
 num_cpus = "1.17.0"                                                                 # CPU core detection
-smallvec = "1.16.7"                                                                 # Stack-allocated vectors
+smallvec = "2.0.0"                                                                 # Stack-allocated vectors
 lazy_static = { version = "1.5.1", default-features = true }
 once_cell = "1.21.4"
 

@@ -1041,9 +1041,9 @@ dependencies = [
 
 [[package]]
 name = "cargo-platform"
-version = "0.3.3"
+version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd0061da739915fae12ea00e16397555ed4371a6bb285431aab930f61b0aa4ba"
+checksum = "f0aa8ee19b1d5c1b18522f23aa3a3d34781aea3ea82de3332bbb588df666b2b7"
 dependencies = [
  "serde",
  "serde_core",
@@ -1071,9 +1071,9 @@ checksum = "df8670b8c7b9dae1793364eafadf7239c40d669904660c5960d74cfd80b46a53"
 
 [[package]]
 name = "cc"
-version = "1.15.0"
+version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
+checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -2786,7 +2786,7 @@ dependencies = [
  "httpdate",
  "itoa",
  "pin-project-lite",
- "smallvec",
+ "smallvec 1.16.7",
  "tokio",
  "want",
 ]
@@ -2894,7 +2894,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec",
+ "smallvec 1.16.7",
  "zerovec",
 ]
 
@@ -2947,7 +2947,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec",
+ "smallvec 1.16.7",
  "utf8_iter",
 ]
 
@@ -3122,6 +3122,15 @@ name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
+dependencies = [
+ "either",
+]
+
+[[package]]
+name = "itertools"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
 dependencies = [
  "either",
 ]
@@ -3845,7 +3854,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sha3",
- "smallvec",
+ "smallvec 2.0.0",
 ]
 
 [[package]]
@@ -4089,7 +4098,7 @@ dependencies = [
  "libp2p-swarm",
  "prost",
  "prost-codec",
- "smallvec",
+ "smallvec 1.16.7",
  "thiserror 2.0.24",
  "tracing",
 ]
@@ -4132,7 +4141,7 @@ dependencies = [
  "prost-codec",
  "rand 0.10.5",
  "sha2 0.11.3",
- "smallvec",
+ "smallvec 1.16.7",
  "thiserror 2.0.24",
  "tracing",
  "uint",
@@ -4220,7 +4229,7 @@ dependencies = [
  "libp2p-swarm-derive",
  "multistream-select",
  "rand 0.10.5",
- "smallvec",
+ "smallvec 1.16.7",
  "tokio",
  "tracing",
  "wasm-bindgen-futures",
@@ -4590,7 +4599,7 @@ dependencies = [
  "derivative",
  "dunce",
  "im",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "lsp-server",
  "lsp-types",
  "move-command-line-common",
@@ -4793,7 +4802,7 @@ dependencies = [
  "anyhow",
  "codespan",
  "codespan-reporting",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "move-compiler",
  "move-model",
@@ -4863,7 +4872,7 @@ dependencies = [
  "codespan",
  "codespan-reporting",
  "internment",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "move-binary-format",
  "move-bytecode-source-map",
@@ -4887,7 +4896,7 @@ dependencies = [
  "clap",
  "colored",
  "hex",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "move-binary-format",
  "move-bytecode-source-map",
  "move-bytecode-utils",
@@ -4929,7 +4938,7 @@ dependencies = [
  "anyhow",
  "clap",
  "codespan-reporting",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "move-command-line-common",
  "move-compiler",
@@ -4960,7 +4969,7 @@ dependencies = [
  "codespan-reporting",
  "ethnum",
  "im",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "move-binary-format",
  "move-command-line-common",
@@ -4982,7 +4991,7 @@ dependencies = [
  "bytecode-interpreter-crypto",
  "clap",
  "codespan-reporting",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "move-binary-format",
  "move-core-types",
  "move-model",
@@ -5010,7 +5019,7 @@ dependencies = [
  "move-vm-types",
  "sha2 0.11.3",
  "sha3",
- "smallvec",
+ "smallvec 2.0.0",
  "walkdir",
 ]
 
@@ -5028,7 +5037,7 @@ dependencies = [
  "ripemd",
  "sha2 0.11.3",
  "sha3",
- "smallvec",
+ "smallvec 2.0.0",
 ]
 
 [[package]]
@@ -5050,7 +5059,7 @@ dependencies = [
  "clap",
  "codespan-reporting",
  "colored",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "move-binary-format",
  "move-bytecode-utils",
  "move-command-line-common",
@@ -5105,7 +5114,7 @@ dependencies = [
  "once_cell",
  "parking_lot 0.13.0",
  "sha3",
- "smallvec",
+ "smallvec 2.0.0",
  "tracing",
 ]
 
@@ -5131,7 +5140,7 @@ dependencies = [
  "move-core-types",
  "move-vm-profiler",
  "serde",
- "smallvec",
+ "smallvec 2.0.0",
 ]
 
 [[package]]
@@ -5184,7 +5193,7 @@ dependencies = [
  "bytes",
  "futures",
  "pin-project",
- "smallvec",
+ "smallvec 1.16.7",
  "tracing",
  "unsigned-varint",
 ]
@@ -5617,7 +5626,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall 0.5.18",
- "smallvec",
+ "smallvec 1.16.7",
  "windows-link 0.2.1",
 ]
 
@@ -5629,7 +5638,7 @@ checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
  "redox_syscall 0.9.5",
- "smallvec",
+ "smallvec 1.16.7",
  "windows-link 0.2.1",
 ]
 
@@ -6403,13 +6412,13 @@ dependencies = [
 
 [[package]]
 name = "rpassword"
-version = "7.5.5"
+version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464"
+checksum = "31faf93cc417e2ac862450bc241c6ec2453ad2e35cf3a6721e5fd5617ef6de8f"
 dependencies = [
  "libc",
  "rtoolbox",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -6462,12 +6471,12 @@ dependencies = [
 
 [[package]]
 name = "rtoolbox"
-version = "0.0.7"
+version = "0.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7166875aabc88ac462caab8975ae8ff94c01b918f155865ff1f86a654333a7b3"
+checksum = "6fb768b4677f3225ac2d5817e9402bcac0e377ddb2c709013ff1e9728aa46c03"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -6483,7 +6492,7 @@ dependencies = [
  "hashlink",
  "libsqlite3-sys",
  "serde_json",
- "smallvec",
+ "smallvec 1.16.7",
 ]
 
 [[package]]
@@ -7153,6 +7162,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
+
+[[package]]
 name = "smawk"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7805,7 +7820,7 @@ dependencies = [
  "once_cell",
  "regex-automata",
  "sharded-slab",
- "smallvec",
+ "smallvec 1.16.7",
  "thread_local",
  "tracing",
  "tracing-core",
