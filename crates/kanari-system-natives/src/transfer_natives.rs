@@ -14,7 +14,7 @@ use move_vm_types::natives::function::NativeResult;
 use move_vm_types::natives::function::PartialVMError;
 use move_vm_types::natives::function::PartialVMResult;
 use move_vm_types::pop_arg;
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -295,5 +295,5 @@ fn native_transfer_impl(
     };
     record_transferred_object(context, obj);
 
-    Ok(NR::ok(context.gas_used(), smallvec![]))
+    Ok(NR::ok(context.gas_used(), SmallVec::new()))
 }

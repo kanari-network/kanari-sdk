@@ -12,7 +12,6 @@ edition = "2024"
 [dependencies]
 criterion.workspace = true
 once_cell.workspace = true
-criterion-cpu-time.workspace = true
 
 move-core-types.workspace = true
 move-compiler.workspace = true
@@ -26,3 +25,6 @@ move-stdlib-natives.workspace = true
 [[bench]]
 name = "vm_benches"
 harness = false
+
+[target.'cfg(unix)'.dependencies]
+criterion-cpu-time.workspace = true

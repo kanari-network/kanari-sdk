@@ -10,7 +10,7 @@ use move_vm_types::{
     pop_arg,
     values::{Value, VectorRef},
 };
-use smallvec::smallvec;
+use smallvec::SmallVec;
 
 use move_core_types::gas_algebra::NumBytes;
 use move_core_types::gas_algebra::{InternalGas, InternalGasPerByte};
@@ -86,7 +86,7 @@ pub fn make_decode_native(gas_params: DecodeGasParameters) -> NativeFunction {
             Err(_) => return Ok(NativeResult::err(context.gas_used(), 1)),
         };
 
-        Ok(NativeResult::ok(context.gas_used(), smallvec![Value::vector_u8(result)]))
+        Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::vector_u8(result)])))
     })
 }
 
@@ -105,7 +105,7 @@ pub fn make_encode_native(gas_params: EncodeGasParameters) -> NativeFunction {
         // Encode to base64
         let encoded = encode_base64(&input_bytes);
 
-        Ok(NativeResult::ok(context.gas_used(), smallvec![Value::vector_u8(encoded)]))
+        Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::vector_u8(encoded)])))
     })
 }
 

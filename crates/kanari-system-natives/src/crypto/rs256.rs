@@ -11,7 +11,7 @@ use move_vm_types::{
     values::{Value, VectorRef},
 };
 use sha2::Digest;
-use smallvec::smallvec;
+use smallvec::SmallVec;
 
 use kanari_crypto::signatures::rs256::verify_signature_rs256;
 use sha2::Sha256;
@@ -97,7 +97,7 @@ pub fn make_verify_native(gas_cost: InternalGas) -> NativeFunction {
         })
         .unwrap_or(false);
 
-        Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(result)]))
+        Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::bool(result)])))
     })
 }
 
@@ -162,7 +162,7 @@ pub fn make_verify_prehash_native(gas_cost: InternalGas) -> NativeFunction {
         })
         .unwrap_or(false);
 
-        Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(result)]))
+        Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::bool(result)])))
     })
 }
 

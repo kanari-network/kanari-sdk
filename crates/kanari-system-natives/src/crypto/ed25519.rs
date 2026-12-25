@@ -11,7 +11,7 @@ use move_vm_types::{
     pop_arg,
     values::{Value, VectorRef},
 };
-use smallvec::smallvec;
+use smallvec::SmallVec;
 
 use crate::{crypto::make_native, helpers::expect_native_signature};
 
@@ -40,7 +40,7 @@ fn make_ed25519_verify(gas_cost: InternalGas, verifier: Verifier) -> NativeFunct
                 .saturating_add(signature.as_bytes_ref().len()),
         )?;
         if msg_ref.len() > MAX_MSG_BYTES {
-            return Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(false)]));
+            return Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::bool(false)])));
         }
         let msg = msg_ref.to_vec();
         let public_key = public_key.as_bytes_ref().to_vec();
@@ -51,7 +51,7 @@ fn make_ed25519_verify(gas_cost: InternalGas, verifier: Verifier) -> NativeFunct
         let valid = crate::crypto::verify_isolated(|| verifier(&key, &msg, &signature))
             .and_then(|result| result.ok())
             .unwrap_or(false);
-        Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(valid)]))
+        Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::bool(valid)])))
     })
 }
 

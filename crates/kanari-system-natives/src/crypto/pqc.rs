@@ -21,7 +21,7 @@ use move_vm_types::{
     pop_arg,
     values::{Value, VectorRef},
 };
-use smallvec::smallvec;
+use smallvec::SmallVec;
 
 use crate::{crypto::make_native, helpers::expect_native_signature};
 
@@ -57,7 +57,7 @@ fn make_pqc_verify(gas_cost: InternalGas, verifier: Verifier) -> NativeFunction 
             })
             .and_then(|result| result.ok())
             .unwrap_or(false);
-        Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(valid)]))
+        Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::bool(valid)])))
     })
 }
 
@@ -98,7 +98,7 @@ fn make_hybrid_verify(gas_cost: InternalGas, verifier: Verifier) -> NativeFuncti
                     .and_then(|result| result.ok())
                     .unwrap_or(false)
             };
-        Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(valid)]))
+        Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::bool(valid)])))
     })
 }
 

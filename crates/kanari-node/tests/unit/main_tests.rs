@@ -1,9 +1,10 @@
 use super::{
-    encrypt_existing_consensus_key, load_peer_authority_map, normalize_authorities,
+    Cli, Commands, encrypt_existing_consensus_key, load_peer_authority_map, normalize_authorities,
     p2p_peer_id_for_data_dir, parse_authorities_text, require_peer_authority_map,
     validate_start_authority_config,
 };
 use crate::NetworkMode;
+use clap::Parser;
 use libp2p_identity::Keypair;
 
 fn test_peer_id() -> String {
@@ -165,5 +166,120 @@ fn authorities_are_normalized_and_deduplicated() {
     assert_eq!(
         normalize_authorities(vec!["1".to_string(), "0x1".to_string(), "0x2".to_string()]),
         vec!["0x1".to_string(), "0x2".to_string()]
+    );
+}
+
+#[test]
+fn start_authority_id_without_0x_prefix_matches_normalized_committee() {
+    // The caller normalizes the committee list (`normalize_authorities`)
+    // before validation; a bare `1` authority id must still match `0x1`.
+    assert!(
+        validate_start_authority_config(
+            &Some("1".to_string()),
+            &Some(vec!["0x1".to_string(), "0x2".to_string()]),
+        )
+        .is_ok()
+    );
+    // Normalization must not smuggle in a different authority.
+    assert!(
+        validate_start_authority_config(
+            &Some("3".to_string()),
+            &Some(vec!["0x1".to_string(), "0x2".to_string()]),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn authorities_text_rejects_empty_json_array_and_tolerates_trailing_delimiters() {
+    assert!(parse_authorities_text("[]").is_err());
+    assert_eq!(
+        parse_authorities_text("0x1,0x2,").unwrap(),
+        vec!["0x1".to_string(), "0x2".to_string()]
+    );
+    assert_eq!(
+        parse_authorities_text(" 0x1\n0x2\n").unwrap(),
+        vec!["0x1".to_string(), "0x2".to_string()]
+    );
+}
+
+#[test]
+fn peer_authority_file_errors_are_fail_closed() {
+    let authorities = vec!["0x1".to_string()];
+    let temp = tempfile::tempdir().unwrap();
+
+    // Missing file must error, never degrade to an empty (open) map.
+    let missing = temp.path().join("missing.json");
+    assert!(load_peer_authority_map(None, Some(&missing), &authorities).is_err());
+
+    // Malformed JSON must error.
+    let malformed = temp.path().join("malformed.json");
+    std::fs::write(&malformed, "not json").unwrap();
+    assert!(load_peer_authority_map(None, Some(&malformed), &authorities).is_err());
+
+    // Entries without `PEER_ID=AUTHORITY_ID` shape must error.
+    assert!(
+        load_peer_authority_map(Some(&vec!["just-a-peer".to_string()]), None, &authorities)
+            .is_err()
+    );
+}
+
+#[test]
+fn cli_start_defaults_to_testnet() {
+    // Safety invariant: a bare `start` must never silently join mainnet.
+    // If anyone flips the default network, this test forces a conscious
+    // review of the production safety defaults.
+    let cli = Cli::try_parse_from([
+        "kanari-node",
+        "start",
+        "--consensus-private-key-file",
+        "private.key",
+        "--consensus-public-keys",
+        "public.json",
+    ])
+    .expect("minimal start invocation parses");
+    match cli.command {
+        Commands::Start { network, p2p_port, rpc_port, rpc_host, .. } => {
+            assert!(matches!(network, NetworkMode::Testnet));
+            assert_eq!(p2p_port, 19000);
+            assert_eq!(rpc_port, 19001);
+            assert_eq!(rpc_host, "0.0.0.0");
+        }
+        _ => panic!("expected Start command"),
+    }
+}
+
+#[test]
+fn cli_start_requires_consensus_key_files() {
+    assert!(Cli::try_parse_from(["kanari-node", "start"]).is_err());
+    assert!(
+        Cli::try_parse_from([
+            "kanari-node",
+            "start",
+            "--consensus-private-key-file",
+            "private.key",
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn cli_start_rejects_authorities_and_file_together() {
+    // `--authorities` and `--authorities-file` conflict: accepting both
+    // would make the effective committee ambiguous.
+    assert!(
+        Cli::try_parse_from([
+            "kanari-node",
+            "start",
+            "--consensus-private-key-file",
+            "private.key",
+            "--consensus-public-keys",
+            "public.json",
+            "--authorities",
+            "0x1,0x2",
+            "--authorities-file",
+            "authorities.json",
+        ])
+        .is_err()
     );
 }

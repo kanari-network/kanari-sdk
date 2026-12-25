@@ -78,30 +78,6 @@ pub static VALID_POINTER_SRCS: &[IndexKind] = &[
     IndexKind::Signature,
 ];
 
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    #[test]
-    fn pointer_kind_sanity() {
-        for variant in IndexKind::variants() {
-            if VALID_POINTER_SRCS.iter().any(|x| x == variant) {
-                assert!(
-                    !PointerKind::pointers_from(*variant).is_empty(),
-                    "expected variant {:?} to be a valid pointer source",
-                    variant,
-                );
-            } else {
-                assert!(
-                    PointerKind::pointers_from(*variant).is_empty(),
-                    "expected variant {:?} to not be a valid pointer source",
-                    variant,
-                );
-            }
-        }
-    }
-}
-
 /// Represents a single mutation to a `CompiledModule` to produce an out-of-bounds situation.
 ///
 /// Use `OutOfBoundsMutation::strategy()` to generate them, preferably using `Vec` to generate
@@ -324,5 +300,29 @@ fn struct_handle(token: &SignatureToken) -> Option<StructHandleIndex> {
         Reference(token) | MutableReference(token) => struct_handle(token),
         Bool | U8 | U16 | U32 | U64 | U128 | U256 | Address | Signer | Vector(_)
         | TypeParameter(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn pointer_kind_sanity() {
+        for variant in IndexKind::variants() {
+            if VALID_POINTER_SRCS.iter().any(|x| x == variant) {
+                assert!(
+                    !PointerKind::pointers_from(*variant).is_empty(),
+                    "expected variant {:?} to be a valid pointer source",
+                    variant,
+                );
+            } else {
+                assert!(
+                    PointerKind::pointers_from(*variant).is_empty(),
+                    "expected variant {:?} to not be a valid pointer source",
+                    variant,
+                );
+            }
+        }
     }
 }

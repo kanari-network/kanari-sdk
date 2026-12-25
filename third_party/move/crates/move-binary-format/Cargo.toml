@@ -18,13 +18,13 @@ variant_count.workspace = true
 move-core-types.workspace = true
 serde.workspace = true
 arbitrary = { workspace = true, optional = true, features = ["derive"] }
-enum-compat-util.workspace = true
 move-proc-macros.workspace = true
 
 # wasm support (requires wasm_js feature of getrandom)
 getrandom = { workspace = true, features = ["wasm_js"], optional = true }
 
 [dev-dependencies]
+enum-compat-util.workspace = true
 proptest.workspace = true
 proptest-derive.workspace = true
 move-core-types = { workspace = true, features = ["fuzzing" ] }

@@ -13,7 +13,7 @@ use move_vm_types::natives::function::{NativeResult, PartialVMError, PartialVMRe
 use move_vm_types::pop_arg;
 use move_vm_types::values::values_impl::{GlobalValue, Reference};
 use move_vm_types::values::{Struct, Value};
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -646,7 +646,7 @@ fn native_add(
         return Err(error);
     }
 
-    Ok(NR::ok(context.gas_used(), smallvec![]))
+    Ok(NR::ok(context.gas_used(), SmallVec::new()))
 }
 
 #[derive(Clone, Copy)]
@@ -693,7 +693,7 @@ fn native_borrow_impl(
         })?;
 
     match result {
-        Ok(value) => Ok(NR::ok(context.gas_used(), smallvec![value])),
+        Ok(value) => Ok(NR::ok(context.gas_used(), SmallVec::from([value]))),
         Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }
@@ -742,7 +742,7 @@ fn native_exists_(
         context,
         gas_per_byte * NumBytes::new(location.name_bytes.len() as u64)
     );
-    Ok(NR::ok(context.gas_used(), smallvec![Value::bool(field_exists(context, &location)?)]))
+    Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(field_exists(context, &location)?)])))
 }
 
 fn native_exists_with_type(
@@ -781,7 +781,7 @@ fn native_exists_with_type(
             .is_some_and(|field| field.value_type == value_spec.type_name),
     };
 
-    Ok(NR::ok(context.gas_used(), smallvec![Value::bool(matched)]))
+    Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(matched)])))
 }
 
 fn native_field_id(
@@ -824,7 +824,7 @@ fn native_field_id(
                     "Dynamic field value holds a malformed child object id".to_string(),
                 )
             })?;
-            Ok(NR::ok(context.gas_used(), smallvec![Value::address(addr)]))
+            Ok(NR::ok(context.gas_used(), SmallVec::from([Value::address(addr)])))
         }
         None => Ok(NR::err(context.gas_used(), E_FIELD_DOES_NOT_EXIST)),
     }

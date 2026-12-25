@@ -15,7 +15,7 @@ use move_vm_runtime::{
 use move_vm_types::{
     loaded_data::runtime_types::Type, natives::function::NativeResult, pop_arg, values::Value,
 };
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::{collections::VecDeque, sync::Arc};
 
 /***************************************************************************************************
@@ -54,7 +54,7 @@ fn native_create_signers_for_testing(
     let cost = gas_params.base_cost + gas_params.unit_cost * NumArgs::new(num_signers);
     native_charge_gas_early_exit!(context, cost);
 
-    Ok(NativeResult::ok(context.gas_used(), smallvec![signers]))
+    Ok(NativeResult::ok(context.gas_used(), SmallVec::from([signers])))
 }
 
 pub fn make_native_create_signers_for_testing(
@@ -80,7 +80,7 @@ fn native_poison(
     debug_assert!(args.is_empty());
     let cost = gas_params.base_cost;
     native_charge_gas_early_exit!(context, cost);
-    Ok(NativeResult::ok(context.gas_used(), smallvec![]))
+    Ok(NativeResult::ok(context.gas_used(), SmallVec::new()))
 }
 
 pub fn make_native_poison(gas_params: PoisonGasParameters) -> NativeFunction {

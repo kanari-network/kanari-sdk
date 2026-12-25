@@ -20,7 +20,7 @@ use move_vm_types::{
 };
 use sha2::{Digest, Sha256};
 use sha3::Keccak256;
-use smallvec::smallvec;
+use smallvec::SmallVec;
 
 use crate::{crypto::make_native, helpers::expect_native_signature};
 
@@ -90,9 +90,10 @@ fn make_ecrecover(gas_cost: InternalGas, recover: Recover) -> NativeFunction {
         let msg_hash =
             native_ecdsa_message_hash(&msg, NativeEcdsaHash::from_move_selector(hash_type));
         match recover(&signature, &msg_hash) {
-            Ok(pubkey_bytes) => {
-                Ok(NativeResult::ok(context.gas_used(), smallvec![Value::vector_u8(pubkey_bytes)]))
-            }
+            Ok(pubkey_bytes) => Ok(NativeResult::ok(
+                context.gas_used(),
+                SmallVec::from([Value::vector_u8(pubkey_bytes)]),
+            )),
             Err(error) => Ok(NativeResult::err(context.gas_used(), native_error_code(error))),
         }
     })
@@ -108,7 +109,9 @@ fn make_decompress_pubkey(gas_cost: InternalGas, decompress: Decompress) -> Nati
         let pubkey = pubkey_ref.as_bytes_ref().to_vec();
 
         match decompress(&pubkey) {
-            Ok(out) => Ok(NativeResult::ok(context.gas_used(), smallvec![Value::vector_u8(out)])),
+            Ok(out) => {
+                Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::vector_u8(out)])))
+            }
             Err(error) => Ok(NativeResult::err(context.gas_used(), native_error_code(error))),
         }
     })
@@ -153,15 +156,18 @@ fn make_verify_k1(
             return match crate::crypto::verify_isolated(|| {
                 schnorr_verify(&public_key, &signature, &msg)
             }) {
-                Some(Ok(verified)) => {
-                    Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(verified)]))
-                }
+                Some(Ok(verified)) => Ok(NativeResult::ok(
+                    context.gas_used(),
+                    SmallVec::from([Value::bool(verified)]),
+                )),
                 Some(Err(error)) => {
                     Ok(NativeResult::err(context.gas_used(), native_error_code(error)))
                 }
                 // A panic in the verifier is a verification failure, never a
                 // node-wide unwind.
-                None => Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(false)])),
+                None => {
+                    Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::bool(false)])))
+                }
             };
         }
 
@@ -182,15 +188,17 @@ fn make_verify_k1(
         let key = hex::encode(&public_key);
         match crate::crypto::verify_isolated(|| verifier(&key, &msg, &signature)) {
             Some(Ok(verified)) => {
-                Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(verified)]))
+                Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::bool(verified)])))
             }
             Some(Err(SignatureError::InvalidPublicKey(_))) => {
                 Ok(NativeResult::err(context.gas_used(), E_INVALID_PUBKEY))
             }
             // Invalid signatures (including malformed DER) are verification
             // failures, not aborts.
-            Some(Err(_)) => Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(false)])),
-            None => Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(false)])),
+            Some(Err(_)) => {
+                Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::bool(false)])))
+            }
+            None => Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::bool(false)]))),
         }
     })
 }

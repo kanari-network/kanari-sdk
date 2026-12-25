@@ -13,7 +13,7 @@ use move_vm_types::{
     pop_arg,
     values::{Value, VectorRef},
 };
-use smallvec::smallvec;
+use smallvec::SmallVec;
 
 use crate::{crypto::make_native, helpers::expect_native_signature};
 
@@ -69,15 +69,17 @@ fn make_p256_verify(gas_cost: InternalGas, verifier: Verifier) -> NativeFunction
         let key = hex::encode(&public_key);
         match crate::crypto::verify_isolated(|| verifier(&key, &msg, &signature)) {
             Some(Ok(verified)) => {
-                Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(verified)]))
+                Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::bool(verified)])))
             }
             Some(Err(SignatureError::InvalidPublicKey(_))) => {
                 Ok(NativeResult::err(context.gas_used(), E_INVALID_PUBKEY))
             }
             // Invalid signatures (including malformed DER) are verification
             // failures, not aborts.
-            Some(Err(_)) => Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(false)])),
-            None => Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(false)])),
+            Some(Err(_)) => {
+                Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::bool(false)])))
+            }
+            None => Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::bool(false)]))),
         }
     })
 }

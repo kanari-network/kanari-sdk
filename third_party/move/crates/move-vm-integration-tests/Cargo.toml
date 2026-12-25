@@ -15,19 +15,21 @@ edition = "2024"
 anyhow.workspace = true
 fail = { workspace = true, features = ["failpoints"] }
 tempfile.workspace = true
-memory-stats.workspace = true
 
 move-core-types.workspace = true
 move-binary-format.workspace = true
 move-bytecode-verifier.workspace = true
-move-compiler.workspace = true
 move-vm-config.workspace = true
 move-vm-runtime.workspace = true
 move-vm-profiler.workspace = true
 move-vm-types.workspace = true
 move-vm-test-utils.workspace = true
-move-stdlib-natives.workspace = true
+
+[dev-dependencies]
+memory-stats.workspace = true
+move-compiler.workspace = true
 move-stdlib.workspace = true
+move-stdlib-natives.workspace = true
 
 [features]
 default = []

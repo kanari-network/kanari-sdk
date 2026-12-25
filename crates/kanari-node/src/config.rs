@@ -256,4 +256,37 @@ mod tests {
         let config = NodeConfigFile::from_yaml_str("{}").unwrap();
         assert!(config.env_overrides().is_empty());
     }
+
+    #[test]
+    fn apply_never_overrides_explicit_env() {
+        // Safety invariant: an explicitly exported variable (e.g. a strong
+        // KANARI_RPC_AUTH_TOKEN) must win over the config file, so a shipped
+        // example YAML can never silently weaken operator-provided secrets.
+        let _guard = crate::app::TEST_ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let config = NodeConfigFile::from_yaml_str("p2p:\n  channel_capacity: 2048\n").unwrap();
+
+        unsafe {
+            std::env::set_var("KANARI_P2P_CHANNEL_CAPACITY", "111");
+        }
+        config.apply();
+        assert_eq!(
+            std::env::var("KANARI_P2P_CHANNEL_CAPACITY").expect("env var present"),
+            "111",
+            "explicit env must win over config file"
+        );
+
+        unsafe {
+            std::env::remove_var("KANARI_P2P_CHANNEL_CAPACITY");
+        }
+        config.apply();
+        assert_eq!(
+            std::env::var("KANARI_P2P_CHANNEL_CAPACITY").expect("env var applied"),
+            "2048",
+            "config fills variables the operator did not set"
+        );
+
+        unsafe {
+            std::env::remove_var("KANARI_P2P_CHANNEL_CAPACITY");
+        }
+    }
 }

@@ -13,7 +13,7 @@ use move_vm_types::{
 };
 use num_integer::Roots;
 use primitive_types::{U256 as P256, U512 as P512};
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::collections::VecDeque;
 
 use crate::helpers::expect_native_signature;
@@ -466,7 +466,7 @@ pub fn native_sqrt_u128(
     expect_native_signature(args.len(), 1, _ty_args.len(), 0)?;
     native_charge_gas_early_exit!(context, gas_params.base);
     let x: u128 = pop_arg!(args, u128);
-    Ok(NR::ok(context.gas_used(), smallvec![Value::u128(x.sqrt())]))
+    Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u128(x.sqrt())])))
 }
 
 /// Calculate square root of u64 (floor)
@@ -481,7 +481,7 @@ pub fn native_sqrt_u64(
     expect_native_signature(args.len(), 1, _ty_args.len(), 0)?;
     native_charge_gas_early_exit!(context, gas_params.base);
     let x: u64 = pop_arg!(args, u64);
-    Ok(NR::ok(context.gas_used(), smallvec![Value::u64(x.sqrt())]))
+    Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u64(x.sqrt())])))
 }
 
 /// Power function for u64 (base ^ exponent). Aborts with E_OVERFLOW on overflow.
@@ -503,7 +503,7 @@ pub fn native_pow_u64(
     );
 
     match base.checked_pow(exponent as u32) {
-        Some(result) => Ok(NR::ok(context.gas_used(), smallvec![Value::u64(result)])),
+        Some(result) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u64(result)]))),
         None => Ok(NR::err(context.gas_used(), E_OVERFLOW)),
     }
 }
@@ -526,7 +526,7 @@ pub fn native_pow_u128(
     );
 
     match base.checked_pow(exponent) {
-        Some(result) => Ok(NR::ok(context.gas_used(), smallvec![Value::u128(result)])),
+        Some(result) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u128(result)]))),
         None => Ok(NR::err(context.gas_used(), E_OVERFLOW)),
     }
 }
@@ -549,8 +549,10 @@ pub fn native_try_pow_u64(
     );
 
     match base.checked_pow(exponent as u32) {
-        Some(v) => Ok(NR::ok(context.gas_used(), smallvec![Value::bool(true), Value::u64(v)])),
-        None => Ok(NR::ok(context.gas_used(), smallvec![Value::bool(false), Value::u64(0)])),
+        Some(v) => {
+            Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(true), Value::u64(v)])))
+        }
+        None => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(false), Value::u64(0)]))),
     }
 }
 
@@ -572,8 +574,12 @@ pub fn native_try_pow_u128(
     );
 
     match base.checked_pow(exponent) {
-        Some(v) => Ok(NR::ok(context.gas_used(), smallvec![Value::bool(true), Value::u128(v)])),
-        None => Ok(NR::ok(context.gas_used(), smallvec![Value::bool(false), Value::u128(0)])),
+        Some(v) => {
+            Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(true), Value::u128(v)])))
+        }
+        None => {
+            Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(false), Value::u128(0)])))
+        }
     }
 }
 
@@ -593,7 +599,7 @@ pub fn native_mul_div_u128(
     let x: u128 = pop_arg!(args, u128);
 
     match mul_div_u128_checked(x, y, z) {
-        Ok(result) => Ok(NR::ok(context.gas_used(), smallvec![Value::u128(result)])),
+        Ok(result) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u128(result)]))),
         Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }
@@ -615,7 +621,7 @@ pub fn native_mul_div_round_u128(
     let x: u128 = pop_arg!(args, u128);
 
     match mul_div_u128_round_checked(x, y, z, round_up) {
-        Ok(result) => Ok(NR::ok(context.gas_used(), smallvec![Value::u128(result)])),
+        Ok(result) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u128(result)]))),
         Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }
@@ -637,8 +643,12 @@ pub fn native_try_mul_div_u128(
     let x: u128 = pop_arg!(args, u128);
 
     match mul_div_u128_checked(x, y, z) {
-        Ok(v) => Ok(NR::ok(context.gas_used(), smallvec![Value::bool(true), Value::u128(v)])),
-        Err(_) => Ok(NR::ok(context.gas_used(), smallvec![Value::bool(false), Value::u128(0)])),
+        Ok(v) => {
+            Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(true), Value::u128(v)])))
+        }
+        Err(_) => {
+            Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(false), Value::u128(0)])))
+        }
     }
 }
 
@@ -658,7 +668,7 @@ pub fn native_mul_add_u128(
     let x: u128 = pop_arg!(args, u128);
 
     match mul_add_u128_checked(x, y, z) {
-        Ok(result) => Ok(NR::ok(context.gas_used(), smallvec![Value::u128(result)])),
+        Ok(result) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u128(result)]))),
         Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }
@@ -677,7 +687,7 @@ pub fn native_min_u128(
     let b: u128 = pop_arg!(args, u128);
     let a: u128 = pop_arg!(args, u128);
 
-    Ok(NR::ok(context.gas_used(), smallvec![Value::u128(std::cmp::min(a, b))]))
+    Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u128(std::cmp::min(a, b))])))
 }
 
 /// Get maximum of two u128 values
@@ -694,7 +704,7 @@ pub fn native_max_u128(
     let b: u128 = pop_arg!(args, u128);
     let a: u128 = pop_arg!(args, u128);
 
-    Ok(NR::ok(context.gas_used(), smallvec![Value::u128(std::cmp::max(a, b))]))
+    Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u128(std::cmp::max(a, b))])))
 }
 
 /// Overflow-safe average of two u64: (a & b) + ((a ^ b) >> 1)
@@ -711,7 +721,7 @@ pub fn native_average_u64(
     let b: u64 = pop_arg!(args, u64);
     let a: u64 = pop_arg!(args, u64);
 
-    Ok(NR::ok(context.gas_used(), smallvec![Value::u64(average_u64(a, b))]))
+    Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u64(average_u64(a, b))])))
 }
 
 /// Overflow-safe average of two u128
@@ -728,7 +738,7 @@ pub fn native_average_u128(
     let b: u128 = pop_arg!(args, u128);
     let a: u128 = pop_arg!(args, u128);
 
-    Ok(NR::ok(context.gas_used(), smallvec![Value::u128(average_u128(a, b))]))
+    Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u128(average_u128(a, b))])))
 }
 
 /// Clamp x into [lo, hi]. Aborts with E_INVALID_ARG when lo > hi.
@@ -747,7 +757,7 @@ pub fn native_clamp_u64(
     let x: u64 = pop_arg!(args, u64);
 
     match clamp_u64(x, lo, hi) {
-        Ok(v) => Ok(NR::ok(context.gas_used(), smallvec![Value::u64(v)])),
+        Ok(v) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u64(v)]))),
         Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }
@@ -768,7 +778,7 @@ pub fn native_clamp_u128(
     let x: u128 = pop_arg!(args, u128);
 
     match clamp_u128(x, lo, hi) {
-        Ok(v) => Ok(NR::ok(context.gas_used(), smallvec![Value::u128(v)])),
+        Ok(v) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u128(v)]))),
         Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }
@@ -787,7 +797,7 @@ pub fn native_log2_u64(
     let x: u64 = pop_arg!(args, u64);
 
     match log2_u64_checked(x) {
-        Ok(v) => Ok(NR::ok(context.gas_used(), smallvec![Value::u64(v)])),
+        Ok(v) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u64(v)]))),
         Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }
@@ -806,7 +816,7 @@ pub fn native_log2_u128(
     let x: u128 = pop_arg!(args, u128);
 
     match log2_u128_checked(x) {
-        Ok(v) => Ok(NR::ok(context.gas_used(), smallvec![Value::u128(v)])),
+        Ok(v) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u128(v)]))),
         Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }
@@ -830,7 +840,7 @@ pub fn native_sqrt_u256(
     // bit length, and charging after would let out-of-gas escape.
     let px = m2p(&x);
     native_charge_gas_early_exit!(context, sqrt_u256_gas_cost(gas_params, px.bits() as u64));
-    Ok(NR::ok(context.gas_used(), smallvec![Value::u256(p2m(isqrt_u256(px)))]))
+    Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u256(p2m(isqrt_u256(px)))])))
 }
 
 /// base ^ exponent for u256. Aborts with E_OVERFLOW on overflow.
@@ -851,7 +861,7 @@ pub fn native_pow_u256(
     );
 
     match pow_u256_checked(m2p(&base), exponent) {
-        Some(v) => Ok(NR::ok(context.gas_used(), smallvec![Value::u256(p2m(v))])),
+        Some(v) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u256(p2m(v))]))),
         None => Ok(NR::err(context.gas_used(), E_OVERFLOW)),
     }
 }
@@ -875,11 +885,11 @@ pub fn native_try_pow_u256(
 
     match pow_u256_checked(m2p(&base), exponent) {
         Some(v) => {
-            Ok(NR::ok(context.gas_used(), smallvec![Value::bool(true), Value::u256(p2m(v))]))
+            Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(true), Value::u256(p2m(v))])))
         }
         None => Ok(NR::ok(
             context.gas_used(),
-            smallvec![Value::bool(false), Value::u256(MU256::zero())],
+            SmallVec::from([Value::bool(false), Value::u256(MU256::zero())]),
         )),
     }
 }
@@ -900,7 +910,7 @@ pub fn native_mul_div_u256(
     let x: MU256 = pop_arg!(args, MU256);
 
     match mul_div_u256_checked(&x, &y, &z) {
-        Ok(result) => Ok(NR::ok(context.gas_used(), smallvec![Value::u256(result)])),
+        Ok(result) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u256(result)]))),
         Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }
@@ -922,7 +932,7 @@ pub fn native_mul_div_round_u256(
     let x: MU256 = pop_arg!(args, MU256);
 
     match mul_div_u256_round_checked(&x, &y, &z, round_up) {
-        Ok(result) => Ok(NR::ok(context.gas_used(), smallvec![Value::u256(result)])),
+        Ok(result) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u256(result)]))),
         Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }
@@ -943,10 +953,12 @@ pub fn native_try_mul_div_u256(
     let x: MU256 = pop_arg!(args, MU256);
 
     match mul_div_u256_checked(&x, &y, &z) {
-        Ok(v) => Ok(NR::ok(context.gas_used(), smallvec![Value::bool(true), Value::u256(v)])),
+        Ok(v) => {
+            Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(true), Value::u256(v)])))
+        }
         Err(_) => Ok(NR::ok(
             context.gas_used(),
-            smallvec![Value::bool(false), Value::u256(MU256::zero())],
+            SmallVec::from([Value::bool(false), Value::u256(MU256::zero())]),
         )),
     }
 }
@@ -967,7 +979,7 @@ pub fn native_mul_add_u256(
     let x: MU256 = pop_arg!(args, MU256);
 
     match mul_add_u256_checked(&x, &y, &z) {
-        Ok(result) => Ok(NR::ok(context.gas_used(), smallvec![Value::u256(result)])),
+        Ok(result) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u256(result)]))),
         Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }
@@ -987,7 +999,7 @@ pub fn native_min_u256(
     let a: MU256 = pop_arg!(args, MU256);
     let (pa, pb) = (m2p(&a), m2p(&b));
 
-    Ok(NR::ok(context.gas_used(), smallvec![Value::u256(p2m(std::cmp::min(pa, pb)))]))
+    Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u256(p2m(std::cmp::min(pa, pb)))])))
 }
 
 /// Maximum of two u256 values.
@@ -1005,7 +1017,7 @@ pub fn native_max_u256(
     let a: MU256 = pop_arg!(args, MU256);
     let (pa, pb) = (m2p(&a), m2p(&b));
 
-    Ok(NR::ok(context.gas_used(), smallvec![Value::u256(p2m(std::cmp::max(pa, pb)))]))
+    Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u256(p2m(std::cmp::max(pa, pb)))])))
 }
 
 /// Overflow-safe average (floor) of two u256 values.
@@ -1022,7 +1034,10 @@ pub fn native_average_u256(
     let b: MU256 = pop_arg!(args, MU256);
     let a: MU256 = pop_arg!(args, MU256);
 
-    Ok(NR::ok(context.gas_used(), smallvec![Value::u256(p2m(average_u256(m2p(&a), m2p(&b))))]))
+    Ok(NR::ok(
+        context.gas_used(),
+        SmallVec::from([Value::u256(p2m(average_u256(m2p(&a), m2p(&b))))]),
+    ))
 }
 
 /// Clamp x into [lo, hi] for u256. Aborts with E_INVALID_ARG when lo > hi.
@@ -1041,7 +1056,7 @@ pub fn native_clamp_u256(
     let x: MU256 = pop_arg!(args, MU256);
 
     match clamp_u256(m2p(&x), m2p(&lo), m2p(&hi)) {
-        Ok(v) => Ok(NR::ok(context.gas_used(), smallvec![Value::u256(p2m(v))])),
+        Ok(v) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u256(p2m(v))]))),
         Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }
@@ -1060,7 +1075,7 @@ pub fn native_log2_u256(
     let x: MU256 = pop_arg!(args, MU256);
 
     match log2_u256_checked(&x) {
-        Ok(v) => Ok(NR::ok(context.gas_used(), smallvec![Value::u256(p2m(v))])),
+        Ok(v) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u256(p2m(v))]))),
         Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }
@@ -1080,7 +1095,7 @@ pub fn native_ceil_div_u64(
     let a: u64 = pop_arg!(args, u64);
 
     match ceil_div_u64(a, b) {
-        Ok(v) => Ok(NR::ok(context.gas_used(), smallvec![Value::u64(v)])),
+        Ok(v) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u64(v)]))),
         Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }
@@ -1100,7 +1115,7 @@ pub fn native_ceil_div_u128(
     let a: u128 = pop_arg!(args, u128);
 
     match ceil_div_u128(a, b) {
-        Ok(v) => Ok(NR::ok(context.gas_used(), smallvec![Value::u128(v)])),
+        Ok(v) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u128(v)]))),
         Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }
@@ -1120,7 +1135,7 @@ pub fn native_ceil_div_u256(
     let a: MU256 = pop_arg!(args, MU256);
 
     match ceil_div_u256(m2p(&a), m2p(&b)) {
-        Ok(v) => Ok(NR::ok(context.gas_used(), smallvec![Value::u256(p2m(v))])),
+        Ok(v) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::u256(p2m(v))]))),
         Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }

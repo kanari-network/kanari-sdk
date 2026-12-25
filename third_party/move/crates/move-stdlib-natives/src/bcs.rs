@@ -18,7 +18,7 @@ use move_vm_types::{
     pop_arg,
     values::{Value, values_impl::Reference},
 };
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::{collections::VecDeque, sync::Arc};
 /***************************************************************************************************
  * native fun to_bytes
@@ -83,7 +83,7 @@ fn native_to_bytes(
             )
     );
 
-    Ok(NativeResult::ok(context.gas_used(), smallvec![Value::vector_u8(serialized_value)]))
+    Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::vector_u8(serialized_value)])))
 }
 
 pub fn make_native_to_bytes(gas_params: ToBytesGasParameters) -> NativeFunction {

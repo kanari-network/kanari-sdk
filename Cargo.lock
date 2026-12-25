@@ -2631,8 +2631,6 @@ version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
- "allocator-api2",
- "equivalent",
  "foldhash 0.1.5",
 ]
 
@@ -3073,18 +3071,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "hybrid-array",
-]
-
-[[package]]
-name = "internment"
-version = "0.8.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "636d4b0f6a39fd684effe2a73f5310df16a3fa7954c26d36833e98f44d1977a2"
-dependencies = [
- "ahash",
- "dashmap",
- "hashbrown 0.15.5",
- "once_cell",
 ]
 
 [[package]]
@@ -4618,7 +4604,6 @@ name = "move-binary-format"
 version = "0.0.3"
 dependencies = [
  "anyhow",
- "enum-compat-util",
  "move-core-types",
  "move-proc-macros",
  "ref-cast",
@@ -4744,7 +4729,6 @@ version = "0.0.4"
 dependencies = [
  "anyhow",
  "bcs",
- "enum-compat-util",
  "ethnum",
  "hex",
  "leb128",
@@ -4871,7 +4855,6 @@ dependencies = [
  "anyhow",
  "codespan",
  "codespan-reporting",
- "internment",
  "itertools 0.16.0",
  "log",
  "move-binary-format",
@@ -4953,15 +4936,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "move-read-write-set-types"
-version = "0.0.3"
-dependencies = [
- "move-binary-format",
- "move-core-types",
- "serde",
-]
-
-[[package]]
 name = "move-stackless-bytecode"
 version = "0.1.0"
 dependencies = [
@@ -4976,9 +4950,7 @@ dependencies = [
  "move-compiler",
  "move-core-types",
  "move-model",
- "move-read-write-set-types",
  "num",
- "paste",
  "petgraph",
  "serde",
 ]
@@ -4999,28 +4971,6 @@ dependencies = [
  "move-vm-config",
  "move-vm-runtime",
  "num",
-]
-
-[[package]]
-name = "move-stdlib"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "hex",
- "log",
- "move-binary-format",
- "move-command-line-common",
- "move-core-types",
- "move-docgen",
- "move-errmapgen",
- "move-prover",
- "move-stdlib-natives",
- "move-vm-runtime",
- "move-vm-types",
- "sha2 0.11.3",
- "sha3",
- "smallvec 2.0.0",
- "walkdir",
 ]
 
 [[package]]
@@ -5068,7 +5018,6 @@ dependencies = [
  "move-ir-types",
  "move-model",
  "move-stackless-bytecode-interpreter",
- "move-stdlib",
  "move-stdlib-natives",
  "move-symbol-pool",
  "move-vm-profiler",
@@ -5095,8 +5044,6 @@ dependencies = [
  "move-vm-config",
  "once_cell",
  "serde",
- "serde_json",
- "tracing",
 ]
 
 [[package]]
@@ -5113,7 +5060,6 @@ dependencies = [
  "move-vm-types",
  "once_cell",
  "parking_lot 0.13.0",
- "sha3",
  "smallvec 2.0.0",
  "tracing",
 ]

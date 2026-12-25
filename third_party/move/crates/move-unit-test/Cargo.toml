@@ -21,7 +21,6 @@ once_cell.workspace = true
 itertools.workspace = true
 
 move-command-line-common.workspace = true
-move-stdlib = { workspace = true, features = ["testing"] }
 move-stdlib-natives = { workspace = true, features = ["testing"] }
 move-core-types.workspace = true
 move-compiler.workspace = true
@@ -40,6 +39,7 @@ bcs.workspace = true
 [dev-dependencies]
 datatest-stable.workspace = true
 difference.workspace = true
+move-stdlib = { workspace = true, features = ["testing"] }
 
 [[bin]]
 name = "move-unit-test"

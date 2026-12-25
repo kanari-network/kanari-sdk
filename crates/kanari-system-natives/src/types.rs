@@ -20,7 +20,7 @@ use move_vm_types::natives::function::{NativeResult, PartialVMError, PartialVMRe
 use move_vm_types::pop_arg;
 use move_vm_types::values::Value;
 use move_vm_types::values::values_impl::Reference;
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -122,7 +122,7 @@ fn native_is_one_time_witness(
     native_charge_gas_early_exit!(context, gas_params.is_one_time_witness);
     native_charge_gas_early_exit!(context, gas_params.per_byte * NumBytes::new(type_len));
 
-    Ok(NR::ok(context.gas_used(), smallvec![Value::bool(is_otw_tag(&tag))]))
+    Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(is_otw_tag(&tag))])))
 }
 
 pub fn make_all(gas_params: GasParameters) -> impl Iterator<Item = (String, NativeFunction)> {
@@ -187,7 +187,7 @@ fn native_claim_witness(
     }
 
     match outcome {
-        Some(Ok(())) => Ok(NR::ok(context.gas_used(), smallvec![])),
+        Some(Ok(())) => Ok(NR::ok(context.gas_used(), SmallVec::new())),
         // Fail-closed: an unreadable registry must not mint a duplicate.
         Some(Err(error)) => Err(PartialVMError::new(StatusCode::ABORTED)
             .with_sub_status(E_WITNESS_ALREADY_CLAIMED)

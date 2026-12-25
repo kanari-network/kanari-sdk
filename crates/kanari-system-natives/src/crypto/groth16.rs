@@ -14,7 +14,7 @@ use move_vm_types::{
     pop_arg,
     values::{Value, VectorRef},
 };
-use smallvec::smallvec;
+use smallvec::SmallVec;
 
 use crate::crypto::make_native;
 use crate::helpers::expect_native_signature;
@@ -63,14 +63,14 @@ fn make_verify_groth16_native(gas_cost: InternalGas) -> NativeFunction {
             verify_groth16_proof(&vk_bytes, &inputs_bytes, &proof_bytes)
         });
         match verified {
-            Ok(Ok(valid)) => Ok(NR::ok(context.gas_used(), smallvec![Value::bool(valid)])),
+            Ok(Ok(valid)) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(valid)]))),
             Ok(Err(e)) => {
                 use kanari_crypto::signatures::SignatureError;
                 match e {
                     SignatureError::InvalidFormat(_) => Ok(err(E_INVALID_PROOF, context)),
                     // Well-formed inputs that fail inside the SNARK: not
                     // attributable to the caller, report `false`.
-                    _ => Ok(NR::ok(context.gas_used(), smallvec![Value::bool(false)])),
+                    _ => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(false)]))),
                 }
             }
             Err(_) => Ok(err(E_INVALID_PROOF, context)),

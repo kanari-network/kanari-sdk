@@ -13,7 +13,7 @@ use move_vm_runtime::native_charge_gas_early_exit;
 use move_vm_runtime::native_functions::NativeFunction;
 use move_vm_types::natives::function::{NativeResult, PartialVMError};
 use move_vm_types::{pop_arg, values::Value};
-use smallvec::smallvec;
+use smallvec::SmallVec;
 
 use crate::crypto::make_native;
 use crate::helpers::expect_native_signature;
@@ -74,7 +74,7 @@ pub fn make_to_u256_native(gas_cost: InternalGas) -> NativeFunction {
         be_bytes.copy_from_slice(&addr_bytes);
         let value = from_be_bytes(&be_bytes);
 
-        Ok(NativeResult::ok(context.gas_used(), smallvec![Value::u256(value)]))
+        Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::u256(value)])))
     })
 }
 
@@ -89,7 +89,7 @@ pub fn make_from_u256_native(gas_cost: InternalGas) -> NativeFunction {
         let be_bytes = to_be_bytes(val);
         let addr = AccountAddress::new(be_bytes);
 
-        Ok(NativeResult::ok(context.gas_used(), smallvec![Value::address(addr)]))
+        Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::address(addr)])))
     })
 }
 
@@ -108,7 +108,7 @@ pub fn make_from_bytes_native(gas_cost: InternalGas) -> NativeFunction {
                 .with_message("Address must be exactly 32 bytes".to_string())
         })?;
 
-        Ok(NativeResult::ok(context.gas_used(), smallvec![Value::address(addr)]))
+        Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::address(addr)])))
     })
 }
 

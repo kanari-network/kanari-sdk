@@ -10,7 +10,7 @@ use move_vm_types::loaded_data::runtime_types::Type;
 use move_vm_types::natives::function::{NativeResult, PartialVMError, PartialVMResult};
 use move_vm_types::pop_arg;
 use move_vm_types::values::Value;
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -68,7 +68,7 @@ fn native_derive_id(
 
     let addr = derive_object_address(&tx_hash, ids_created)?;
 
-    Ok(NR::ok(context.gas_used(), smallvec![Value::address(addr)]))
+    Ok(NR::ok(context.gas_used(), SmallVec::from([Value::address(addr)])))
 }
 
 fn derive_object_address(tx_hash: &[u8], ids_created: u64) -> PartialVMResult<AccountAddress> {
