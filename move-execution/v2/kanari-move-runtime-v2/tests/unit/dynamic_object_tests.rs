@@ -37,7 +37,7 @@ fn build_child_object_is_object_owned_by_field() {
     );
     assert_eq!(child.owner_kind, ObjectOwnerKind::object_owner(field_id.to_string()));
     assert_eq!(child.version, kanari_types::object::INITIAL_OBJECT_VERSION);
-    assert_eq!(child.type_, "0x2::coin::Coin<u64>");
+    assert_eq!(child.type_name, "0x2::coin::Coin<u64>");
     assert_eq!(child.data, value_bytes);
     let child_addr2 =
         move_core_types::account_address::AccountAddress::from_hex_literal(&child_id).unwrap();

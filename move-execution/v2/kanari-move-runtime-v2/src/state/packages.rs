@@ -15,7 +15,7 @@ impl StateManager {
         for (_, object) in
             self.query_objects(None, Some(&ObjectOwnerKind::Immutable), None, None, None)?
         {
-            if !PackageModule::is_package_type(&object.type_) {
+            if !PackageModule::is_package_type(&object.type_name) {
                 continue;
             }
             let package = bcs::from_bytes::<Package>(&object.data)

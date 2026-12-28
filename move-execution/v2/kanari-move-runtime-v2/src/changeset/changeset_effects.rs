@@ -150,12 +150,15 @@ impl ChangeSet {
         if let Some((_, existing_obj)) =
             self.created_objects.iter_mut().find(|(id, _)| id == &canonical_id)
         {
-            if object_id_for_address(&owner) != canonical_id {
+            if object_id_for_address(&owner) != canonical_id && existing_obj.owner != owner {
                 existing_obj.owner = owner;
+                // Keep the two ownership views in sync; readers differ on
+                // which one they consult.
+                existing_obj.owner_kind = ObjectOwnerKind::address_owner(&owner);
             }
             existing_obj.data = data;
             existing_obj.version = version;
-            existing_obj.type_ = type_;
+            existing_obj.type_name = type_;
             if let Some(u) = uid {
                 existing_obj.uid = Some(u);
             }
@@ -170,7 +173,7 @@ impl ChangeSet {
                     uid,
                     id,
                     owner_kind: ObjectOwnerKind::address_owner(&owner),
-                    type_,
+                    type_name: type_,
                     data,
                     version,
                 },
@@ -204,7 +207,7 @@ impl ChangeSet {
             // remainders carry no transferred amount.
             let amount = match change_type {
                 ObjectChangeKind::Created => {
-                    CoinModule::coin_balance_from_object(&created.type_, &created.data)
+                    CoinModule::coin_balance_from_object(&created.type_name, &created.data)
                 }
                 _ => None,
             };
@@ -215,7 +218,7 @@ impl ChangeSet {
                     ObjectChangeKind::Created => None,
                     _ => self.previous_object_refs.get(object_id).cloned(),
                 },
-                type_: Some(created.type_.clone()),
+                type_: Some(created.type_name.clone()),
                 owner: Some(created.owner_kind()),
                 previous_owner: None,
                 previous_version: match change_type {
@@ -267,7 +270,7 @@ impl ChangeSet {
                 change_type,
                 object_ref: object.object_ref(&field_id),
                 previous_object_ref: previous.clone(),
-                type_: Some(object.type_.clone()),
+                type_: Some(object.type_name.clone()),
                 owner: Some(object.owner_kind),
                 previous_owner: None,
                 previous_version: previous.as_ref().map(|reference| reference.version),
@@ -420,7 +423,9 @@ impl ChangeSet {
             transferred,
             causal_edges,
             error_message: self.error_message.clone(),
-            events: Vec::new(),
+            // Effects are the only carrier of events into checkpoints and RPC:
+            // dropping them here loses every event the Move code emitted.
+            events: self.events.clone(),
         }
     }
 

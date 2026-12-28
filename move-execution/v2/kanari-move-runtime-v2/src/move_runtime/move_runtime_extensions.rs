@@ -9,6 +9,7 @@ use move_binary_format::file_format::CompiledModule;
 use move_core_types::language_storage::ModuleId;
 use std::collections::HashSet;
 
+use crate::StateViewRef;
 use crate::move_runtime::MoveRuntime;
 
 impl MoveRuntime {
@@ -24,6 +25,7 @@ impl MoveRuntime {
         &self,
         module: &CompiledModule,
         package_modules: &HashSet<ModuleId>,
+        state_view: Option<&StateViewRef>,
     ) -> Result<()> {
         // Basic verification checks
 
@@ -40,7 +42,7 @@ impl MoveRuntime {
             if package_modules.contains(&dep) {
                 continue;
             }
-            if !self.has_module(&dep)? {
+            if !self.has_module(&dep, state_view)? {
                 // Allow dependencies on stdlib (0x1), system (0x2) and governance (0x3)
                 let addr = dep.address();
                 if addr != &KanariAddress::std_account_address()
@@ -66,8 +68,28 @@ impl MoveRuntime {
         Ok(())
     }
 
+    /// Read a module through the execution view first, falling back to the
+    /// canonical store only when the view has no opinion about the key.
+    pub(crate) fn module_bytes_for_execution(
+        &self,
+        module_id: &ModuleId,
+        state_view: Option<&StateViewRef>,
+    ) -> Result<Option<Vec<u8>>> {
+        if let Some(view) = state_view {
+            let key =
+                kanari_storage::keys::module_key(module_id.address(), module_id.name().as_str())
+                    .into_bytes();
+            match view.get(&key) {
+                Some(Some(bytes)) => return Ok(Some(bytes)),
+                Some(None) => return Ok(None),
+                None => {}
+            }
+        }
+        self.state.try_get_module(module_id)
+    }
+
     /// Check if a module is available in storage
-    fn has_module(&self, module_id: &ModuleId) -> Result<bool> {
+    fn has_module(&self, module_id: &ModuleId, state_view: Option<&StateViewRef>) -> Result<bool> {
         // Check by assuming stdlib/system/governance modules are always available
         let addr = module_id.address();
         if addr == &KanariAddress::std_account_address()
@@ -77,8 +99,8 @@ impl MoveRuntime {
             return Ok(true);
         }
 
-        // Check if module exists in persistent storage
-        Ok(self.state.try_get_module(module_id)?.is_some())
+        // Check if module exists in the execution view or persistent storage.
+        Ok(self.module_bytes_for_execution(module_id, state_view)?.is_some())
     }
 
     /// Get module bytecode if available

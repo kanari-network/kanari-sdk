@@ -1,30 +1,27 @@
-//! Capacity pin for the deny-policy inner gas budget.
+//! Capacity pin for the deny-policy gas cost.
 //!
 //! Both runtime gates (`enforce_coin_input_policy` /
-//! `enforce_coin_output_policy`) run their policy read in a fresh session
-//! backed by a fixed budget, [`DENY_POLICY_GAS_BUDGET`]. The budget decouples
-//! the read from the transaction's own gas, but it is still consensus-critical:
-//! if the framework's `deny_list_contains` / `deny_list_paused` read ever
-//! outgrows the budget at realistic deny-set sizes, fail-closed semantics
-//! would reject *every* movement of a regulated coin.
+//! `enforce_coin_output_policy`) run their policy reads against the
+//! transaction's own gas meter, so the deny-list scan is paid for. The scan
+//! cost is consensus-critical: if the framework's `deny_list_contains` /
+//! `deny_list_paused` read outgrows a realistic transaction budget at
+//! production deny-set sizes, fail-closed semantics would reject *every*
+//! movement of a regulated coin.
 //!
 //! This test pins the current cost curve: it grows the deny list to
 //! `BATCH_SIZE` entries in a single transaction, then proves that, with the
 //! list fully populated,
 //!
-//! * an allowed recipient's transfer still passes (read succeeds within the
-//!   fixed inner budget), and
+//! * an allowed recipient's transfer still passes within a normal budget, and
 //! * a denied recipient's transfer is still rejected (`deny_list_contains`
 //!   answered, even after a full-list scan).
 //!
-//! It also passes a deliberately starved `gas_info` for the outer
-//! transaction to show that the inner read budget is independent of the
-//! transaction's own gas allowance.
+//! It also proves that a deliberately starved transaction budget makes the
+//! policy read fail closed (the transfer is rejected), never silently skipped.
 //!
 //! Increase `BATCH_SIZE` deliberately as the framework read grows cheaper;
-//! if these assertions start failing, the inner read has outgrown
-//! `DENY_POLICY_GAS_BUDGET` and the constant (and commentary) must move
-//! together.
+//! if these assertions start failing, the read has outgrown a realistic
+//! transaction budget and the cost curve must be re-examined.
 
 use anyhow::{Context, Result};
 use kanari_move_runtime_v2::changeset::ChangeSet;
@@ -150,14 +147,12 @@ fn deny_policy_reads_stay_within_the_fixed_budget_at_scale() -> Result<()> {
     }
 
     // --- fresh runtime: enforcement must work against the populated list ----
-    // `gas_info` is deliberately starved (10% of the 1M-unit default): the
-    // inner policy read runs on its own fixed budget, not on the
-    // transaction's allowance. The allowance still covers the thin
-    // split+transfer wrapper itself under current per-byte native pricing;
-    // what it must not do is leak into (or starve) the policy read.
+    // The policy scan is charged to the transaction's meter now, so this
+    // budget must cover both the split+transfer wrapper and the full-list
+    // deny read.
     let rt_enforced =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
-    let starved_gas = Some((100_000u64, 1_000));
+    let enforcement_gas = Some((100_000u64, 1_000));
 
     // Denied recipient: the full-list scan must still complete and answer.
     let error = attempt_transfer(
@@ -168,7 +163,7 @@ fn deny_policy_reads_stay_within_the_fixed_budget_at_scale() -> Result<()> {
         &coin_id,
         1_000u64,
         &denied,
-        starved_gas,
+        enforcement_gas,
     )
     .err()
     .context("denied recipient transfer should be rejected against a populated list")?;
@@ -195,11 +190,11 @@ fn deny_policy_reads_stay_within_the_fixed_budget_at_scale() -> Result<()> {
         &coin_id,
         1_000u64,
         &allowed,
-        starved_gas,
+        enforcement_gas,
     )
     .context(
         "allowed recipient transfer must succeed with a populated deny list; \
-         if this fails, the inner policy read no longer fits the gas budget",
+         if this fails, the policy read no longer fits a realistic gas budget",
     )?;
     state.apply_changeset(&ok_transfer)?;
     state.commit()?;
@@ -212,7 +207,20 @@ fn deny_policy_reads_stay_within_the_fixed_budget_at_scale() -> Result<()> {
         "piece ownership must be the allowed recipient"
     );
 
-    // Starving the transaction's gas did not silently bypass enforcement:
+    // A starved budget cannot finish the now-charged policy scan: enforcement
+    // must fail closed instead of skipping the deny check.
+    let starved = attempt_transfer(
+        &rt_enforced,
+        &state,
+        &module_id,
+        "split_then_transfer",
+        &coin_id,
+        1_000u64,
+        &allowed,
+        Some((1_000u64, 1_000)),
+    );
+    assert!(starved.is_err(), "a starved policy read must fail closed, not allow the transfer");
+
     Ok(())
 }
 

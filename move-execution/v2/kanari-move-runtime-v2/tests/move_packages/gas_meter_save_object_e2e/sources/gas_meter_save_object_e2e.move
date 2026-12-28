@@ -1,7 +1,7 @@
+#[allow(unused_field)]
 module tester::gas_meter_save_object_e2e {
 
-    use kanari_system::object::{Self, UID};
-    use kanari_system::tx_context::TxContext;
+    use kanari_system::object::UID;
 
     struct Blob has key, store {
         id: UID,

@@ -3,6 +3,7 @@
 
 //! Cryptographic key utilities.
 
+use kanari_storage::keys::OBJECT_KEY_PREFIX;
 use kanari_types::transaction::ObjectOwnerKind;
 use move_core_types::account_address::AccountAddress;
 
@@ -27,7 +28,7 @@ pub fn collection_members_key(collection_id: &str) -> Vec<u8> {
 }
 
 pub fn object_key(id: &str) -> Vec<u8> {
-    let mut key = b"object:".to_vec();
+    let mut key = OBJECT_KEY_PREFIX.to_vec();
     key.extend_from_slice(id.as_bytes());
     key
 }
@@ -54,20 +55,13 @@ pub fn object_owned_objects_key(parent: &AccountAddress) -> Vec<u8> {
     key
 }
 
-/// The derived index key for an owned object, or `None` for shared/immutable
-/// objects which are not owned by anyone.
+/// The derived index key for an owned object, or `None` for shared objects
+/// which are not owned by anyone.
+///
+/// Single implementation with the storage layer (`kanari_storage::keys`):
+/// the runtime and the SDK must never disagree about the owner index.
 pub fn owned_index_key(owner: &AccountAddress, owner_kind: &ObjectOwnerKind) -> Option<Vec<u8>> {
-    match owner_kind {
-        // Address-owned and immutable-owned objects both belong to the
-        // owner's owned-objects list (Sui semantics: immutable objects
-        // such as packages are owned by their publisher address).
-        // Shared objects have no owning account and stay unindexed here.
-        ObjectOwnerKind::AddressOwner(_) | ObjectOwnerKind::Immutable => {
-            Some(owned_objects_key(owner))
-        }
-        ObjectOwnerKind::ObjectOwner(_) => Some(object_owned_objects_key(owner)),
-        ObjectOwnerKind::Shared { .. } => None,
-    }
+    kanari_storage::keys::owned_index_key(owner, owner_kind)
 }
 
 #[cfg(test)]

@@ -101,7 +101,7 @@ pub fn run(scenario: &DynamicFieldScenario) -> Result<()> {
     let host_id = create_host
         .created_objects
         .iter()
-        .find(|(_, created)| created.type_.ends_with(&host_type_suffix))
+        .find(|(_, created)| created.type_name.ends_with(&host_type_suffix))
         .map(|(id, _)| id.clone())
         .context("host object should be created")?;
 

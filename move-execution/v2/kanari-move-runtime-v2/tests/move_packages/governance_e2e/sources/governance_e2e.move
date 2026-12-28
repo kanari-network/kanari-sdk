@@ -87,6 +87,15 @@ module tester::governance_e2e {
         governance::set_total_supply(cap, state, treasury_cap)
     }
 
+    /// Admin: set the quorum threshold in basis points.
+    public entry fun set_quorum_threshold(
+        cap: &GovernanceCap,
+        state: &mut GovernanceState,
+        threshold: u64
+    ) {
+        governance::set_quorum_threshold(cap, state, threshold)
+    }
+
     public entry fun transfer_governance_cap(cap: GovernanceCap, recipient: address) {
         transfer::public_transfer(cap, recipient);
     }

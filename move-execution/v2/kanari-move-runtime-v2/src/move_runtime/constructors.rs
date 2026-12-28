@@ -117,7 +117,11 @@ impl MoveRuntime {
 
     /// Create a new runtime with Kanari system natives and default storage.
     pub fn new_with_kanari_natives() -> Result<Self> {
-        let natives = Self::get_kanari_natives_list(false);
+        // Production pricing even on the default constructor: a runtime built
+        // here is a normal runtime, and zero-gas natives would make heavy crypto
+        // free compute. Tests that need gas-agnostic assertions set explicit
+        // gas limits, not zero prices.
+        let natives = Self::get_kanari_natives_list(true);
         let runtime = Self::new_with_natives(natives)?;
         if !cfg!(miri) {
             runtime.load_system_modules()?;
@@ -127,7 +131,11 @@ impl MoveRuntime {
 
     /// Create a new runtime with Kanari system natives using in-memory storage.
     pub fn new_with_kanari_natives_in_memory() -> Result<Self> {
-        let natives = Self::get_kanari_natives_list(false);
+        // Production pricing even on the default constructor: a runtime built
+        // here is a normal runtime, and zero-gas natives would make heavy crypto
+        // free compute. Tests that need gas-agnostic assertions set explicit
+        // gas limits, not zero prices.
+        let natives = Self::get_kanari_natives_list(true);
         let runtime = Self::new_with_natives_in_memory(natives)?;
         runtime.load_embedded_system_modules()?;
         runtime.ensure_deny_list_singleton()?;
@@ -390,7 +398,10 @@ impl MoveRuntime {
             published_modules: self.published_modules.clone(),
             object_storage,
             type_tag_cache: Arc::new(RwLock::new(HashMap::new())),
-            module_publish_lock: Arc::new(Mutex::new(())),
+            // Share the base runtime's publish lock: an isolated worker still
+            // publishes into the same store, so a fresh lock would void the
+            // invariant that module publishes are serialized.
+            module_publish_lock: self.module_publish_lock.clone(),
             construction_timestamp_ms: self.construction_timestamp_ms,
             construction_epoch: self.construction_epoch,
         };
@@ -428,7 +439,7 @@ impl MoveRuntime {
 
     /// Clear the in-memory object cache.
     pub fn clear_object_cache(&self) -> Result<()> {
-        self.object_storage.clear().require("Failed to clear runtime object cache")
+        self.object_storage.clear_cache().require("Failed to clear runtime object cache")
     }
 
     /// Preload system modules into the VM cache to ensure dependencies are available

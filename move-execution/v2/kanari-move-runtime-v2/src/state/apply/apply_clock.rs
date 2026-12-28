@@ -41,9 +41,16 @@ impl StateManager {
             return false;
         }
 
+        // Only the canonical system definitions are non-holders. A user
+        // module named `coin` with its own `TreasuryCap`/`CoinMetadata` is an
+        // ordinary holder: skipping it address-blind would hide any coin
+        // embedded inside it.
+        let is_canonical_system =
+            struct_tag.address == kanari_types::address::Address::kanari_system_account_address();
         let module_name = struct_tag.module.as_str();
         let struct_name = struct_tag.name.as_str();
-        !(module_name == CoinModule::COIN_MODULE
+        !(is_canonical_system
+            && module_name == CoinModule::COIN_MODULE
             && (struct_name == CoinModule::TREASURY_CAP_STRUCT
                 || struct_name == CoinModule::COIN_METADATA_STRUCT))
     }

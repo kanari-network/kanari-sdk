@@ -69,8 +69,8 @@ impl StateManager {
                 if !changeset.success
                     || !changeset.events.is_empty()
                     || changeset.created_objects.iter().any(|(_, object)| {
-                        CoinModule::treasury_cap_token_type(&object.type_).is_some()
-                            || CollectionModule::is_nft_cap_type(&object.type_)
+                        CoinModule::treasury_cap_token_type(&object.type_name).is_some()
+                            || CollectionModule::is_nft_cap_type(&object.type_name)
                     })
                     || !changeset.shared_inputs.is_empty()
                     || !changeset.immutable_inputs.is_empty()
@@ -94,7 +94,7 @@ impl StateManager {
                     return Ok(None);
                 }
                 let (token_type, object_balance) =
-                    Self::balance_token_amount(&created.type_, &created.data)
+                    Self::balance_token_amount(&created.type_name, &created.data)
                         .context("Native owned batch coin object has invalid balance bytes")?;
                 if CoinModule::normalize_token_type(&token_type) != GAS_COIN {
                     return Ok(None);
@@ -112,7 +112,7 @@ impl StateManager {
 
                 if !changeset.move_writes.is_empty()
                     || changeset.created_objects.iter().any(|(_, object)| {
-                        kanari_types::package::PackageModule::is_package_type(&object.type_)
+                        kanari_types::package::PackageModule::is_package_type(&object.type_name)
                     })
                 {
                     return Ok(None);
@@ -142,7 +142,7 @@ impl StateManager {
                 }
 
                 let mut next_data = created.data.clone();
-                let struct_tag = StructTag::from_str(&created.type_)
+                let struct_tag = StructTag::from_str(&created.type_name)
                     .context("Native owned batch coin object type is invalid")?;
                 if !Self::write_balance_to_object_bytes(&mut next_data, &struct_tag, object_balance)
                 {
@@ -150,8 +150,11 @@ impl StateManager {
                 }
 
                 let object_key = crate::common::keys::object_key(&canonical_object_id);
-                let mut object = created
-                    .to_stored_object(&canonical_object_id, created.version.saturating_add(1));
+                // `created.version` is already the post-state version
+                // (existing + 1, validated above): storing it at +1 more would
+                // skip a version and diverge from the generic apply path and
+                // from the effects this changeset reports.
+                let mut object = created.to_stored_object(&canonical_object_id, created.version);
                 object.data = next_data;
                 let object_bytes = bcs::to_bytes(&object)
                     .context("Native owned batch object serialization failed")?;
@@ -186,6 +189,24 @@ impl StateManager {
             written_keys.push(update.object_key);
         }
 
+        // Validate the cached inventory adjustment BEFORE mutating any state.
+        // A partial write followed by an error would be observed by the
+        // caller's retry, which re-executes the block against this state and
+        // burns the same amount twice.
+        if let Some(inventory) = cached_inventory.as_mut() {
+            let visible = inventory.visible.entry(GAS_COIN.to_string()).or_insert(0);
+            *visible = visible
+                .checked_sub(burn_total)
+                .context("Native owned batch burned more than the cached visible supply")?;
+            // Issued must move with visible: the cap object is lowered by the
+            // same total below, and validate_no_lost_tokens_cached trusts this
+            // cache at the checkpoint boundary.
+            let issued = inventory.issued.entry(GAS_COIN.to_string()).or_insert(0);
+            *issued = issued
+                .checked_sub(burn_total)
+                .context("Native owned batch burned more than the cached issued supply")?;
+        }
+
         if burn_total > 0 {
             let current = self.issued_supply_for_token(GAS_COIN)?;
             ensure!(
@@ -201,19 +222,8 @@ impl StateManager {
         for (key, bytes) in object_writes {
             std::sync::Arc::make_mut(&mut self.overlay).insert(key, Some(bytes));
         }
-        if let Some(inventory) = cached_inventory.as_mut() {
-            let visible = inventory.visible.entry(GAS_COIN.to_string()).or_insert(0);
-            *visible = visible
-                .checked_sub(burn_total)
-                .context("Native owned batch burned more than the cached visible supply")?;
-            // Issued must move with visible: the cap object was lowered by
-            // the same total above, and validate_no_lost_tokens_cached
-            // trusts this cache at the checkpoint boundary.
-            let issued = inventory.issued.entry(GAS_COIN.to_string()).or_insert(0);
-            *issued = issued
-                .checked_sub(burn_total)
-                .context("Native owned batch burned more than the cached issued supply")?;
-            self.set_object_supply_inventory_cache(inventory.clone());
+        if let Some(inventory) = cached_inventory {
+            self.set_object_supply_inventory_cache(inventory);
         }
         // The rewritten coin objects are the canonical balance; holder lookups
         // are derived from those objects on demand.

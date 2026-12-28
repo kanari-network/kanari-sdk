@@ -79,6 +79,23 @@ pub fn compile_test_module(package_dir: &Path) -> Result<(ModuleId, Vec<u8>)> {
     Ok((module_id, module.serialize(None)))
 }
 
+/// Compile every root module of a package (packages may declare several
+/// modules; callers must publish all of them before referencing their types).
+pub fn compile_test_package(package_dir: &Path) -> Result<Vec<(ModuleId, Vec<u8>)>> {
+    let package = BuildConfig::default().compile_package(package_dir, &mut Vec::new())?;
+    let mut modules = Vec::new();
+    for unit in package.root_modules() {
+        let module = &unit.unit;
+        let module_id = ModuleId::new(
+            AccountAddress::new(module.address.into_bytes()),
+            Identifier::new(module.name.to_string())?,
+        );
+        modules.push((module_id, module.serialize(None)));
+    }
+    modules.sort_by(|left, right| left.0.name().as_str().cmp(right.0.name().as_str()));
+    Ok(modules)
+}
+
 /// A created object flattened out of a changeset for assertions.
 pub struct Created {
     pub id: String,
@@ -91,7 +108,7 @@ pub struct Created {
 pub fn find_created(cs: &ChangeSet, pred: impl Fn(&str) -> bool) -> Result<Created> {
     cs.created_objects
         .iter()
-        .find(|(_, created)| pred(&created.type_))
+        .find(|(_, created)| pred(&created.type_name))
         .map(|(id, created)| Created {
             id: id.clone(),
             owner: created.owner,
@@ -155,7 +172,7 @@ pub fn object_of_type(changes: &ChangeSet, type_marker: &str) -> Option<String> 
     changes
         .created_objects
         .iter()
-        .find(|(_, object)| object.type_.contains(type_marker))
+        .find(|(_, object)| object.type_name.contains(type_marker))
         .map(|(id, _)| id.clone())
 }
 
@@ -164,7 +181,7 @@ pub fn delivered_piece(changes: &ChangeSet, owner_hex: &str) -> Option<String> {
         .created_objects
         .iter()
         .find(|(_, object)| {
-            object.type_.contains("::Coin<") && object.owner.to_hex_literal() == owner_hex
+            object.type_name.contains("::Coin<") && object.owner.to_hex_literal() == owner_hex
         })
         .map(|(id, _)| id.clone())
 }

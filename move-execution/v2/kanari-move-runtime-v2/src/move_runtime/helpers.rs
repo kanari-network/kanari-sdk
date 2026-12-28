@@ -24,18 +24,26 @@ struct RuntimeDynamicFieldResolver {
     read_trace: Option<Arc<Mutex<BTreeSet<Vec<u8>>>>>,
 }
 
+/// Record one storage key in the execution read trace, if tracing is enabled.
+/// Every host resolver that reads state on behalf of the VM must funnel its
+/// reads through here so the access manifest sees them.
+fn record_trace_read(trace: &Option<Arc<Mutex<BTreeSet<Vec<u8>>>>>, key: Vec<u8>) {
+    let Some(trace) = trace else {
+        return;
+    };
+    match trace.lock() {
+        Ok(mut reads) => {
+            reads.insert(key);
+        }
+        Err(poisoned) => {
+            poisoned.into_inner().insert(key);
+        }
+    }
+}
+
 impl RuntimeDynamicFieldResolver {
     fn record_read(&self, key: Vec<u8>) {
-        if let Some(trace) = &self.read_trace {
-            match trace.lock() {
-                Ok(mut reads) => {
-                    reads.insert(key);
-                }
-                Err(poisoned) => {
-                    poisoned.into_inner().insert(key);
-                }
-            }
-        }
+        record_trace_read(&self.read_trace, key);
     }
 }
 
@@ -135,10 +143,15 @@ fn load_metadata<T: serde::de::DeserializeOwned>(
 struct RuntimeWitnessClaimResolver {
     store: Arc<crate::storage::persistent_store::PersistentStore>,
     state_view: Option<crate::StateViewRef>,
+    read_trace: Option<Arc<Mutex<BTreeSet<Vec<u8>>>>>,
 }
 
 impl WitnessClaimResolver for RuntimeWitnessClaimResolver {
     fn claimed_witnesses(&self) -> Result<Vec<String>, String> {
+        // The registry is read as a whole, so the dependency is the registry
+        // key itself: without tracing it, a claim check can race a claim in
+        // the parallel scheduler and commit a stale answer.
+        record_trace_read(&self.read_trace, CLAIMED_WITNESSES_KEY.to_vec());
         load_metadata::<Vec<String>>(&self.store, self.state_view.as_ref(), CLAIMED_WITNESSES_KEY)
             .map(std::option::Option::unwrap_or_default)
             .map_err(|error| format!("persistent witness-claim read failed: {error}"))
@@ -149,12 +162,27 @@ impl WitnessClaimResolver for RuntimeWitnessClaimResolver {
 struct RuntimeChildIndexResolver {
     store: Arc<crate::storage::persistent_store::PersistentStore>,
     state_view: Option<crate::StateViewRef>,
+    read_trace: Option<Arc<Mutex<BTreeSet<Vec<u8>>>>>,
 }
 
 impl ChildIndexResolver for RuntimeChildIndexResolver {
     fn child_ids(&self, parent_id: &str) -> Result<Vec<String>, String> {
         let parent_id = crate::common::ids::canonical_object_id(parent_id)
             .ok_or_else(|| format!("invalid child parent id {parent_id}"))?;
+        // The child set is a function of the derived `owned_by_object` index,
+        // so that index key is the dependency of this read. Recording it keeps
+        // a transaction that enumerates children from running in parallel with
+        // one that adds or removes a child of the same parent.
+        let parent_address =
+            move_core_types::account_address::AccountAddress::from_hex_literal(&parent_id)
+                .map_err(|error| format!("invalid child parent id {parent_id}: {error}"))?;
+        record_trace_read(
+            &self.read_trace,
+            crate::common::keys::object_owned_objects_key(&parent_address),
+        );
+        // Deletions cannot name their parent in the changeset, so they publish
+        // a coarse fence; read it too.
+        record_trace_read(&self.read_trace, crate::changeset::object_owned_children_fence());
         // Objects are the sole authority: enumerate live objects from the
         // shared store+view scan. The derived `object_index` list is
         // memory-resident only and is never persisted, so reading it from
@@ -190,19 +218,26 @@ impl super::MoveRuntime {
     pub(crate) fn claim_witness_ext(
         &self,
         state_view: Option<crate::StateViewRef>,
+        read_trace: Option<Arc<Mutex<BTreeSet<Vec<u8>>>>>,
     ) -> ClaimedWitnessesExt {
         ClaimedWitnessesExt::new(Arc::new(RuntimeWitnessClaimResolver {
             store: self.state.store(),
             state_view,
+            read_trace,
         }))
     }
 
     /// Extension giving `kanari_system::dynamic_object_field` natives read
     /// access to the live object-owned child set.
-    pub(crate) fn child_index_ext(&self, state_view: Option<crate::StateViewRef>) -> ChildIndexExt {
+    pub(crate) fn child_index_ext(
+        &self,
+        state_view: Option<crate::StateViewRef>,
+        read_trace: Option<Arc<Mutex<BTreeSet<Vec<u8>>>>>,
+    ) -> ChildIndexExt {
         ChildIndexExt::new(Arc::new(RuntimeChildIndexResolver {
             store: self.state.store(),
             state_view,
+            read_trace,
         }))
     }
 
@@ -344,6 +379,12 @@ impl super::MoveRuntime {
     }
 
     /// Canonical full-hex object id of the deny-list singleton.
+    /// Clear staged framework module writes after the checkpoint carrying
+    /// them has committed.
+    pub fn clear_pending_framework_updates(&self) -> anyhow::Result<()> {
+        self.state.clear_pending_framework_updates()
+    }
+
     pub(crate) fn deny_list_singleton_full_id() -> String {
         let addr = kanari_types::deny_list::DenyListModule::deny_list_object_id()
             .expect("deny-list singleton object id from kanari-types is valid");

@@ -111,7 +111,7 @@ pub(crate) fn created_coin(
         owner_kind: ObjectOwnerKind::AddressOwner(owner.to_hex_literal()),
         uid: None,
         id: None,
-        type_: CoinModule::coin_type(GAS_COIN),
+        type_name: CoinModule::coin_type(GAS_COIN),
         data: coin_data(object_id, balance).unwrap(),
         version,
     }

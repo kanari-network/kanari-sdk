@@ -39,6 +39,7 @@ fn coin_vector_binding_substitutes_stored_balance_and_marks_inputs_used() -> Res
         Some(sender),
         None,
         &mut deterministic_reads,
+        &mut std::collections::BTreeSet::new(),
     )?;
 
     let mut expected = vec![2u8];
@@ -99,6 +100,7 @@ fn coin_vector_binding_accepts_zero_uid_stored_data() -> Result<()> {
         Some(sender),
         None,
         &mut deterministic_reads,
+        &mut std::collections::BTreeSet::new(),
     )?;
 
     let mut expected = vec![1u8];
@@ -243,6 +245,7 @@ fn coin_vector_binding_rejects_undeclared_coin_id() -> Result<()> {
             Some(sender),
             None,
             &mut deterministic_reads,
+            &mut std::collections::BTreeSet::new(),
         )
         .expect_err("undeclared coin id must be rejected");
 
@@ -302,7 +305,7 @@ fn join_vec_and_pay_uses_authoritative_coin_balances_end_to_end() -> Result<()> 
     let output_balances: Vec<u64> = changes
         .created_objects
         .iter()
-        .filter(|(_, object)| object.type_.contains("coin::Coin"))
+        .filter(|(_, object)| object.type_name.contains("coin::Coin"))
         .map(|(_, object)| coin_balance(&object.data))
         .collect();
     assert!(
@@ -374,7 +377,7 @@ fn join_vec_accepts_zero_uid_stored_coin_data_end_to_end() -> Result<()> {
     let output_balances: Vec<u64> = changes
         .created_objects
         .iter()
-        .filter(|(_, object)| object.type_.contains("coin::Coin"))
+        .filter(|(_, object)| object.type_name.contains("coin::Coin"))
         .map(|(_, object)| coin_balance(&object.data))
         .collect();
     assert!(output_balances.contains(&amount), "payment coin: {output_balances:?}");
@@ -439,6 +442,14 @@ fn zero_owned_coin_is_readable_but_not_mutably_borrowable() -> Result<()> {
     )?;
     assert!(changes.success);
     assert_eq!(returns, vec![bcs::to_bytes(&balance)?]);
+    assert!(
+        changes.created_objects.is_empty(),
+        "scalar u64 returns must never be materialized as objects"
+    );
+    assert!(
+        changes.return_value_elements.len() == 1 && changes.return_value_elements[0].is_empty(),
+        "scalar u64 returns must not produce object elements"
+    );
 
     // Mutable (&mut Coin) borrow by an unrelated sender is rejected at
     // binding time, before any Move code runs.
@@ -473,6 +484,46 @@ fn zero_owned_coin_is_readable_but_not_mutably_borrowable() -> Result<()> {
     assert!(
         format!("{err:?}").contains("not transaction sender"),
         "expected ownership rejection, got {err:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn compound_vector_return_is_not_materialized_as_an_object() -> Result<()> {
+    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let vector_module = move_core_types::language_storage::ModuleId::new(
+        AccountAddress::from_hex_literal("0x1")?,
+        move_core_types::identifier::Identifier::new("vector")?,
+    );
+
+    let (changes, returns) = runtime.execute_function_with_object_context_returns(
+        &vector_module,
+        "index_of",
+        vec![TypeTag::U64],
+        vec![bcs::to_bytes(&vec![11u64, 22u64])?, bcs::to_bytes(&22u64)?],
+        EntryFunctionObjectContext {
+            epoch: 0,
+            object_inputs: vec![],
+            sender: Some(kanari_types::address::Address::dev_account_address()),
+            gas_info: None,
+            timestamp: None,
+            tx_hash: Some(vec![8; 32]),
+            persist_runtime_state: false,
+            state_view: None,
+            ids_created: 0,
+        },
+    )?;
+
+    assert!(changes.success, "vector::index_of failed: {:?}", changes.error_message);
+    assert_eq!(returns.len(), 2, "Move exposes tuple members as return values");
+    assert!(
+        changes.created_objects.is_empty(),
+        "(bool, u64) returns must never be materialized as an object"
+    );
+    assert!(
+        changes.return_value_elements.len() == 2
+            && changes.return_value_elements.iter().all(Vec::is_empty),
+        "(bool, u64) returns must not produce object elements"
     );
     Ok(())
 }

@@ -131,13 +131,18 @@ impl StateManager {
         strict_no_lost: bool,
         inventory: &ObjectSupplyInventory,
     ) -> Result<()> {
-        // One canonical object pass feeds the token list, the visible index
-        // cross-check and every per-token summary. Re-reading the inventory for
-        // each of those made strict checkpoint validation scan objects four
-        // times; all compared numbers are still derived from the same objects.
-        let canonical_index = &inventory.visible;
+        // One canonical object pass feeds the token list and every per-token
+        // summary. Re-reading the inventory for each of those made strict
+        // checkpoint validation scan objects four times.
+        //
+        // There is deliberately no summary-vs-inventory cross-check here: the
+        // summary is built from this same inventory, so comparing the two
+        // could never fail. The strict equality below is the real check: it
+        // ties `total_supply` (TreasuryCap/mint-authority bytes) to
+        // `wallet_visible + object_locked` (independently decoded
+        // Coin/Balance bytes), and the bound check rejects any overcount.
         let tracked = self.tracked_fungible_token_types_from_inventory(inventory)?;
-        let token_types = Self::known_token_types_from_index(canonical_index, &tracked);
+        let token_types = Self::known_token_types_from_index(&inventory.visible, &tracked);
 
         let summaries = self.token_supply_summaries_from_inventory(
             &token_types.into_iter().collect::<Vec<_>>(),
@@ -151,15 +156,6 @@ impl StateManager {
                 summary.wallet_visible_supply,
                 summary.object_locked_supply,
             )?;
-
-            let canonical_visible = canonical_index.get(&token_type).copied().unwrap_or(0);
-            ensure!(
-                canonical_visible == summary.wallet_visible_supply,
-                "wallet supply inventory mismatch: token_type={} indexed={} derived={}",
-                token_type,
-                canonical_visible,
-                summary.wallet_visible_supply
-            );
 
             if strict_no_lost {
                 let accounted = summary

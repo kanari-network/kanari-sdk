@@ -4,15 +4,12 @@
 //! Deterministic failed changesets for transaction execution errors.
 
 use crate::ChangeSet;
-use crate::gas::{
-    apply_gas_settlement, gas_payment_object_balance, gas_unit_price_for_coin, tx_gas_coin_type,
-};
+use crate::gas::{apply_gas_settlement, gas_unit_price_for_coin, tx_gas_coin_type};
 use crate::object_access::{ObjectRaceError, annotate_changeset_object_effects};
 use crate::state::StateManager;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::gas::GasOperation;
-use kanari_types::gas_coin::GAS_COIN;
 use kanari_types::transaction::Transaction;
 use log::error;
 use move_core_types::account_address::AccountAddress;
@@ -49,9 +46,10 @@ pub fn failed_changeset_for_error(
     };
     let base_units = gas_op.gas_units().min(tx.gas_limit());
     let gas_coin = tx_gas_coin_type(tx);
-    let requested_cost = base_units
-        .checked_mul(gas_unit_price_for_coin(tx.gas_price(), &gas_coin))
-        .context("Failed to calculate failure gas cost")?;
+    // Saturating: an overflowing price is capped below by the sender balance
+    // and the designated gas objects, so it cannot poison the checkpoint.
+    let requested_cost =
+        base_units.saturating_mul(gas_unit_price_for_coin(tx.gas_price(), &gas_coin));
 
     let (balance, object_cap) = {
         let state = state_arc.read().unwrap_or_else(|poisoned| {
@@ -59,14 +57,29 @@ pub fn failed_changeset_for_error(
             poisoned.into_inner()
         });
         let wallet = state.resolve_owner_token_balance(sender_addr, &gas_coin).unwrap_or(0);
-        // Non-native fees settle at the gas-object level, so a failed
-        // transaction must never credit the DAO more than the designated
-        // object can actually debit (otherwise fees mint from thin air).
-        let cap = if gas_coin == GAS_COIN {
-            u64::MAX
-        } else {
-            gas_payment_object_balance(&state, tx, &gas_coin)
-        };
+        // The apply layer debits the designated gas payment objects, so a
+        // failed transaction must never credit the DAO more than those
+        // objects can actually debit (otherwise fees mint from thin air or
+        // the checkpoint aborts). Applies to native gas too: the payment
+        // object is the only debit source. Only sender-owned objects count:
+        // a failing transaction must not drain a third party's coin.
+        let cap = tx.gas_payment().map_or(0, |payment| {
+            payment
+                .payment_objects
+                .iter()
+                .filter_map(|payment_ref| {
+                    state
+                        .read_stored_object(&payment_ref.object_id)
+                        .ok()
+                        .flatten()
+                        .filter(|object| object.owner == sender_addr)
+                        .filter(|object| crate::gas::is_gas_coin_type(&object.type_name, &gas_coin))
+                        .and_then(|object| {
+                            kanari_types::coin::CoinModule::read_balance(&object.data)
+                        })
+                })
+                .fold(0u64, u64::saturating_add)
+        });
         (wallet, cap)
     };
     // Only typed stale-object-reference errors are concurrency artifacts

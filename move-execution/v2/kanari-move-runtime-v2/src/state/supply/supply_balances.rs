@@ -49,6 +49,13 @@ pub(super) enum ResolvedType {
 pub(super) enum LockedKind {
     Coin,
     Balance,
+    /// `0x2::balance::Supply<T>`: mint authority, not locked value.
+    Supply,
+    /// `0x2::coin::TreasuryCap<T>` embedded in another object: mint
+    /// authority, not locked value. Only the top-level cap object was
+    /// recognized before, so a cap nested in a holder/field/table looked
+    /// unbacked and halted the checkpoint.
+    TreasuryCap,
 }
 
 #[derive(Clone)]
@@ -89,6 +96,12 @@ impl ResolvedType {
         if BalanceModule::is_balance_struct_tag(tag) {
             return Some(LockedKind::Balance);
         }
+        if BalanceModule::is_supply_struct_tag(tag) {
+            return Some(LockedKind::Supply);
+        }
+        if CoinModule::is_treasury_cap_struct_tag(tag) {
+            return Some(LockedKind::TreasuryCap);
+        }
         None
     }
 }
@@ -103,8 +116,6 @@ impl StateManager {
     ) -> Result<String> {
         let token_type = CoinModule::normalize_token_type(token_type);
         let coin_type = CoinModule::coin_type(&token_type);
-        let mut data = vec![0u8; MOVE_UID_BYTES];
-        data.extend_from_slice(&amount.to_le_bytes());
 
         let mut ordinal = GenesisModule::INITIAL_ORDINAL;
         let object_id = loop {
@@ -121,6 +132,15 @@ impl StateManager {
             }
             ordinal = ordinal.checked_add(1).require("Coin object id derivation overflow")?;
         };
+
+        // The coin's UID is its own object address. A zero UID would make every
+        // coin share the same UID, so any Move code deriving from it would
+        // alias them.
+        let object_address = AccountAddress::from_hex_literal(&object_id)
+            .require("Derived coin object id must be an address")?;
+        let mut data = Vec::with_capacity(MOVE_UID_BYTES + MOVE_U64_BYTES);
+        data.extend_from_slice(object_address.as_ref());
+        data.extend_from_slice(&amount.to_le_bytes());
 
         let stored = StoredObject {
             id: object_id.clone(),
@@ -156,20 +176,9 @@ impl StateManager {
         // issued/visible/locked totals and duplicate-cap detection while
         // remaining spendable by id. Overlay tombstones exclude committed
         // objects deleted in this view; indexed-but-missing entries still
-        // fail closed in the load below.
-        let mut object_id_set: BTreeSet<String> =
-            self.load_index_list(OBJECT_INDEX_KEY)?.into_iter().collect();
-        for key in self.store.list_keys_with_prefix(b"object:")? {
-            if matches!(self.overlay.get(&key), Some(None)) {
-                continue;
-            }
-            if let Some(id) = key.strip_prefix(b"object:".as_slice())
-                && let Ok(id) = std::str::from_utf8(id)
-            {
-                object_id_set.insert(id.to_string());
-            }
-        }
-        let object_ids: Vec<String> = object_id_set.into_iter().collect();
+        // fail closed in the load below. One shared implementation with the
+        // cap reads (`supply_store`).
+        let object_ids: Vec<String> = self.canonical_object_ids_for_supply()?.into_iter().collect();
         // The reads are independent and order-insensitive; rayon's indexed
         // collect preserves the canonical index order for deterministic errors.
         let objects = object_ids
@@ -347,6 +356,18 @@ impl StateManager {
                     // amount against standalone objects would conflate
                     // distinct balances and undercount locked supply.
                 }
+                LockedKind::Supply | LockedKind::TreasuryCap => {
+                    // Mint authority, not locked value: a Supply<T> (or an
+                    // embedded TreasuryCap<T>) is the authority backing T
+                    // coins, so it raises issued supply (otherwise a coin
+                    // minted through it looks unbacked and halts the
+                    // checkpoint).
+                    let total = issued.entry(value.token_type.clone()).or_insert(0);
+                    *total = total
+                        .checked_add(value.amount)
+                        .require("Issued supply overflow from mint authority")?;
+                    continue;
+                }
             }
             // A matched standalone object is reclassified from visible to
             // locked below. Count the decoded value only when the bytes exist
@@ -450,7 +471,7 @@ impl StateManager {
             let Some(obj) = self.get_object(&object_id)? else {
                 continue;
             };
-            let Some((token_type, amount)) = Self::balance_token_amount(&obj.type_, &obj.data)
+            let Some((token_type, amount)) = Self::balance_token_amount(&obj.type_name, &obj.data)
             else {
                 continue;
             };

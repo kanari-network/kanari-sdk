@@ -15,14 +15,14 @@ module tester::deny_recipient_e2e {
     use kanari_system::url;
     use std::vector;
 
-    struct TOKEN has drop {}
+    struct DENY_RECIPIENT_E2E has drop {}
 
-    /// Create a regulated currency; mints the `DenyCap<TOKEN>` the writes
+    /// Create a regulated currency; mints the `DenyCap<DENY_RECIPIENT_E2E>` the writes
     /// below require. The only cap-minting path.
     public entry fun create_currency(ctx: &mut TxContext) {
         let sender = kanari_system::tx_context::sender(ctx);
-        let (treasury, cap, metadata) = coin::create_regulated_currency<TOKEN>(
-            TOKEN {},
+        let (treasury, cap, metadata) = coin::create_regulated_currency<DENY_RECIPIENT_E2E>(
+            DENY_RECIPIENT_E2E {},
             9,
             b"TOKEN",
             b"Recipient E2E Token",
@@ -35,7 +35,7 @@ module tester::deny_recipient_e2e {
         transfer::public_transfer(cap, sender);
     }
 
-    public entry fun mint(treasury: &mut TreasuryCap<TOKEN>, amount: u64, ctx: &mut TxContext) {
+    public entry fun mint(treasury: &mut TreasuryCap<DENY_RECIPIENT_E2E>, amount: u64, ctx: &mut TxContext) {
         let sender = kanari_system::tx_context::sender(ctx);
         let c = coin::mint(treasury, amount, ctx);
         transfer::public_transfer(c, sender);
@@ -43,7 +43,7 @@ module tester::deny_recipient_e2e {
 
     public entry fun add_denied(
         dl: &mut DenyList,
-        cap: &DenyCap<TOKEN>,
+        cap: &DenyCap<DENY_RECIPIENT_E2E>,
         addr: address,
         ctx: &mut TxContext
     ) {
@@ -55,7 +55,7 @@ module tester::deny_recipient_e2e {
     /// budget (`DENY_POLICY_GAS_BUDGET`) is a real constraint, not trivia.
     public entry fun add_denied_many(
         dl: &mut DenyList,
-        cap: &DenyCap<TOKEN>,
+        cap: &DenyCap<DENY_RECIPIENT_E2E>,
         addrs: vector<address>,
         ctx: &mut TxContext
     ) {
@@ -67,17 +67,17 @@ module tester::deny_recipient_e2e {
         };
     }
 
-    public entry fun pause(dl: &mut DenyList, cap: &DenyCap<TOKEN>, ctx: &mut TxContext) {
+    public entry fun pause(dl: &mut DenyList, cap: &DenyCap<DENY_RECIPIENT_E2E>, ctx: &mut TxContext) {
         coin::deny_list_pause(dl, cap, ctx);
     }
 
-    public entry fun unpause(dl: &mut DenyList, cap: &DenyCap<TOKEN>, ctx: &mut TxContext) {
+    public entry fun unpause(dl: &mut DenyList, cap: &DenyCap<DENY_RECIPIENT_E2E>, ctx: &mut TxContext) {
         coin::deny_list_unpause(dl, cap, ctx);
     }
 
     /// Deliberately unchecked plain transfer path.
     public entry fun split_then_transfer(
-        coin: &mut Coin<TOKEN>,
+        coin: &mut Coin<DENY_RECIPIENT_E2E>,
         amount: u64,
         to: address,
         ctx: &mut TxContext

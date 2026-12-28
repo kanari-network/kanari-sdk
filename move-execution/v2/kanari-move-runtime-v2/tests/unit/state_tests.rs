@@ -28,7 +28,7 @@ fn address_owned_object(
         owner_kind: address_owner(owner),
         uid: None,
         id: None,
-        type_,
+        type_name: type_,
         data,
         version,
     }
@@ -56,7 +56,7 @@ fn package_object_changeset(publisher: AccountAddress, module_name: &str) -> Cha
             owner_kind: ObjectOwnerKind::Immutable,
             uid: None,
             id: Some(kanari_types::object::IDRecord::new(object_address)),
-            type_: kanari_types::package::PackageModule::type_tag(),
+            type_name: kanari_types::package::PackageModule::type_tag(),
             data,
             version: 0,
         },
@@ -64,19 +64,24 @@ fn package_object_changeset(publisher: AccountAddress, module_name: &str) -> Cha
     cs
 }
 
-/// Publish the holder layout used by object-derived locked-supply tests.
+/// Publish a Move test package's root module directly into state.
 /// Returns the canonical module address, so object types can be constructed
 /// with the exact address embedded in the compiled module.
-fn publish_locked_holder_module(state: &mut StateManager) -> Result<String> {
+fn publish_test_module(state: &mut StateManager, package_name: &str) -> Result<String> {
     use crate::move_runtime::move_runtime_tests::compile_test_module;
 
-    let package_dir = test_move_package_dir("locked_holder")?;
+    let package_dir = test_move_package_dir(package_name)?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
     let module_key =
         crate::common::keys::module_key(module_id.address(), module_id.name().as_str());
     state.store.save(module_key.as_bytes(), &module_bytes)?;
     state.add_to_index_list(b"module_index", module_key)?;
     Ok(module_id.address().to_hex_literal())
+}
+
+/// Publish the holder layout used by object-derived locked-supply tests.
+fn publish_locked_holder_module(state: &mut StateManager) -> Result<String> {
+    publish_test_module(state, "locked_holder")
 }
 
 /// BCS payload of `Vault<T> { id, funds: Option<Coin<T>> }`.
@@ -297,11 +302,41 @@ fn query_objects_ignores_stale_object_index_entries() -> Result<()> {
 
     let objects = state.query_objects(None, None, None, None, None)?;
     assert!(!objects.is_empty(), "genesis objects must be queryable");
-    let dead = crate::common::ids::canonical_object_id_invariant("0xdead");
+    let dead = crate::common::ids::canonical_object_id("0xdead").expect("valid address");
     assert!(
         objects.iter().all(|(id, _)| *id != dead),
         "stale index entry must not surface in query results"
     );
+    Ok(())
+}
+
+#[test]
+fn query_objects_paged_caps_the_scan_and_walks_by_cursor() -> Result<()> {
+    let state = StateManager::new_in_memory();
+    let all = state.query_objects(None, None, None, None, None)?;
+    assert!(all.len() > 2, "need at least three genesis objects to page");
+
+    // A limit stops the scan early.
+    let ids = |objects: &[(String, crate::changeset::CreatedObject)]| {
+        objects.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>()
+    };
+    let first_page = state.query_objects_paged(None, None, None, None, None, Some(2), None)?;
+    assert_eq!(first_page.len(), 2);
+    assert_eq!(ids(&first_page), ids(&all[..2]));
+
+    // The cursor (last id of the page) resumes exactly after it.
+    let cursor = first_page.last().map(|(id, _)| id.clone()).unwrap();
+    let second_page =
+        state.query_objects_paged(None, None, None, None, None, Some(2), Some(&cursor))?;
+    assert_eq!(ids(&second_page), ids(&all[2..all.len().min(4)]));
+    assert!(
+        second_page.iter().all(|(id, _)| *id != cursor),
+        "the cursor entry must not be repeated"
+    );
+
+    // A limit of 1 never materializes more than one object.
+    let single = state.query_objects_paged(None, None, None, None, None, Some(1), None)?;
+    assert_eq!(single.len(), 1);
     Ok(())
 }
 
@@ -458,7 +493,7 @@ fn supply_validation_fails_closed_when_native_treasury_is_corrupt() -> Result<()
             id: object_id,
             owner: cap.owner,
             owner_kind: cap.owner_kind,
-            type_name: cap.type_,
+            type_name: cap.type_name,
             data: vec![0x80],
             version: cap.version,
         },
@@ -827,7 +862,7 @@ fn identical_system_clock_replay_does_not_increment_object_version() -> Result<(
             owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
             uid: None,
             id: None,
-            type_: "0x2::clock::Clock".to_string(),
+            type_name: "0x2::clock::Clock".to_string(),
             data: clock_data,
             version: 1,
         },
@@ -870,7 +905,7 @@ fn genesis_seeds_dev_wallet_with_single_native_gas_coin() -> Result<()> {
         .into_iter()
         .filter_map(|object_id| {
             let object = state.get_object(&object_id).ok().flatten()?;
-            (object.type_ == native_coin_type).then_some(object_id)
+            (object.type_name == native_coin_type).then_some(object_id)
         })
         .collect();
 
@@ -922,6 +957,164 @@ fn validate_supply_invariants_detects_native_supply_overcount() -> Result<()> {
             .contains(&format!("wallet_visible_supply={}", base.wallet_visible_supply + 500))
     );
 
+    Ok(())
+}
+
+#[test]
+fn embedded_supply_authority_backs_minted_coins() -> Result<()> {
+    // A coin minted through `balance::Supply` (no TreasuryCap for that token)
+    // must be backed by the Supply's total instead of looking unbacked and
+    // halting the checkpoint.
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let base = state.token_supply_summary(GAS_COIN)?;
+
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(
+            alice,
+            format!("0x2::coin::Coin<{}>", GAS_COIN),
+            coin_object_data([0xaa; UID_SIZE], 500),
+            1,
+        ),
+    ));
+    seed.created_objects.push((
+        "0xbbbb".to_string(),
+        address_owned_object(
+            alice,
+            format!("0x2::balance::Supply<{}>", GAS_COIN),
+            500u64.to_le_bytes().to_vec(),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
+
+    let summary = state.token_supply_summary(GAS_COIN)?;
+    assert_eq!(
+        summary.total_supply,
+        base.total_supply + 500,
+        "the Supply authority must be counted as issued supply"
+    );
+    state.validate_supply_invariants()?;
+    Ok(())
+}
+
+#[test]
+fn nested_treasury_cap_authority_backs_minted_coins() -> Result<()> {
+    // A `TreasuryCap<T>` embedded inside another object (here as a dynamic
+    // field value) is still mint authority. It used to contribute no issued
+    // supply, so a coin minted through it looked unbacked and halted the
+    // checkpoint.
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let base = state.token_supply_summary(GAS_COIN)?;
+    let minted = 500u64;
+
+    // `Field<u64, TreasuryCap<T>>`: field UID, u64 name, cap value.
+    let mut field_data = [0xddu8; UID_SIZE].to_vec();
+    field_data.extend_from_slice(&7u64.to_le_bytes());
+    field_data.extend_from_slice(&coin_object_data([0xde; UID_SIZE], minted));
+
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        "0xdddd".to_string(),
+        address_owned_object(
+            alice,
+            format!("0x2::dynamic_field::Field<u64, 0x2::coin::TreasuryCap<{}>>", GAS_COIN),
+            field_data,
+            1,
+        ),
+    ));
+    // The coin minted through the nested cap is wallet-visible.
+    seed.created_objects.push((
+        "0xeeee".to_string(),
+        address_owned_object(
+            alice,
+            format!("0x2::coin::Coin<{}>", GAS_COIN),
+            coin_object_data([0xee; UID_SIZE], minted),
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
+
+    let summary = state.token_supply_summary(GAS_COIN)?;
+    assert_eq!(
+        summary.total_supply,
+        base.total_supply + minted,
+        "the nested TreasuryCap must be counted as issued supply"
+    );
+    assert_eq!(summary.wallet_visible_supply, base.wallet_visible_supply + minted);
+    assert_eq!(summary.accounted_supply, summary.total_supply);
+    state.validate_no_lost_tokens()?;
+    Ok(())
+}
+
+#[test]
+fn large_vector_field_in_holder_decodes() -> Result<()> {
+    // Regression: the vector element cap rejected ordinary large holders
+    // such as a `vector<u8>` field over one million bytes, halting supply
+    // validation on valid object data. The bound is byte-oriented now.
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    let module_address = publish_test_module(&mut state, "gas_meter_save_object_e2e")?;
+
+    let payload = vec![0x5au8; 1_000_001];
+    let mut data = [0xab; UID_SIZE].to_vec();
+    kanari_types::bcs_codec::write_uleb128(&mut data, payload.len() as u64);
+    data.extend_from_slice(&payload);
+
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        "0xaaaa".to_string(),
+        address_owned_object(
+            alice,
+            format!("{}::gas_meter_save_object_e2e::Blob", module_address),
+            data,
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
+
+    // The full payload must decode, not stop at an element cap.
+    state.validate_no_lost_tokens()?;
+    Ok(())
+}
+
+#[test]
+fn deeply_nested_holder_layout_decodes_within_move_type_limit() -> Result<()> {
+    // Move allows up to 128 type-instantiation nodes, so the decode depth
+    // bound must not reject a type Move itself accepts. 70 nested vectors
+    // used to exceed the old depth-64 limit.
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+
+    let mut name_type = "u8".to_string();
+    let mut name_data = vec![0xaau8];
+    for _ in 0..70 {
+        name_type = format!("vector<{name_type}>");
+        let mut wrapped = Vec::new();
+        kanari_types::bcs_codec::write_uleb128(&mut wrapped, 1);
+        wrapped.extend_from_slice(&name_data);
+        name_data = wrapped;
+    }
+
+    let mut field_data = [0xabu8; UID_SIZE].to_vec();
+    field_data.extend_from_slice(&name_data);
+    field_data.extend_from_slice(&9u64.to_le_bytes());
+
+    let mut seed = ChangeSet::new();
+    seed.created_objects.push((
+        "0xbbbb".to_string(),
+        address_owned_object(
+            alice,
+            format!("0x2::dynamic_field::Field<{name_type}, u64>"),
+            field_data,
+            1,
+        ),
+    ));
+    state.apply_changeset(&seed)?;
+    state.validate_no_lost_tokens()?;
     Ok(())
 }
 
@@ -1299,7 +1492,7 @@ fn explicit_native_cap_burn_is_not_derived_twice() -> Result<()> {
             owner_kind: cap.owner_kind,
             uid: cap.uid,
             id: cap.id,
-            type_: cap.type_,
+            type_name: cap.type_name,
             data: cap_data,
             version: cap.version.saturating_add(1),
         },
@@ -1408,7 +1601,7 @@ fn explicit_native_burn_rejects_a_second_cap_authority() -> Result<()> {
             owner_kind: cap.owner_kind,
             uid: cap.uid,
             id: cap.id,
-            type_: cap.type_,
+            type_name: cap.type_name,
             data: cap_data,
             version: cap.version.saturating_add(1),
         },
@@ -2256,7 +2449,7 @@ fn batched_index_updates_are_visible_after_flush() -> Result<()> {
     let owner = AccountAddress::from_hex_literal("0x4242")?;
     let object_id =
         "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef".to_string();
-    let canonical_id = crate::common::ids::canonical_object_id_invariant(&object_id);
+    let canonical_id = crate::common::ids::canonical_object_id(&object_id).expect("valid address");
     let mut state = StateManager::new_in_memory();
 
     let mut changeset = ChangeSet::new();
@@ -3272,7 +3465,7 @@ fn thb_metadata_decimals_six_end_to_end() -> Result<()> {
                 owner_kind: ObjectOwnerKind::Immutable,
                 uid: Some(kanari_types::object::UIDRecord::new(id)),
                 id: None,
-                type_: CoinModule::coin_metadata_type(token_type),
+                type_name: CoinModule::coin_metadata_type(token_type),
                 data,
                 version: 1,
             },
@@ -3353,7 +3546,7 @@ fn coin_metadata_is_read_from_object_not_scalar_cache() -> Result<()> {
             owner_kind: ObjectOwnerKind::Immutable,
             uid: Some(kanari_types::object::UIDRecord::new(meta_id)),
             id: None,
-            type_: CoinModule::coin_metadata_type(token_type),
+            type_name: CoinModule::coin_metadata_type(token_type),
             data,
             version: 1,
         },
@@ -3452,5 +3645,88 @@ fn genesis_seeds_gas_market_price_table_and_usd_treasury_objects() -> Result<()>
     assert_eq!(usd.decimals, 6);
     assert!(usd.active);
 
+    Ok(())
+}
+
+/// Incremental SMT updates must reproduce the canonical root exactly, and are
+/// far cheaper than recomputing the whole tree. This is the audit-first step
+/// for making the persisted SMT authoritative again.
+#[test]
+fn incremental_smt_root_matches_full_recompute() -> Result<()> {
+    use kanari_types::error::KanariUnwrapExt;
+    use kanari_types::hash::bytes32_exact;
+    use std::time::Instant;
+
+    const N: u64 = 2_000;
+    let mut state = StateManager::new_in_memory();
+    let owner = AccountAddress::new([0x11u8; 32]);
+    let object_key = |i: u64| crate::common::keys::object_key(&format!("0x{i:064x}"));
+    for i in 1..=N {
+        let id = format!("0x{i:064x}");
+        let addr = AccountAddress::from_hex_literal(&id).invariant("hex address");
+        let object = kanari_storage::object_storage::StoredObject {
+            id: id.clone(),
+            owner,
+            owner_kind: ObjectOwnerKind::address_owner(&owner),
+            type_name: "0x2::coin::Coin<0x2::kanari::KANARI>".to_string(),
+            data: coin_object_data(addr.into_bytes(), i),
+            version: 1,
+        };
+        state.store.save(&object_key(i), &object).invariant("save object");
+        state
+            .add_to_index_list(crate::common::keys::OBJECT_INDEX_KEY, id)
+            .invariant("index object");
+    }
+
+    let full_root = state.try_compute_state_root()?;
+    let dir = tempfile::tempdir()?;
+    let tree = smt::SparseMerkleTree::open(Some(dir.path().join("smt")))?;
+    let entries = state.try_canonical_state_snapshot()?.into_iter().collect::<Vec<_>>();
+    tree.rebuild(&entries)?;
+    assert_eq!(tree.root_hash()?.to_vec(), full_root, "rebuilt SMT root");
+
+    // Delta: 1500 updates + 100 deletes (>1024, so the parallel SMT path runs).
+    let mut updates = Vec::new();
+    for i in 1..=1_500u64 {
+        let id = format!("0x{i:064x}");
+        let addr = AccountAddress::from_hex_literal(&id).invariant("hex address");
+        let object = kanari_storage::object_storage::StoredObject {
+            id: id.clone(),
+            owner,
+            owner_kind: ObjectOwnerKind::address_owner(&owner),
+            type_name: "0x2::coin::Coin<0x2::kanari::KANARI>".to_string(),
+            data: coin_object_data(addr.into_bytes(), 1_000_000 + i),
+            version: 2,
+        };
+        state.store.save(&object_key(i), &object).invariant("save object");
+        updates.push((object_key(i), bcs::to_bytes(&object).invariant("bcs object")));
+    }
+    let mut deletes = Vec::new();
+    for i in 1_501..=1_600u64 {
+        let id = format!("0x{i:064x}");
+        state.store.delete(&object_key(i)).invariant("delete object");
+        state
+            .remove_from_index_list(crate::common::keys::OBJECT_INDEX_KEY, &id)
+            .invariant("unindex object");
+        deletes.push(object_key(i));
+    }
+
+    let full_after = state.try_compute_state_root()?;
+    let expected_root: [u8; 32] = bytes32_exact(&full_after, "root").invariant("32-byte root");
+    let incremental_started = Instant::now();
+    tree.apply_changes_with_root(&updates, &deletes, expected_root)?;
+    let incremental_secs = incremental_started.elapsed().as_secs_f64();
+    assert_eq!(tree.root_hash()?.to_vec(), full_after, "incremental SMT root");
+
+    let full_started = Instant::now();
+    let recomputed = state.try_compute_state_root()?;
+    let full_secs = full_started.elapsed().as_secs_f64();
+    assert_eq!(recomputed, full_after);
+    eprintln!(
+        "smt audit: entries={} incremental={:.6}s full_recompute={:.6}s",
+        entries.len(),
+        incremental_secs,
+        full_secs
+    );
     Ok(())
 }

@@ -34,7 +34,7 @@ pub use object_access::{
 };
 
 pub mod programmable;
-pub use programmable::execute_programmable_commands;
+pub use programmable::{execute_programmable_commands, ptb_fresh_object_address};
 
 pub use kanari_move_runtime_v2::changeset;
 pub use kanari_move_runtime_v2::move_runtime;

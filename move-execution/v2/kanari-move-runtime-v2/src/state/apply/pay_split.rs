@@ -4,7 +4,6 @@
 //! Fast-path batch apply for canonical owned `pay::split_and_transfer` shapes.
 
 use kanari_types::coin::CoinModule;
-use kanari_types::env::env_flag;
 use kanari_types::layout::MOVE_UID_BYTES;
 use kanari_types::transaction::ObjectOwnerKind;
 
@@ -64,7 +63,7 @@ impl StateManager {
             new_owned: [(AccountAddress, String); 2],
         }
 
-        let profile = env_flag("KANARI_PAY_SPLIT_APPLY_PROFILE");
+        let profile = crate::config::RuntimeConfig::get().pay_split_apply_profile;
         let profile_started_at = std::time::Instant::now();
 
         // Read the pre-state once, before any overlay write. Applying happens
@@ -219,7 +218,7 @@ impl StateManager {
                     let allow_zero_uid = canonical_id == fee_id;
                     let Some(balance) = Self::owned_pay_coin_balance(
                         &canonical_id,
-                        &created.type_,
+                        &created.type_name,
                         &created.data,
                         allow_zero_uid,
                     ) else {
@@ -383,6 +382,12 @@ impl StateManager {
             }
         }
         let overlay_inserted_at = std::time::Instant::now();
+
+        // The coin inventory is cached separately from the index cache: this
+        // fast path rewrote coin blobs directly, so a previously validated
+        // inventory no longer describes the state (visible/locked split
+        // depends on exact Coin bytes).
+        self.invalidate_supply_inventory_cache();
 
         // Derived indexes are memory-only caches: instead of materializing
         // every touched set (a full live-object scan) and rewriting it, just

@@ -22,7 +22,7 @@ fn object_owned(parent_id: &str) -> CreatedObject {
         owner_kind: ObjectOwnerKind::object_owner(parent_id),
         uid: None,
         id: None,
-        type_: TYPE_.to_string(),
+        type_name: TYPE_.to_string(),
         data: vec![1],
         version: 1,
     }
@@ -34,7 +34,7 @@ fn address_owned(owner: AccountAddress) -> CreatedObject {
         owner_kind: ObjectOwnerKind::address_owner(&owner),
         uid: None,
         id: None,
-        type_: TYPE_.to_string(),
+        type_name: TYPE_.to_string(),
         data: vec![1],
         version: 1,
     }
@@ -211,24 +211,29 @@ fn incremental_indexes_match_a_rebuild() -> Result<()> {
 }
 
 #[test]
-fn object_version_overflow_is_rejected() -> Result<()> {
+fn producer_supplied_version_is_ignored_for_new_objects() -> Result<()> {
     let alice = AccountAddress::from_hex_literal("0x1111")?;
     let mut state = StateManager::new_in_memory();
 
     let mut create = ChangeSet::new();
     let mut object = address_owned(alice);
+    // A producer must not be able to seed a brand-new object at an arbitrary
+    // (here overflow-adjacent) version.
     object.version = u64::MAX;
     create.created_objects.push((PARENT_ID.to_string(), object));
     state.apply_changeset_without_supply_validation(&create)?;
+    assert_eq!(
+        state.get_object(PARENT_ID)?.expect("object").version,
+        kanari_types::object::INITIAL_OBJECT_VERSION
+    );
 
-    // Any further write would need `u64::MAX + 1`; reject instead of wrapping.
     let mut mutate = ChangeSet::new();
     mutate.created_objects.push((PARENT_ID.to_string(), address_owned(alice)));
-    let error = state
-        .apply_changeset_without_supply_validation(&mutate)
-        .expect_err("version overflow must not wrap or panic");
-    assert!(error.to_string().contains("overflow"), "unexpected error: {error}");
-    assert_eq!(state.get_object(PARENT_ID)?.expect("object").version, u64::MAX);
+    state.apply_changeset_without_supply_validation(&mutate)?;
+    assert_eq!(
+        state.get_object(PARENT_ID)?.expect("object").version,
+        kanari_types::object::INITIAL_OBJECT_VERSION + 1
+    );
     Ok(())
 }
 
@@ -295,20 +300,30 @@ fn dynamic_field_objects_are_reported_as_object_changes() -> Result<()> {
     let stored = state.get_object(&field_id)?.expect("field object exists");
     assert_eq!(stored.owner_kind, ObjectOwnerKind::object_owner(PARENT_ID.to_string()));
 
-    let mut wrong_type = ChangeSet::new();
-    wrong_type.added_dynamic_fields.push(DynamicFieldWrite {
+    // The value type is NOT part of the field object identity (the derived id
+    // hashes parent + name type + name bytes): a re-add under the same name
+    // with a different value type - the collapsed remove+add of one
+    // transaction - replaces the object instead of being rejected.
+    let mut new_type = ChangeSet::new();
+    new_type.added_dynamic_fields.push(DynamicFieldWrite {
         parent_id: PARENT_ID.to_string(),
         name_bytes: 7u64.to_le_bytes().to_vec(),
         name_type: "u64".to_string(),
         value_type: "bool".to_string(),
         value_bytes: vec![1],
     });
-    let error = state
-        .apply_changeset_without_supply_validation_with_audit(&mut wrong_type)
-        .expect_err("a field's value type is part of its identity");
+    state.apply_changeset_without_supply_validation_with_audit(&mut new_type)?;
+    let replaced = new_type
+        .object_changes()
+        .into_iter()
+        .find(|change| change.object_ref.object_id == field_id)
+        .expect("a retyped dynamic field must appear in object changes");
+    assert_eq!(replaced.change_type, ObjectChangeKind::Mutated);
+    let stored = state.get_object(&field_id)?.expect("field object exists");
     assert!(
-        error.to_string().contains("inconsistent type or contents"),
-        "unexpected error: {error}"
+        stored.type_name.contains("bool"),
+        "the value type must be replaced, got {}",
+        stored.type_name
     );
 
     let mut update = ChangeSet::new();
@@ -326,6 +341,8 @@ fn dynamic_field_objects_are_reported_as_object_changes() -> Result<()> {
         parent_id: PARENT_ID.to_string(),
         name_bytes: 7u64.to_le_bytes().to_vec(),
         name_type: "u64".to_string(),
+        value_type: None,
+        value_bytes: None,
     });
     state.apply_changeset_without_supply_validation_with_audit(&mut remove)?;
     let deleted = remove

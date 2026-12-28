@@ -45,6 +45,15 @@ impl StateManager {
                 None => return Ok(None),
             }
         }
+        // A staged framework upgrade is the effective module view even before
+        // the checkpoint folds it into the overlay.
+        let vm_state = crate::storage::move_vm_state::MoveVMState::new(self.store.clone());
+        if let Some(staged) = vm_state.pending_framework_entry(key)? {
+            return match staged {
+                Some(bytes) => Ok(Some(bcs::from_bytes(&bytes)?)),
+                None => Ok(None),
+            };
+        }
         Ok(self.store.load(key)?)
     }
 
@@ -52,6 +61,10 @@ impl StateManager {
     pub(crate) fn exists_internal(&self, key: &[u8]) -> Result<bool> {
         if let Some(val_opt) = self.overlay.get(key) {
             return Ok(val_opt.is_some());
+        }
+        let vm_state = crate::storage::move_vm_state::MoveVMState::new(self.store.clone());
+        if let Some(staged) = vm_state.pending_framework_entry(key)? {
+            return Ok(staged.is_some());
         }
         self.store.contains(key).map_err(Into::into)
     }

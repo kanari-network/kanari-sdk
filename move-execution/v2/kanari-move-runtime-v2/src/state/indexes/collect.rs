@@ -6,6 +6,8 @@
 use move_core_types::account_address::AccountAddress;
 use rayon::prelude::*;
 
+use kanari_storage::keys::OBJECT_KEY_PREFIX;
+
 use super::{Context, Result, StateManager, StoredObject};
 
 /// Decode one `object:` entry into `(canonical_id, value)` where a `None`
@@ -17,7 +19,7 @@ fn decode_live_object_entry(
     value: Option<&[u8]>,
     strict_utf8: bool,
 ) -> Result<Option<(String, Option<StoredObject>)>> {
-    let Some(raw_id) = key.strip_prefix(b"object:") else {
+    let Some(raw_id) = key.strip_prefix(OBJECT_KEY_PREFIX) else {
         return Ok(None);
     };
     let raw_id = match (std::str::from_utf8(raw_id), strict_utf8) {
@@ -63,7 +65,7 @@ impl StateManager {
     /// `BTreeMap` serially; both dominated index rebuilds on large states.
     pub(crate) fn collect_live_objects_vec(&self) -> Result<Vec<(String, StoredObject)>> {
         let store_entries =
-            self.store.logical_entries_filtered(|key| key.starts_with(b"object:"))?;
+            self.store.logical_entries_filtered(|key| key.starts_with(OBJECT_KEY_PREFIX))?;
         let decoded_store: Vec<Option<(String, Option<StoredObject>)>> = store_entries
             .par_iter()
             .map(|(key, value)| decode_live_object_entry(key, Some(value), true))
@@ -77,7 +79,7 @@ impl StateManager {
         );
 
         let overlay_refs: Vec<(&Vec<u8>, &Option<Vec<u8>>)> =
-            self.overlay.iter().filter(|(key, _)| key.starts_with(b"object:")).collect();
+            self.overlay.iter().filter(|(key, _)| key.starts_with(OBJECT_KEY_PREFIX)).collect();
         let decoded_overlay: Vec<Option<(String, Option<StoredObject>)>> = overlay_refs
             .par_iter()
             .map(|(key, value)| decode_live_object_entry(key, value.as_deref(), false))

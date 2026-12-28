@@ -10,8 +10,19 @@ use crate::changeset::CreatedObject;
 
 /// Sui-style dynamic object field: the name is wrapped as
 /// `0x2::dynamic_object_field::Wrapper<Name>`.
+///
+/// Address-strict: a user module named `dynamic_object_field` must not be
+/// mistaken for the canonical wrapper (its value is not materialized as a
+/// child object, so supply decoding must not discard it).
 pub fn is_dynamic_object_field_name_type(name_type: &str) -> bool {
-    name_type.contains("::dynamic_object_field::Wrapper<")
+    match StructTag::from_str(name_type) {
+        Ok(tag) => {
+            tag.address == kanari_types::address::Address::kanari_system_account_address()
+                && tag.module.as_str() == "dynamic_object_field"
+                && tag.name.as_str() == "Wrapper"
+        }
+        Err(_) => false,
+    }
 }
 
 pub const DYNAMIC_FIELD_MODULE: &str = "dynamic_field";
@@ -66,7 +77,7 @@ pub fn build_child_object(
             owner_kind: ObjectOwnerKind::object_owner(field_id.to_string()),
             uid: Some(UIDRecord::new(child_addr)),
             id: None,
-            type_: value_type.to_string(),
+            type_name: value_type.to_string(),
             data: value_bytes.to_vec(),
             version: INITIAL_OBJECT_VERSION,
         },

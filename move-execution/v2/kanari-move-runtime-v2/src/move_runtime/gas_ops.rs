@@ -92,7 +92,7 @@ impl super::MoveRuntime {
         for (_, obj) in &kanari_cs.created_objects {
             written += obj.data.len() as u64;
             // Add some overhead for type name and owner
-            written += obj.type_.len() as u64 + 32;
+            written += obj.type_name.len() as u64 + 32;
         }
 
         // 3. Kanari Objects (Deleted)

@@ -42,11 +42,6 @@ impl KanariGasMeter {
     }
 
     #[inline]
-    fn charge_with_len(&mut self, base: u64, len: usize) -> PartialVMResult<()> {
-        self.charge(base.saturating_add(len as u64))
-    }
-
-    #[inline]
     const fn generic_extra(is_generic: bool, extra: u64) -> u64 {
         if is_generic { extra } else { 0 }
     }
@@ -55,10 +50,45 @@ impl KanariGasMeter {
     fn value_size(value: &impl move_vm_types::views::ValueView) -> u64 {
         value.legacy_abstract_memory_size().into()
     }
+
+    /// Total abstract size of a value list, for ops whose cost scales with the
+    /// bytes they move rather than only with the element count.
+    #[inline]
+    fn values_size(
+        values: impl ExactSizeIterator<Item = impl move_vm_types::views::ValueView>,
+    ) -> u64 {
+        values.map(|value| Self::value_size(&value)).fold(0u64, u64::saturating_add)
+    }
 }
 
 fn out_of_gas_error(message: String) -> PartialVMError {
     PartialVMError::new(StatusCode::OUT_OF_GAS).with_message(message)
+}
+
+/// The bytecode verifier meters its work (notably code-unit verification)
+/// through this trait. Charge those units to the same execution meter used for
+/// VM gas so a publisher cannot make the node verify a crafted module for free.
+impl move_bytecode_verifier_meter::Meter for KanariGasMeter {
+    fn enter_scope(&mut self, _name: &str, _scope: move_bytecode_verifier_meter::Scope) {}
+
+    fn transfer(
+        &mut self,
+        _from: move_bytecode_verifier_meter::Scope,
+        _to: move_bytecode_verifier_meter::Scope,
+        _factor: f32,
+    ) -> PartialVMResult<()> {
+        Ok(())
+    }
+
+    fn add(
+        &mut self,
+        _scope: move_bytecode_verifier_meter::Scope,
+        units: u128,
+    ) -> PartialVMResult<()> {
+        let units = u64::try_from(units)
+            .map_err(|_| out_of_gas_error("verifier gas units overflowed".to_string()))?;
+        self.charge(units)
+    }
 }
 
 const SIMPLE_INSTR_COST: u64 = 1;
@@ -116,7 +146,10 @@ impl GasMeter for KanariGasMeter {
         num_locals: move_core_types::gas_algebra::NumArgs,
     ) -> PartialVMResult<()> {
         self.charge(
-            CALL_COST.saturating_add(args.len() as u64).saturating_add(u64::from(num_locals)),
+            CALL_COST
+                .saturating_add(args.len() as u64)
+                .saturating_add(u64::from(num_locals))
+                .saturating_add(Self::values_size(args)),
         )
     }
 
@@ -132,7 +165,8 @@ impl GasMeter for KanariGasMeter {
             CALL_GENERIC_COST
                 .saturating_add(ty_args.len() as u64)
                 .saturating_add(args.len() as u64)
-                .saturating_add(u64::from(num_locals)),
+                .saturating_add(u64::from(num_locals))
+                .saturating_add(Self::values_size(args)),
         )
     }
 
@@ -159,9 +193,9 @@ impl GasMeter for KanariGasMeter {
 
     fn charge_move_loc(
         &mut self,
-        _val: impl move_vm_types::views::ValueView,
+        val: impl move_vm_types::views::ValueView,
     ) -> PartialVMResult<()> {
-        self.charge(MOVE_LOC_COST)
+        self.charge(MOVE_LOC_COST.saturating_add(Self::value_size(&val)))
     }
 
     fn charge_store_loc(
@@ -176,9 +210,11 @@ impl GasMeter for KanariGasMeter {
         is_generic: bool,
         args: impl ExactSizeIterator<Item = impl move_vm_types::views::ValueView>,
     ) -> PartialVMResult<()> {
-        self.charge_with_len(
-            PACK_COST.saturating_add(Self::generic_extra(is_generic, PACK_GENERIC_EXTRA_COST)),
-            args.len(),
+        self.charge(
+            PACK_COST
+                .saturating_add(Self::generic_extra(is_generic, PACK_GENERIC_EXTRA_COST))
+                .saturating_add(args.len() as u64)
+                .saturating_add(Self::values_size(args)),
         )
     }
 
@@ -187,9 +223,11 @@ impl GasMeter for KanariGasMeter {
         is_generic: bool,
         args: impl ExactSizeIterator<Item = impl move_vm_types::views::ValueView>,
     ) -> PartialVMResult<()> {
-        self.charge_with_len(
-            UNPACK_COST.saturating_add(Self::generic_extra(is_generic, UNPACK_GENERIC_EXTRA_COST)),
-            args.len(),
+        self.charge(
+            UNPACK_COST
+                .saturating_add(Self::generic_extra(is_generic, UNPACK_GENERIC_EXTRA_COST))
+                .saturating_add(args.len() as u64)
+                .saturating_add(Self::values_size(args)),
         )
     }
 
@@ -237,7 +275,9 @@ impl GasMeter for KanariGasMeter {
         _ty: impl move_vm_types::views::TypeView + 'a,
         args: impl ExactSizeIterator<Item = impl move_vm_types::views::ValueView>,
     ) -> PartialVMResult<()> {
-        self.charge_with_len(VEC_PACK_COST, args.len())
+        self.charge(
+            VEC_PACK_COST.saturating_add(args.len() as u64).saturating_add(Self::values_size(args)),
+        )
     }
 
     fn charge_vec_len(&mut self, _ty: impl move_vm_types::views::TypeView) -> PartialVMResult<()> {
@@ -256,26 +296,31 @@ impl GasMeter for KanariGasMeter {
     fn charge_vec_push_back(
         &mut self,
         _ty: impl move_vm_types::views::TypeView,
-        _val: impl move_vm_types::views::ValueView,
+        val: impl move_vm_types::views::ValueView,
     ) -> PartialVMResult<()> {
-        self.charge(VEC_PUSH_BACK_COST)
+        self.charge(VEC_PUSH_BACK_COST.saturating_add(Self::value_size(&val)))
     }
 
     fn charge_vec_pop_back(
         &mut self,
         _ty: impl move_vm_types::views::TypeView,
-        _val: Option<impl move_vm_types::views::ValueView>,
+        val: Option<impl move_vm_types::views::ValueView>,
     ) -> PartialVMResult<()> {
-        self.charge(VEC_POP_BACK_COST)
+        let bytes = val.as_ref().map(Self::value_size).unwrap_or(0);
+        self.charge(VEC_POP_BACK_COST.saturating_add(bytes))
     }
 
     fn charge_vec_unpack(
         &mut self,
         _ty: impl move_vm_types::views::TypeView,
         expect_num_elements: move_core_types::gas_algebra::NumArgs,
-        _elems: impl ExactSizeIterator<Item = impl move_vm_types::views::ValueView>,
+        elems: impl ExactSizeIterator<Item = impl move_vm_types::views::ValueView>,
     ) -> PartialVMResult<()> {
-        self.charge(VEC_UNPACK_COST.saturating_add(u64::from(expect_num_elements)))
+        self.charge(
+            VEC_UNPACK_COST
+                .saturating_add(u64::from(expect_num_elements))
+                .saturating_add(Self::values_size(elems)),
+        )
     }
 
     fn charge_vec_swap(&mut self, _ty: impl move_vm_types::views::TypeView) -> PartialVMResult<()> {

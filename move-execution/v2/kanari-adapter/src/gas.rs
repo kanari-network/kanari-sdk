@@ -133,11 +133,11 @@ pub fn execute_backend_native_burn_with_object(
     changeset: &mut ChangeSet,
 ) -> Result<Vec<ObjectChange>> {
     ensure!(
-        is_gas_coin_type(&gas_object.type_, gas_coin),
+        is_gas_coin_type(&gas_object.type_name, gas_coin),
         "Native burn gas object {} must be Coin<{}>, found {}",
         object_id,
         gas_coin,
-        gas_object.type_
+        gas_object.type_name
     );
     ensure!(
         gas_object.owner == sender_addr,
@@ -148,6 +148,10 @@ pub fn execute_backend_native_burn_with_object(
 
     let object_balance = CoinModule::read_balance(&gas_object.data)
         .with_context(|| format!("Native burn gas object {object_id} has invalid coin bytes"))?;
+    // The burned coin IS the gas object, so a non-native fee coin would leave
+    // the burn unpaid while the tx reports success: reject until the burn is
+    // settled from a KANARI object independently of the gas coin.
+    ensure!(gas_coin == GAS_COIN, "Native KANARI burn requires KANARI gas; got {gas_coin}");
     // Native KANARI path: one object covers burn amount + gas. Multi-coin
     // path: the burn amount stays KANARI-denominated while gas settles in
     // the selected coin, so the gas object only needs gas_cost.
@@ -175,6 +179,7 @@ pub fn execute_backend_native_burn_with_object(
     let mut object_changes = Vec::new();
     if object_balance == total_required {
         changeset.deleted_objects.push(object_id.to_string());
+        changeset.settled_gas_objects.insert(object_id.to_string());
         object_changes.push(ObjectChange {
             change_type: ObjectChangeKind::Deleted,
             object_ref: previous_ref.clone(),
@@ -194,12 +199,12 @@ pub fn execute_backend_native_burn_with_object(
             owner_kind: gas_object.owner_kind.clone(),
             uid: gas_object.uid.clone(),
             id: gas_object.id.clone(),
-            type_: gas_object.type_.clone(),
+            type_name: gas_object.type_name.clone(),
             data: native_coin_data_with_balance(
                 object_id,
                 &gas_object.data,
                 burned_coin_balance,
-                &gas_object.type_,
+                &gas_object.type_name,
             )?,
             version: gas_object.version.saturating_add(1),
         };
@@ -208,7 +213,7 @@ pub fn execute_backend_native_burn_with_object(
             change_type: ObjectChangeKind::Mutated,
             object_ref: next_ref,
             previous_object_ref: Some(previous_ref),
-            type_: Some(created.type_.clone()),
+            type_: Some(created.type_name.clone()),
             owner: Some(created.owner_kind()),
             previous_owner: Some(previous_owner),
             previous_version: Some(gas_object.version),
@@ -274,10 +279,10 @@ pub fn gas_coin_move_input_id(
         return Ok(None);
     };
     ensure!(
-        is_gas_coin_type(&stored.type_, gas_coin),
+        is_gas_coin_type(&stored.type_name, gas_coin),
         "Gas coin input {} has unexpected type {}",
         payment_ref.object_id,
-        stored.type_
+        stored.type_name
     );
     Ok(Some(canonical_id))
 }
@@ -295,8 +300,8 @@ pub fn overlay_with_reserved_gas(
     let stored = state
         .get_object(canonical_gas_id)?
         .ok_or_else(|| anyhow::anyhow!("Gas coin input {canonical_gas_id} does not exist"))?;
-    let struct_tag = StructTag::from_str(&stored.type_)
-        .with_context(|| format!("Invalid gas coin type {}", stored.type_))?;
+    let struct_tag = StructTag::from_str(&stored.type_name)
+        .with_context(|| format!("Invalid gas coin type {}", stored.type_name))?;
     let balance = CoinModule::read_balance(&stored.data)
         .context("Gas coin input has invalid balance bytes")?;
     ensure!(
@@ -315,7 +320,7 @@ pub fn overlay_with_reserved_gas(
         id: canonical_gas_id.to_string(),
         owner: stored.owner,
         owner_kind: stored.owner_kind,
-        type_name: stored.type_.clone(),
+        type_name: stored.type_name.clone(),
         data: reserved_data.clone(),
         version: stored.version,
     };
@@ -345,13 +350,13 @@ pub fn refund_reserved_gas(
         return Ok(false);
     };
     ensure!(
-        is_gas_coin_type(&created.type_, gas_coin),
+        is_gas_coin_type(&created.type_name, gas_coin),
         "Reserved gas coin {} was rewritten as {}",
         canonical_gas_id,
-        created.type_
+        created.type_name
     );
-    let struct_tag = StructTag::from_str(&created.type_)
-        .with_context(|| format!("Invalid rewritten gas coin type {}", created.type_))?;
+    let struct_tag = StructTag::from_str(&created.type_name)
+        .with_context(|| format!("Invalid rewritten gas coin type {}", created.type_name))?;
     let balance = CoinModule::read_balance(&created.data)
         .context("Rewritten gas coin has invalid balance bytes")?;
     let refunded = balance.checked_add(reserve).context("Gas coin refund overflow")?;
@@ -408,7 +413,7 @@ pub fn push_new_native_transfer_output(
             owner_kind: ObjectOwnerKind::AddressOwner(object_id_for_address(&recipient_addr)),
             uid: None,
             id: None,
-            type_: coin_type.to_string(),
+            type_name: coin_type.to_string(),
             data,
             version: 1,
         },
@@ -439,11 +444,11 @@ pub fn execute_backend_native_transfer(
         .get_object(coin_object_id)?
         .with_context(|| format!("Native transfer coin object {coin_object_id} was not found"))?;
     ensure!(
-        is_native_gas_coin_type(&transfer_object.type_),
+        is_native_gas_coin_type(&transfer_object.type_name),
         "Native transfer object {} must be Coin<{}>, found {}",
         coin_object_id,
         GAS_COIN,
-        transfer_object.type_
+        transfer_object.type_name
     );
     ensure!(
         transfer_object.owner == sender_addr,
@@ -456,11 +461,11 @@ pub fn execute_backend_native_transfer(
         format!("Native transfer gas object {} was not found", gas_object_ref.object_id)
     })?;
     ensure!(
-        is_gas_coin_type(&gas_object.type_, &gas_coin),
+        is_gas_coin_type(&gas_object.type_name, &gas_coin),
         "Native transfer gas object {} must be Coin<{}>, found {}",
         gas_object_ref.object_id,
         gas_coin,
-        gas_object.type_
+        gas_object.type_name
     );
     ensure!(
         gas_object.owner == sender_addr,
@@ -511,7 +516,7 @@ pub fn execute_backend_native_transfer(
         !parts.is_empty() && parts.len() <= MAX_TRANSACTION_OBJECTS,
         "Native transfer outputs must stay within {MAX_TRANSACTION_OBJECTS} objects"
     );
-    let coin_type = transfer_object.type_.clone();
+    let coin_type = transfer_object.type_name.clone();
     let template_data = transfer_object.data.clone();
     changeset.transfer(sender_addr, recipient_addr, amount);
 
@@ -528,7 +533,7 @@ pub fn execute_backend_native_transfer(
                 owner_kind: ObjectOwnerKind::AddressOwner(object_id_for_address(&recipient_addr)),
                 uid: transfer_object.uid,
                 id: transfer_object.id,
-                type_: coin_type.clone(),
+                type_name: coin_type.clone(),
                 data,
                 version: transfer_object.version.saturating_add(1),
             },
@@ -557,7 +562,7 @@ pub fn execute_backend_native_transfer(
                 owner_kind: transfer_object.owner_kind,
                 uid: transfer_object.uid,
                 id: transfer_object.id,
-                type_: coin_type.clone(),
+                type_name: coin_type.clone(),
                 data: native_coin_data_with_balance(
                     coin_object_id,
                     &template_data,

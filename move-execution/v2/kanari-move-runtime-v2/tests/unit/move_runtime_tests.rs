@@ -494,7 +494,7 @@ fn entry_binds_mutable_coin_from_declared_object_input() -> Result<()> {
     let locked_coins: Vec<_> = changeset
         .created_objects
         .iter()
-        .filter(|(id, object)| id != &coin.id && object.type_.contains("coin::Coin"))
+        .filter(|(id, object)| id != &coin.id && object.type_name.contains("coin::Coin"))
         .collect();
     assert_eq!(locked_coins.len(), 1, "escrow must create exactly one locked coin");
     assert_eq!(

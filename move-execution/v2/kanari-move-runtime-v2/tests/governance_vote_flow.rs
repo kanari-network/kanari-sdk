@@ -48,7 +48,10 @@ const VOTER_B: &str = "0x44";
 
 const PROPOSAL_TS: u64 = 1_000;
 const VOTING_PERIOD: u64 = 1_000;
-const AFTER_VOTE_TS: u64 = 3_000;
+// `create_proposal` uses the admin-configured period from `GovernanceState`
+// (governance::DEFAULT_VOTING_PERIOD = 604_800 ms), not the caller value, so
+// execution must happen after that window.
+const AFTER_VOTE_TS: u64 = PROPOSAL_TS + 604_800 + 1_000;
 
 const DEPOSIT: u64 = 10_000;
 
@@ -109,7 +112,7 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
     let treasury_cap_entry = all_objects
         .iter()
         .find(|(_, o)| {
-            o.type_.contains("::coin::TreasuryCap<") && o.type_.contains(KANARI_COIN_TYPE)
+            o.type_name.contains("::coin::TreasuryCap<") && o.type_name.contains(KANARI_COIN_TYPE)
         })
         .context("genesis must contain a TreasuryCap<0x2::kanari::KANARI>")?;
     let (treasury_cap_id, _) = (treasury_cap_entry.0.clone(), treasury_cap_entry.1.clone());
@@ -136,6 +139,48 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
     state.commit()?;
 
     // VOTER_A creates the proposal with the minted deposit coin.
+    let runtime =
+        MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
+    // Governance fails closed while total supply is unconfigured (quorum would
+    // otherwise pass with one vote): seed a small oracle value first.
+    let changes = call_entry(
+        &runtime,
+        &module_id,
+        "set_total_supply",
+        vec![object_arg(&admin_cap_id)?, object_arg(&state_id)?, object_arg(&treasury_cap_id)?],
+        vec![
+            owned_object_input(&state, &admin_cap_id, false)?,
+            shared_object_input(&state, &state_id, true)?,
+            owned_object_input(&state, &treasury_cap_id, false)?,
+        ],
+        PROPOSAL_TS,
+        TREASURY_CAP_OWNER,
+    )
+    .context("set_total_supply (initial)")?;
+    state.apply_changeset(&changes)?;
+    state.commit()?;
+    // Fresh runtime: the previous instance cached the pre-write GovernanceState.
+    let runtime =
+        MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
+    // With a configured supply the default threshold would demand far more
+    // stake than this flow uses: lower it to 0 for the happy-path proposal
+    // (restored before the quorum-gate scenario below).
+    let changes = call_entry(
+        &runtime,
+        &module_id,
+        "set_quorum_threshold",
+        vec![object_arg(&admin_cap_id)?, object_arg(&state_id)?, bcs::to_bytes(&0u64)?],
+        vec![
+            owned_object_input(&state, &admin_cap_id, false)?,
+            shared_object_input(&state, &state_id, true)?,
+        ],
+        PROPOSAL_TS,
+        TREASURY_CAP_OWNER,
+    )
+    .context("set_quorum_threshold (initial)")?;
+    state.apply_changeset(&changes)?;
+    state.commit()?;
+    // A fresh runtime: the previous instance cached the pre-write GovernanceState.
     let runtime =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
     let changes = call_entry(
@@ -320,8 +365,27 @@ fn governance_staked_vote_flow_end_to_end() -> Result<()> {
     // --- proposal 2: quorum gate rejects an underweight win ----------------
     // A large `total_supply` (via the genesis GovernanceCap) demands 100_000
     // staked at the default 10% threshold; 100 staked "yes" votes must fail.
+    // Restore that threshold first (proposal 1 ran with 0), on a fresh runtime
+    // so no cached GovernanceState is reused after the write.
     let changes = call_entry(
         &rt_withdrawn,
+        &module_id,
+        "set_quorum_threshold",
+        vec![object_arg(&admin_cap_id)?, object_arg(&state_id)?, bcs::to_bytes(&1000u64)?],
+        vec![
+            owned_object_input(&state, &admin_cap_id, false)?,
+            shared_object_input(&state, &state_id, true)?,
+        ],
+        AFTER_VOTE_TS,
+        TREASURY_CAP_OWNER,
+    )
+    .context("set_quorum_threshold (restore)")?;
+    state.apply_changeset(&changes)?;
+    state.commit()?;
+    let rt_threshold =
+        MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
+    let changes = call_entry(
+        &rt_threshold,
         &module_id,
         "set_total_supply",
         vec![object_arg(&admin_cap_id)?, object_arg(&state_id)?, object_arg(&treasury_cap_id)?],
@@ -608,7 +672,7 @@ fn single_object<'a>(
     objects: &'a [(String, CreatedObject)],
     suffix: &str,
 ) -> Result<&'a (String, CreatedObject)> {
-    let mut matches = objects.iter().filter(|(_, object)| object.type_.ends_with(suffix));
+    let mut matches = objects.iter().filter(|(_, object)| object.type_name.ends_with(suffix));
     let first = matches.next().context(format!("no object of type *{suffix}"))?;
     assert!(matches.next().is_none(), "expected exactly one object of type *{suffix}");
     Ok(first)
@@ -624,7 +688,7 @@ fn find_created(
         .created_objects
         .iter()
         .find(|(_, object)| {
-            object.type_.contains(marker) && object.type_.contains(coin_type_marker)
+            object.type_name.contains(marker) && object.type_name.contains(coin_type_marker)
         })
         .map(|(id, object)| (id.clone(), object.clone()))
 }

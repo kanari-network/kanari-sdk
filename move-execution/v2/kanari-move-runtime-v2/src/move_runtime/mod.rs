@@ -54,7 +54,6 @@ use crate::storage::object_storage::{ObjectStorage, ObjectStore, StoredObject};
 use crate::storage::persistent_store::PersistentStore;
 use move_binary_format::compatibility::Compatibility;
 use move_binary_format::normalized;
-use move_bytecode_verifier::verifier::verify_module_unmetered;
 use move_vm_types::loaded_data::runtime_types::Type as RuntimeType;
 
 use std::collections::{HashMap, HashSet};
@@ -64,7 +63,7 @@ mod constructors;
 mod entry;
 mod init;
 mod object_lifecycle;
-mod protocol;
+pub(crate) mod protocol;
 pub(crate) use object_lifecycle::SupplyValidation;
 mod publish;
 mod view;
@@ -200,11 +199,40 @@ impl SessionNativeOutputs {
                         value_bytes,
                     });
                 }
-                DynamicFieldOp::Remove { object_id, name_bytes, name_type } => {
+                DynamicFieldOp::Remove {
+                    object_id,
+                    name_bytes,
+                    name_type,
+                    value_bytes,
+                    value_type,
+                } => {
+                    // For dynamic object fields, proactively mark the child object
+                    // deleted in this changeset so speculative MV views don't keep
+                    // an orphaned child owned by a removed field.
+                    if crate::dynamic_object::is_dynamic_object_field_name_type(&name_type)
+                        && let Some(value_bytes_ref) = value_bytes.as_ref()
+                        && let Some(child_id) =
+                            crate::dynamic_object::child_object_id_from_value_bytes(value_bytes_ref)
+                    {
+                        // If the returned child was transferred (or otherwise
+                        // rewritten) in this same transaction it must survive,
+                        // not be reported as deleted.
+                        let transferred = cs.created_objects.iter().any(|(id, _)| {
+                            crate::common::ids::canonical_object_id(id)
+                                .map(|canonical| canonical == child_id)
+                                .unwrap_or(false)
+                        });
+                        if !transferred {
+                            cs.deleted_objects.retain(|id| id != &child_id);
+                            cs.deleted_objects.push(child_id);
+                        }
+                    }
                     cs.removed_dynamic_fields.push(crate::changeset::DynamicFieldRemoval {
                         parent_id: object_id,
                         name_bytes,
                         name_type,
+                        value_type,
+                        value_bytes,
                     });
                 }
             }
@@ -254,9 +282,13 @@ impl<'s, 'r, 'l> ParamProbe<'s, 'r, 'l> {
         let Some(concrete_type) = self.concrete_type_for_param(param_type) else {
             return false;
         };
-        self.session
-            .get_type_abilities(&concrete_type)
-            .is_ok_and(move_binary_format::file_format::AbilitySet::has_key)
+        match self.session.get_type_abilities(&concrete_type) {
+            Ok(abilities) => abilities.has_key(),
+            // Fail closed: if abilities cannot be resolved, treat the value as
+            // a key object so it must bind to a declared input instead of
+            // reaching Move as caller-supplied BCS.
+            Err(_) => true,
+        }
     }
 
     /// Declared-object binding requirements for a function signature, in
@@ -316,6 +348,7 @@ struct ExecutionOptions {
     object_inputs: Vec<ObjectInput>,
     persist_runtime_state: bool,
     bypass_entry_check: bool,
+    enforce_callable_surface: bool,
     state_view: Option<crate::StateViewRef>,
     ids_created: u64,
     epoch: u64,
@@ -336,6 +369,7 @@ impl ExecutionOptions {
             object_inputs: Vec::new(),
             persist_runtime_state: true,
             bypass_entry_check: false,
+            enforce_callable_surface: false,
             state_view: None,
             ids_created: 0,
             epoch: TxContextModule::DEFAULT_EPOCH,
@@ -369,6 +403,11 @@ impl ExecutionOptions {
 
     const fn bypass_entry_check(mut self) -> Self {
         self.bypass_entry_check = true;
+        self
+    }
+
+    const fn enforce_callable_surface(mut self) -> Self {
+        self.enforce_callable_surface = true;
         self
     }
 }
@@ -427,9 +466,11 @@ impl MoveRuntime {
     }
 
     fn load_object_by_ref_checked(&self, object_ref: &ObjectRef) -> Result<StoredObject> {
+        // Layered read (object cache -> persistent store -> canonical state),
+        // not the object cache alone: a view call must see the same object the
+        // execution path would, including anything already in the store.
         let stored_obj = self
-            .object_storage
-            .get_object(&object_ref.object_id)?
+            .get_object_for_execution(&object_ref.object_id, None)?
             .with_context(|| format!("Object input {} was not found", object_ref.object_id))?;
 
         if let ObjectOwnerKind::Shared { initial_shared_version } = &stored_obj.owner_kind {

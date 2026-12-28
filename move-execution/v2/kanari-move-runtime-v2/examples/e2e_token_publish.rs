@@ -98,7 +98,7 @@ fn main() {
         .created_objects
         .iter()
         .filter(|(_, object)| {
-            kanari_types::coin::CoinModule::treasury_cap_token_type(&object.type_).is_some()
+            kanari_types::coin::CoinModule::treasury_cap_token_type(&object.type_name).is_some()
         })
         .count();
     println!(
@@ -115,7 +115,7 @@ fn main() {
     // Verbose: print created objects and token sets from publish and call
     println!("Publish created objects:");
     for (id, obj) in publish_cs.created_objects.iter() {
-        println!(" id={} owner={:#x} type={}", id, obj.owner, obj.type_);
+        println!(" id={} owner={:#x} type={}", id, obj.owner, obj.type_name);
     }
     // Apply ChangeSets to StateManager to observe state changes (supply, balances)
     let mut state = StateManager::new_in_memory();
@@ -172,7 +172,7 @@ fn main() {
             }
         }
 
-        if obj.type_.contains(CoinModule::TREASURY_CAP_STRUCT)
+        if obj.type_name.contains(CoinModule::TREASURY_CAP_STRUCT)
             || decoded_type
                 .as_ref()
                 .map(|s| s.contains(CoinModule::TREASURY_CAP_STRUCT))
@@ -180,7 +180,7 @@ fn main() {
         {
             println!(
                 "Treasury-like object detected: id={} type={} decoded={:?}",
-                id, obj.type_, decoded_type
+                id, obj.type_name, decoded_type
             );
             found_treasury_id = Some(id.clone());
             break;
@@ -201,10 +201,10 @@ fn main() {
         // Try to extract the token type from the TreasuryCap object's type string.
         let mut token_type: Option<String> = None;
         for (id, obj) in publish_cs.created_objects.iter() {
-            if id == &tid && obj.type_.contains(CoinModule::TREASURY_CAP_STRUCT) {
-                if let Some(start) = obj.type_.find('<') {
-                    if let Some(end) = obj.type_.rfind('>') {
-                        let inner = &obj.type_[start + 1..end];
+            if id == &tid && obj.type_name.contains(CoinModule::TREASURY_CAP_STRUCT) {
+                if let Some(start) = obj.type_name.find('<') {
+                    if let Some(end) = obj.type_name.rfind('>') {
+                        let inner = &obj.type_name[start + 1..end];
                         token_type = Some(inner.to_string());
                     }
                 }
@@ -239,7 +239,7 @@ fn main() {
                         &tid,
                         cap_obj.owner,
                         cap_obj.owner_kind.clone(),
-                        &cap_obj.type_,
+                        &cap_obj.type_name,
                         cap_obj.data.clone(),
                         cap_obj.version,
                     )
@@ -269,7 +269,7 @@ fn main() {
                     for (id, obj) in &m_cs.created_objects {
                         println!(
                             "Mint created object: id={} type={} owner={}",
-                            id, obj.type_, obj.owner
+                            id, obj.type_name, obj.owner
                         );
                     }
 
@@ -279,7 +279,7 @@ fn main() {
                     let mut coin_id = String::new();
                     for (id, obj) in &m_cs.created_objects {
                         // Check if it's a Coin (simple check)
-                        if obj.owner == recipient_move && obj.type_.contains("Coin") {
+                        if obj.owner == recipient_move && obj.type_name.contains("Coin") {
                             coin_id = id.clone();
                             println!(
                                 "Found minted Coin object: {} (amount: {})",
@@ -316,7 +316,7 @@ fn main() {
                                     &coin_id,
                                     coin_obj.owner,
                                     coin_obj.owner_kind.clone(),
-                                    &coin_obj.type_,
+                                    &coin_obj.type_name,
                                     coin_obj.data.clone(),
                                     coin_obj.version,
                                 )
@@ -362,9 +362,9 @@ fn main() {
                                     if obj.owner == receiver {
                                         println!(
                                             "Recipient {} received object: id={} type={}",
-                                            receiver_addr_str, id, obj.type_
+                                            receiver_addr_str, id, obj.type_name
                                         );
-                                        if obj.type_.contains("Coin") {
+                                        if obj.type_name.contains("Coin") {
                                             // Extract balance from new coin
                                             if obj.data.len() >= 8 {
                                                 let bal_bytes = &obj.data[obj.data.len() - 8..];

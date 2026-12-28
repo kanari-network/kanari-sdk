@@ -20,7 +20,6 @@ use super::{
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::clock::ClockModule;
 use kanari_types::coin::CoinModule;
-use kanari_types::env::env_flag;
 use kanari_types::epoch_state::EpochStateModule;
 #[cfg(test)]
 use kanari_types::layout::MOVE_UID_BYTES;
@@ -92,7 +91,7 @@ impl StateManager {
         let has_treasury_cap_object = changeset
             .created_objects
             .iter()
-            .any(|(_, object)| CoinModule::treasury_cap_token_type(&object.type_).is_some());
+            .any(|(_, object)| CoinModule::treasury_cap_token_type(&object.type_name).is_some());
         if !has_treasury_cap_object {
             let precheck = (|| -> Result<bool> {
                 Ok(self.indexed_wallet_supply(GAS_COIN)?
@@ -170,11 +169,14 @@ impl StateManager {
                 && changeset.immutable_inputs.is_empty()
                 && changeset.gas_object_refs.is_empty()
                 && changeset.gas_fee_coins.is_empty()
-                && (ClockModule::is_clock_type(&changeset.created_objects[0].1.type_)
+                // A native burn lowers the TreasuryCap, so restoring the
+                // pre-prologue inventory afterwards would be stale.
+                && changeset.native_burn_amount == 0
+                && (ClockModule::is_clock_type(&changeset.created_objects[0].1.type_name)
                     || EpochStateModule::is_epoch_state_type(
-                        &changeset.created_objects[0].1.type_
+                        &changeset.created_objects[0].1.type_name
                     ))
-                && CoinModule::treasury_cap_token_type(&changeset.created_objects[0].1.type_)
+                && CoinModule::treasury_cap_token_type(&changeset.created_objects[0].1.type_name)
                     .is_none(),
             "System prologue changeset contains a non-system object effect"
         );
@@ -197,7 +199,7 @@ impl StateManager {
         changeset: &mut ChangeSet,
         validate_supply: bool,
     ) -> Result<()> {
-        let profile_apply = env_flag("KANARI_STATE_APPLY_PROFILE");
+        let profile_apply = crate::config::RuntimeConfig::get().state_apply_profile;
         let apply_started_at = std::time::Instant::now();
         if validate_supply {
             // Strict pass on the candidate only: supply must equal wallet-visible
