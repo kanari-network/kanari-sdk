@@ -105,8 +105,20 @@ pub fn verify_merkle_proof(
     proof: &[Vec<u8>],
     merkle_root: &[u8],
 ) -> bool {
-    if proof.is_empty() && tx_hash == merkle_root {
-        return true; // Single transaction tree
+    // Malformed hashes must fail closed: zero-filling a short hash would let a
+    // 31-byte "hash" verify against the all-zero root path.
+    if tx_hash.len() != 32 || merkle_root.len() != 32 {
+        return false;
+    }
+    // The empty-tree root is all zeros; a zero "transaction hash" must never
+    // verify against it.
+    if tx_hash.iter().all(|byte| *byte == 0) {
+        return false;
+    }
+    if proof.is_empty() {
+        // A single-leaf tree has exactly one leaf at index 0, and its root is
+        // the leaf itself. Without the index check any index would verify.
+        return index == 0 && tx_hash == merkle_root;
     }
 
     let mut current_hash = bytes_to_hash(tx_hash);
@@ -119,6 +131,9 @@ pub fn verify_merkle_proof(
 
     for sibling_vec in proof_iter {
         if !sibling_vec.is_empty() {
+            if sibling_vec.len() != 32 {
+                return false;
+            }
             let sibling = bytes_to_hash(sibling_vec);
             current_hash = if current_index.is_multiple_of(2) {
                 // Current is left, sibling is right
@@ -127,6 +142,13 @@ pub fn verify_merkle_proof(
                 // Current is right, sibling is left
                 hash_node(&sibling, &current_hash)
             };
+        } else {
+            // A pass-through only exists for a lone last node, which is always
+            // a left child. An empty sibling at an odd index is malformed and
+            // would otherwise let padding extend a proof to other indices.
+            if !current_index.is_multiple_of(2) {
+                return false;
+            }
         }
         // If sibling is empty, it's a pass-through node, so we don't hash it.
         // We just move up to the next level.
@@ -139,6 +161,11 @@ pub fn verify_merkle_proof(
 /// Batch verify multiple merkle proofs efficiently
 /// Returns true only if ALL proofs are valid
 pub fn batch_verify_merkle_proofs(proofs: &[MerkleProofItem], merkle_root: &[u8]) -> bool {
+    // An empty batch proves nothing; report rejection rather than vacuous
+    // success so callers cannot mistake it for a verified block.
+    if proofs.is_empty() {
+        return false;
+    }
     for (tx_hash, index, proof) in proofs {
         if !verify_merkle_proof(tx_hash, *index, proof, merkle_root) {
             return false;
@@ -230,9 +257,17 @@ impl CompressedMerkleProof {
     }
 
     /// Verify compressed proof
-    pub fn verify(&self, tx_hash: &[u8], _index: usize, merkle_root: &[u8]) -> bool {
-        if self.siblings.is_empty() && tx_hash == merkle_root {
-            return true;
+    pub fn verify(&self, tx_hash: &[u8], index: usize, merkle_root: &[u8]) -> bool {
+        if tx_hash.len() != 32 || merkle_root.len() != 32 {
+            return false; // Malformed hashes must fail closed, not zero-fill
+        }
+        // The empty-tree root is all zeros; a zero "transaction hash" must
+        // never verify against it.
+        if tx_hash.iter().all(|byte| *byte == 0) {
+            return false;
+        }
+        if self.siblings.is_empty() {
+            return index == 0 && tx_hash == merkle_root;
         }
 
         if self.siblings.len() != self.flags.len() {
@@ -240,9 +275,20 @@ impl CompressedMerkleProof {
         }
 
         let mut current_hash = bytes_to_hash(tx_hash);
+        let mut current_index = index;
 
         for (sibling_vec, &is_right) in self.siblings.iter().zip(self.flags.iter()) {
+            // The flag is not free metadata: at each level it must match the
+            // parity of the proven index, otherwise a proof for one index
+            // verifies as a proof for another.
+            if is_right != current_index.is_multiple_of(2) {
+                return false;
+            }
+            current_index /= 2;
             if !sibling_vec.is_empty() {
+                if sibling_vec.len() != 32 {
+                    return false;
+                }
                 let sibling = bytes_to_hash(sibling_vec);
                 current_hash = if is_right {
                     // Current is left, sibling is right
@@ -258,11 +304,18 @@ impl CompressedMerkleProof {
         current_hash.as_slice() == merkle_root
     }
 
-    /// Serialize to compact bytes (for network transmission)
+    /// Serialize to compact bytes (for network transmission).
+    ///
+    /// Format v1: `version(1) | count(u32 LE) | flags | siblings`, where each
+    /// sibling is `len(u32 LE) | bytes`. The length prefix is what lets
+    /// pass-through (empty) siblings round-trip; the earlier unprefixed format
+    /// could not represent them.
     pub fn to_bytes(&self) -> Vec<u8> {
         let flag_bytes = self.flags.len().div_ceil(8);
-        let sibling_bytes: usize = self.siblings.iter().map(Vec::len).sum();
-        let mut bytes = Vec::with_capacity(4 + flag_bytes + sibling_bytes);
+        let sibling_bytes: usize = self.siblings.iter().map(|s| 4 + s.len()).sum();
+        let mut bytes = Vec::with_capacity(1 + 4 + flag_bytes + sibling_bytes);
+
+        bytes.push(1u8);
 
         // Write number of siblings
         bytes.extend(&(self.siblings.len() as u32).to_le_bytes());
@@ -285,8 +338,9 @@ impl CompressedMerkleProof {
             bytes.push(flag_byte);
         }
 
-        // Write sibling hashes
+        // Write sibling hashes, each length-prefixed.
         for sibling in &self.siblings {
+            bytes.extend(&(sibling.len() as u32).to_le_bytes());
             bytes.extend(sibling);
         }
 
@@ -295,20 +349,23 @@ impl CompressedMerkleProof {
 
     /// Deserialize from compact bytes
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 4 {
+        let (&version, rest) = bytes.split_first()?;
+        if version != 1 {
+            return None;
+        }
+        if rest.len() < 4 {
             return None;
         }
 
-        let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let count = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
         let flag_bytes_needed = count.div_ceil(8);
-
-        // Checked size arithmetic: a crafted count must not overflow the
-        // length computation (32-bit targets) or trigger a huge allocation
-        // before the length check below rejects the input.
-        let required_len = count.checked_mul(32).and_then(|siblings_len| {
-            4usize.checked_add(flag_bytes_needed)?.checked_add(siblings_len)
-        })?;
-        if bytes.len() < required_len {
+        // Flags must fit; sibling lengths are validated per entry below.
+        rest.get(4..4usize.checked_add(flag_bytes_needed)?)?;
+        // Every sibling needs at least its 4-byte length prefix. Reject a
+        // count the remaining input cannot possibly encode BEFORE reserving
+        // vectors sized from the attacker-controlled count.
+        let remaining = rest.len().checked_sub(4 + flag_bytes_needed)?;
+        if count > remaining / 4 {
             return None;
         }
 
@@ -317,17 +374,22 @@ impl CompressedMerkleProof {
         for i in 0..count {
             let byte_idx = 4 + i / 8;
             let bit_idx = i % 8;
-            let flag = (bytes[byte_idx] & (1 << bit_idx)) != 0;
+            let flag = (rest[byte_idx] & (1 << bit_idx)) != 0;
             flags.push(flag);
         }
 
-        // Read siblings
+        // Read siblings: each is length-prefixed, so pass-through (empty)
+        // levels are representable and every slice is bounds-checked.
         let mut siblings = Vec::with_capacity(count);
-        let sibling_start = 4 + flag_bytes_needed;
-        for i in 0..count {
-            let start = sibling_start + i * 32;
-            let end = start + 32;
-            siblings.push(bytes[start..end].to_vec());
+        let mut cursor = 4 + flag_bytes_needed;
+        for _ in 0..count {
+            let len = u32::from_le_bytes(rest.get(cursor..cursor + 4)?.try_into().ok()?) as usize;
+            cursor += 4;
+            siblings.push(rest.get(cursor..cursor.checked_add(len)?)?.to_vec());
+            cursor += len;
+        }
+        if cursor != rest.len() {
+            return None; // trailing bytes are a malformed proof
         }
 
         Some(Self { siblings, flags })
@@ -538,5 +600,37 @@ mod tests {
 
         // Compressed should be smaller (includes metadata but saves index calculations)
         tracing::info!("Original: {} bytes, Compressed: {} bytes", original_size, compressed_size);
+    }
+
+    #[test]
+    fn compressed_proof_roundtrips_odd_trees_with_pass_through_siblings() {
+        // Unbalanced trees produce empty (pass-through) siblings; the wire
+        // format must preserve them or from_bytes(to_bytes(p)) fails.
+        for n in 1..=17usize {
+            let txs: Vec<Vec<u8>> =
+                (0..n).map(|i| digest(format!("tx{i}").as_bytes()).to_vec()).collect();
+            let root = compute_merkle_root(&txs);
+            for i in 0..n {
+                let proof = generate_merkle_proof(&txs, i);
+                let compressed = CompressedMerkleProof::from_proof(&txs[i], i, &proof);
+                let decoded = CompressedMerkleProof::from_bytes(&compressed.to_bytes())
+                    .unwrap_or_else(|| panic!("n={n} i={i}: compressed proof must round-trip"));
+                assert_eq!(decoded.siblings, compressed.siblings);
+                assert_eq!(decoded.flags, compressed.flags);
+                assert!(decoded.verify(&txs[i], i, &root));
+            }
+        }
+
+        // Guard: the loop above must actually exercise empty siblings.
+        let txs: Vec<Vec<u8>> =
+            (0..3).map(|i| digest(format!("tx{i}").as_bytes()).to_vec()).collect();
+        assert!(generate_merkle_proof(&txs, 2).iter().any(Vec::is_empty));
+
+        // Trailing garbage is rejected.
+        let proof = generate_merkle_proof(&txs, 0);
+        let compressed = CompressedMerkleProof::from_proof(&txs[0], 0, &proof);
+        let mut bytes = compressed.to_bytes();
+        bytes.push(0xAA);
+        assert!(CompressedMerkleProof::from_bytes(&bytes).is_none());
     }
 }
