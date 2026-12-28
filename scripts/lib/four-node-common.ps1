@@ -15,7 +15,10 @@ function Set-KanariFourNodeEnv {
         $KeystorePath = 'C:\Users\TaroPukpui\.kanari\kanari_config\kanari.keystore'
     }
     if ([string]::IsNullOrWhiteSpace($Password)) {
-        $Password = '***REMOVED-SECRET***'
+        $Password = $env:KANARI_LOAD_PASSWORD
+    }
+    if ([string]::IsNullOrWhiteSpace($Password)) {
+        throw 'Keystore password is required: pass -Password or set KANARI_LOAD_PASSWORD (no shared default is embedded).'
     }
 
     $env:KANARI_KEYSTORE_PATH = $KeystorePath
