@@ -38,9 +38,30 @@ impl BlockchainEngine {
     }
 
     /// Returns the current SMT (Sparse Merkle Tree) status with optional diagnostics.
+    ///
+    /// An audit recomputes the canonical state root from live state and
+    /// compares it against the latest checkpoint's committed root (`consistent`
+    /// / `consistency_error`). Without a persisted SMT in the runtime this is
+    /// the meaningful root check the endpoint exists for.
     pub fn smt_status(&self, audit: bool) -> Result<SmtStatusResponse> {
         let diagnostics = self.state_read().smt_diagnostics(audit)?;
         let stats = self.try_get_stats()?;
+        let (audit_performed, consistent, consistency_error) = if audit {
+            let normalize = |hash: &str| hash.trim().trim_start_matches("0x").to_ascii_lowercase();
+            let matches = normalize(&diagnostics.effective_root) == normalize(&stats.state_root);
+            (
+                true,
+                Some(matches),
+                (!matches).then(|| {
+                    format!(
+                        "computed state root {} does not match latest checkpoint root {}",
+                        diagnostics.effective_root, stats.state_root
+                    )
+                }),
+            )
+        } else {
+            (false, None, None)
+        };
         Ok(SmtStatusResponse {
             height: stats.height,
             checkpoint_state_root: stats.state_root,
@@ -54,10 +75,10 @@ impl BlockchainEngine {
             runtime_schema_version: diagnostics.runtime_schema_version,
             expected_runtime_schema_version: diagnostics.expected_runtime_schema_version,
             audit_requested: diagnostics.audit_requested,
-            audit_performed: diagnostics.audit_performed,
+            audit_performed,
             persisted_leaf_count: diagnostics.persisted_leaf_count,
-            consistent: diagnostics.consistent,
-            consistency_error: diagnostics.consistency_error,
+            consistent,
+            consistency_error,
         })
     }
 
@@ -76,24 +97,14 @@ impl BlockchainEngine {
         }
 
         let state = self.state_read();
-        let snapshot = state.try_canonical_state_snapshot()?;
-
-        let mut entries = Vec::with_capacity(effective_limit);
-        for (key, value) in snapshot {
-            if entries.len() >= effective_limit {
-                break;
-            }
-
-            let key_str = String::from_utf8_lossy(&key).into_owned();
-            if let Some(prefix) = prefix
-                && !key_str.starts_with(prefix)
-            {
-                continue;
-            }
-
-            entries.push(CanonicalStateEntry { key: key_str, value: hex::encode(value) });
-        }
-
+        let entries = state
+            .try_canonical_state_entries_limit(effective_limit, prefix.map(str::as_bytes))?
+            .into_iter()
+            .map(|(key, value)| CanonicalStateEntry {
+                key: String::from_utf8_lossy(&key).into_owned(),
+                value: hex::encode(value),
+            })
+            .collect();
         Ok(entries)
     }
 
@@ -137,10 +148,17 @@ impl BlockchainEngine {
             MAX_REMOTE_SNAPSHOT_ENTRIES
         );
 
-        let local_entries = self.canonical_state_snapshot_entries(None, None)?;
-        let local_map = local_entries
-            .iter()
-            .map(|entry| (entry.key.clone(), entry.value.clone()))
+        // Compare against the FULL local snapshot. The entry cap on the RPC
+        // response is a payload-size guard, not a statement about local state:
+        // applying it here reported a false "missing on left" divergence for
+        // every remote entry past the cap once local state grew larger. The
+        // state layer materializes the snapshot either way, so this adds no
+        // memory.
+        let local_map = self
+            .state_read()
+            .try_canonical_state_snapshot()?
+            .into_iter()
+            .map(|(key, value)| (String::from_utf8_lossy(&key).into_owned(), hex::encode(value)))
             .collect::<BTreeMap<_, _>>();
         let remote_map = req
             .entries
@@ -256,28 +274,60 @@ impl BlockchainEngine {
 
     /// Attempts to return full blockchain statistics, propagating any errors.
     pub fn try_get_stats(&self) -> Result<BlockchainStats> {
-        let state = self.state_read();
-        let chain = self.blockchain_read();
+        // Snapshot the state and release its lock before the O(state) scans
+        // below: holding the live read guard would stall checkpoint writes for
+        // the whole owner/supply walk (the clone shares the canonical store and
+        // sees a consistent overlay snapshot).
+        let state = {
+            let live = self.state_read();
+            live.clone()
+        };
         let pending_transactions = self.pending_transaction_len();
 
         // Stored epoch state, advanced at checkpoint commit — the same
         // value execution stamps into `tx_context::epoch` and admission
         // uses for zkLogin expiry.
-        let height = chain.height();
-        let epoch = chain.epoch();
+        let (
+            height,
+            epoch,
+            epoch_start_timestamp_ms,
+            epoch_duration_ms,
+            total_blocks,
+            total_transactions,
+            state_root,
+        ) = {
+            let chain = self.blockchain_read();
+            (
+                chain.height(),
+                chain.epoch(),
+                chain.epoch_start_timestamp_ms(),
+                chain.epoch_duration_ms(),
+                chain.dag_checkpoints.len(),
+                chain.get_transaction_count(),
+                hex::encode(&chain.latest_checkpoint().state_root),
+            )
+        };
         Ok(BlockchainStats {
             height,
             epoch,
-            epoch_start_timestamp_ms: chain.epoch_start_timestamp_ms(),
-            epoch_duration_ms: chain.epoch_duration_ms(),
+            epoch_start_timestamp_ms,
+            epoch_duration_ms,
             committee_authorities: self.effective_committee(epoch).0,
-            total_blocks: chain.dag_checkpoints.len(),
-            total_transactions: chain.get_transaction_count(),
+            total_blocks,
+            total_transactions,
             pending_transactions,
             total_owners: state.try_owner_count()?,
             total_supply: state.issued_supply_for_token(GAS_COIN)?,
-            state_root: hex::encode(&chain.latest_checkpoint().state_root),
+            state_root,
         })
+    }
+
+    /// Lifetime committed transaction count. O(1): the chain keeps a
+    /// persisted counter, so callers that only need the count do not have to
+    /// walk history (or pay for the owner/supply scans in [`Self::try_get_stats`]).
+    #[must_use]
+    pub fn transaction_count(&self) -> usize {
+        self.blockchain_read().get_transaction_count()
     }
 
     fn build_owner_info(
@@ -345,7 +395,7 @@ impl BlockchainEngine {
             id,
             owner: format!("{:#x}", obj.owner),
             owner_kind: obj.owner_kind,
-            type_: obj.type_,
+            type_: obj.type_name,
             data: obj.data,
             version: obj.version,
             digest: Some(digest),
@@ -361,6 +411,31 @@ impl BlockchainEngine {
         min_version: Option<u64>,
         max_version: Option<u64>,
     ) -> Result<Vec<ObjectInfo>> {
+        self.query_objects_paged(
+            owner,
+            owner_kind,
+            object_type,
+            min_version,
+            max_version,
+            None,
+            None,
+        )
+        .map(|(objects, _)| objects)
+    }
+
+    /// [`Self::query_objects`] with page size and cursor. Returns the page and
+    /// the cursor for the next page (`None` when exhausted).
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_objects_paged(
+        &self,
+        owner: Option<&str>,
+        owner_kind: Option<RpcObjectOwnerKindFilter>,
+        object_type: Option<&str>,
+        min_version: Option<u64>,
+        max_version: Option<u64>,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<ObjectInfo>, Option<String>)> {
         let state = self.state_read();
         // Lenient: the zero address owns every shared system object and
         // must stay queryable through this read path.
@@ -372,17 +447,25 @@ impl BlockchainEngine {
             }
             RpcObjectOwnerKindFilter::Immutable => ObjectOwnerKind::Immutable,
         });
-        Ok(state
-            .query_objects(
-                owner_addr,
-                owner_kind_filter.as_ref(),
-                object_type,
-                min_version,
-                max_version,
-            )?
-            .into_iter()
-            .map(|(id, obj)| Self::object_info_from_created_object(id, obj))
-            .collect())
+        let page = state.query_objects_paged(
+            owner_addr,
+            owner_kind_filter.as_ref(),
+            object_type,
+            min_version,
+            max_version,
+            limit,
+            cursor,
+        )?;
+        let next_cursor = match (limit, page.last()) {
+            (Some(limit), Some((id, _))) if page.len() >= limit => Some(id.clone()),
+            _ => None,
+        };
+        Ok((
+            page.into_iter()
+                .map(|(id, obj)| Self::object_info_from_created_object(id, obj))
+                .collect(),
+            next_cursor,
+        ))
     }
 
     /// Returns an object matching the given object reference, or None if not found.
@@ -406,19 +489,33 @@ impl BlockchainEngine {
     }
 
     /// Returns the bytecode of a module at the given address, or None if not found.
+    ///
+    /// Panics if the store read fails; callers that can report an error (the
+    /// RPC layer) must use [`Self::try_get_module_bytecode`].
     #[must_use]
     pub fn get_module_bytecode(&self, address: &str, module_name: &str) -> Option<Vec<u8>> {
+        self.try_get_module_bytecode(address, module_name)
+            .invariant(format!("failed to load module bytecode for {address}::{module_name}"))
+    }
+
+    /// Fallible form of [`Self::get_module_bytecode`]: a store read error is
+    /// returned to the caller instead of panicking a request thread.
+    pub fn try_get_module_bytecode(
+        &self,
+        address: &str,
+        module_name: &str,
+    ) -> Result<Option<Vec<u8>>> {
         use move_core_types::identifier::Identifier;
 
         let addr = match KanariAddress::parse_to_account_address(address) {
             Ok(a) => a,
-            Err(_) => return None,
+            Err(_) => return Ok(None),
         };
 
         // Validate the module name parses as an identifier (same gate the
         // runtime cache path applied) before building the storage key.
         if Identifier::new(module_name).is_err() {
-            return None;
+            return Ok(None);
         }
 
         // Single authoritative source: canonical engine state. Runtime
@@ -428,7 +525,7 @@ impl BlockchainEngine {
         let key = kanari_adapter::storage::keys::module_key(&addr, module_name);
         self.state_read()
             .load_internal::<Vec<u8>>(key.as_bytes())
-            .invariant(format!("failed to load module bytecode for {address}::{module_name}"))
+            .with_context(|| format!("failed to load module bytecode for {address}::{module_name}"))
     }
 
     /// Lists all deployed modules as (address, `module_name`) pairs.
@@ -609,9 +706,16 @@ impl BlockchainEngine {
         );
 
         if checkpoint.sequence <= stats.height {
-            let local = self.get_checkpoint_sync(checkpoint.sequence)?.ok_or_else(|| {
-                anyhow::anyhow!("Missing local checkpoint #{}", checkpoint.sequence)
-            })?;
+            let Some(local) = self.get_checkpoint_sync(checkpoint.sequence)? else {
+                // Already committed but evicted from the retained window:
+                // there is nothing to compare and nothing to apply, so a peer
+                // rebroadcasting it is a no-op, not an error.
+                log::debug!(
+                    "[SYNC] Checkpoint #{} already committed (evicted from window); ignoring",
+                    checkpoint.sequence
+                );
+                return Ok(());
+            };
             anyhow::ensure!(
                 local.checkpoint.hash()? == checkpoint.hash()?,
                 "Conflicting checkpoint #{}",
@@ -635,7 +739,32 @@ impl BlockchainEngine {
         type_args: &[String],
         args: &[Vec<u8>],
         object_inputs: &[kanari_types::transaction::ObjectInput],
+        sender: Option<&str>,
     ) -> Result<serde_json::Value> {
+        // A view call must not become an unauthenticated object reader.
+        // Shared/immutable objects are public; an address-owned object is
+        // readable only by its owner.
+        let sender = sender.map(KanariAddress::parse_to_account_address).transpose()?;
+        {
+            let state = self.state_read();
+            for input in object_inputs {
+                let Some(stored) = state.get_object(&input.object_ref.object_id)? else {
+                    anyhow::bail!(
+                        "View object input {} does not exist",
+                        input.object_ref.object_id
+                    );
+                };
+                if let ObjectOwnerKind::AddressOwner(owner) = stored.owner_kind {
+                    let owner = KanariAddress::parse_to_account_address(&owner)?;
+                    anyhow::ensure!(
+                        sender == Some(owner),
+                        "View object input {} is owned by {}, not the sender",
+                        input.object_ref.object_id,
+                        owner.to_hex_literal()
+                    );
+                }
+            }
+        }
         let runtime = &self.runtime_pool[0];
         runtime.execute_view_function(
             package_addr,

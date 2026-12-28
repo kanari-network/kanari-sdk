@@ -19,7 +19,6 @@ use kanari_crypto::signatures::zk_authenticator::{
     record_zklogin_admission, set_zklogin_chain_epoch,
 };
 use kanari_crypto::{BatchVerificationItem, verify_batch_with_curve};
-use kanari_types::env::env_flag;
 
 /// Durable pending-transaction keys in the chain store. Accepted mempool
 /// entries are persisted under this prefix and removed on commit/eviction,
@@ -171,11 +170,14 @@ impl BlockchainEngine {
         if signed_txs.is_empty() {
             return Ok(Vec::new());
         }
-        let profile = env_flag("KANARI_MEMPOOL_ADMISSION_PROFILE");
+        let profile = Self::env_flag_enabled("KANARI_MEMPOOL_ADMISSION_PROFILE");
         let started_at = std::time::Instant::now();
 
         if self.is_far_behind_observed_network() {
-            let local = self.get_stats().height;
+            // Fallible read: a store error must reject admission with an error,
+            // not panic the request thread.
+            let local =
+                self.try_get_stats().context("Failed to read chain stats during admission")?.height;
             let observed = self.observed_network_height();
             anyhow::bail!(
                 "Node is catching up with network (local_height={local}, observed_height={observed}); retry after sync"
@@ -355,6 +357,23 @@ impl BlockchainEngine {
         // Account sequence is intentionally not a consensus admission rule. Object refs,
         // gas refs, and duplicate transaction hashes are the canonical replay/double-spend guards.
         let mut mempool = self.mempool_write();
+        // Close the TOCTOU with the pre-lock committed check above: a checkpoint
+        // may have committed and drained one of these transactions between that
+        // check and this lock. The durable index is written before the mempool
+        // drain, so re-checking it here (store only, no blockchain lock) is
+        // authoritative without risking lock-order inversion.
+        let committed_under_lock = {
+            let hashes = verified_txs.iter().map(|item| item.tx_hash.clone()).collect::<Vec<_>>();
+            let committed = self
+                .transaction_index_has_committed(&hashes)
+                .context("Failed to recheck committed transactions under the mempool lock")?;
+            verified_txs
+                .iter()
+                .zip(committed)
+                .filter(|(_, is_committed)| *is_committed)
+                .map(|(item, _)| item.tx_hash.clone())
+                .collect::<AHashSet<_>>()
+        };
         if mempool.pending_txs.len().saturating_add(batch_size) > MAX_MEMPOOL_SIZE {
             anyhow::bail!("Mempool is currently full. Please try again later.");
         }
@@ -363,6 +382,11 @@ impl BlockchainEngine {
         }
         let mut batch_hashes = AHashSet::with_capacity(batch_size);
         let mut accepted_hashes = Vec::with_capacity(batch_size);
+        // zkLogin admissions are recorded only after every transaction in the
+        // batch passed all checks (see below): recording inside this loop
+        // would lock valid transactions out of resubmission for the replay
+        // TTL when a later transaction rejects the batch.
+        let mut zklogin_hashes: Vec<Vec<u8>> = Vec::new();
         let mut accepted_counts_by_sender = ahash::AHashMap::new();
         let mut accepted_counts_by_access = ahash::AHashMap::new();
         let mut accepted_counts_by_primary_access = ahash::AHashMap::new();
@@ -383,7 +407,7 @@ impl BlockchainEngine {
                 let tx_hash_hex = hex::encode(tx_hash);
                 anyhow::bail!("Transaction {tx_hash_hex} already in pending pool");
             }
-            if executed_hashes.contains(tx_hash) {
+            if executed_hashes.contains(tx_hash) || committed_under_lock.contains(tx_hash) {
                 let tx_hash_hex = hex::encode(tx_hash);
                 anyhow::bail!("Transaction {tx_hash_hex} already executed");
             }
@@ -429,15 +453,11 @@ impl BlockchainEngine {
                 );
             }
 
-            // zkLogin: record admission only after all checks (lane,
-            // congestion) have passed so a valid tx rejected for capacity
-            // reasons is not locked out of resubmission.
-            if let Some((CurveType::ZkLogin, _)) = KeyPair::parse_tagged_address(tagged_sender)
-                && !record_zklogin_admission(tx_hash)
-            {
-                anyhow::bail!(
-                    "Signature verification failed: zkLogin replay (transaction already admitted within the replay TTL)"
-                );
+            // zkLogin: remember the admission here; it is recorded only after
+            // the whole batch passed every check, so a valid tx rejected for
+            // capacity reasons is not locked out of resubmission.
+            if let Some((CurveType::ZkLogin, _)) = KeyPair::parse_tagged_address(tagged_sender) {
+                zklogin_hashes.push(tx_hash.clone());
             }
             accepted_hashes.push(tx_hash.clone());
             // get_mut-or-insert avoids cloning the key on the (common) hit path.
@@ -477,15 +497,39 @@ impl BlockchainEngine {
 
         let accepted_at = std::time::Instant::now();
 
+        // Record zkLogin admissions before anything becomes durable. The
+        // replay guard has no rollback, so this ordering has one bounded cost:
+        // if the persistence write below fails, these hashes stay admitted for
+        // the replay TTL (fail-closed, resubmission is refused). The reverse
+        // order is worse: a replayed batch was already written to disk and
+        // reappears in the pool after a restart even though admission rejected
+        // it.
+        for tx_hash in &zklogin_hashes {
+            if !record_zklogin_admission(tx_hash) {
+                anyhow::bail!(
+                    "Signature verification failed: zkLogin replay (transaction already admitted within the replay TTL)"
+                );
+            }
+        }
+
         // Persist accepted transactions before they become visible in the
         // in-memory pool, so admission is atomic with durability: a crash
-        // after this point reloads exactly what was accepted here.
+        // after this point reloads exactly what was accepted here. One write
+        // batch keeps the persisted set atomic with the in-memory commit (a
+        // partial per-tx save could leave entries on disk for a batch the
+        // caller was told had failed).
         if let Some(store) = &self.persistent_store {
+            let mut updates = Vec::with_capacity(verified_txs.len());
             for item in &verified_txs {
-                store
-                    .save(&pending_tx_key(&item.tx_hash), &(&item.signed_tx, &metadata))
-                    .context("Failed to persist pending transaction")?;
+                updates.push((
+                    pending_tx_key(&item.tx_hash),
+                    bcs::to_bytes(&(&item.signed_tx, &metadata))
+                        .context("Failed to encode pending transaction")?,
+                ));
             }
+            store
+                .apply_raw_changes(&updates, &[])
+                .context("Failed to persist pending transactions")?;
         }
 
         // Commit admission and all derived indexes under the same lock used for checks.

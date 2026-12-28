@@ -98,13 +98,25 @@ impl super::BlockchainEngine {
     pub(super) fn dag_engine_instance(&self) -> Result<DagEngine> {
         let mut dag_engine_guard =
             self.dag_engine.write().invariant("DAG engine lock poisoned while initializing");
+        let current_epoch = self.blockchain_read().epoch();
+        // A committee rotation detected by an inner DAG clone publishes the
+        // new epoch here: drop the cached instance so it rebuilds with the new
+        // roster. Only safe with an epoch-tagged WAL (a fresh directory per
+        // epoch), which is exactly when rotation can happen.
+        if dag_engine_guard.is_some()
+            && self.epoch_committees_active()
+            && self.dag_engine_epoch.load(std::sync::atomic::Ordering::Acquire) != current_epoch
+        {
+            *dag_engine_guard = None;
+        }
         if dag_engine_guard.is_none() {
             let signing_key = self.consensus_signing_key.clone().ok_or_else(|| {
                 anyhow::anyhow!(
                     "DAG consensus requires an explicit signing key. Call set_consensus_signing_key() before producing or syncing DAG vertices."
                 )
             })?;
-            let epoch = self.blockchain_read().epoch();
+            let epoch = current_epoch;
+            self.dag_engine_epoch.store(epoch, std::sync::atomic::Ordering::Release);
             let (authorities, public_keys) = self.effective_committee(epoch);
             let wal_epoch_tagged = self.epoch_committees_active();
             if wal_epoch_tagged && !authorities.iter().any(|a| a == &self.authority_id) {

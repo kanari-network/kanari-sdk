@@ -168,17 +168,10 @@ impl super::BlockchainEngine {
         // the state is committed. Applying the same full object inventory scan
         // here would make every checkpoint validate twice, so neither scan is
         // removed from the boundary — the duplicate one is.
-        let validate_result = if structured_fast_apply {
-            let validate_owned_fastpath =
-                Self::env_flag_enabled("KANARI_VALIDATE_OWNED_FASTPATH_SUPPLY");
-            if validate_owned_fastpath {
-                apply_result.map(|_| ()).and_then(|()| candidate.validate_no_lost_tokens_cached())
-            } else {
-                apply_result.map(|_| ())
-            }
-        } else {
-            apply_result.map(|_| ())
-        };
+        // The strict supply boundary (`prepare_checkpoint_state_inner`) validates
+        // the exact candidate after this executor returns, so no duplicate
+        // in-executor scan is kept here.
+        let validate_result = apply_result.map(|_| ());
         let validated_at = std::time::Instant::now();
         if validate_result.is_err() {
             return self.execute_tx_waves_deterministic_parallel_with_effects(

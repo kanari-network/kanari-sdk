@@ -18,8 +18,7 @@ use kanari_types::address::{Address as KanariAddress, GenesisAddresses};
 use kanari_types::coin::CoinModule;
 use kanari_types::collection::CollectionModule;
 use kanari_types::env::{
-    env_flag, env_flag_default_true, env_u64_interval, env_u64_positive, env_u64_positive_opt,
-    env_usize_positive,
+    env_flag, env_u64_interval, env_u64_positive, env_u64_positive_opt, env_usize_positive,
 };
 use kanari_types::epoch_state::EpochCommittee;
 use kanari_types::error::KanariUnwrapExt;
@@ -136,8 +135,12 @@ pub struct StateSnapshot {
 }
 
 mod bootstrap;
+#[path = "engine/config.rs"]
+mod config;
+pub use config::EngineConfig;
 #[path = "engine/query/queries.rs"]
 mod queries;
+
 #[path = "engine/runtime/runtime_guards.rs"]
 mod runtime_guards;
 
@@ -250,6 +253,11 @@ pub struct BlockchainEngine {
     pub state: Arc<RwLock<StateManager>>,
     mempool: Arc<RwLock<MempoolState>>,
     invalid_pending_drop_count: Arc<AtomicU64>,
+    /// Block-STM incarnation re-executions (validation failures), exported
+    /// as a Prometheus counter for estimation/observability.
+    blockstm_reexecuted_txs: Arc<AtomicU64>,
+    /// Block-STM serial retries after the re-execution cap.
+    blockstm_serial_retry_txs: Arc<AtomicU64>,
     pub persistent_store: Option<Arc<PersistentStore>>,
     /// Deployment genesis addresses fixed at genesis creation (dev supply
     /// recipient + DAO fee collector). Persisted in the chain store for
@@ -262,6 +270,9 @@ pub struct BlockchainEngine {
     pub proof_cache: Arc<RwLock<ProofCache>>,
     // DAG engine for high-throughput consensus (lazy-initialized)
     dag_engine: Arc<RwLock<Option<DagEngine>>>,
+    /// Epoch the cached DAG engine was built for (shared with DAG clones, so
+    /// a rotation on the inner clone triggers an outer rebuild).
+    dag_engine_epoch: Arc<std::sync::atomic::AtomicU64>,
     // Authority ID for this node (used in DAG mode)
     authority_id: String,
     // List of all authorities (validators) in the network

@@ -16,6 +16,13 @@ use kanari_types::transaction::{
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 
+/// Execution/consensus protocol version committed by checkpoints produced by
+/// this binary. Version 3 selects the object-address fee-coin UID and the
+/// Sui-style additive framework layout. Older checkpoints are not replayed:
+/// their execution semantics differ, so a replay would silently compute a
+/// different state root. Operators must resync from genesis or a snapshot.
+pub const EXECUTION_PROTOCOL_VERSION: u8 = 3;
+
 /// A canonical checkpoint committed to the blockchain.
 ///
 /// Checkpoints are the kanari-level abstraction that groups DAG vertices
@@ -53,7 +60,7 @@ impl Checkpoint {
         T: Into<Arc<[SignedTransaction]>>,
     {
         Self {
-            hash_version: 2,
+            hash_version: EXECUTION_PROTOCOL_VERSION,
             sequence,
             vertices,
             transactions: transactions.into(),
@@ -88,6 +95,20 @@ impl Checkpoint {
     {
         self.object_graph_edges = object_graph_edges.into();
         self
+    }
+
+    /// Refuse checkpoints produced under different execution semantics.
+    /// Genesis (sequence 0) is exempt: it is the anchor, not re-executed work.
+    pub fn require_current_protocol(&self) -> Result<()> {
+        if self.sequence > 0 && self.hash_version != EXECUTION_PROTOCOL_VERSION {
+            anyhow::bail!(
+                "Checkpoint {} uses protocol version {}, but this binary executes version {}. Resync from genesis or a snapshot instead of replaying legacy state.",
+                self.sequence,
+                self.hash_version,
+                EXECUTION_PROTOCOL_VERSION
+            );
+        }
+        Ok(())
     }
 
     pub fn hash(&self) -> Result<Vec<u8>> {

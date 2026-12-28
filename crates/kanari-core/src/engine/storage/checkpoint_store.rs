@@ -228,6 +228,9 @@ impl super::BlockchainEngine {
             Self::epoch_state_key(),
             &(chain.epoch(), chain.epoch_start_timestamp_ms(), chain.epoch_duration_ms()),
         )?;
+        // Persisted separately from the (RocksDB-optional) Blockchain blob so
+        // the lifetime count survives pruning and restart.
+        store.save(Self::transaction_count_key(), &(chain.get_transaction_count() as u64))?;
 
         if Self::persist_blockchain_json_snapshot_enabled(store) {
             let mut slim = chain.clone();
@@ -255,7 +258,7 @@ impl super::BlockchainEngine {
     /// Delete old transaction payloads while retaining checkpoint metadata and
     /// transaction hash indexes. The retained hash index remains the permanent
     /// replay guard even when an archival node no longer serves the payload.
-    pub(super) fn prune_transaction_payloads(store: &PersistentStore, through: u64) -> Result<()> {
+    pub(crate) fn prune_transaction_payloads(store: &PersistentStore, through: u64) -> Result<()> {
         if through == 0 {
             return Ok(());
         }
@@ -267,6 +270,27 @@ impl super::BlockchainEngine {
         let mut pruned_hashes = HashSet::new();
         for sequence in previous.saturating_add(1)..=through {
             if let Some(transactions) = Self::load_checkpoint_transactions(store, sequence)? {
+                // Record the checkpoint hash before deleting the payload:
+                // recovery recomputes hashes from transactions, so without
+                // this record the next checkpoint's prev-hash check could
+                // never pass after a restart.
+                if let Some(mut checkpoint) = Self::load_checkpoint_metadata(store, sequence)? {
+                    checkpoint.transactions = transactions.clone();
+                    match checkpoint.hash() {
+                        Ok(hash) => {
+                            store.save(&Self::pruned_checkpoint_hash_key(sequence), &hash)?;
+                        }
+                        Err(error) => {
+                            // Never delete payloads whose checkpoint hash was
+                            // not recorded: recovery could no longer validate
+                            // the next checkpoint's prev-hash and would refuse
+                            // to boot. Abort the prune instead of continuing.
+                            return Err(error).with_context(|| {
+                                format!("Could not hash checkpoint {sequence} before pruning it")
+                            });
+                        }
+                    }
+                }
                 for tx in transactions.iter() {
                     let hash = tx.transaction_hash().to_vec();
                     store.delete(&Self::transaction_payload_key(&hash))?;

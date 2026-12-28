@@ -130,7 +130,7 @@ fn pinned_genesis_manifests_use_canonical_object_root() {
         // requires a deliberate genesis rebuild + DB reset decision.
         assert_eq!(
             manifest.genesis_state_root,
-            "99a9d767e389b293402b8259841edf8499ab2349c1bf5bd16978fddcbe0fa7a2",
+            "22d8ca232795b547f72ccd438ba24bcbf200016b0fc79c65cce9baf517dc43dc",
             "{network}: genesis root must stay pinned for DB continuity"
         );
         assert!(

@@ -176,16 +176,14 @@ impl super::BlockchainEngine {
         };
 
         // Owned-fastpath prepare already executed conflict-free txs with
-        // cached supply validation inside the executor. Skip the redundant full
-        // canonical supply scan at finalize by default; periodic strict audits
-        // still run via maybe_audit_owned_fastpath_checkpoint.
-        let strict_finalize = Self::env_flag_enabled("KANARI_OWNED_FASTPATH_STRICT_FINALIZE");
+        // cached supply validation inside the executor. Always run the full
+        // canonical supply scan at finalize; periodic strict audits still
+        // run via maybe_audit_owned_fastpath_checkpoint.
         self.apply_prepared_checkpoint(
             checkpoint,
             prepared.state,
-            prepared.smt_changes,
             requires_runtime_side_effect_persistence,
-            strict_finalize,
+            true,
         )?;
         self.maybe_audit_owned_fastpath_checkpoint(checkpoint_info.sequence)?;
         let applied_at = std::time::Instant::now();
@@ -292,11 +290,14 @@ impl super::BlockchainEngine {
             state: self.state.clone(),
             mempool: self.mempool.clone(),
             invalid_pending_drop_count: self.invalid_pending_drop_count.clone(),
+            blockstm_reexecuted_txs: self.blockstm_reexecuted_txs.clone(),
+            blockstm_serial_retry_txs: self.blockstm_serial_retry_txs.clone(),
             persistent_store: self.persistent_store.clone(),
             genesis_addresses: self.genesis_addresses,
             runtime_pool: self.runtime_pool.clone(),
             proof_cache: self.proof_cache.clone(),
             dag_engine: Arc::new(RwLock::new(None)),
+            dag_engine_epoch: self.dag_engine_epoch.clone(),
             authority_id: self.authority_id.clone(),
             authorities: self.authorities.clone(),
             consensus_signing_key: self.consensus_signing_key.clone(),
@@ -479,12 +480,38 @@ impl super::BlockchainEngine {
             local_in_committee = next.authorities.iter().any(|a| a == &self.authority_id),
             "Epoch committee rotation: rebuilding DAG consensus for the new epoch roster"
         );
+        // This runs on the DAG engine's inner clone, whose own cache is
+        // always empty. Publish the epoch so the outer engine rebuilds the
+        // cached instance on its next use (see `dag_engine_instance`).
+        self.dag_engine_epoch.store(new_epoch, std::sync::atomic::Ordering::Release);
         self.clear_dag_engine_cache();
     }
 
     /// Exports consensus metrics in Prometheus text format.
     pub fn export_consensus_metrics_prometheus(&self) -> Result<String> {
         let invalid_pending_drop_count = self.invalid_pending_drop_count.load(Ordering::Relaxed);
+        let blockstm_reexecuted = self.blockstm_reexecuted_txs.load(Ordering::Relaxed);
+        let blockstm_serial_retry = self.blockstm_serial_retry_txs.load(Ordering::Relaxed);
+        let pending_txs = self.pending_transaction_len();
+        let pruned_through = self
+            .persistent_store
+            .as_ref()
+            .and_then(|store| store.load::<u64>(Self::history_pruned_through_key()).ok().flatten())
+            .unwrap_or(0);
+        let blockstm_metrics = format!(
+            "# HELP blockstm_reexecuted_txs_total Block-STM incarnations re-executed after failed validation\n\
+             # TYPE blockstm_reexecuted_txs_total counter\n\
+             blockstm_reexecuted_txs_total {blockstm_reexecuted}\n\
+             # HELP blockstm_serial_retry_txs_total Block-STM transactions retried serially after the re-execution cap\n\
+             # TYPE blockstm_serial_retry_txs_total counter\n\
+             blockstm_serial_retry_txs_total {blockstm_serial_retry}\n\
+             # HELP mempool_pending_txs Transactions waiting in the mempool\n\
+             # TYPE mempool_pending_txs gauge\n\
+             mempool_pending_txs {pending_txs}\n\
+             # HELP history_pruned_through_checkpoint Highest checkpoint whose payloads were pruned\n\
+             # TYPE history_pruned_through_checkpoint gauge\n\
+             history_pruned_through_checkpoint {pruned_through}\n"
+        );
         let dag_engine_guard = self
             .dag_engine
             .read()
@@ -492,7 +519,7 @@ impl super::BlockchainEngine {
 
         if let Some(dag_engine) = dag_engine_guard.as_ref() {
             return Ok(format!(
-                "{}# HELP dropped_invalid_pending_tx_total Total invalid pending transactions dropped after deterministic execution failure\n\
+                "{}{blockstm_metrics}# HELP dropped_invalid_pending_tx_total Total invalid pending transactions dropped after deterministic execution failure\n\
                  # TYPE dropped_invalid_pending_tx_total counter\n\
                  dropped_invalid_pending_tx_total {}\n",
                 dag_engine.metrics_prometheus(),
@@ -501,7 +528,7 @@ impl super::BlockchainEngine {
         }
 
         Ok(format!(
-            "# HELP dropped_invalid_pending_tx_total Total invalid pending transactions dropped after deterministic execution failure\n\
+            "{blockstm_metrics}# HELP dropped_invalid_pending_tx_total Total invalid pending transactions dropped after deterministic execution failure\n\
              # TYPE dropped_invalid_pending_tx_total counter\n\
              dropped_invalid_pending_tx_total {invalid_pending_drop_count}\n",
         ))

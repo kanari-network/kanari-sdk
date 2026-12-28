@@ -5,9 +5,8 @@
 //! This module provides functions for detecting conflicts between state access sets and scheduling changeset applications in a dependency-aware manner.
 //! The functions in this module are used by the blockchain engine to ensure that changesets are applied in a way that respects dependencies and avoids conflicts, while also allowing for efficient batching of changeset applications.
 use super::{
-    ChangeSet, CoinModule, CollectionModule, DEFAULT_DEPENDENCY_APPLY_BATCH_CAP,
-    DEFAULT_MAX_OWNED_FAST_CHECKPOINT_TRANSACTIONS, GAS_COIN, Result, SignedTransaction,
-    StateAccessSet, StateManager, env_flag_default_true, env_usize_positive,
+    ChangeSet, CoinModule, CollectionModule, DEFAULT_DEPENDENCY_APPLY_BATCH_CAP, GAS_COIN, Result,
+    SignedTransaction, StateAccessSet, StateManager, env_usize_positive,
 };
 
 impl super::BlockchainEngine {
@@ -44,8 +43,8 @@ impl super::BlockchainEngine {
                 // the generic object apply so index, version and access-fence
                 // updates cannot be skipped by the native fast path.
                 && !changeset.created_objects.iter().any(|(_, object)| {
-                    CoinModule::treasury_cap_token_type(&object.type_).is_some()
-                        || CollectionModule::is_nft_cap_type(&object.type_)
+                    CoinModule::treasury_cap_token_type(&object.type_name).is_some()
+                        || CollectionModule::is_nft_cap_type(&object.type_name)
                 })
                 && changeset.shared_inputs.is_empty()
                 && changeset.immutable_inputs.is_empty()
@@ -112,11 +111,6 @@ impl super::BlockchainEngine {
         // controls local batch boundaries: batches are applied sequentially in
         // canonical index order, so it cannot change roots or tx ordering.
         env_usize_positive("KANARI_DEPENDENCY_APPLY_BATCH_CAP", DEFAULT_DEPENDENCY_APPLY_BATCH_CAP)
-            .max(DEFAULT_MAX_OWNED_FAST_CHECKPOINT_TRANSACTIONS)
-    }
-
-    pub(super) fn dependency_apply_scheduler_enabled() -> bool {
-        env_flag_default_true("KANARI_DEPENDENCY_APPLY_SCHEDULER")
     }
 
     pub(super) fn extend_access_set(target: &mut StateAccessSet, source: &StateAccessSet) {
@@ -130,9 +124,6 @@ impl super::BlockchainEngine {
     ) -> Vec<Vec<usize>> {
         if changesets.is_empty() {
             return Vec::new();
-        }
-        if !Self::dependency_apply_scheduler_enabled() {
-            return vec![(0..changesets.len()).collect()];
         }
 
         let batch_cap = Self::dependency_apply_batch_cap();

@@ -388,13 +388,10 @@ fn attack_supply_invariant_checked_on_checkpoint_finalize() {
 #[test]
 fn attack_runtime_health_fail_fast_strict_for_non_local() {
     // strict_guard_required defaults to true for non-local networks.
-    assert!(strict_guard_required("mainnet", None));
-    assert!(strict_guard_required("testnet", None));
-    assert!(!strict_guard_required("local", None));
-    assert!(!strict_guard_required("test", None));
-    // override can force.
-    assert!(strict_guard_required("local", Some("true")));
-    assert!(!strict_guard_required("mainnet", Some("false")));
+    assert!(strict_guard_required("mainnet"));
+    assert!(strict_guard_required("testnet"));
+    assert!(!strict_guard_required("local"));
+    assert!(!strict_guard_required("test"));
 }
 
 #[test]
@@ -779,7 +776,7 @@ fn attack_stale_object_version_tx_fails_at_execution() {
                 owner_kind: object.owner_kind,
                 uid: None,
                 id: None,
-                type_: object.type_,
+                type_name: object.type_name,
                 data: object.data,
                 version: 2,
             },
