@@ -14,7 +14,7 @@ use move_vm_types::{
     pop_arg,
     values::{Reference, Value},
 };
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::{collections::VecDeque, sync::Arc};
 
 /***************************************************************************************************
@@ -35,7 +35,7 @@ fn native_print_nop(
 ) -> PartialVMResult<NativeResult> {
     debug_assert!(ty_args.len() == 1);
     debug_assert!(args.len() == 1);
-    Ok(NativeResult::ok(gas_params.base_cost, smallvec![]))
+    Ok(NativeResult::ok(gas_params.base_cost, SmallVec::new()))
 }
 
 #[inline]
@@ -76,7 +76,7 @@ fn native_print(
         println!("{}", out);
     }
 
-    Ok(NativeResult::ok(gas_params.base_cost, smallvec![]))
+    Ok(NativeResult::ok(gas_params.base_cost, SmallVec::new()))
 }
 
 pub fn make_native_print(
@@ -113,7 +113,7 @@ fn native_print_stack_trace_nop(
 ) -> PartialVMResult<NativeResult> {
     debug_assert!(ty_args.is_empty());
     debug_assert!(args.is_empty());
-    Ok(NativeResult::ok(gas_params.base_cost, smallvec![]))
+    Ok(NativeResult::ok(gas_params.base_cost, SmallVec::new()))
 }
 
 #[allow(unused_variables)]
@@ -134,7 +134,7 @@ fn native_print_stack_trace(
         println!("{}", s);
     }
 
-    Ok(NativeResult::ok(gas_params.base_cost, smallvec![]))
+    Ok(NativeResult::ok(gas_params.base_cost, SmallVec::new()))
 }
 
 pub fn make_native_print_stack_trace(

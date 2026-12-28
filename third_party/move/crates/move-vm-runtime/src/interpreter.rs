@@ -375,7 +375,7 @@ impl Interpreter {
         extensions: &mut NativeContextExtensions,
         function: Arc<Function>,
         ty_args: &[Type],
-    ) -> PartialVMResult<SmallVec<[Value; 1]>> {
+    ) -> PartialVMResult<SmallVec<Value, 1>> {
         let return_type_count = function.return_type_count();
         let mut args = VecDeque::new();
         let expected_args = function.arg_count();

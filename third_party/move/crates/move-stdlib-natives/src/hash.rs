@@ -21,7 +21,7 @@ use ripemd::Ripemd160;
 use sha2::Digest;
 use sha2::Sha256;
 use sha3::{Keccak256, Sha3_256};
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::{collections::VecDeque, sync::Arc};
 
 /***************************************************************************************************
@@ -56,7 +56,7 @@ fn native_sha2_256(
     native_charge_gas_early_exit!(context, cost);
 
     let hash_vec = Sha256::digest(hash_arg.as_slice()).to_vec();
-    Ok(NativeResult::ok(context.gas_used(), smallvec![Value::vector_u8(hash_vec)]))
+    Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::vector_u8(hash_vec)])))
 }
 
 pub fn make_native_sha2_256(gas_params: Sha2_256GasParameters) -> NativeFunction {
@@ -111,7 +111,7 @@ fn native_sha3_256(
     native_charge_gas_early_exit!(context, cost);
 
     let hash_vec = Sha3_256::digest(hash_arg.as_slice()).to_vec();
-    Ok(NativeResult::ok(context.gas_used(), smallvec![Value::vector_u8(hash_vec)]))
+    Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::vector_u8(hash_vec)])))
 }
 
 pub fn make_native_sha3_256(gas_params: Sha3_256GasParameters) -> NativeFunction {
@@ -141,7 +141,7 @@ fn native_keccak256(
     native_charge_gas_early_exit!(context, cost);
 
     let hash_vec = Keccak256::digest(hash_arg.as_slice()).to_vec();
-    Ok(NativeResult::ok(context.gas_used(), smallvec![Value::vector_u8(hash_vec)]))
+    Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::vector_u8(hash_vec)])))
 }
 
 pub fn make_native_keccak256(gas_params: KeccakLikeGasParameters) -> NativeFunction {
@@ -171,7 +171,10 @@ fn native_blake2b256(
     native_charge_gas_early_exit!(context, cost);
 
     let hash = Blake2bParams::new().hash_length(32).hash(&hash_arg);
-    Ok(NativeResult::ok(context.gas_used(), smallvec![Value::vector_u8(hash.as_bytes().to_vec())]))
+    Ok(NativeResult::ok(
+        context.gas_used(),
+        SmallVec::from([Value::vector_u8(hash.as_bytes().to_vec())]),
+    ))
 }
 
 pub fn make_native_blake2b256(gas_params: KeccakLikeGasParameters) -> NativeFunction {
@@ -201,7 +204,10 @@ fn native_blake3_256(
     native_charge_gas_early_exit!(context, cost);
 
     let hash = blake3::hash(&hash_arg);
-    Ok(NativeResult::ok(context.gas_used(), smallvec![Value::vector_u8(hash.as_bytes().to_vec())]))
+    Ok(NativeResult::ok(
+        context.gas_used(),
+        SmallVec::from([Value::vector_u8(hash.as_bytes().to_vec())]),
+    ))
 }
 
 pub fn make_native_blake3_256(gas_params: KeccakLikeGasParameters) -> NativeFunction {
@@ -231,7 +237,7 @@ fn native_ripemd160(
     native_charge_gas_early_exit!(context, cost);
 
     let result = <Ripemd160 as ripemd::Digest>::digest(&hash_arg);
-    Ok(NativeResult::ok(context.gas_used(), smallvec![Value::vector_u8(result.to_vec())]))
+    Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::vector_u8(result.to_vec())])))
 }
 
 pub fn make_native_ripemd160(gas_params: Ripemd160GasParameters) -> NativeFunction {

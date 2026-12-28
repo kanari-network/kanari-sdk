@@ -13,7 +13,7 @@ use move_vm_types::{
     values::{Struct, Value},
 };
 
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::{collections::VecDeque, sync::Arc};
 
 #[derive(Debug, Clone)]
@@ -55,7 +55,7 @@ fn native_get(
     // make a std::type_name::TypeName
     let type_name_val = Value::struct_(Struct::pack(vec![string_val]));
 
-    Ok(NativeResult::ok(context.gas_used(), smallvec![type_name_val]))
+    Ok(NativeResult::ok(context.gas_used(), SmallVec::from([type_name_val])))
 }
 
 pub fn make_native_get(use_original_id: bool, gas_params: GetGasParameters) -> NativeFunction {
