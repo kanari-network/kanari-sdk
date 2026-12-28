@@ -62,65 +62,43 @@ impl P2PNetwork {
             libp2p_request_response::Config::default(),
         );
 
-        let (swarm, listen_addr) = if enable_relay {
-            let (relay_transport, relay_client) = relay::client::new(peer_id);
-            let relay_transport = relay_transport
-                .upgrade(upgrade::Version::V1)
-                .authenticate(noise_keys)
-                .multiplex(yamux_config)
-                .timeout(Duration::from_secs(20));
-            let transport = tcp_transport
-                .or_transport(relay_transport)
-                .map(|either, _| match either {
-                    futures::future::Either::Left((peer_id, muxer)) => {
-                        (peer_id, libp2p_core::muxing::StreamMuxerBox::new(muxer))
-                    }
-                    futures::future::Either::Right((peer_id, muxer)) => {
-                        (peer_id, libp2p_core::muxing::StreamMuxerBox::new(muxer))
-                    }
-                })
-                .boxed();
-            let behaviour = KanariBehaviour {
-                kademlia,
-                dcutr: dcutr::Behaviour::new(peer_id),
-                identify,
-                ping,
-                relay: relay_client,
-                sync,
-            };
-            let mut swarm = Swarm::new(
-                transport,
-                behaviour,
-                peer_id,
-                libp2p_swarm::Config::with_tokio_executor()
-                    .with_idle_connection_timeout(Duration::from_secs(300)),
-            );
-            swarm.listen_on(format!("/ip4/0.0.0.0/tcp/{p2p_port}").parse()?)?;
-            (swarm, format!("/ip4/0.0.0.0/tcp/{p2p_port}"))
-        } else {
-            let (_relay_transport, relay_client) = relay::client::new(peer_id);
-            let transport = tcp_transport.boxed();
-            let behaviour = KanariBehaviour {
-                kademlia,
-                dcutr: dcutr::Behaviour::new(peer_id),
-                identify,
-                ping,
-                relay: relay_client,
-                sync,
-            };
-            let mut swarm = Swarm::new(
-                transport,
-                behaviour,
-                peer_id,
-                libp2p_swarm::Config::with_tokio_executor()
-                    .with_idle_connection_timeout(Duration::from_secs(300)),
-            );
-            let listen_addr = format!("/ip4/0.0.0.0/tcp/{p2p_port}");
-            swarm.listen_on(listen_addr.parse()?)?;
-            (swarm, listen_addr)
+        let (relay_transport, relay_client) = relay::client::new(peer_id);
+        let relay_transport = relay_transport
+            .upgrade(upgrade::Version::V1)
+            .authenticate(noise_keys)
+            .multiplex(yamux_config)
+            .timeout(Duration::from_secs(20));
+        let transport = tcp_transport
+            .or_transport(relay_transport)
+            .map(|either, _| match either {
+                futures::future::Either::Left((peer_id, muxer)) => {
+                    (peer_id, libp2p_core::muxing::StreamMuxerBox::new(muxer))
+                }
+                futures::future::Either::Right((peer_id, muxer)) => {
+                    (peer_id, libp2p_core::muxing::StreamMuxerBox::new(muxer))
+                }
+            })
+            .boxed();
+        let behaviour = KanariBehaviour {
+            kademlia,
+            dcutr: dcutr::Behaviour::new(peer_id),
+            identify,
+            ping,
+            relay: relay_client,
+            sync,
         };
+        let mut swarm = Swarm::new(
+            transport,
+            behaviour,
+            peer_id,
+            libp2p_swarm::Config::with_tokio_executor()
+                .with_idle_connection_timeout(Duration::from_secs(300)),
+        );
+        let listen_addr = format!("/ip4/0.0.0.0/tcp/{p2p_port}");
+        swarm.listen_on(listen_addr.parse()?)?;
 
         info!("P2P listening on {listen_addr}");
+        let _ = enable_relay; // relay client transport is always wired; server mode handled elsewhere
         Ok(Self { swarm })
     }
 }

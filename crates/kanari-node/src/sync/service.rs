@@ -194,11 +194,30 @@ impl SyncManager {
         let (tx, mut rx) = mpsc::channel::<SyncServiceCommand>(1024);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(PULL_TICK_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let pulling = Arc::new(std::sync::atomic::AtomicBool::new(false));
             tokio::time::sleep(Duration::from_millis(500)).await;
             loop {
                 tokio::select! {
-                    _ = ticker.tick() => { self.pull_tick().await; }
-                    Some(cmd) = rx.recv() => match cmd { SyncServiceCommand::Inbound(inbound) => self.handle_sync_inbound(inbound).await },
+                    _ = ticker.tick() => {
+                        if pulling.swap(true, Ordering::SeqCst) {
+                            continue;
+                        }
+                        let me = Arc::clone(&self);
+                        let pulling = Arc::clone(&pulling);
+                        tokio::spawn(async move {
+                            me.pull_tick().await;
+                            pulling.store(false, Ordering::SeqCst);
+                        });
+                    }
+                    Some(cmd) = rx.recv() => {
+                        let me = Arc::clone(&self);
+                        tokio::spawn(async move {
+                            match cmd {
+                                SyncServiceCommand::Inbound(inbound) => me.handle_sync_inbound(inbound).await,
+                            }
+                        });
+                    }
                     else => break,
                 }
             }
@@ -219,34 +238,45 @@ impl SyncManager {
     async fn pull_dag_vertices(&self) {
         let round = u64::MAX;
         let limit = 1024usize;
-        for _ in 0..MAX_SYNC_RETRIES {
+        let peers = self.ranked_sync_peers();
+        if peers.is_empty() {
+            warn!("[PULL] DAG vertex pull skipped: no eligible sync peer discovered");
+            return;
+        }
+        let mut any_accepted = 0usize;
+        let mut any_rejected = 0usize;
+        for peer in peers.into_iter().take(8) {
             let vertices = match self
-                .request_sync(SyncRequestKind::DagVerticesThroughRound { round, limit })
+                .request_sync_from_peer(peer, SyncRequestKind::DagVerticesThroughRound { round, limit })
                 .await
             {
                 Ok(SyncResponseKind::DagVerticesThroughRound(v)) => v,
-                Ok(SyncResponseKind::Error(_)) | Ok(_) => continue,
-                Err(_) => continue,
+                Ok(SyncResponseKind::Error(e)) => { warn!("[PULL] DAG vertex pull error response from {peer}: {e}"); continue; }
+                Ok(other) => { warn!("[PULL] Unexpected DAG vertex pull response from {peer}: {:?}", std::mem::discriminant(&other)); continue; }
+                Err(e) => { warn!("[PULL] DAG vertex pull request failed from {peer}: {e:#}"); continue; }
             };
             if vertices.is_empty() {
                 continue;
             }
-            let accepted = self
+            let (accepted, rejected) = self
                 .run_engine_blocking(move |engine| {
                     let mut n = 0usize;
+                    let mut rej = 0usize;
                     for v in vertices {
-                        if engine.add_network_dag_vertex(v).is_ok() {
-                            n += 1;
+                        match engine.add_network_dag_vertex(v) {
+                            Ok(_) => n += 1,
+                            Err(_) => rej += 1,
                         }
                     }
-                    Ok(n)
+                    Ok((n, rej))
                 })
                 .await
-                .unwrap_or(0);
-            if accepted > 0 {
-                debug!("[PULL] Imported {accepted} DAG vertices");
-                break;
-            }
+                .unwrap_or((0, 0));
+            any_accepted += accepted;
+            any_rejected += rejected;
+        }
+        if any_accepted > 0 || any_rejected > 0 {
+            info!("[PULL] Imported DAG vertices accepted={any_accepted} rejected={any_rejected}");
         }
     }
 
@@ -463,7 +493,7 @@ impl SyncManager {
         }
     }
 
-    fn select_sync_peer(&self) -> anyhow::Result<libp2p_identity::PeerId> {
+    fn ranked_sync_peers(&self) -> Vec<libp2p_identity::PeerId> {
         let now = Self::now_ms();
         let local_height = self.engine.get_stats().height;
         let health = self.peer_health_guard();
@@ -490,15 +520,20 @@ impl SyncManager {
             })
             .collect();
         candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut out = Vec::new();
         for (peer_id, _score) in candidates {
             if health.is_backed_off(&peer_id, now) {
                 continue;
             }
             if let Ok(pid) = peer_id.parse::<libp2p_identity::PeerId>() {
-                return Ok(pid);
+                out.push(pid);
             }
         }
-        Err(anyhow!("no eligible sync peer discovered"))
+        out
+    }
+
+    fn select_sync_peer(&self) -> anyhow::Result<libp2p_identity::PeerId> {
+        self.ranked_sync_peers().into_iter().next().ok_or_else(|| anyhow!("no eligible sync peer discovered"))
     }
 
     async fn request_sync_with_retry(
@@ -529,6 +564,15 @@ impl SyncManager {
     }
 
     async fn request_sync(&self, kind: SyncRequestKind) -> anyhow::Result<SyncResponseKind> {
+        let peer = self.select_sync_peer()?;
+        self.request_sync_from_peer(peer, kind).await
+    }
+
+    async fn request_sync_from_peer(
+        &self,
+        peer: libp2p_identity::PeerId,
+        kind: SyncRequestKind,
+    ) -> anyhow::Result<SyncResponseKind> {
         if self.pending_sync_guard().len() >= MAX_INFLIGHT_SYNC_REQUESTS {
             return Err(anyhow!("sync backpressure: too many inflight requests"));
         }
@@ -548,13 +592,6 @@ impl SyncManager {
                     anyhow!("sync transport not configured (P2P request-response channel missing)")
                 },
             )?;
-        let peer = match self.select_sync_peer() {
-            Ok(p) => p,
-            Err(e) => {
-                self.pending_sync_guard().remove(&request_id);
-                return Err(e);
-            }
-        };
         let started = std::time::Instant::now();
         if cmd_tx.send(crate::p2p::SyncCommand::SendRequest { peer, request }).await.is_err() {
             self.pending_sync_guard().remove(&request_id);
@@ -849,7 +886,7 @@ impl SyncManager {
             }
             crate::p2p::SyncInbound::Failure { peer, error } => {
                 let peer_s = peer.to_string();
-                debug!("[SYNC] request failed with {peer}: {error}");
+                warn!("[SYNC] request failed with {peer}: {error}");
                 self.peer_health_guard().record_failure(&peer_s, Self::now_ms());
                 self.peer_heights_guard().entry(peer_s).or_insert(0);
             }
