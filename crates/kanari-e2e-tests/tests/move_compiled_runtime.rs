@@ -164,7 +164,7 @@ fn preload_created(runtime: &MoveRuntime, cs: &kanari_adapter::changeset::Change
                 id,
                 obj.owner,
                 obj.owner_kind.clone(),
-                &obj.type_,
+                &obj.type_name,
                 obj.data.clone(),
                 obj.version,
             )
@@ -275,14 +275,14 @@ fn only_created(cs: &kanari_adapter::changeset::ChangeSet) -> (String, u64) {
 }
 
 fn created_types(cs: &kanari_adapter::changeset::ChangeSet) -> Vec<String> {
-    cs.created_objects.iter().map(|(_, o)| o.type_.clone()).collect()
+    cs.created_objects.iter().map(|(_, o)| o.type_name.clone()).collect()
 }
 
 /// Id of the created object whose type ends with `suffix`.
 fn find_created(cs: &kanari_adapter::changeset::ChangeSet, suffix: &str) -> String {
     cs.created_objects
         .iter()
-        .find(|(_, o)| o.type_.ends_with(suffix))
+        .find(|(_, o)| o.type_name.ends_with(suffix))
         .unwrap_or_else(|| {
             panic!("no created object whose type ends with `{suffix}`; got {:?}", created_types(cs))
         })
@@ -291,11 +291,11 @@ fn find_created(cs: &kanari_adapter::changeset::ChangeSet, suffix: &str) -> Stri
 }
 
 /// Id of the created object whose type contains `needle` (matches generic
-/// types such as `0x2::coin::TreasuryCap<0x3..::TEST_COIN>`).
+/// types such as `0x2::coin::TreasuryCap<0x3..::MOVE_E2E_BASIC>`).
 fn find_created_containing(cs: &kanari_adapter::changeset::ChangeSet, needle: &str) -> String {
     cs.created_objects
         .iter()
-        .find(|(_, o)| o.type_.contains(needle))
+        .find(|(_, o)| o.type_name.contains(needle))
         .unwrap_or_else(|| {
             panic!("no created object whose type contains `{needle}`; got {:?}", created_types(cs))
         })
@@ -501,8 +501,8 @@ fn e2e_basic_coin_init_creates_objects() -> anyhow::Result<()> {
         "expected a CoinMetadata object, got {types:?}"
     );
     assert!(
-        types.iter().any(|t| t.contains("TEST_COIN")),
-        "expected a minted Coin<TEST_COIN>, got {types:?}"
+        types.iter().any(|t| t.contains("MOVE_E2E_BASIC")),
+        "expected a minted Coin<MOVE_E2E_BASIC>, got {types:?}"
     );
 
     // The shared cap created by `init_test_coin` is rebound for a later
@@ -545,7 +545,7 @@ fn e2e_basic_coin_init_creates_objects() -> anyhow::Result<()> {
             .created_objects
             .iter()
             .find(|(k, _)| k == &minted_id)
-            .map(|(_, o)| o.type_.clone())
+            .map(|(_, o)| o.type_name.clone())
             .unwrap_or_default()
     );
 
@@ -596,9 +596,9 @@ fn e2e_comprehensive_vault_flow_executes() -> anyhow::Result<()> {
     assert_eq!(vault_cs.created_objects.len(), 1);
     let (vault_id, vault_obj) = &vault_cs.created_objects[0];
     assert!(
-        vault_obj.type_.contains("move_e2e_comprehensive::Vault"),
+        vault_obj.type_name.contains("move_e2e_comprehensive::Vault"),
         "unexpected vault type {}",
-        vault_obj.type_
+        vault_obj.type_name
     );
     preload_created(&runtime, &vault_cs);
 
@@ -660,7 +660,7 @@ fn e2e_storage_store_flow_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let (_store_id, _store_version) = only_created(&cs);
-    assert!(cs.created_objects[0].1.type_.contains("move_e2e_storage::KeyValueStore"));
+    assert!(cs.created_objects[0].1.type_name.contains("move_e2e_storage::KeyValueStore"));
     preload_created(&runtime, &cs);
 
     // Owner-gated write, delete and blob versioning all happen inside one
@@ -777,7 +777,7 @@ fn e2e_nft_collection_flow_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let (collection_id, _collection_version) = only_created(&cs);
-    assert!(cs.created_objects[0].1.type_.contains("move_e2e_nft::NFTCollection"));
+    assert!(cs.created_objects[0].1.type_name.contains("move_e2e_nft::NFTCollection"));
     preload_created(&runtime, &cs);
 
     let mint_cs = exec(
@@ -820,7 +820,7 @@ fn e2e_access_control_flow_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let (control_id, _control_version) = only_created(&control_cs);
-    assert!(control_cs.created_objects[0].1.type_.contains("move_e2e_access::AccessControl"));
+    assert!(control_cs.created_objects[0].1.type_name.contains("move_e2e_access::AccessControl"));
     preload_created(&runtime, &control_cs);
 
     let resource_cs = exec(
@@ -835,7 +835,7 @@ fn e2e_access_control_flow_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let (resource_id, _resource_version) = only_created(&resource_cs);
-    assert!(resource_cs.created_objects[0].1.type_.contains("move_e2e_access::Resource"));
+    assert!(resource_cs.created_objects[0].1.type_name.contains("move_e2e_access::Resource"));
     preload_created(&runtime, &resource_cs);
 
     // `update_resource` takes two object arguments. The runtime's declared
@@ -1012,7 +1012,7 @@ fn e2e_registry_flow_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let (registry_id, _registry_version) = only_created(&cs);
-    assert!(cs.created_objects[0].1.type_.contains("move_e2e_registry::Registry"));
+    assert!(cs.created_objects[0].1.type_name.contains("move_e2e_registry::Registry"));
     preload_created(&runtime, &cs);
 
     let _ = exec(
@@ -1091,7 +1091,7 @@ fn e2e_time_flow_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let (record_id, _record_version) = only_created(&cs);
-    assert!(cs.created_objects[0].1.type_.contains("move_e2e_time::TimestampRecord"));
+    assert!(cs.created_objects[0].1.type_name.contains("move_e2e_time::TimestampRecord"));
     preload_created(&runtime, &cs);
 
     let record = |mutable: bool| Slot::Obj { id: record_id.clone(), mutable };
@@ -1209,7 +1209,7 @@ fn e2e_pool_module_is_published_and_verifiable() -> anyhow::Result<()> {
         sender,
     )?;
     let (pool_id, _pool_version) = only_created(&pool_cs);
-    assert!(pool_cs.created_objects[0].1.type_.contains("::SimplePool"));
+    assert!(pool_cs.created_objects[0].1.type_name.contains("::SimplePool"));
     preload_created(&runtime, &pool_cs);
 
     let _ = exec(
@@ -1278,7 +1278,7 @@ fn e2e_pool_module_is_published_and_verifiable() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The full TEST_COIN lifecycle runs inside Move and asserts its own supply,
+/// The full MOVE_E2E_BASIC lifecycle runs inside Move and asserts its own supply,
 /// split/join and burn arithmetic, so a wrong result aborts the call.
 #[test]
 fn e2e_coin_lifecycle_executes() -> anyhow::Result<()> {
@@ -1298,7 +1298,7 @@ fn e2e_coin_lifecycle_executes() -> anyhow::Result<()> {
     )?;
 
     let types = created_types(&cs);
-    for expected in ["TreasuryCap", "CoinMetadata", "TEST_COIN"] {
+    for expected in ["TreasuryCap", "CoinMetadata", "MOVE_E2E_BASIC"] {
         assert!(
             types.iter().any(|t| t.contains(expected)),
             "e2e_coin_lifecycle must create a {expected}, got {types:?}"
@@ -1435,7 +1435,7 @@ fn e2e_nft_roundtrip_executes() -> anyhow::Result<()> {
     let nft_ids: Vec<String> = cs
         .created_objects
         .iter()
-        .filter(|(_, o)| o.type_.ends_with("::NFT"))
+        .filter(|(_, o)| o.type_name.ends_with("::NFT"))
         .map(|(id, _)| id.clone())
         .collect();
     assert_eq!(nft_ids.len(), 2, "e2e_nft_roundtrip must mint two NFTs, got {types:?}");

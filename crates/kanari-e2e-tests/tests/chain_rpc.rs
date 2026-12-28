@@ -56,13 +56,20 @@ async fn block_query_at_genesis_height() -> anyhow::Result<()> {
 
     // genesis อาจยังไม่มี block ที่ height 0 — ยอมรับได้ทั้งสองทาง
     // แต่ต้องไม่พังแบบ connection error
+    let assert_not_connection_error = |label: &str, error: anyhow::Error| {
+        let message = format!("{error:#}").to_lowercase();
+        assert!(
+            !message.contains("connect") && !message.contains("refused"),
+            "{label} ต้องไม่ล้มเหลวด้วย connection error: {message}"
+        );
+    };
     match client.get_block(height).await {
         Ok(block) => assert_eq!(block.height, height),
-        Err(e) => eprintln!("note: get_block({height}) ยังไม่มี block: {e:#}"),
+        Err(e) => assert_not_connection_error(&format!("get_block({height})"), e),
     }
     match client.get_full_block(height).await {
         Ok(full) => assert_eq!(full.height, height),
-        Err(e) => eprintln!("note: get_full_block({height}) ยังไม่มี block: {e:#}"),
+        Err(e) => assert_not_connection_error(&format!("get_full_block({height})"), e),
     }
     Ok(())
 }

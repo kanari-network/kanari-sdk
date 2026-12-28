@@ -27,6 +27,8 @@ async fn unfunded_wallet_cannot_drain_network() {
             object_type: None,
             min_version: None,
             max_version: None,
+            limit: None,
+            cursor: None,
         })
         .await
         .expect("get_objects ต้องตอบกลับ");

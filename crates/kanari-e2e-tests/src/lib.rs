@@ -41,7 +41,11 @@ impl TestCluster {
 
         let server_engine = engine.clone();
         tokio::spawn(async move {
-            if let Err(e) = kanari_rpc_server::start_server(server_engine, &addr).await {
+            // Explicitly no bearer token: the e2e cluster must not depend on
+            // the operator's KANARI_RPC_AUTH_TOKEN environment.
+            if let Err(e) =
+                kanari_rpc_server::start_server_with_auth_token(server_engine, &addr, None).await
+            {
                 tracing::warn!(%e, "e2e rpc server exited");
             }
         });
