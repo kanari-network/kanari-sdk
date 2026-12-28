@@ -1,5 +1,6 @@
 package com.jamesatomc.kanariapp.network.models
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 
@@ -29,7 +30,8 @@ data class RpcRequest(
 @Serializable
 data class OwnedObjectsResponse(
     val objects: List<ObjectInfo> = emptyList(),
-    val summary: OwnerObjectSummary? = null
+    val summary: OwnerObjectSummary? = null,
+    @SerialName("next_cursor") val nextCursor: String? = null
 )
 
 @Serializable

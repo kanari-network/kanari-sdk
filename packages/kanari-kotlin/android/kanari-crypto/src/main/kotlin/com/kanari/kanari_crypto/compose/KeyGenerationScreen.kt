@@ -149,7 +149,7 @@ fun KeyGenerationScreen(
                                 )
                             } else {
                                 // Use deriveKeypairFromPath (or the default if path is empty)
-                                val path = derivationPath.ifEmpty { "m/44'/0'/0'/0/0" }
+                                val path = derivationPath.ifEmpty { "m/44'/637'/0'/0/0" }
                                 val pair = KanariCrypto.deriveKeypairFromPath(words, path, currentCurve)
                                 listOf(pair)
                             }

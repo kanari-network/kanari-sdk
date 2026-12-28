@@ -487,6 +487,10 @@ object ZkLoginAuth {
             conn.requestMethod = "POST"
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
+            val authToken = com.jamesatomc.kanariapp.BuildConfig.KANARI_RPC_AUTH_TOKEN
+            if (authToken.isNotEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer $authToken")
+            }
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             if (code !in 200..299) {

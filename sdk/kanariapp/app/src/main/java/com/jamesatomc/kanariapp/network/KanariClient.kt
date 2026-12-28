@@ -27,6 +27,19 @@ class KanariClient(private val environment: KanariEnvironment) {
     private val okHttpClient: OkHttpClient? by lazy {
         try {
             OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    // The node enforces KANARI_RPC_AUTH_TOKEN when configured:
+                    // send it on every RPC request (value baked at build time).
+                    val token = com.jamesatomc.kanariapp.BuildConfig.KANARI_RPC_AUTH_TOKEN
+                    val request = if (token.isNotEmpty()) {
+                        chain.request().newBuilder()
+                            .addHeader("Authorization", "Bearer $token")
+                            .build()
+                    } else {
+                        chain.request()
+                    }
+                    chain.proceed(request)
+                }
                 .addInterceptor(HttpLoggingInterceptor().apply {
                     level = HttpLoggingInterceptor.Level.BODY
                 })

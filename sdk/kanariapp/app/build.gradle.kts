@@ -20,6 +20,11 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // Optional bearer token for the RPC/salt endpoints. Read from the
+        // environment at build time so it is never committed.
+        val rpcAuthToken = System.getenv("KANARI_RPC_AUTH_TOKEN") ?: ""
+        buildConfigField("String", "KANARI_RPC_AUTH_TOKEN", "\"$rpcAuthToken\"")
     }
 
     buildTypes {
