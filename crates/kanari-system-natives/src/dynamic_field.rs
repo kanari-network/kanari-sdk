@@ -13,14 +13,16 @@ use move_vm_types::natives::function::{NativeResult, PartialVMError, PartialVMRe
 use move_vm_types::pop_arg;
 use move_vm_types::values::values_impl::{GlobalValue, Reference};
 use move_vm_types::values::{Struct, Value};
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use crate::helpers::{expect_native_signature, make_module_natives};
 
-const E_FIELD_ALREADY_EXISTS: u64 = 1;
-const E_FIELD_DOES_NOT_EXIST: u64 = 2;
+// Sui-compatible dynamic_field abort codes.
+const E_FIELD_ALREADY_EXISTS: u64 = 0;
+const E_FIELD_DOES_NOT_EXIST: u64 = 1;
+const E_FIELD_TYPE_MISMATCH: u64 = 2;
 /// Stored value is shorter than a UID: corrupt state, or `field_id` was
 /// pointed at a non-object field via hand-crafted bytecode. Surfaced through
 /// `kanari_system::dynamic_object_field::EInvalidChildId`.
@@ -83,6 +85,10 @@ pub enum DynamicFieldOp {
         object_id: String,
         name_bytes: Vec<u8>,
         name_type: String,
+        /// Serialized value bytes at removal time (needed to derive DOF child id).
+        value_bytes: Option<Vec<u8>>,
+        /// Value type name at removal time.
+        value_type: Option<String>,
     },
 }
 
@@ -197,16 +203,18 @@ impl CachedDynamicField {
         value_bytes: Vec<u8>,
         existed_before_tx: bool,
         state: DynamicFieldState,
-    ) -> Self {
-        Self {
+    ) -> PartialVMResult<Self> {
+        // Propagate the VM error instead of panicking: hand-crafted bytecode
+        // or a corrupt stored value must abort the transaction, not unwind
+        // into the VM.
+        Ok(Self {
             location,
             value_spec,
-            wrapper: GlobalValue::cached(Value::struct_(Struct::pack([value])))
-                .expect("wrapped dynamic field value must be cacheable"),
+            wrapper: GlobalValue::cached(Value::struct_(Struct::pack([value])))?,
             last_value_bytes: value_bytes,
             existed_before_tx,
             state,
-        }
+        })
     }
 
     fn borrow_ref(&self) -> PartialVMResult<Value> {
@@ -235,7 +243,15 @@ pub struct DynamicFieldsExt {
 
 impl DynamicFieldsExt {
     fn field_key(location: &FieldLocation) -> String {
-        format!("{}:{}", location.object_id, hex::encode(&location.name_bytes))
+        // The name type participates in the durable field id, so it must also
+        // participate in the in-transaction cache key: different name types can
+        // serialize to identical payload bytes (e.g. `u64` vs `vector<u8>`).
+        format!(
+            "{}:{}:{}",
+            location.object_id,
+            location.name_type,
+            hex::encode(&location.name_bytes)
+        )
     }
 
     fn cached_exists(&self, location: &FieldLocation) -> Option<bool> {
@@ -291,10 +307,15 @@ impl DynamicFieldsExt {
             match entry.state {
                 DynamicFieldState::Deleted => {
                     if entry.existed_before_tx {
+                        let value_bytes = entry
+                            .serialize_current_value()
+                            .or_else(|| Some(entry.last_value_bytes.clone()));
                         ops.push(DynamicFieldOp::Remove {
                             object_id: entry.location.object_id,
                             name_bytes: entry.location.name_bytes,
                             name_type: entry.location.name_type,
+                            value_bytes,
+                            value_type: Some(entry.value_spec.type_name.clone()),
                         });
                     }
                 }
@@ -423,25 +444,44 @@ fn field_exists(context: &mut NativeContext, location: &FieldLocation) -> Partia
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldLookup {
+    Found,
+    Missing,
+    TypeMismatch,
+}
+
 fn ensure_field_loaded(
     context: &mut NativeContext,
     location: &FieldLocation,
     value_spec: &ValueSpec,
     gas_per_byte: InternalGasPerByte,
-) -> PartialVMResult<bool> {
-    let mut cached = None;
+) -> PartialVMResult<FieldLookup> {
+    let mut cached_state: Option<(bool, Option<String>)> = None;
     crate::native_ext::with_ext_mut_or_default::<DynamicFieldsExt, _>(context, |ext| {
-        cached = ext.cached_exists(location);
+        if let Some(entry) = ext.fields.get(&DynamicFieldsExt::field_key(location)) {
+            cached_state = Some((
+                entry.state != DynamicFieldState::Deleted,
+                Some(entry.value_spec.type_name.clone()),
+            ));
+        }
     });
-    if let Some(exists) = cached {
-        return Ok(exists);
+    if let Some((exists, cached_type)) = cached_state {
+        if !exists {
+            return Ok(FieldLookup::Missing);
+        }
+        return if cached_type.as_deref() == Some(value_spec.type_name.as_str()) {
+            Ok(FieldLookup::Found)
+        } else {
+            Ok(FieldLookup::TypeMismatch)
+        };
     }
 
     let Some(field) = load_from_resolver(context, location)? else {
-        return Ok(false);
+        return Ok(FieldLookup::Missing);
     };
     if field.value_type != value_spec.type_name {
-        return Ok(false);
+        return Ok(FieldLookup::TypeMismatch);
     }
     // Charge for the value bytes before deserializing them: borrow-like
     // natives previously charged only for the (small) name, so repeatedly
@@ -453,20 +493,29 @@ fn ensure_field_loaded(
             .with_sub_status(move_core_types::vm_status::sub_status::NFE_OUT_OF_GAS));
     }
     let Some(value) = Value::simple_deserialize(&field.value_bytes, &value_spec.layout) else {
-        return Ok(false);
+        // Stored bytes do not match the requested layout/type. Report as type mismatch
+        // (not missing) to avoid silently masking corruption/type confusion.
+        return Ok(FieldLookup::TypeMismatch);
     };
 
+    let mut build_error = None;
     crate::native_ext::with_ext_mut_or_default::<DynamicFieldsExt, _>(context, |ext| {
-        ext.insert(CachedDynamicField::new(
+        match CachedDynamicField::new(
             location.clone(),
             value_spec.clone(),
             value,
             field.value_bytes,
             true,
             DynamicFieldState::Clean,
-        ));
+        ) {
+            Ok(cached) => ext.insert(cached),
+            Err(error) => build_error = Some(error),
+        }
     });
-    Ok(true)
+    if let Some(error) = build_error {
+        return Err(error);
+    }
+    Ok(FieldLookup::Found)
 }
 
 fn with_live_field<R>(
@@ -475,9 +524,11 @@ fn with_live_field<R>(
     value_spec: &ValueSpec,
     gas_per_byte: InternalGasPerByte,
     on_hit: impl FnOnce(&mut CachedDynamicField) -> PartialVMResult<R>,
-) -> PartialVMResult<Option<R>> {
-    if !ensure_field_loaded(context, location, value_spec, gas_per_byte)? {
-        return Ok(None);
+) -> PartialVMResult<Result<R, u64>> {
+    match ensure_field_loaded(context, location, value_spec, gas_per_byte)? {
+        FieldLookup::Found => {}
+        FieldLookup::Missing => return Ok(Err(E_FIELD_DOES_NOT_EXIST)),
+        FieldLookup::TypeMismatch => return Ok(Err(E_FIELD_TYPE_MISMATCH)),
     }
 
     let mut result = None;
@@ -485,12 +536,17 @@ fn with_live_field<R>(
     crate::native_ext::with_ext_mut_or_default::<DynamicFieldsExt, _>(context, |ext| {
         if let Some(entry) = ext.get_mut(location)
             && entry.state != DynamicFieldState::Deleted
-            && entry.value_spec.type_name == value_spec.type_name
         {
+            if entry.value_spec.type_name != value_spec.type_name {
+                result = Some(Err(E_FIELD_TYPE_MISMATCH));
+                return;
+            }
             match on_hit(entry) {
-                Ok(value) => result = Some(value),
+                Ok(value) => result = Some(Ok(value)),
                 Err(err) => error = Some(err),
             }
+        } else {
+            result = Some(Err(E_FIELD_DOES_NOT_EXIST));
         }
     });
 
@@ -498,7 +554,7 @@ fn with_live_field<R>(
         return Err(err);
     }
 
-    Ok(result)
+    Ok(result.unwrap_or(Err(E_FIELD_DOES_NOT_EXIST)))
 }
 
 pub fn make_all(gas_params: GasParameters) -> impl Iterator<Item = (String, NativeFunction)> {
@@ -572,18 +628,25 @@ fn native_add(
         return Ok(NR::err(context.gas_used(), E_FIELD_ALREADY_EXISTS));
     }
 
+    let mut build_error = None;
     crate::native_ext::with_ext_mut_or_default::<DynamicFieldsExt, _>(context, |ext| {
-        ext.insert(CachedDynamicField::new(
+        match CachedDynamicField::new(
             location,
             value_spec,
             value,
             value_bytes,
             false,
             DynamicFieldState::Dirty,
-        ));
+        ) {
+            Ok(cached) => ext.insert(cached),
+            Err(error) => build_error = Some(error),
+        }
     });
+    if let Some(error) = build_error {
+        return Err(error);
+    }
 
-    Ok(NR::ok(context.gas_used(), smallvec![]))
+    Ok(NR::ok(context.gas_used(), SmallVec::new()))
 }
 
 #[derive(Clone, Copy)]
@@ -630,8 +693,8 @@ fn native_borrow_impl(
         })?;
 
     match result {
-        Some(value) => Ok(NR::ok(context.gas_used(), smallvec![value])),
-        None => Ok(NR::err(context.gas_used(), E_FIELD_DOES_NOT_EXIST)),
+        Ok(value) => Ok(NR::ok(context.gas_used(), SmallVec::from([value]))),
+        Err(code) => Ok(NR::err(context.gas_used(), code)),
     }
 }
 
@@ -679,7 +742,7 @@ fn native_exists_(
         context,
         gas_per_byte * NumBytes::new(location.name_bytes.len() as u64)
     );
-    Ok(NR::ok(context.gas_used(), smallvec![Value::bool(field_exists(context, &location)?)]))
+    Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(field_exists(context, &location)?)])))
 }
 
 fn native_exists_with_type(
@@ -718,7 +781,7 @@ fn native_exists_with_type(
             .is_some_and(|field| field.value_type == value_spec.type_name),
     };
 
-    Ok(NR::ok(context.gas_used(), smallvec![Value::bool(matched)]))
+    Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(matched)])))
 }
 
 fn native_field_id(
@@ -761,7 +824,7 @@ fn native_field_id(
                     "Dynamic field value holds a malformed child object id".to_string(),
                 )
             })?;
-            Ok(NR::ok(context.gas_used(), smallvec![Value::address(addr)]))
+            Ok(NR::ok(context.gas_used(), SmallVec::from([Value::address(addr)])))
         }
         None => Ok(NR::err(context.gas_used(), E_FIELD_DOES_NOT_EXIST)),
     }
@@ -781,6 +844,25 @@ mod tests {
         let by_u64 = dynamic_field_object_id(PARENT, "u64", &payload);
         let by_bytes = dynamic_field_object_id(PARENT, "vector<u8>", &payload);
         assert_ne!(by_u64, by_bytes, "name type must participate in the derived field id");
+    }
+
+    #[test]
+    fn cache_key_distinguishes_name_types_with_equal_payloads() {
+        // `u64` and `vector<u8>` can serialize to identical payload bytes; the
+        // in-transaction cache key must still separate them (the durable field
+        // id commits to the name type too).
+        let payload = vec![7u8, 6, 5, 4, 3, 2, 1];
+        let by_u64 = FieldLocation {
+            object_id: PARENT.to_string(),
+            name_bytes: payload.clone(),
+            name_type: "u64".to_string(),
+        };
+        let by_bytes = FieldLocation {
+            object_id: PARENT.to_string(),
+            name_bytes: payload,
+            name_type: "vector<u8>".to_string(),
+        };
+        assert_ne!(DynamicFieldsExt::field_key(&by_u64), DynamicFieldsExt::field_key(&by_bytes));
     }
 
     #[test]

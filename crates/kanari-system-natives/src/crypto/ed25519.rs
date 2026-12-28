@@ -11,7 +11,7 @@ use move_vm_types::{
     pop_arg,
     values::{Value, VectorRef},
 };
-use smallvec::smallvec;
+use smallvec::SmallVec;
 
 use crate::{crypto::make_native, helpers::expect_native_signature};
 
@@ -29,14 +29,29 @@ fn make_ed25519_verify(gas_cost: InternalGas, verifier: Verifier) -> NativeFunct
         let msg: VectorRef = pop_arg!(arguments, VectorRef);
         let public_key: VectorRef = pop_arg!(arguments, VectorRef);
         let signature: VectorRef = pop_arg!(arguments, VectorRef);
-        let msg = msg.as_bytes_ref().to_vec();
+        // Fail closed on oversized messages: check the length BEFORE copying
+        // the vector (flat gas makes an unbounded copy free work).
+        let msg_ref = msg.as_bytes_ref();
+        crate::crypto::charge_input_bytes(
+            context,
+            msg_ref
+                .len()
+                .saturating_add(public_key.as_bytes_ref().len())
+                .saturating_add(signature.as_bytes_ref().len()),
+        )?;
+        if msg_ref.len() > MAX_MSG_BYTES {
+            return Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::bool(false)])));
+        }
+        let msg = msg_ref.to_vec();
         let public_key = public_key.as_bytes_ref().to_vec();
         let signature = signature.as_bytes_ref().to_vec();
 
-        // Fail closed on oversized messages or malformed inputs.
+        // Malformed inputs fail closed.
         let key = hex::encode(&public_key);
-        let valid = msg.len() <= MAX_MSG_BYTES && verifier(&key, &msg, &signature).unwrap_or(false);
-        Ok(NativeResult::ok(context.gas_used(), smallvec![Value::bool(valid)]))
+        let valid = crate::crypto::verify_isolated(|| verifier(&key, &msg, &signature))
+            .and_then(|result| result.ok())
+            .unwrap_or(false);
+        Ok(NativeResult::ok(context.gas_used(), SmallVec::from([Value::bool(valid)])))
     })
 }
 

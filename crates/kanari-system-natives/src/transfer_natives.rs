@@ -14,7 +14,7 @@ use move_vm_types::natives::function::NativeResult;
 use move_vm_types::natives::function::PartialVMError;
 use move_vm_types::natives::function::PartialVMResult;
 use move_vm_types::pop_arg;
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -159,14 +159,17 @@ pub fn make_all(gas_params: GasParameters) -> impl Iterator<Item = (String, Nati
         native_share_object(&share_params, context, ty_args, args)
     });
     make_module_natives([
+        // Key-only variants are separate names: changing the constraints of
+        // the published natives above would be an incompatible upgrade.
+        ("transfer_with_uid_key", transfer_with_uid.clone()),
         ("transfer_with_uid", transfer_with_uid),
+        ("freeze_object_key", freeze_object.clone()),
         ("freeze_object", freeze_object),
+        ("share_object_key", share_object.clone()),
         ("share_object", share_object),
     ])
 }
 
-// transfer::transfer_with_uid<T: key + store>(obj: T, recipient: address)
-// Tracks transferred objects in the transaction-local native context extensions
 // transfer::transfer_with_uid<T: key + store>(obj: T, recipient: address)
 // Tracks transferred objects in the transaction-local native context extensions
 fn native_transfer_with_uid(
@@ -292,5 +295,5 @@ fn native_transfer_impl(
     };
     record_transferred_object(context, obj);
 
-    Ok(NR::ok(context.gas_used(), smallvec![]))
+    Ok(NR::ok(context.gas_used(), SmallVec::new()))
 }

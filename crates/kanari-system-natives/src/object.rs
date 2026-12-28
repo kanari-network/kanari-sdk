@@ -8,7 +8,7 @@ use move_vm_runtime::native_functions::NativeContext;
 use move_vm_runtime::native_functions::NativeFunction;
 use move_vm_types::natives::function::NativeResult;
 use move_vm_types::natives::function::PartialVMResult;
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -113,7 +113,7 @@ fn native_delete_object(
         ext.record(DeletedObject { object_id })
     });
 
-    Ok(NR::ok(context.gas_used(), smallvec![]))
+    Ok(NR::ok(context.gas_used(), SmallVec::new()))
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ use move_vm_types::natives::function::NativeResult;
 use move_vm_types::natives::function::PartialVMError;
 use move_vm_types::natives::function::PartialVMResult;
 use move_vm_types::values::Value;
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -125,7 +125,7 @@ fn native_emit(
 
     crate::native_ext::with_ext_mut_or_default::<EventsExt, _>(context, |ext| ext.record(ev));
 
-    Ok(NR::ok(context.gas_used(), smallvec![]))
+    Ok(NR::ok(context.gas_used(), SmallVec::new()))
 }
 
 #[cfg(test)]

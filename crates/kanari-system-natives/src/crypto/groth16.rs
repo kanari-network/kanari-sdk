@@ -14,13 +14,15 @@ use move_vm_types::{
     pop_arg,
     values::{Value, VectorRef},
 };
-use smallvec::smallvec;
+use smallvec::SmallVec;
 
 use crate::crypto::make_native;
 use crate::helpers::expect_native_signature;
 
 // Must match groth16.move.
 pub const E_INVALID_PROOF: u64 = 1;
+/// 64 public inputs x 32-byte field elements (matches the Move wrapper).
+pub const MAX_INPUTS_BYTES: usize = 2048;
 
 fn err(code: u64, context: &move_vm_runtime::native_functions::NativeContext) -> NativeResult {
     NativeResult::err(context.gas_used(), code)
@@ -38,10 +40,21 @@ fn make_verify_groth16_native(gas_cost: InternalGas) -> NativeFunction {
         let proof_ref: VectorRef = pop_arg!(arguments, VectorRef);
         let inputs_ref: VectorRef = pop_arg!(arguments, VectorRef);
         let vk_ref: VectorRef = pop_arg!(arguments, VectorRef);
+        crate::crypto::charge_input_bytes(
+            context,
+            proof_ref
+                .as_bytes_ref()
+                .len()
+                .saturating_add(inputs_ref.as_bytes_ref().len())
+                .saturating_add(vk_ref.as_bytes_ref().len()),
+        )?;
         let vk_bytes = vk_ref.as_bytes_ref().to_vec();
         let inputs_bytes = inputs_ref.as_bytes_ref().to_vec();
         let proof_bytes = proof_ref.as_bytes_ref().to_vec();
-        if vk_bytes.len() > MAX_VK_BYTES || proof_bytes.len() > MAX_PROOF_BYTES {
+        if vk_bytes.len() > MAX_VK_BYTES
+            || proof_bytes.len() > MAX_PROOF_BYTES
+            || inputs_bytes.len() > MAX_INPUTS_BYTES
+        {
             return Ok(err(E_INVALID_PROOF, context));
         }
         // Panic catcher: arkworks deserialization is fallible, but a
@@ -50,14 +63,14 @@ fn make_verify_groth16_native(gas_cost: InternalGas) -> NativeFunction {
             verify_groth16_proof(&vk_bytes, &inputs_bytes, &proof_bytes)
         });
         match verified {
-            Ok(Ok(valid)) => Ok(NR::ok(context.gas_used(), smallvec![Value::bool(valid)])),
+            Ok(Ok(valid)) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(valid)]))),
             Ok(Err(e)) => {
                 use kanari_crypto::signatures::SignatureError;
                 match e {
                     SignatureError::InvalidFormat(_) => Ok(err(E_INVALID_PROOF, context)),
                     // Well-formed inputs that fail inside the SNARK: not
                     // attributable to the caller, report `false`.
-                    _ => Ok(NR::ok(context.gas_used(), smallvec![Value::bool(false)])),
+                    _ => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(false)]))),
                 }
             }
             Err(_) => Ok(err(E_INVALID_PROOF, context)),

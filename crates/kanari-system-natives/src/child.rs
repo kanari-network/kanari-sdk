@@ -17,7 +17,7 @@ use move_vm_types::natives::function::{NativeResult, PartialVMError, PartialVMRe
 use move_vm_types::pop_arg;
 use move_vm_types::values::Value;
 use move_vm_types::values::values_impl::Reference;
-use smallvec::smallvec;
+use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -171,7 +171,7 @@ fn native_record_child(
         ext.record(parent_hex, field_id);
     });
     // Absent extension (bare unit runner): record is a no-op there.
-    Ok(NR::ok(context.gas_used(), smallvec![]))
+    Ok(NR::ok(context.gas_used(), SmallVec::new()))
 }
 
 /// `dynamic_object_field::unrecord_child(parent, name)`.
@@ -205,7 +205,7 @@ fn native_unrecord_child(
     crate::native_ext::with_ext_mut_or_default::<ChildIndexExt, _>(context, |ext| {
         ext.unrecord(parent_hex, field_id);
     });
-    Ok(NR::ok(context.gas_used(), smallvec![]))
+    Ok(NR::ok(context.gas_used(), SmallVec::new()))
 }
 
 /// `dynamic_object_field::list_children(parent): vector<address>`.
@@ -245,7 +245,7 @@ fn native_list_children(
         gas_params.per_byte * NumBytes::new((children.len() * AccountAddress::LENGTH) as u64)
     );
 
-    Ok(NR::ok(context.gas_used(), smallvec![Value::vector_address(children)]))
+    Ok(NR::ok(context.gas_used(), SmallVec::from([Value::vector_address(children)])))
 }
 
 pub fn make_all(gas_params: GasParameters) -> impl Iterator<Item = (String, NativeFunction)> {

@@ -24,7 +24,7 @@ use move_vm_types::{
     pop_arg,
     values::{Value, VectorRef},
 };
-use smallvec::smallvec;
+use smallvec::SmallVec;
 
 use crate::crypto::make_native;
 use crate::helpers::expect_native_signature;
@@ -88,7 +88,7 @@ fn make_verify_native(gas_cost: InternalGas) -> NativeFunction {
             verify_jwt_with_jwks(jwt_str, &jwks, iss_str, aud_str, None, now_ref)
         });
         match verified {
-            Ok(Ok(_)) => Ok(NR::ok(context.gas_used(), smallvec![Value::bool(true)])),
+            Ok(Ok(_)) => Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(true)]))),
             Ok(Err(e)) => {
                 use kanari_crypto::signatures::SignatureError;
                 // Each failure maps to exactly one code: bad signature
@@ -120,11 +120,19 @@ fn make_verify_ephemeral_native(gas_cost: InternalGas) -> NativeFunction {
         let msg_ref: VectorRef = pop_arg!(arguments, VectorRef);
         let pk_ref: VectorRef = pop_arg!(arguments, VectorRef);
         let sig_ref: VectorRef = pop_arg!(arguments, VectorRef);
+        crate::crypto::charge_input_bytes(
+            context,
+            msg_ref
+                .as_bytes_ref()
+                .len()
+                .saturating_add(pk_ref.as_bytes_ref().len())
+                .saturating_add(sig_ref.as_bytes_ref().len()),
+        )?;
         let msg = msg_ref.as_bytes_ref().to_vec();
         let pk = pk_ref.as_bytes_ref().to_vec();
         let sig = sig_ref.as_bytes_ref().to_vec();
         if msg.len() > MAX_MSG_BYTES {
-            return Ok(NR::ok(context.gas_used(), smallvec![Value::bool(false)]));
+            return Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(false)])));
         }
         let ok = std::panic::catch_unwind(|| {
             if pk.len() != 1_984 || sig.len() != 3_375 {
@@ -141,7 +149,7 @@ fn make_verify_ephemeral_native(gas_cost: InternalGas) -> NativeFunction {
             ed_ok && pq_ok
         })
         .unwrap_or_default();
-        Ok(NR::ok(context.gas_used(), smallvec![Value::bool(ok)]))
+        Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(ok)])))
     })
 }
 
@@ -157,6 +165,15 @@ fn make_derive_address_native(gas_cost: InternalGas) -> NativeFunction {
         let sub_ref: VectorRef = pop_arg!(arguments, VectorRef);
         let aud_ref: VectorRef = pop_arg!(arguments, VectorRef);
         let iss_ref: VectorRef = pop_arg!(arguments, VectorRef);
+        crate::crypto::charge_input_bytes(
+            context,
+            salt_ref
+                .as_bytes_ref()
+                .len()
+                .saturating_add(sub_ref.as_bytes_ref().len())
+                .saturating_add(aud_ref.as_bytes_ref().len())
+                .saturating_add(iss_ref.as_bytes_ref().len()),
+        )?;
         let iss_bytes = iss_ref.as_bytes_ref().to_vec();
         let aud_bytes = aud_ref.as_bytes_ref().to_vec();
         let sub_bytes = sub_ref.as_bytes_ref().to_vec();
@@ -170,8 +187,15 @@ fn make_derive_address_native(gas_cost: InternalGas) -> NativeFunction {
         };
         match derive_zklogin_address_v2(iss, aud, sub, &salt_bytes) {
             Ok(hex_addr) => {
-                let bytes = hex::decode(hex_addr.trim_start_matches("0x")).unwrap_or_default();
-                Ok(NR::ok(context.gas_used(), smallvec![Value::vector_u8(bytes)]))
+                // The contract promises the 32-byte address; a decode failure
+                // must abort, never return an empty vector that callers could
+                // treat as a valid address.
+                match hex::decode(hex_addr.trim_start_matches("0x")) {
+                    Ok(bytes) if bytes.len() == 32 => {
+                        Ok(NR::ok(context.gas_used(), SmallVec::from([Value::vector_u8(bytes)])))
+                    }
+                    _ => Ok(err(E_CLAIM_MISMATCH, context)),
+                }
             }
             Err(_) => Ok(err(E_CLAIM_MISMATCH, context)),
         }
@@ -190,19 +214,31 @@ fn make_check_nonce_native(gas_cost: InternalGas) -> NativeFunction {
         let epoch: u64 = pop_arg!(arguments, u64);
         let pk_ref: VectorRef = pop_arg!(arguments, VectorRef);
         let jwt_ref: VectorRef = pop_arg!(arguments, VectorRef);
+        // Bound before copying/hashing/parsing: this native has flat gas, so
+        // unbounded inputs are free CPU/memory.
+        let jwt_len = jwt_ref.as_bytes_ref().len();
+        let pk_len = pk_ref.as_bytes_ref().len();
+        let rand_len = rand_ref.as_bytes_ref().len();
+        crate::crypto::charge_input_bytes(
+            context,
+            jwt_len.saturating_add(pk_len).saturating_add(rand_len),
+        )?;
+        if jwt_len > MAX_JWT_BYTES || pk_len > MAX_MSG_BYTES || rand_len > MAX_MSG_BYTES {
+            return Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(false)])));
+        }
         let jwt_bytes = jwt_ref.as_bytes_ref().to_vec();
         let pk_bytes = pk_ref.as_bytes_ref().to_vec();
         let rand_bytes = rand_ref.as_bytes_ref().to_vec();
         let Ok(jwt_str) = std::str::from_utf8(&jwt_bytes) else {
-            return Ok(NR::ok(context.gas_used(), smallvec![Value::bool(false)]));
+            return Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(false)])));
         };
         let Ok(claims) = decode_jwt_claims(jwt_str) else {
-            return Ok(NR::ok(context.gas_used(), smallvec![Value::bool(false)]));
+            return Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(false)])));
         };
         let expected = compute_nonce(&pk_bytes, epoch, &rand_bytes);
         let ok = claims.nonce.as_deref() == Some(expected.as_str());
         // exp is checked by `verify`, not here — nonce binding only.
-        Ok(NR::ok(context.gas_used(), smallvec![Value::bool(ok)]))
+        Ok(NR::ok(context.gas_used(), SmallVec::from([Value::bool(ok)])))
     })
 }
 
