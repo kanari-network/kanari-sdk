@@ -208,18 +208,32 @@ async fn list_coins(
     // Normalize so `0x02::…` input matches canonically stored objects.
     let inner = kanari_types::coin::CoinModule::normalize_token_type(coin_type.trim());
     let wrapper = kanari_types::coin::CoinModule::coin_type(&inner);
-    let response = client
-        .get_objects(kanari_rpc_api::GetObjectsRequest {
-            owner: Some(owner_normalized.to_string()),
-            owner_kind: None,
-            object_type: Some(wrapper),
-            min_version: None,
-            max_version: None,
-        })
-        .await
-        .context("Failed to list coin objects from API")?;
+    // Follow pages: the server caps a page, so one request could miss coins.
+    const PAGE: usize = 1000;
+    let mut objects = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let response = client
+            .get_objects(kanari_rpc_api::GetObjectsRequest {
+                owner: Some(owner_normalized.to_string()),
+                owner_kind: None,
+                object_type: Some(wrapper.clone()),
+                min_version: None,
+                max_version: None,
+                limit: Some(PAGE),
+                cursor: cursor.clone(),
+            })
+            .await
+            .context("Failed to list coin objects from API")?;
+        let next = response.next_cursor.clone();
+        objects.extend(response.objects);
+        match next {
+            Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+            _ => break,
+        }
+    }
     let mut coins = Vec::new();
-    for obj in response.objects {
+    for obj in objects {
         if !kanari_types::coin::CoinModule::is_coin_object_type(&obj.type_) {
             continue;
         }

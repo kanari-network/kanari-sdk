@@ -180,20 +180,28 @@ pub fn bcs_string(s: &str) -> Result<Vec<u8>> {
 /// True when `endpoint` is plaintext HTTP to a non-loopback host (the
 /// signing flows would send prepared transactions to it unsigned-response
 /// blind). Loopback and HTTPS endpoints are not flagged.
-fn is_plaintext_remote_endpoint(endpoint: &str) -> bool {
-    let Some(rest) = endpoint.strip_prefix("http://") else {
-        return false;
+pub(crate) fn is_plaintext_remote_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        // Unknown/garbage URL: warn rather than silently assuming it is local.
+        return true;
     };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
-        after_bracket.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    if host.eq_ignore_ascii_case("localhost") || host == "::1" {
+    if url.scheme() != "http" {
         return false;
     }
-    !host.parse::<std::net::Ipv4Addr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+    let host = url.host_str().unwrap_or_default();
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    if host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    !host
+        .parse::<std::net::IpAddr>()
+        .map(|ip| match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

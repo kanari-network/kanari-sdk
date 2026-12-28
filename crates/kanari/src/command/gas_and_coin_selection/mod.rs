@@ -189,6 +189,7 @@ pub async fn consolidate_coin_objects(
     };
 
     let mut accumulated = primary.balance;
+    let mut joined = false;
 
     for coin in coins.iter().skip(1) {
         if accumulated >= required_balance {
@@ -227,11 +228,24 @@ pub async fn consolidate_coin_objects(
             coin.coin_object_id, primary.coin_object_id, status.hash
         );
         accumulated = accumulated.saturating_add(coin.balance);
+        joined = true;
     }
+
+    // Every join bumped the primary coin's version; return its current ref,
+    // not the pre-join one.
+    let primary_ref = if joined {
+        let info = client
+            .get_object(&primary.coin_object_id)
+            .await
+            .context("Failed to refresh consolidated primary coin")?;
+        ObjectRef::new(info.id, info.version, info.digest.unwrap_or(primary.coin_object_ref.digest))
+    } else {
+        primary.coin_object_ref
+    };
 
     Ok(SelectedCoinObject {
         coin_object_id: primary.coin_object_id,
-        coin_object_ref: primary.coin_object_ref,
+        coin_object_ref: primary_ref,
         selected_balance: accumulated,
         total_balance: spendable_coins
             .iter()

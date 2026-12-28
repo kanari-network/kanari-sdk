@@ -106,12 +106,10 @@ impl View {
             .map(|arg| {
                 // Remove 0x prefix if present
                 let hex_str = arg.trim_start_matches("0x");
-                hex::decode(hex_str).unwrap_or_else(|_| {
-                    eprintln!("Warning: Failed to decode hex argument: {}", arg);
-                    vec![]
-                })
+                hex::decode(hex_str)
+                    .map_err(|error| anyhow::anyhow!("Invalid hex argument {arg}: {error}"))
             })
-            .collect();
+            .collect::<anyhow::Result<_>>()?;
 
         // Convert bytes to hex strings for RPC (more compact than array of numbers)
         let args_hex: Vec<String> =
