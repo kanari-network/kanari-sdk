@@ -247,13 +247,51 @@ module kanari_system::signature_multisig {
             let j = i + 1;
             while (j < n) {
                 assert!(
-                    vector::borrow(public_keys, i) != vector::borrow(public_keys, j),
+                    !same_public_key(
+                        vector::borrow(public_keys, i),
+                        vector::borrow(public_keys, j)
+                    ),
                     E_DUPLICATE_KEY
                 );
                 j = j + 1;
             };
             i = i + 1;
         };
+    }
+
+    /// SEC1 allows the same EC key as 33-byte compressed or 65-byte
+    /// uncompressed. Compare the x coordinate plus the y parity so one signer
+    /// cannot occupy two committee slots.
+    fun same_public_key(left: &vector<u8>, right: &vector<u8>): bool {
+        if (left == right) {
+            return true
+        };
+        let left_len = vector::length(left);
+        let right_len = vector::length(right);
+        if (left_len == 33 && right_len == 65) {
+            return compressed_matches( left, right)
+        };
+        if (left_len == 65 && right_len == 33) {
+            return compressed_matches(right, left)
+        };
+        false
+    }
+
+    fun compressed_matches(compressed: &vector<u8>, uncompressed: &vector<u8>): bool {
+        assert!(
+            vector::length(compressed) == 33 && vector::length(uncompressed) == 65,
+            E_DUPLICATE_KEY
+        );
+        let i = 1;
+        while (i < 33) {
+            if (*vector::borrow(compressed, i) != *vector::borrow(uncompressed, i)) {
+                return false
+            };
+            i = i + 1;
+        };
+        let prefix = *vector::borrow(compressed, 0);
+        let parity = *vector::borrow(uncompressed, 64) % 2;
+        (prefix == 2 && parity == 0) || (prefix == 3 && parity == 1)
     }
 
     /// Build the message signers must sign: domain separator + length-prefixed

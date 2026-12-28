@@ -1891,7 +1891,14 @@ module kanari_system::math {
         if (shift >= 64) {
             option::none()
         } else {
-            option::some(x << shift)
+            // The VM's `<<` discards shifted-out bits; the round trip detects
+            // that so "checked" really means lossless.
+            let r = x << shift;
+            if ((r >> shift) != x) {
+                option::none()
+            } else {
+                option::some(r)
+            }
         }
     }
 

@@ -318,6 +318,17 @@ module kanari_system::krc_721 {
         transfer_policy::remove_rule<Rule, Nft>(rule, policy, &cap.cap);
     }
 
+    /// Bind a pre-upgrade collection policy cap to its policy. Caps created
+    /// before policy binding existed have no dynamic-field binding, so admin
+    /// calls would otherwise abort forever.
+    public fun bind_collection_policy_cap(
+        policy: &TransferPolicy<Nft>,
+        cap: &mut CollectionPolicyCap
+    ) {
+        assert_collection_policy_cap(policy, cap);
+        transfer_policy::bind_policy_cap(policy, &mut cap.cap);
+    }
+
     /// Open a transfer request only when `nft` belongs to the scoped collection.
     public fun new_collection_request(
         policy: &TransferPolicy<Nft>,

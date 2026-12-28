@@ -1,70 +1,58 @@
 # Framework Upgrades (kanari-system / move-stdlib)
 
 How to ship a Move framework change (new module, new native, changed
-signature) without wiping node data.
+signature).
 
-## Why nodes refuse to boot after a framework change
+## No legacy compatibility mode
 
-On startup every node compares the freshly built framework bytecode on disk
-against the modules already stored in its database
-(`save_framework_modules` in
-`move-execution/v2/kanari-move-runtime-v2/src/move_runtime/load_system_modules/framework.rs`).
-It runs Move's `Compatibility::full_check`:
+On startup every node compares the framework bytecode on disk against:
+
+1. the framework bytecode compiled into the running binary, and
+2. the modules already stored in its database
+   (`save_framework_modules` in
+   `move-execution/v2/kanari-move-runtime-v2/src/move_runtime/load_system_modules/framework.rs`).
+
+Disk artifacts must match the binary's embedded set. The database check then
+runs Move's `Compatibility::full_check`:
 
 - adding a `public fun` / new module / new native: **compatible**, boots fine
-- changing a signature the way we did with `transfer::share_object`
-  (pure-Move `fun` → `native fun`, `T: store` → `T: key + store`):
-  **incompatible**, the node exits `FATAL` with
-  `BACKWARD_INCOMPATIBLE_MODULE_UPDATE` and refuses to start
+- changing an existing struct layout or function signature: **incompatible**,
+  startup fails with `Incompatible ... upgrade` and refuses to continue
 
-This is intentional: silent native swaps would fork the network. The
-override below is the supported path for a deliberate upgrade.
+There is deliberately **no environment override** and no legacy execution
+mode. A silent native swap or a replayed old layout would fork the network or
+hide a state-root divergence.
 
-## Upgrade without reset (keep data)
+## Upgrade procedure
 
-1. Rebuild the framework bundles so bytecode on disk is new:
+1. Rebuild the framework bundles and the node from the same commit:
 
    ```powershell
    cargo test -p kanari-framework-builder
    cargo build -p kanari-node
    ```
 
-2. Stop all running nodes (file lock / partial writes).
+2. Stop all running nodes.
+3. If the change is compatibility-breaking, start from a fresh database (or a
+   snapshot taken with the new binary's genesis). Do not reuse the old data
+   directory.
+4. Start all validators together and verify they report the same height,
+   transaction count, and state root.
 
-3. Start **once** with the one-shot override:
+## When a reset is required
 
-   ```powershell
-   $env:KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE=1
-   .\setup-multi-node.ps1 -NodeCount 4 -Network devnet -AllowReuseData
-   ```
-
-   Expect a warning, not an error:
-
-   ```text
-   Warning: Allowing incompatible system upgrade for 0x2::transfer: ...
-   ```
-
-4. Unset the variable. The next boot compares against the already-upgraded
-   on-disk modules, so no override is needed anymore:
-
-   ```powershell
-   Remove-Item Env:KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE
-   ```
-
-## When a reset is actually required
-
+- any incompatible framework layout/signature change
 - genesis / address layout changes (`0x1`, `0x2` reassigned)
 - state-root divergence across nodes (mixed old/new binaries in one round)
 - consensus key rotation without shared `consensus-public-keys.json`
 
-Then use the explicit reset flags (never the default):
+Use the explicit reset flags (never the default):
 
 ```powershell
 .\setup-multi-node.ps1 -NodeCount 4 -Network devnet -ResetSourceData -ResetReplicaData -ResetConsensusKeys
 ```
 
-Without any flag, the script **refuses** to boot on reused data — pass
-`-AllowReuseData` deliberately (see `setup-multi-node.ps1`).
+Without any flag, the script **refuses** to boot on reused data.
 
 ## Checklist for framework PRs
 
@@ -72,6 +60,5 @@ Without any flag, the script **refuses** to boot on reused data — pass
       (`cargo run -p kanari -- move test` in the package dir)
 - [ ] `cargo test -p kanari-framework-builder` (regenerates bundles)
 - [ ] Note in the PR whether the change is compatibility-breaking
-      (native added/changed?) so operators know to expect the one-shot env
-- [ ] If breaking: verify one node boots with the override before rolling
-      the cluster
+- [ ] If breaking: plan a coordinated reset/upgrade window; there is no
+      override to enable at runtime

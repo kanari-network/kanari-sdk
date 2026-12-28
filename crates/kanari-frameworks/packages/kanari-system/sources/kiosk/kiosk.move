@@ -37,6 +37,7 @@
 module kanari_system::kiosk {
 
     use kanari_system::coin::{Self, Coin};
+    use kanari_system::dynamic_field;
     use kanari_system::dynamic_object_field as dof;
     use kanari_system::object::{Self, ID, UID};
     use kanari_system::transfer;
@@ -107,6 +108,16 @@ module kanari_system::kiosk {
     /// seller cannot pull the item back.
     const E_LOCKOUT_ACTIVE: u64 = 17;
 
+    /// `take` was called on a lockout listing; use `take_with_ctx`.
+    const E_TAKE_NEEDS_CTX: u64 = 21;
+
+    /// The payment coin does not match the currency bound to the listing.
+    const E_COIN_TYPE_MISMATCH: u64 = 22;
+
+    /// The policy can only open requests through its collection standard, so
+    /// locking an item against it would strand the item.
+    const E_POLICY_NOT_SETTLEABLE: u64 = 23;
+
     /// The type has no transferable policy, so a locked item could never be
     /// sold again.
     const E_NO_POLICY: u64 = 10;
@@ -164,11 +175,15 @@ module kanari_system::kiosk {
         /// `@0x0` means the listing is open to anyone.
         purchase_cap: ID,
         /// Unix-ms epoch time until which the seller cannot withdraw or
-        /// delist this item. `0` means no lockout. This is the Sui
-        /// marketplace-lockout extension: a buyer who reserved or started a
-        /// purchase on an item gets a time window in which the seller cannot
-        /// yank the listing or pull the item back to their own inventory.
+        /// delist this item. `0` means no lockout.
         lockout_end_ms: u64
+    }
+
+    /// Dynamic-field name for an item's bound payment currency. Kept out of
+    /// `Listing`'s struct layout so existing kiosk objects stay deserializable
+    /// across a framework upgrade (Sui-style additive migration).
+    struct CoinTypeKey has copy, drop, store {
+        item: ID
     }
 
     /// A handle for an item inside a kiosk.
@@ -210,7 +225,7 @@ module kanari_system::kiosk {
 
     /// Create a kiosk and its owner capability. `K` is the owning key type —
     /// the package whose witness will ever authenticate against this cap.
-    public fun new<K: key>(ctx: &mut TxContext): (Kiosk, KioskOwnerCap<K>) {
+    fun new<K: key>(ctx: &mut TxContext): (Kiosk, KioskOwnerCap<K>) {
         let kiosk = Kiosk {
             id: object::new(ctx),
             items: vec_map::empty<ID, Listing>(),
@@ -332,6 +347,21 @@ module kanari_system::kiosk {
         list<K, T>(kiosk, cap, handle, price, ctx);
     }
 
+    /// List the item and bind the accepted payment coin type.
+    public entry fun list_item_with_coin<K: key, T: key + store, Asset: key + store>(
+        kiosk: &mut Kiosk,
+        cap: &KioskOwnerCap<K>,
+        item_id: ID,
+        price: u64,
+        ctx: &TxContext
+    ) {
+        let handle = ItemId {
+            kiosk: object::uid_to_inner(&kiosk.id),
+            item: item_id
+        };
+        list_with_coin<K, T, Asset>(kiosk, cap, handle, price, ctx);
+    }
+
     /// Stop selling the item at `item_id`.
     public entry fun delist_item<K: key, T: key + store>(
         kiosk: &mut Kiosk,
@@ -362,6 +392,22 @@ module kanari_system::kiosk {
             item: item_id
         };
         let item = take<K, T>(kiosk, cap, handle);
+        transfer::public_transfer(item, recipient);
+    }
+
+    /// [`take_to`] with the current time, for a listing whose lockout expired.
+    public entry fun take_to_with_ctx<K: key, T: key + store>(
+        kiosk: &mut Kiosk,
+        cap: &KioskOwnerCap<K>,
+        item_id: ID,
+        recipient: address,
+        ctx: &TxContext
+    ) {
+        let handle = ItemId {
+            kiosk: object::uid_to_inner(&kiosk.id),
+            item: item_id
+        };
+        let item = take_with_ctx<K, T>(kiosk, cap, handle, ctx);
         transfer::public_transfer(item, recipient);
     }
 
@@ -419,6 +465,12 @@ module kanari_system::kiosk {
         // Requiring a non-empty rule set also means the type owner has
         // actually configured how trades are resolved.
         assert!(transfer_policy::rule_count(policy) > 0, E_NO_POLICY);
+        // A collection-scoped policy cannot open a kiosk request; locking
+        // would make the item unpurchasable AND untakeable.
+        assert!(
+            !transfer_policy::is_collection_scoped(policy),
+            E_POLICY_NOT_SETTLEABLE
+        );
         insert_item<T>(kiosk, item_id, item, true, 0, @0x0)
     }
 
@@ -430,8 +482,8 @@ module kanari_system::kiosk {
     /// it until `epoch_timestamp_ms + lockout_ms`. It answers "what if the
     /// seller yanks the listing the instant I pay the royalty" with a timing
     /// commitment instead of asking the buyer to trust one. `lockout_end_ms`
-    /// is `0`-cleared on purchase and on `reserve`, so a later re-listing of
-    /// the same handle starts clean.
+    /// is cleared on purchase; `reserve` preserves it so a reservation cannot
+    /// shorten the buyer-protection window.
     public fun lock_with_lockout<K: key, T: key + store>(
         kiosk: &mut Kiosk,
         cap: &KioskOwnerCap<K>,
@@ -492,6 +544,11 @@ module kanari_system::kiosk {
 
     /// Take an item back out. Refuses while the item is locked, which is the
     /// guarantee a buyer relies on: a locked listing cannot be withdrawn.
+    ///
+    /// This preserves the original signature for existing callers. Listings
+    /// carrying a lockout must use [`take_with_ctx`]: without the current
+    /// time this path cannot prove the lockout expired, so it refuses rather
+    /// than bypassing the buyer's protection.
     public fun take<K: key, T: key + store>(
         kiosk: &mut Kiosk,
         cap: &KioskOwnerCap<K>,
@@ -500,6 +557,34 @@ module kanari_system::kiosk {
         assert_owner(kiosk, cap);
         let listing = listing_of(kiosk, &handle);
         assert!(!listing.locked, E_ITEM_LOCKED);
+        assert!(
+            listing.purchase_cap == object::id_from_address(@0x0),
+            E_LISTING_IS_EXCLUSIVE
+        );
+        assert!(listing.lockout_end_ms == 0, E_TAKE_NEEDS_CTX);
+        remove_item<T>(kiosk, &handle)
+    }
+
+    /// [`take`] with the current time, so an expired lockout can be honored.
+    public fun take_with_ctx<K: key, T: key + store>(
+        kiosk: &mut Kiosk,
+        cap: &KioskOwnerCap<K>,
+        handle: ItemId,
+        ctx: &TxContext
+    ): T {
+        assert_owner(kiosk, cap);
+        let listing = listing_of(kiosk, &handle);
+        assert!(!listing.locked, E_ITEM_LOCKED);
+        assert!(
+            listing.purchase_cap == object::id_from_address(@0x0),
+            E_LISTING_IS_EXCLUSIVE
+        );
+        // The lockout window protects the buyer: pulling the item back is a
+        // delist by another name and must respect it too.
+        assert!(
+            listing.lockout_end_ms <= tx_context::epoch_timestamp_ms(ctx),
+            E_LOCKOUT_ACTIVE
+        );
         remove_item<T>(kiosk, &handle)
     }
 
@@ -534,6 +619,67 @@ module kanari_system::kiosk {
         set_listing(kiosk, handle.item, updated);
     }
 
+    /// List an item and bind the accepted payment currency. Required before
+    /// `purchase`: an unbound listing is refused instead of accepting any coin.
+    public fun list_with_coin<K: key, T: key + store, Asset: key + store>(
+        kiosk: &mut Kiosk,
+        cap: &KioskOwnerCap<K>,
+        handle: ItemId,
+        price: u64,
+        ctx: &TxContext
+    ) {
+        assert_owner(kiosk, cap);
+        assert!(price > 0, E_PRICE_ZERO);
+        assert!(price <= MAX_PRICE, E_PRICE_OUT_OF_RANGE);
+        assert!(
+            dof::exists_with_type<ID, T>(&kiosk.id, handle.item),
+            E_ITEM_TYPE_MISMATCH
+        );
+        let listing = listing_of(kiosk, &handle);
+        assert!(listing.price == 0, E_ALREADY_LISTED);
+        let updated = Listing {
+            type_name: listing.type_name,
+            locked: listing.locked,
+            price,
+            seller: tx_context::sender(ctx),
+            purchase_cap: listing.purchase_cap,
+            lockout_end_ms: listing.lockout_end_ms
+        };
+        set_listing(kiosk, handle.item, updated);
+        set_coin_type(kiosk, handle.item, type_name_bytes<Asset>());
+    }
+
+    /// (Re)bind the accepted payment currency of an existing listing.
+    /// Needed to migrate listings created before currency binding existed,
+    /// including lockout listings that cannot be delisted yet.
+    public fun bind_listing_coin<K: key, T: key + store, Asset: key + store>(
+        kiosk: &mut Kiosk,
+        cap: &KioskOwnerCap<K>,
+        handle: ItemId
+    ) {
+        assert_owner(kiosk, cap);
+        assert!(
+            dof::exists_with_type<ID, T>(&kiosk.id, handle.item),
+            E_ITEM_TYPE_MISMATCH
+        );
+        let listing = listing_of(kiosk, &handle);
+        assert!(listing.price > 0, E_NOT_LISTED);
+        set_coin_type(kiosk, handle.item, type_name_bytes<Asset>());
+    }
+
+    /// Entry form of [`bind_listing_coin`].
+    public entry fun bind_item_coin<K: key, T: key + store, Asset: key + store>(
+        kiosk: &mut Kiosk,
+        cap: &KioskOwnerCap<K>,
+        item_id: ID
+    ) {
+        let handle = ItemId {
+            kiosk: object::uid_to_inner(&kiosk.id),
+            item: item_id
+        };
+        bind_listing_coin<K, T, Asset>(kiosk, cap, handle);
+    }
+
     /// Stop selling. The item stays in the kiosk and can be listed again.
     ///
     /// Refused while the listing's lockout window is still active: a buyer
@@ -551,6 +697,10 @@ module kanari_system::kiosk {
         );
         let listing = listing_of(kiosk, &handle);
         assert!(
+            listing.purchase_cap == object::id_from_address(@0x0),
+            E_LISTING_IS_EXCLUSIVE
+        );
+        assert!(
             listing.lockout_end_ms <= tx_context::epoch_timestamp_ms(ctx),
             E_LOCKOUT_ACTIVE
         );
@@ -560,7 +710,7 @@ module kanari_system::kiosk {
             price: 0,
             seller: @0x0,
             purchase_cap: listing.purchase_cap,
-            lockout_end_ms: listing.lockout_end_ms
+            lockout_end_ms: 0
         };
         set_listing(kiosk, handle.item, updated);
     }
@@ -595,6 +745,7 @@ module kanari_system::kiosk {
         let listing = listing_of(kiosk, &handle);
         assert!(listing.price > 0, E_NOT_LISTED);
         assert!(listing.type_name == type_name_bytes<T>(), E_ITEM_TYPE_MISMATCH);
+        assert!(coin_type_of(kiosk, handle.item) == type_name_bytes<Asset>(), E_COIN_TYPE_MISMATCH);
         // A reserved listing is not for sale to the public. Checking this here
         // rather than only in the cap path is what makes the reservation
         // binding: the default entry point has to refuse, not just be unused.
@@ -648,7 +799,7 @@ module kanari_system::kiosk {
             price: listing.price,
             seller: listing.seller,
             purchase_cap: object::uid_to_inner(&purchase_cap.id),
-            lockout_end_ms: 0
+            lockout_end_ms: listing.lockout_end_ms
         };
         set_listing(kiosk, handle.item, updated);
         purchase_cap
@@ -685,7 +836,7 @@ module kanari_system::kiosk {
             price: listing.price,
             seller: listing.seller,
             purchase_cap: object::id_from_address(@0x0),
-            lockout_end_ms: 0
+            lockout_end_ms: listing.lockout_end_ms
         };
         set_listing(kiosk, handle.item, updated);
         purchase_cap
@@ -707,6 +858,7 @@ module kanari_system::kiosk {
         let listing = listing_of(kiosk, &handle);
         assert!(listing.price > 0, E_NOT_LISTED);
         assert!(listing.type_name == type_name_bytes<T>(), E_ITEM_TYPE_MISMATCH);
+        assert!(coin_type_of(kiosk, handle.item) == type_name_bytes<Asset>(), E_COIN_TYPE_MISMATCH);
         assert!(listing.purchase_cap != object::id_from_address(@0x0), E_NOT_EXCLUSIVE);
         // Three independent bindings, so a cap cannot be aimed at another
         // listing: it must be this kiosk, this item, and the one the listing
@@ -841,11 +993,13 @@ module kanari_system::kiosk {
 
     /// Note that `amount` of `currency` is owed, for marketplaces that batch
     /// payouts rather than paying inline.
-    public fun record_profit(
+    public fun record_profit<K: key>(
         kiosk: &mut Kiosk,
+        cap: &KioskOwnerCap<K>,
         currency: vector<u8>,
         amount: u64
     ) {
+        assert_owner(kiosk, cap);
         let current = profit_of(kiosk, &currency);
         assert!(current <= U64_MAX - amount, E_PROFIT_OVERFLOW);
         set_profit(kiosk, currency, current + amount);
@@ -948,7 +1102,39 @@ module kanari_system::kiosk {
         let (removed_key, removed) = vec_map::remove(&mut kiosk.items, &handle.item);
         let _ = removed_key;
         let _ = removed;
+        remove_coin_type(kiosk, handle.item);
         dof::remove<ID, T>(&mut kiosk.id, handle.item)
+    }
+
+    fun coin_type_of(kiosk: &Kiosk, item_id: ID): vector<u8> {
+        let key = CoinTypeKey {
+            item: item_id
+        };
+        if (dynamic_field::exists_(&kiosk.id, key)) {
+            *dynamic_field::borrow<CoinTypeKey, vector<u8>>(&kiosk.id, key)
+        } else {
+            b""
+        }
+    }
+
+    fun set_coin_type(kiosk: &mut Kiosk, item_id: ID, coin_type: vector<u8>) {
+        let key = CoinTypeKey {
+            item: item_id
+        };
+        if (dynamic_field::exists_(&kiosk.id, key)) {
+            *dynamic_field::borrow_mut<CoinTypeKey, vector<u8>>(&mut kiosk.id, key) = coin_type;
+        } else {
+            dynamic_field::add<CoinTypeKey, vector<u8>>(&mut kiosk.id, key, coin_type);
+        }
+    }
+
+    fun remove_coin_type(kiosk: &mut Kiosk, item_id: ID) {
+        let key = CoinTypeKey {
+            item: item_id
+        };
+        if (dynamic_field::exists_(&kiosk.id, key)) {
+            let _ = dynamic_field::remove<CoinTypeKey, vector<u8>>(&mut kiosk.id, key);
+        }
     }
 
     fun listing_of(kiosk: &Kiosk, handle: &ItemId): Listing {
@@ -1015,6 +1201,9 @@ module kanari_system::kiosk {
     }
 
     #[test_only]
+    use kanari_system::kiosk_fee_witness;
+
+    #[test_only]
     /// One-time witness for the publisher. Named after this module in caps for
     /// `types::is_one_time_witness` to accept it, and separate from `ITEM` so
     /// the traded item does not need `drop`.
@@ -1027,9 +1216,6 @@ module kanari_system::kiosk {
         id: UID
     }
 
-    #[test_only]
-    /// The currency a listing is paid in.
-    struct KIOSK_FEE has key, store, drop {}
 
     #[test_only]
     /// Phantom key type standing in for the kiosk owner's package, so the
@@ -1055,7 +1241,7 @@ module kanari_system::kiosk {
 
         // The item is back with the owner. `KIOSK` has no `drop` — the traded
         // item must always be explicitly disposed of — so it is frozen.
-        let taken = take<PERSONAL_KIOSK, ITEM>(&mut kiosk, &cap, handle);
+        let taken = take_with_ctx<PERSONAL_KIOSK, ITEM>(&mut kiosk, &cap, handle, &ctx);
         assert!(item_count(&kiosk) == 0, 4);
         transfer::public_freeze_object(taken);
 
@@ -1084,7 +1270,7 @@ module kanari_system::kiosk {
         );
         // Must abort: a locked item may only leave through `purchase`. The line
         // after is unreachable but required, since `KIOSK` has no `drop`.
-        let taken = take<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle);
+        let taken = take_with_ctx<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, &ctx);
         transfer::public_freeze_object(taken);
 
         transfer::public_freeze_object(kiosk);
@@ -1164,7 +1350,13 @@ module kanari_system::kiosk {
             }
         );
 
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &cap, handle, 500, &ctx);
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &cap,
+            handle,
+            500,
+            &ctx
+        );
         assert!(is_listed(&kiosk, &handle), 0);
         assert!(price(&kiosk, &handle) == 500, 1);
         assert!(seller(&kiosk, &handle) == tx_context::sender(&ctx), 2);
@@ -1202,7 +1394,7 @@ module kanari_system::kiosk {
         // and `TransferRequest` all lack `drop`, so every path must consume
         // them. Confirming the request is the only way to consume the hot
         // potato, and there are no rules so it succeeds.
-        let (item, request) = purchase<PERSONAL_KIOSK, ITEM, KIOSK_FEE>(
+        let (item, request) = purchase<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
             &mut kiosk,
             &mut policy,
             handle,
@@ -1239,11 +1431,17 @@ module kanari_system::kiosk {
                 id: object::new(&mut ctx)
             }
         );
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, 500, &ctx);
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &owner_cap,
+            handle,
+            500,
+            &ctx
+        );
 
         let payment = fee_coin(&mut ctx, 1_000);
         let from = object::id_from_address(@0xF00D);
-        let (item, request) = purchase<PERSONAL_KIOSK, ITEM, KIOSK_FEE>(
+        let (item, request) = purchase<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
             &mut kiosk,
             &mut policy,
             handle,
@@ -1292,11 +1490,17 @@ module kanari_system::kiosk {
                 id: object::new(&mut ctx)
             }
         );
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, 500, &ctx);
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &owner_cap,
+            handle,
+            500,
+            &ctx
+        );
 
         let payment = fee_coin(&mut ctx, 1_000);
         let from = object::id_from_address(@0xF00D);
-        let (item, request) = purchase<PERSONAL_KIOSK, ITEM, KIOSK_FEE>(
+        let (item, request) = purchase<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
             &mut kiosk,
             &mut policy,
             handle,
@@ -1345,11 +1549,17 @@ module kanari_system::kiosk {
                 id: object::new(&mut ctx)
             }
         );
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, 500, &ctx);
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &owner_cap,
+            handle,
+            500,
+            &ctx
+        );
 
         let payment = fee_coin(&mut ctx, 1_000);
         let from = object::id_from_address(@0xF00D);
-        let (item, request) = purchase<PERSONAL_KIOSK, ITEM, KIOSK_FEE>(
+        let (item, request) = purchase<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
             &mut kiosk,
             &mut policy,
             handle,
@@ -1397,7 +1607,13 @@ module kanari_system::kiosk {
                 id: object::new(&mut ctx)
             }
         );
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, 500, &ctx);
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &owner_cap,
+            handle,
+            500,
+            &ctx
+        );
 
         // The dynamic field's real child id, read while the item is still
         // in the kiosk. This is what the request must carry.
@@ -1406,7 +1622,7 @@ module kanari_system::kiosk {
 
         let payment = fee_coin(&mut ctx, 1_000);
         let from = object::id_from_address(@0xF00D);
-        let (item, request) = purchase<PERSONAL_KIOSK, ITEM, KIOSK_FEE>(
+        let (item, request) = purchase<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
             &mut kiosk,
             &mut policy,
             handle,
@@ -1561,7 +1777,13 @@ module kanari_system::kiosk {
 
         // Aborts: `price == 0` is the internal "not listed" marker, so a
         // zero-price listing would read back as withdrawn and never be buyable.
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &cap, handle, 0, &ctx);
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &cap,
+            handle,
+            0,
+            &ctx
+        );
         let _ = handle;
 
         transfer::public_freeze_object(kiosk);
@@ -1586,7 +1808,7 @@ module kanari_system::kiosk {
         // Aborts: the kiosk holds an `ITEM`, so naming a different type cannot
         // succeed. This is what stops a caller from reinterpreting a stored
         // value as whatever type it likes.
-        let stolen = take<PERSONAL_KIOSK, OTHER_ITEM>(&mut kiosk, &cap, handle);
+        let stolen = take_with_ctx<PERSONAL_KIOSK, OTHER_ITEM>(&mut kiosk, &cap, handle, &ctx);
         transfer::public_freeze_object(stolen);
 
         transfer::public_freeze_object(kiosk);
@@ -1619,7 +1841,7 @@ module kanari_system::kiosk {
         );
         let _ = second;
 
-        let taken = take<PERSONAL_KIOSK, ITEM>(&mut kiosk, &cap, handle);
+        let taken = take_with_ctx<PERSONAL_KIOSK, ITEM>(&mut kiosk, &cap, handle, &ctx);
         transfer::public_freeze_object(taken);
         transfer::public_freeze_object(kiosk);
         transfer::public_freeze_object(cap);
@@ -1642,7 +1864,13 @@ module kanari_system::kiosk {
                 id: object::new(&mut ctx)
             }
         );
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, 500, &ctx);
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &owner_cap,
+            handle,
+            500,
+            &ctx
+        );
         assert!(!is_exclusive(&kiosk, &handle), 0);
         let purchase_cap = reserve<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, &mut ctx);
         assert!(is_exclusive(&kiosk, &handle), 1);
@@ -1651,7 +1879,7 @@ module kanari_system::kiosk {
         // Aborts: this listing was promised to the cap holder.
         let payment = fee_coin(&mut ctx, 1_000);
         let from = object::id_from_address(@0xF00D);
-        let (item, request) = purchase<PERSONAL_KIOSK, ITEM, KIOSK_FEE>(
+        let (item, request) = purchase<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
             &mut kiosk,
             &mut policy,
             handle,
@@ -1688,12 +1916,18 @@ module kanari_system::kiosk {
                 id: object::new(&mut ctx)
             }
         );
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, 500, &ctx);
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &owner_cap,
+            handle,
+            500,
+            &ctx
+        );
         let purchase_cap = reserve<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, &mut ctx);
 
         let payment = fee_coin(&mut ctx, 1_000);
         let from = object::id_from_address(@0xF00D);
-        let (item, request) = purchase_with_cap<PERSONAL_KIOSK, ITEM, KIOSK_FEE>(
+        let (item, request) = purchase_with_cap<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
             &mut kiosk,
             &mut policy,
             handle,
@@ -1746,8 +1980,20 @@ module kanari_system::kiosk {
                 id: object::new(&mut ctx)
             }
         );
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, first, 500, &ctx);
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, second, 700, &ctx);
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &owner_cap,
+            first,
+            500,
+            &ctx
+        );
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &owner_cap,
+            second,
+            700,
+            &ctx
+        );
 
         // Both listings are reserved, each with its own cap. Presenting the
         // first cap against the second listing has to fail: without the
@@ -1758,7 +2004,7 @@ module kanari_system::kiosk {
         // Aborts: `purchase_cap.item` names the first listing, not this one.
         let payment = fee_coin(&mut ctx, 1_000);
         let from = object::id_from_address(@0xF00D);
-        let (item, request) = purchase_with_cap<PERSONAL_KIOSK, ITEM, KIOSK_FEE>(
+        let (item, request) = purchase_with_cap<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
             &mut kiosk,
             &mut policy,
             second,
@@ -1793,7 +2039,13 @@ module kanari_system::kiosk {
                 id: object::new(&mut ctx)
             }
         );
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, 500, &ctx);
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &owner_cap,
+            handle,
+            500,
+            &ctx
+        );
 
         let first = reserve<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, &mut ctx);
 
@@ -1844,7 +2096,13 @@ module kanari_system::kiosk {
                 id: object::new(&mut ctx)
             }
         );
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, 500, &ctx);
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &owner_cap,
+            handle,
+            500,
+            &ctx
+        );
 
         let purchase_cap = reserve<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, &mut ctx);
         assert!(is_exclusive(&kiosk, &handle), 0);
@@ -1881,12 +2139,18 @@ module kanari_system::kiosk {
                 id: object::new(&mut ctx)
             }
         );
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, 500, &ctx);
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &owner_cap,
+            handle,
+            500,
+            &ctx
+        );
 
         // Aborts: 499 does not cover a 500 asking price.
         let payment = fee_coin(&mut ctx, 499);
         let from = object::id_from_address(@0xF00D);
-        let (item, request) = purchase<PERSONAL_KIOSK, ITEM, KIOSK_FEE>(
+        let (item, request) = purchase<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
             &mut kiosk,
             &mut policy,
             handle,
@@ -1927,10 +2191,16 @@ module kanari_system::kiosk {
                 id: object::new(&mut ctx)
             }
         );
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, 500, &ctx);
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &owner_cap,
+            handle,
+            500,
+            &ctx
+        );
 
         let payment = fee_coin(&mut ctx, 1_000);
-        buy_unregulated<PERSONAL_KIOSK, ITEM, KIOSK_FEE>(
+        buy_unregulated<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
             &mut kiosk,
             &mut policy,
             item_id,
@@ -1966,11 +2236,17 @@ module kanari_system::kiosk {
                 id: object::new(&mut ctx)
             }
         );
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, 500, &ctx);
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &owner_cap,
+            handle,
+            500,
+            &ctx
+        );
         let purchase_cap = reserve<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, &mut ctx);
 
         let payment = fee_coin(&mut ctx, 1_000);
-        buy_unregulated<PERSONAL_KIOSK, ITEM, KIOSK_FEE>(
+        buy_unregulated<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
             &mut kiosk,
             &mut policy,
             item_id,
@@ -2007,11 +2283,17 @@ module kanari_system::kiosk {
                 id: object::new(&mut ctx)
             }
         );
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, 500, &ctx);
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &owner_cap,
+            handle,
+            500,
+            &ctx
+        );
         let purchase_cap = reserve<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, &mut ctx);
 
         let payment = fee_coin(&mut ctx, 1_000);
-        buy_unregulated<PERSONAL_KIOSK, ITEM, KIOSK_FEE>(
+        buy_unregulated<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
             &mut kiosk,
             &mut policy,
             item_id,
@@ -2049,10 +2331,16 @@ module kanari_system::kiosk {
                 id: object::new(&mut ctx)
             }
         );
-        list<PERSONAL_KIOSK, ITEM>(&mut kiosk, &owner_cap, handle, 500, &ctx);
+        list_with_coin<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            &mut kiosk,
+            &owner_cap,
+            handle,
+            500,
+            &ctx
+        );
 
         let payment = fee_coin(&mut ctx, 1_000);
-        buy_unregulated<PERSONAL_KIOSK, ITEM, KIOSK_FEE>(
+        buy_unregulated<PERSONAL_KIOSK, ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
             &mut kiosk,
             &mut policy,
             item_id,
@@ -2152,9 +2440,9 @@ module kanari_system::kiosk {
 
     #[test_only]
     /// `amount` units of the listing currency, minted for the test.
-    fun fee_coin(ctx: &mut TxContext, amount: u64): Coin<KIOSK_FEE> {
+    fun fee_coin(ctx: &mut TxContext, amount: u64): Coin<kiosk_fee_witness::KIOSK_FEE_WITNESS> {
         let (treasury, _metadata) = coin::create_currency(
-            KIOSK_FEE {},
+            kiosk_fee_witness::new(),
             9,
             b"KIOSKFEE",
             b"Kiosk Fee",
@@ -2163,7 +2451,7 @@ module kanari_system::kiosk {
             ctx
         );
 
-        let c = coin::mint<KIOSK_FEE>(&mut treasury, amount, ctx);
+        let c = coin::mint<kiosk_fee_witness::KIOSK_FEE_WITNESS>(&mut treasury, amount, ctx);
         transfer::public_freeze_object(treasury);
         transfer::public_freeze_object(_metadata);
         c
@@ -2175,12 +2463,29 @@ module kanari_system::kiosk {
     fun pay_royalty(
         policy: &mut TransferPolicy<ITEM>,
         request: TransferRequest<ITEM>,
-        payment: &mut Coin<KIOSK_FEE>,
+        payment: &mut Coin<kiosk_fee_witness::KIOSK_FEE_WITNESS>,
         ctx: &mut TxContext
     ): TransferRequest<ITEM> {
         let request_ref = &mut request;
-        royalty_rule::pay<ITEM, KIOSK_FEE>(policy, request_ref, payment, ctx);
+        royalty_rule::pay<ITEM, kiosk_fee_witness::KIOSK_FEE_WITNESS>(
+            policy,
+            request_ref,
+            payment,
+            ctx
+        );
         request
+    }
+
+}
+
+#[test_only]
+module kanari_system::kiosk_fee_witness {
+
+    struct KIOSK_FEE_WITNESS has key, store, drop {}
+
+    /// Test-only witness constructor.
+    public fun new(): KIOSK_FEE_WITNESS {
+        KIOSK_FEE_WITNESS {}
     }
 
 }

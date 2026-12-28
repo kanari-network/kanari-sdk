@@ -42,6 +42,7 @@ module kanari_system::transfer_policy {
     use std::option::{Self, Option};
     use std::vector;
     use kanari_system::collection::{Self, Collection, NftCap};
+    use kanari_system::dynamic_field;
     use kanari_system::object::{Self, ID, UID};
     use kanari_system::package::{Self, Publisher};
     use kanari_system::transfer;
@@ -70,6 +71,10 @@ module kanari_system::transfer_policy {
 
     /// A request was created by a different policy.
     const E_POLICY_MISMATCH: u64 = 15;
+
+    /// A cap created before policy binding existed must be bound once before
+    /// it can administer a policy.
+    const E_POLICY_CAP_UNBOUND: u64 = 17;
 
     /// The collection standard supplied an id different from this policy's
     /// immutable collection binding.
@@ -121,6 +126,11 @@ module kanari_system::transfer_policy {
     struct TransferPolicyCap<phantom T: key + store> has key, store {
         id: UID
     }
+
+    /// Dynamic-field name binding a cap to its policy. Kept out of the cap's
+    /// struct layout so existing cap objects remain deserializable across a
+    /// framework upgrade.
+    struct PolicyCapBinding has copy, drop, store {}
 
     /// A pending transfer awaiting rule resolution. No abilities, on purpose.
     struct TransferRequest<phantom T: key> {
@@ -215,6 +225,7 @@ module kanari_system::transfer_policy {
         let cap = TransferPolicyCap<T> {
             id: object::new(ctx)
         };
+        dynamic_field::add(&mut cap.id, PolicyCapBinding {}, object::uid_to_inner(&policy.id));
         (policy, cap)
     }
 
@@ -240,6 +251,11 @@ module kanari_system::transfer_policy {
         let policy_cap = TransferPolicyCap<T> {
             id: object::new(ctx)
         };
+        dynamic_field::add(
+            &mut policy_cap.id,
+            PolicyCapBinding {},
+            object::uid_to_inner(&policy.id)
+        );
         (policy, policy_cap)
     }
 
@@ -393,15 +409,48 @@ module kanari_system::transfer_policy {
 
     // ==================== Rule registry ====================
 
+    /// Abort unless `cap` was issued for the policy with `policy_uid`.
+    fun assert_policy_cap<T: key + store>(policy_uid: &UID, cap: &TransferPolicyCap<T>) {
+        assert!(
+            dynamic_field::exists_(&cap.id, PolicyCapBinding {}),
+            E_POLICY_CAP_UNBOUND
+        );
+        let bound = dynamic_field::borrow<PolicyCapBinding, ID>(
+            &cap.id,
+            PolicyCapBinding {}
+        );
+        assert!(*bound == object::uid_to_inner(policy_uid), E_POLICY_MISMATCH);
+    }
+
+    /// Bind a cap created before policy binding existed. A legacy cap already
+    /// had authority over every policy of `T`, so binding it to one policy
+    /// adds no new authority; after this call it is restricted to that policy.
+    /// Re-binding is rejected.
+    public fun bind_policy_cap<T: key + store>(
+        policy: &TransferPolicy<T>,
+        cap: &mut TransferPolicyCap<T>
+    ) {
+        assert!(
+            !dynamic_field::exists_(&cap.id, PolicyCapBinding {}),
+            E_POLICY_MISMATCH
+        );
+        dynamic_field::add(
+            &mut cap.id,
+            PolicyCapBinding {},
+            object::uid_to_inner(&policy.id)
+        );
+    }
+
     /// Register `R` on `policy` with an encoded `config`.
     ///
     /// Requires the type owner's `TransferPolicyCap<T>`, and `R`'s witness.
     public fun add_rule<Rule: drop, T: key + store>(
         _rule: Rule,
         policy: &mut TransferPolicy<T>,
-        _cap: &TransferPolicyCap<T>,
+        cap: &TransferPolicyCap<T>,
         config: vector<u8>
     ) {
+        assert_policy_cap(&policy.id, cap);
         let key = rule_key<Rule>();
         assert!(!vec_map::contains(&policy.rules, &key), E_RULE_ALREADY_PRESENT);
         vec_map::insert(&mut policy.rules, key, new_rule_config(config));
@@ -419,9 +468,10 @@ module kanari_system::transfer_policy {
     public fun replace_rule<Rule: drop, T: key + store>(
         _rule: Rule,
         policy: &mut TransferPolicy<T>,
-        _cap: &TransferPolicyCap<T>,
+        cap: &TransferPolicyCap<T>,
         config: vector<u8>
     ) {
+        assert_policy_cap(&policy.id, cap);
         let key = rule_key<Rule>();
         assert!(vec_map::contains(&policy.rules, &key), E_NO_RULE);
         let (removed_key, removed) = vec_map::remove(&mut policy.rules, &key);
@@ -441,13 +491,21 @@ module kanari_system::transfer_policy {
     public fun remove_rule<Rule: drop, T: key + store>(
         _rule: Rule,
         policy: &mut TransferPolicy<T>,
-        _cap: &TransferPolicyCap<T>
+        cap: &TransferPolicyCap<T>
     ) {
+        assert_policy_cap(&policy.id, cap);
         let key = rule_key<Rule>();
         assert!(vec_map::contains(&policy.rules, &key), E_NO_RULE);
         let (removed_key, removed) = vec_map::remove(&mut policy.rules, &key);
         let _ = removed_key;
         let _ = removed;
+        // Drop stale collected accounting; a later re-registration of the same
+        // rule must start from zero.
+        if (vec_map::contains(&policy.amounts, &key)) {
+            let (stale_key, stale_amount) = vec_map::remove(&mut policy.amounts, &key);
+            let _ = stale_key;
+            let _ = stale_amount;
+        };
         event::emit(
             RuleRemoved {
                 policy_id: object::id_to_address(&object::uid_to_inner(&policy.id)),
@@ -501,7 +559,8 @@ module kanari_system::transfer_policy {
         assert_request_policy(policy, request);
         let key = rule_key<Rule>();
         assert!(vec_map::contains(&policy.rules, &key), E_NO_SUCH_RULE);
-        vec_set::insert(&mut vec_map::get_mut(&mut policy.rules, &key).receipts, key);
+        // Only the request tracks receipts. The policy-side set was write-only
+        // and made the second trade of a type abort on a duplicate insert.
         vec_set::insert(&mut request.receipts, key);
         event::emit(
             ReceiptReported {
@@ -536,6 +595,11 @@ module kanari_system::transfer_policy {
         request: &TransferRequest<T>
     ): bool {
         receipts_count(policy, request) == vec_map::size(&policy.rules)
+    }
+
+    /// Whether this policy is collection-scoped (kiosk cannot settle it).
+    public fun is_collection_scoped<T: key + store>(policy: &TransferPolicy<T>): bool {
+        policy.collection_scoped
     }
 
     /// Amount `R` has collected so far.
@@ -573,8 +637,9 @@ module kanari_system::transfer_policy {
     public fun take_collection<Rule: drop, T: key + store>(
         _rule: Rule,
         policy: &mut TransferPolicy<T>,
-        _cap: &TransferPolicyCap<T>
+        cap: &TransferPolicyCap<T>
     ): u64 {
+        assert_policy_cap(&policy.id, cap);
         let key = rule_key<Rule>();
         assert!(vec_map::contains(&policy.rules, &key), E_NO_SUCH_RULE);
         let amount = amount_of(policy, &key);
@@ -589,10 +654,16 @@ module kanari_system::transfer_policy {
     /// beneficiary themselves and call this for the ledger. Holding real value
     /// inside the policy would need a `Balance<T>`, which has neither `copy`
     /// nor `drop` and so cannot live in a shareable struct.
-    public fun record_payout<T: key + store>(
+    public fun record_payout<Rule: drop, T: key + store>(
+        _rule: Rule,
         policy: &mut TransferPolicy<T>,
         amount: u64
     ) {
+        // Only a registered rule's own module can record a payout.
+        assert!(
+            vec_map::contains(&policy.rules, &rule_key<Rule>()),
+            E_NO_SUCH_RULE
+        );
         assert!(policy.owed <= U64_MAX - amount, E_OWED_OVERFLOW);
         policy.owed = policy.owed + amount;
     }
@@ -608,9 +679,10 @@ module kanari_system::transfer_policy {
     /// after receiving the amount. This keeps custody separate from accounting.
     public fun withdraw_owed<T: key + store>(
         policy: &mut TransferPolicy<T>,
-        _cap: &TransferPolicyCap<T>,
+        cap: &TransferPolicyCap<T>,
         recipient: address
     ): u64 {
+        assert_policy_cap(&policy.id, cap);
         let amount = policy.owed;
         policy.owed = 0;
         event::emit(
@@ -819,9 +891,15 @@ module kanari_system::transfer_policy {
         let pub = package::new<TRANSFER_POLICY>(TRANSFER_POLICY {}, &mut ctx);
         let (policy, cap) = new<TRANSFER_POLICY, TRANSFER_POLICY>(&pub, &mut ctx);
 
-        // Record some payouts
-        record_payout(&mut policy, 100);
-        record_payout(&mut policy, 200);
+        // Record some payouts from a registered rule
+        add_rule<TRANSFER_POLICY, TRANSFER_POLICY>(
+            TRANSFER_POLICY {},
+            &mut policy,
+            &cap,
+            b""
+        );
+        record_payout(TRANSFER_POLICY {}, &mut policy, 100);
+        record_payout(TRANSFER_POLICY {}, &mut policy, 200);
         assert!(owed(&policy) == 300, 0);
 
         // Withdraw

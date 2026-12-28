@@ -43,10 +43,9 @@ module kanari_system::collection {
     }
 
     const E_NO_SUPPLY: u64 = 1;
-    const E_NOT_COLLECTION_CREATOR: u64 = 2;
 
     /// Cap does not belong to the given collection.
-    const E_CAP_COLLECTION_MISMATCH: u64 = 3;
+    const E_CAP_COLLECTION_MISMATCH: u64 = 2;
 
     /// Create a collection and its corresponding `NftCap`.
     /// Returns `(Collection, NftCap)` so callers can persist one or both.
@@ -114,14 +113,20 @@ module kanari_system::collection {
     }
 
     /// Updates collection display metadata through an explicit mutable object
-    /// input. Only the original collection creator may mutate it.
+    /// input. Authority is the collection's `NftCap`, not the immutable
+    /// `creator` field: the collection may have been transferred since mint.
     public entry fun update_metadata(
         c: &mut Collection,
+        cap: &NftCap,
         banner_url: vector<u8>,
         website_url: vector<u8>,
         ctx: &TxContext
     ) {
-        assert!(tx_context::sender(ctx) == c.creator, E_NOT_COLLECTION_CREATOR);
+        let _ = ctx;
+        assert!(
+            cap.collection_id == object::uid_address(&c.id),
+            E_CAP_COLLECTION_MISMATCH
+        );
         c.banner_url = kanari_system::url::new_unsafe_from_bytes(banner_url);
         c.website_url = kanari_system::url::new_unsafe_from_bytes(website_url);
     }

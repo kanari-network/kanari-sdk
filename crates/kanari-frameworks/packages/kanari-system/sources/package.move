@@ -54,6 +54,9 @@ module kanari_system::package {
     /// itself; only the defining module can construct it.
     public fun new<T: drop>(witness: T, ctx: &mut tx_context::TxContext): Publisher<T> {
         assert!(types::is_one_time_witness<T>(&witness), E_NOT_ONE_TIME_WITNESS);
+        // One publisher per witness: otherwise `revoke_forever` on one
+        // publisher could not revoke authority represented by another.
+        types::claim_witness(&witness);
         Publisher<T> {
             id: object::new(ctx),
             type_name: type_name_bytes<T>()

@@ -65,8 +65,8 @@ module kanari_system::clock_tests {
     }
 
     #[test]
-    fun test_create_transfers_to_system() {
-        // Genesis path: sender must be @0x0; the Clock leaves to @0x0.
+    fun test_create_shares_clock() {
+        // Genesis path: sender must be @0x0; the Clock is shared (Sui-style).
         let sys = tx_context::new_from_hint(@0x0, 1, 0, 0, 0);
         clock::create(&mut sys);
     }

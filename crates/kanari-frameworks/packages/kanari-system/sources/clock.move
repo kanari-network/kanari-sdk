@@ -5,8 +5,8 @@
 /// system object that is created during genesis.
 ///
 /// Custody model:
-/// - The Clock is owned by the system address `@0x0` (see `create`).
-/// - Reads are public, but transactions must pass the Clock as an object input.
+/// - The Clock is a **shared** object (see `create`), matching the runtime's
+///   genesis singleton. Anyone can read it or pass it as an input.
 /// - Writes go only through `consensus_commit_prologue`, which requires
 ///   `sender == @0x0` as defense in depth: the runtime routes validator
 ///   system transactions from `@0x0`.
@@ -34,20 +34,20 @@ module kanari_system::clock {
         clock.timestamp_ms
     }
 
-    /// Create the system-owned singleton Clock during genesis.
-    /// The Clock is transferred to the system address `@0x0`, which is the
-    /// only sender allowed to mutate it (see `consensus_commit_prologue`).
+    /// Create and share the singleton Clock during genesis.
+    /// Sharing makes it readable by everyone; only `consensus_commit_prologue`
+    /// (sender `@0x0`) can mutate it.
     public fun create(ctx: &mut TxContext) {
         assert!(tx_context::sender(ctx) == @0x0, E_NOT_SYSTEM_ADDRESS);
 
-        let clock = Clock {
-            id: object::new(ctx),
-            timestamp_ms: 0
-        };
-
-        // Custody passes to the system address; Move linearity guarantees
-        // this function cannot retain a copy.
-        transfer::public_transfer(clock, @0x0);
+        // Sui-style: the Clock is a shared object, not an address-owned one.
+        // Move linearity guarantees this function cannot retain a copy.
+        transfer::share_object(
+            Clock {
+                id: object::new(ctx),
+                timestamp_ms: 0
+            }
+        );
     }
 
     /// System call: the validator calls this at every block boundary with the
