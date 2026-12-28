@@ -314,21 +314,11 @@ impl super::MoveRuntime {
                 let old_norm = normalized::Module::new(&old_compiled);
                 let new_norm = normalized::Module::new(&m.compiled);
                 if let Err(e) = Compatibility::full_check().check(&old_norm, &new_norm) {
-                    if std::env::var("KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE")
-                        .ok()
-                        .as_deref()
-                        != Some("1")
-                    {
-                        return Err(anyhow::anyhow!(
-                            "Incompatible stdlib upgrade for {} (set KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE=1 to override): {:?}",
-                            m.module_id,
-                            e
-                        ));
-                    }
-                    warn!(
-                        "Warning: Allowing incompatible stdlib upgrade for {}: {:?}",
-                        m.module_id, e
-                    );
+                    return Err(anyhow::anyhow!(
+                        "Incompatible stdlib upgrade for {}: {:?}",
+                        m.module_id,
+                        e
+                    ));
                 }
             }
             if let Err(e) = self.state.save_module(&m.module_id, &m.bytes) {
@@ -457,21 +447,11 @@ impl super::MoveRuntime {
                 let old_norm = normalized::Module::new(&old_compiled);
                 let new_norm = normalized::Module::new(&m.compiled);
                 if let Err(e) = Compatibility::full_check().check(&old_norm, &new_norm) {
-                    if std::env::var("KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE")
-                        .ok()
-                        .as_deref()
-                        != Some("1")
-                    {
-                        return Err(anyhow::anyhow!(
-                            "Incompatible system upgrade for {} (set KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE=1 to override): {:?}",
-                            m.module_id,
-                            e
-                        ));
-                    }
-                    warn!(
-                        "Warning: Allowing incompatible system upgrade for {}: {:?}",
-                        m.module_id, e
-                    );
+                    return Err(anyhow::anyhow!(
+                        "Incompatible system upgrade for {}: {:?}",
+                        m.module_id,
+                        e
+                    ));
                 }
             }
             if let Err(e) = self.state.save_module(&m.module_id, &m.bytes) {

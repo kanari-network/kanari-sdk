@@ -1715,44 +1715,7 @@ impl MoveRuntime {
             return Ok(id);
         }
 
-        if !std::env::var("KANARI_CLOCK_CREATE_VM")
-            .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
-            .unwrap_or(false)
-        {
-            return self.ensure_system_clock_native(state);
-        }
-
-        let module_id = ClockModule::get_module_id()?;
-        let func_name = ClockModule::function_names().create;
-
-        let system_sender = AccountAddress::ZERO;
-        let genesis_tx_hash = hash_data_blake3(b"KANARI::GENESIS::CLOCK").to_vec();
-
-        let cs = self.execute_system_function_with_tx_hash_and_persistence(
-            &module_id,
-            func_name,
-            vec![],
-            vec![],
-            Some(system_sender),
-            None,
-            Some(0),
-            Some(genesis_tx_hash),
-            false,
-        )?;
-
-        state.apply_changeset_without_supply_validation(&cs)?;
-        self.persist_created_objects(&cs)?;
-        self.persist_deleted_objects(&cs)?;
-
-        let (object_id, _) = cs
-            .created_objects
-            .iter()
-            .find(|(_, created)| created.type_.contains("::clock::Clock"))
-            .require("Clock object was not created by clock::create")?;
-
-        let addr = AccountAddress::from_hex_literal(object_id)?;
-        state.set_system_clock_object_id(addr)?;
-        Ok(addr)
+        self.ensure_system_clock_native(state)
     }
 
     fn ensure_system_clock_native(&self, state: &mut StateManager) -> Result<AccountAddress> {

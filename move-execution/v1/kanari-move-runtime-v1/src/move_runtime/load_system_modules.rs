@@ -385,19 +385,12 @@ fn save_framework_modules(
             let old_norm = normalized::Module::new(&old_compiled);
             let new_norm = normalized::Module::new(&m.compiled);
             if let Err(e) = Compatibility::full_check().check(&old_norm, &new_norm) {
-                if std::env::var("KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE").ok().as_deref() != Some("1")
-                {
-                    return Err(anyhow!(
-                        "Incompatible {} upgrade for {} (set KANARI_FRAMEWORK_ALLOW_INCOMPATIBLE=1 to override): {:?}",
-                        incompatible_error_prefix,
-                        m.module_id,
-                        e
-                    ));
-                }
-                warn!(
-                    "Warning: Allowing incompatible {} upgrade for {}: {:?}",
-                    incompatible_error_prefix, m.module_id, e
-                );
+                return Err(anyhow!(
+                    "Incompatible {} upgrade for {}: {:?}",
+                    incompatible_error_prefix,
+                    m.module_id,
+                    e
+                ));
             }
         }
         if let Err(e) = runtime.state.save_module(&m.module_id, &m.bytes) {
