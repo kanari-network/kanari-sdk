@@ -46,11 +46,12 @@ module james::nft {
     /// Replaces collection artwork without recreating the collection.
     public entry fun update_collection_metadata(
         coll: &mut collection::Collection,
+        cap: &collection::NftCap,
         banner: vector<u8>,
         website: vector<u8>,
         ctx: &mut TxContext
     ) {
-        collection::update_metadata(coll, banner, website, ctx);
+        collection::update_metadata(coll, cap, banner, website, ctx);
     }
 
     /// Mint a KRC-721 KariKid. The collection assigns the historical mint
