@@ -241,6 +241,10 @@ struct VersionEntry {
 struct MultiVersionData {
     base: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     versions: BTreeMap<u64, VersionEntry>,
+    /// Monotonic source of generations. Unique across the store's lifetime,
+    /// so a slot removed and re-installed can never reuse a generation that a
+    /// stale read log still references.
+    next_generation: u64,
 }
 
 /// Cloneable handle to a multi-version store shared by one execution wave.
@@ -263,6 +267,7 @@ impl MultiVersionState {
             inner: Arc::new(RwLock::new(MultiVersionData {
                 base: base.map_or_else(BTreeMap::new, |overlay| (*overlay).clone()),
                 versions: BTreeMap::new(),
+                next_generation: 0,
             })),
         }
     }
@@ -276,19 +281,23 @@ impl MultiVersionState {
     /// different contents bumps it so earlier readers are detected stale
     /// by [`Self::read_versions_valid`].
     pub fn install(&self, tx_index: u64, delta: VersionDelta) -> u64 {
+        self.install_with_change(tx_index, delta).0
+    }
+
+    /// Install (or replace) a version delta and report whether the visible
+    /// version changed. A changed version means later incarnations that read
+    /// this tx's written keys may need revalidation/re-execution.
+    pub fn install_with_change(&self, tx_index: u64, delta: VersionDelta) -> (u64, bool) {
         let mut data = self.inner.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-        match data.versions.get_mut(&tx_index) {
-            Some(entry) if entry.delta == delta => entry.generation,
-            Some(entry) => {
-                entry.delta = delta;
-                entry.generation = entry.generation.wrapping_add(1);
-                entry.generation
-            }
-            None => {
-                data.versions.insert(tx_index, VersionEntry { generation: 0, delta });
-                0
-            }
+        if let Some(entry) = data.versions.get(&tx_index)
+            && entry.delta == delta
+        {
+            return (entry.generation, false);
         }
+        let generation = data.next_generation;
+        data.next_generation = data.next_generation.wrapping_add(1);
+        data.versions.insert(tx_index, VersionEntry { generation, delta });
+        (generation, true)
     }
 
     /// Create an empty read-version log for use with
@@ -312,6 +321,13 @@ impl MultiVersionState {
     pub fn truncate_from(&self, tx_index: u64) {
         let mut data = self.inner.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         data.versions.retain(|index, _| *index < tx_index);
+    }
+
+    /// Remove one version slot. Used when a re-executed incarnation fails and
+    /// its stale speculative delta must not remain visible to successors.
+    pub fn remove(&self, tx_index: u64) {
+        let mut data = self.inner.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        data.versions.remove(&tx_index);
     }
 
     /// Reader-pinned view: observes per key the latest version with writer
@@ -371,11 +387,19 @@ impl MultiVersionState {
             }
             apply_delta(&mut materialized, &entry.delta);
         }
-        let versions = materialized
-            .keys()
-            .map(|key| (key.clone(), winners.get(key).copied().unwrap_or(None)))
-            .collect();
-        (materialized, versions)
+        // Record the winning version for every key present in the final
+        // materialized overlay, plus every key that a version explicitly
+        // touched but removed via fall-through. The latter must be logged
+        // too: execution observed "fall through to store" at that version.
+        let mut observed: BTreeMap<Vec<u8>, ObservedVersion> = BTreeMap::new();
+        for key in materialized.keys() {
+            observed.insert(key.clone(), winners.get(key).copied().unwrap_or(None));
+        }
+        for (key, version) in &winners {
+            observed.entry(key.clone()).or_insert(*version);
+        }
+
+        (materialized, observed.into_iter().collect())
     }
 
     fn read_at_versioned(&self, reader: u64, key: &[u8]) -> VersionedRead {
@@ -430,7 +454,11 @@ impl StateView for MultiVersionView {
         let (value, version) = self.state.read_at_versioned(self.reader, key);
         if let Some(log) = &self.read_log {
             let mut guard = log.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.insert(key.to_vec(), version);
+            // Keep the FIRST observation per key: if a later read of the same
+            // key sees a different version, the incarnation validated against
+            // both values and must be invalidated, not overwritten with the
+            // newer one.
+            guard.entry(key.to_vec()).or_insert(version);
         }
         value
     }
@@ -442,11 +470,16 @@ impl StateView for MultiVersionView {
         // bytes with a newer version, silently defeating validation.
         let (materialized, observed) = self.state.materialize_at_versioned(self.reader);
         if let Some(log) = &self.read_log {
-            // A materialized read observes the winning version of every
-            // materialized key; record them so validation covers
-            // materialize-based consumers (e.g. PTB working state) too.
+            // A materialized read observes the winning version of every key
+            // present in the materialized overlay and every key removed by a
+            // fall-through delta; record them so validation covers
+            // materialize-based consumers (e.g. PTB working state) too. Keep
+            // earlier per-key observations from `get` for the same reason as
+            // above.
             let mut guard = log.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.extend(observed);
+            for (key, version) in observed {
+                guard.entry(key).or_insert(version);
+            }
         }
         materialized
     }

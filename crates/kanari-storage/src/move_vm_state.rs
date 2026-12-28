@@ -16,6 +16,8 @@ use crate::persistent_store::PersistentStore;
 use crate::state_view::{StateViewRef, overlay_view};
 
 type ReadCache = Arc<Mutex<HashMap<Vec<u8>, Option<Vec<u8>>>>>;
+/// `(canonical module key, Some(bytes) to write / None to delete)`.
+pub type PendingFrameworkUpdate = (Vec<u8>, Option<Vec<u8>>);
 
 /// Persistent storage wrapper for Move modules and framework metadata.
 #[derive(Clone)]
@@ -28,6 +30,124 @@ pub struct MoveVMState {
 
 impl MoveVMState {
     const MODULE_INDEX_KEY: &'static [u8] = b"module_index";
+    /// Staged framework writes live under `meta:` so they are invisible to the
+    /// canonical state root until a checkpoint commits them.
+    const PENDING_FRAMEWORK_SET_PREFIX: &'static [u8] = b"meta:pending_framework:set:";
+    const PENDING_FRAMEWORK_DEL_PREFIX: &'static [u8] = b"meta:pending_framework:del:";
+
+    fn pending_set_key(module_key: &[u8]) -> Vec<u8> {
+        let mut key = Self::PENDING_FRAMEWORK_SET_PREFIX.to_vec();
+        key.extend_from_slice(module_key);
+        key
+    }
+
+    fn pending_del_key(module_key: &[u8]) -> Vec<u8> {
+        let mut key = Self::PENDING_FRAMEWORK_DEL_PREFIX.to_vec();
+        key.extend_from_slice(module_key);
+        key
+    }
+
+    /// Canonical module bytes, ignoring any staged upgrade. Compatibility
+    /// checks must compare against what is actually committed.
+    pub fn try_get_canonical_module(&self, module_id: &ModuleId) -> Result<Option<Vec<u8>>> {
+        let key = Self::module_key(module_id);
+        match self.store.load_raw(key.as_bytes())? {
+            Some(bytes) => Ok(Some(bcs::from_bytes(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether framework writes must be staged for a later checkpoint.
+    ///
+    /// Only a persistent store that already carries chain modules is an
+    /// upgrade. Fresh genesis and in-memory/test stores keep the direct path:
+    /// their framework set is the embedded one and no checkpoint boundary
+    /// separates the write from the state that reads it.
+    pub fn should_stage_framework_updates(&self) -> Result<bool> {
+        // A disk-backed store with an initialized module set has a checkpoint
+        // boundary and must stage replacements until that boundary commits.
+        // Fresh/in-memory stores still need direct writes during genesis.
+        if self.store.is_in_memory() {
+            return Ok(false);
+        }
+        Ok(!self.get_all_module_ids()?.is_empty())
+    }
+
+    /// Effective staged value for a canonical key: `Some(Some(bytes))` for a
+    /// staged write, `Some(None)` for a staged delete, `None` when unstaged.
+    pub fn pending_framework_entry(&self, key: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
+        if !key.starts_with(b"module:") {
+            return Ok(None);
+        }
+        if let Some(bytes) = self.store.load::<Vec<u8>>(&Self::pending_set_key(key))? {
+            return Ok(Some(Some(bytes)));
+        }
+        if self.store.load_raw(&Self::pending_del_key(key))?.is_some() {
+            return Ok(Some(None));
+        }
+        Ok(None)
+    }
+
+    /// Stage a framework module write for the next checkpoint instead of
+    /// mutating canonical state immediately.
+    pub fn stage_framework_module(&self, module_id: &ModuleId, blob: &[u8]) -> Result<()> {
+        let key = Self::module_key(module_id);
+        // Publish the replacement and remove the opposite tombstone in one
+        // backend transaction. Two separate writes create a crash window in
+        // which recovery could observe an ambiguous staged state.
+        let set_key = Self::pending_set_key(key.as_bytes());
+        let del_key = Self::pending_del_key(key.as_bytes());
+        let encoded = bcs::to_bytes(&blob.to_vec())?;
+        self.store.apply_raw_changes(&[(set_key, encoded)], &[del_key])?;
+        self.invalidate_read_cache_keys([key.as_bytes()]);
+        Ok(())
+    }
+
+    /// Stage a framework module deletion for the next checkpoint.
+    pub fn stage_framework_delete(&self, module_id: &ModuleId) -> Result<()> {
+        let key = Self::module_key(module_id);
+        let marker: &[u8] = &[];
+        let set_key = Self::pending_set_key(key.as_bytes());
+        let del_key = Self::pending_del_key(key.as_bytes());
+        let encoded = bcs::to_bytes(&marker.to_vec())?;
+        self.store.apply_raw_changes(&[(del_key, encoded)], &[set_key])?;
+        self.invalidate_read_cache_keys([key.as_bytes()]);
+        Ok(())
+    }
+
+    /// Staged framework writes as canonical `module:` key updates/deletes.
+    pub fn pending_framework_updates(&self) -> Result<Vec<PendingFrameworkUpdate>> {
+        let mut updates = Vec::new();
+        for key in self.store.list_raw_keys_with_prefix(Self::PENDING_FRAMEWORK_SET_PREFIX)? {
+            let module_key = key
+                .strip_prefix(Self::PENDING_FRAMEWORK_SET_PREFIX)
+                .ok_or_else(|| anyhow::anyhow!("invalid staged framework key"))?
+                .to_vec();
+            let bytes = self
+                .store
+                .load::<Vec<u8>>(&key)?
+                .ok_or_else(|| anyhow::anyhow!("staged framework module vanished"))?;
+            updates.push((module_key, Some(bytes)));
+        }
+        for key in self.store.list_raw_keys_with_prefix(Self::PENDING_FRAMEWORK_DEL_PREFIX)? {
+            let module_key = key
+                .strip_prefix(Self::PENDING_FRAMEWORK_DEL_PREFIX)
+                .ok_or_else(|| anyhow::anyhow!("invalid staged framework delete key"))?
+                .to_vec();
+            updates.push((module_key, None));
+        }
+        updates.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(updates)
+    }
+
+    /// Drop staging after the checkpoint carrying it commits.
+    pub fn clear_pending_framework_updates(&self) -> Result<()> {
+        let mut keys = self.store.list_raw_keys_with_prefix(Self::PENDING_FRAMEWORK_SET_PREFIX)?;
+        keys.extend(self.store.list_raw_keys_with_prefix(Self::PENDING_FRAMEWORK_DEL_PREFIX)?);
+        self.store.apply_raw_changes(&[], &keys)?;
+        self.invalidate_module_read_cache();
+        Ok(())
+    }
 
     /// Use an already-open persistent store shared with the chain state.
     pub fn new(store: Arc<PersistentStore>) -> Self {
@@ -212,6 +332,20 @@ impl MoveVMState {
                 module_keys.insert(key_str.to_string());
             }
         }
+        for key in self.store.list_raw_keys_with_prefix(Self::PENDING_FRAMEWORK_SET_PREFIX)? {
+            if let Some(raw) = key.strip_prefix(Self::PENDING_FRAMEWORK_SET_PREFIX)
+                && let Ok(key_str) = std::str::from_utf8(raw)
+            {
+                module_keys.insert(key_str.to_string());
+            }
+        }
+        for key in self.store.list_raw_keys_with_prefix(Self::PENDING_FRAMEWORK_DEL_PREFIX)? {
+            if let Some(raw) = key.strip_prefix(Self::PENDING_FRAMEWORK_DEL_PREFIX)
+                && let Ok(key_str) = std::str::from_utf8(raw)
+            {
+                module_keys.remove(key_str);
+            }
+        }
         if let Some(view) = &self.overlay {
             for (key, value) in view.materialize() {
                 let Ok(key_str) = std::str::from_utf8(&key) else {
@@ -242,6 +376,14 @@ impl MoveVMState {
     /// Get module bytecode from persistent storage without hiding backend errors.
     pub fn try_get_module(&self, module_id: &ModuleId) -> Result<Option<Vec<u8>>> {
         let key = Self::module_key(module_id);
+        // A staged framework upgrade is the effective view until a checkpoint
+        // commits it. Deletes hide the canonical blob; writes shadow it.
+        if let Some(bytes) = self.store.load::<Vec<u8>>(&Self::pending_set_key(key.as_bytes()))? {
+            return Ok(Some(bytes));
+        }
+        if self.store.load_raw(&Self::pending_del_key(key.as_bytes()))?.is_some() {
+            return Ok(None);
+        }
         self.load_with_overlay(key.as_bytes())
     }
 

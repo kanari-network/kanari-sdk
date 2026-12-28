@@ -150,9 +150,14 @@ fn materialize_at_versioned_reports_winning_versions() {
     assert_eq!(materialized.get(k("b")).cloned().flatten().as_deref(), Some(&b"base"[..]));
     assert_eq!(materialized.get(k("c")), Some(&None));
     let by_key: BTreeMap<_, _> = versions.iter().map(|(k, v)| (k.clone(), *v)).collect();
-    assert_eq!(by_key.get(k("a")), Some(&Some((1, 0))));
+    // Generations are unique per install, not per slot: capture them from the
+    // install calls instead of assuming a slot-local counter.
+    let gen0 = mv.install(0, delta(vec![(b"a", Some(Some(b"v0")))]));
+    let gen1 = mv.install(1, delta(vec![(b"a", Some(Some(b"v1"))), (b"c", Some(None))]));
+    assert_ne!(gen0, gen1, "generations must be unique across slots");
+    assert_eq!(by_key.get(k("a")), Some(&Some((1, gen1))));
     assert_eq!(by_key.get(k("b")), Some(&None), "base-only key has no writer version");
-    assert_eq!(by_key.get(k("c")), Some(&Some((1, 0))));
+    assert_eq!(by_key.get(k("c")), Some(&Some((1, gen1))));
     // Versions reported must agree with latest_version per key.
     for (key, version) in &versions {
         assert_eq!(mv.latest_version(2, key), *version);
@@ -196,4 +201,97 @@ fn chained_view_top_wins_and_materializes_over_base() {
     assert_eq!(chained.get(k("missing")), None);
     let materialized = chained.materialize();
     assert_eq!(materialized.get(k("a")).cloned().flatten().as_deref(), Some(&b"top"[..]));
+}
+
+#[test]
+fn tracked_materialize_records_fallthrough_version() {
+    // Base provides gone; version 0 removes it via fall-through.
+    let mv = MultiVersionState::new(Some(overlay(vec![
+        (b"gone", Some(b"base")),
+        (b"keep", Some(b"k")),
+    ])));
+    mv.install(0, delta(vec![(b"gone", None)]));
+
+    let log = MultiVersionState::new_read_log();
+    let view = mv.view_at_tracked(1, log.clone());
+    let materialized = view.materialize();
+
+    assert!(
+        !materialized.contains_key(k("gone")),
+        "fall-through must remove key from materialized overlay"
+    );
+    assert_eq!(materialized.get(k("keep")).cloned().flatten().as_deref(), Some(&b"k"[..]));
+
+    // The fall-through key was observed and must be recorded for validation.
+    let observed = log.read().unwrap();
+    assert_eq!(observed.get(k("gone")), Some(&Some((0, 0))));
+    drop(observed);
+    assert!(mv.read_versions_valid(1, &log));
+
+    // Replacing version 0 with different contents bumps generation; the
+    // materialized read of gone is now stale and must invalidate.
+    mv.install(0, delta(vec![(b"gone", Some(Some(b"resurrected")))]));
+    assert!(!mv.read_versions_valid(1, &log));
+
+    // A fresh materialize after the replacement sees the new value and is valid.
+    let log2 = MultiVersionState::new_read_log();
+    let view2 = mv.view_at_tracked(1, log2.clone());
+    let materialized2 = view2.materialize();
+    assert_eq!(
+        materialized2.get(k("gone")).cloned().flatten().as_deref(),
+        Some(&b"resurrected"[..])
+    );
+    assert!(mv.read_versions_valid(1, &log2));
+}
+
+#[test]
+fn reread_after_value_change_invalidates_incarnation() {
+    // An incarnation that reads a key twice and sees two different values
+    // made decisions on both: keeping only the last observation would let it
+    // commit.
+    let mv = MultiVersionState::new(None);
+    mv.install(0, delta(vec![(b"k", Some(Some(b"1")))]));
+    let log = MultiVersionState::new_read_log();
+    let view = mv.view_at_tracked(1, log.clone());
+    assert_eq!(view.get(k("k")), Some(Some(b"1".to_vec())));
+
+    mv.install(0, delta(vec![(b"k", Some(Some(b"2")))]));
+    assert_eq!(view.get(k("k")), Some(Some(b"2".to_vec())));
+    assert!(!mv.read_versions_valid(1, &log), "the first observation must still be validated");
+}
+
+#[test]
+fn reinstalled_version_after_truncate_invalidates_stale_reads() {
+    // A discarded speculative slot is re-executed and re-installed at the
+    // same writer index. Its generation must not be reused or stale read
+    // logs would validate against the new contents.
+    let mv = MultiVersionState::new(None);
+    mv.install(0, delta(vec![(b"k", Some(Some(b"old")))]));
+    let log = MultiVersionState::new_read_log();
+    let view = mv.view_at_tracked(1, log.clone());
+    assert_eq!(view.get(k("k")), Some(Some(b"old".to_vec())));
+    assert!(mv.read_versions_valid(1, &log));
+
+    mv.truncate_from(0);
+    mv.install(0, delta(vec![(b"k", Some(Some(b"new")))]));
+    assert!(
+        !mv.read_versions_valid(1, &log),
+        "a reused slot must invalidate reads made before truncation"
+    );
+}
+
+#[test]
+fn read_versions_valid_rejects_tombstoned_key() {
+    // A reader that observed a live value must be invalidated when the key is
+    // deleted at the same writer index (a tombstone is a version change).
+    let mv = MultiVersionState::new(None);
+    mv.install(0, delta(vec![(b"k", Some(Some(b"v")))]));
+    let log = MultiVersionState::new_read_log();
+    let view = mv.view_at_tracked(1, log.clone());
+    assert_eq!(view.get(k("k")), Some(Some(b"v".to_vec())));
+    assert!(mv.read_versions_valid(1, &log));
+
+    mv.install(0, delta(vec![(b"k", Some(None))]));
+    assert_eq!(mv.view_at(1).get(k("k")), Some(None), "key is tombstoned");
+    assert!(!mv.read_versions_valid(1, &log));
 }

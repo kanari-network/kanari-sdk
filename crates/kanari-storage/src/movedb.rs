@@ -49,7 +49,10 @@ pub fn shard_index_for_key(key: &[u8], shard_count: usize) -> usize {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x1000_0000_01b3);
     }
-    (hash as usize) % count
+    // Route in u64 space: truncating the hash to `usize` would route the same
+    // key to a different shard on 32-bit targets (for non-power-of-two counts).
+    let count = u64::try_from(count).unwrap_or(u64::MAX);
+    usize::try_from(hash % count).unwrap_or(0)
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -81,7 +84,13 @@ fn resolve_db_path(path_opt: Option<PathBuf>) -> Result<PathBuf> {
         p
     } else if let Ok(dir) = std::env::var("KANARI_DB") {
         let mut pb = PathBuf::from(dir);
-        if pb.is_dir() {
+        // `KANARI_DB` names the data directory; the RocksDB lives in
+        // `kanari_db` under it. Previously the child was appended only when
+        // the directory already existed, so the first run created the DB at
+        // the value itself and every restart nested one level deeper into an
+        // empty database. An existing RocksDB (CURRENT marker) is kept as-is
+        // so deployments created under the old behavior stay reachable.
+        if !pb.join("CURRENT").is_file() {
             pb.push("kanari_db");
         }
         pb
@@ -102,7 +111,44 @@ fn resolve_db_path(path_opt: Option<PathBuf>) -> Result<PathBuf> {
             .context("Failed to resolve current directory for RocksDB")?
             .join(path);
     }
-    Ok(path)
+    Ok(normalize_db_path(path))
+}
+
+/// Lexically fold `.`/`..` so two spellings of one directory share a registry
+/// entry (no filesystem access, works before the directory exists).
+fn normalize_db_path(path: PathBuf) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                // Cannot go above the root.
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                _ => out.push(".."),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Registry key for a resolved path: existing paths are canonicalized so
+/// symlink/alias spellings share one handle; Windows paths are case-folded
+/// (the filesystem is case-insensitive).
+fn registry_key(path: &std::path::Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
 }
 
 fn requested_shard_count() -> usize {
@@ -173,7 +219,7 @@ pub fn open_or_get_db_with_layout(path_opt: Option<PathBuf>) -> Result<(Arc<DB>,
 
     let mut registry = OPEN_DATABASES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     registry.retain(|_, db| db.strong_count() > 0);
-    if let Some(db) = registry.get(&path).and_then(Weak::upgrade) {
+    if let Some(db) = registry.get(&registry_key(&path)).and_then(Weak::upgrade) {
         // A cached handle may be observed while the first opener is still
         // migrating. Use the atomic migrate-or-read path so this caller cannot
         // persist the layout marker before the legacy keys have been moved.
@@ -258,7 +304,7 @@ pub fn open_or_get_db_with_layout(path_opt: Option<PathBuf>) -> Result<(Arc<DB>,
         anyhow::anyhow!("Failed to open RocksDB for kanari at {}: {error:?}", path.display())
     })?;
     let arc = Arc::new(db);
-    registry.insert(path, Arc::downgrade(&arc));
+    registry.insert(registry_key(&path), Arc::downgrade(&arc));
     let count = initialize_sharded_layout(&arc, requested)?;
     Ok((arc, count))
 }
