@@ -298,12 +298,20 @@ pub struct GetObjectRequest {
 pub struct GetOwnedObjectsRequest {
     pub owner: String,
     pub object_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 /// Get objects by type request
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GetObjectsByTypeRequest {
     pub object_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,6 +326,10 @@ pub struct GetObjectsRequest {
     pub min_version: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,4 +388,8 @@ pub struct ViewFunctionRequest {
     pub args: Vec<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object_inputs: Option<Vec<ObjectInput>>,
+    /// Caller address. Required to read address-owned objects; shared and
+    /// immutable objects need no sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
 }

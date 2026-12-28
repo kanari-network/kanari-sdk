@@ -15,6 +15,7 @@ pub const INVALID_PARAMS_CODE: i32 = -32602;
 pub const INTERNAL_ERROR_CODE: i32 = -32603;
 pub const MODULE_ERROR_CODE: i32 = -32001;
 pub const TRANSACTION_ERROR_CODE: i32 = -32002;
+pub const NOT_FOUND_CODE: i32 = -32004;
 
 pub const METHOD_NOT_FOUND_PREFIX: &str = "Method not found";
 pub const MODULE_ERROR_PREFIX: &str = "Module error";
@@ -158,6 +159,12 @@ impl RpcError {
 
     pub fn invalid_params(msg: impl Into<String>) -> Self {
         Self { code: INVALID_PARAMS_CODE, message: msg.into(), data: None }
+    }
+
+    /// A client-visible "the thing you asked for does not exist" error.
+    /// Distinct from an internal failure so clients can recover/retry.
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self { code: NOT_FOUND_CODE, message: msg.into(), data: None }
     }
 
     pub fn invalid_params_with_data(msg: impl Into<String>, data: serde_json::Value) -> Self {

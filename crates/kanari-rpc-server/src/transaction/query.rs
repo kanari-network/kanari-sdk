@@ -160,10 +160,13 @@ pub async fn handle_get_transaction(state: &RpcServerState, request: &RpcRequest
 /// Collects one page of transaction details, newest first.
 ///
 /// `cursor` is the hash of the last row from the previous page: the walk
-/// resumes strictly after it, so consecutive pages never repeat a row and
-/// rows newer than the cursor (arrived between pages) are simply skipped.
-/// A cursor that no longer exists in history yields an empty page instead of
-/// replaying from the top.
+/// resumes strictly after it in each stream, so within a stream consecutive
+/// pages never repeat a row and rows newer than the cursor (arrived between
+/// pages) are simply skipped. A row delivered from the pending stream before
+/// the cursor can still be delivered again if it commits after the cursor
+/// (execution order is not admission order); [`handle_get_all_transactions`]
+/// documents that at-least-once case. A cursor that no longer exists in
+/// history yields an empty page instead of replaying from the top.
 fn walk_transaction_details<F, G>(
     state: &RpcServerState,
     limit: usize,
@@ -183,11 +186,12 @@ fn walk_transaction_details<F, G>(
         // the pending pool into a checkpoint between the two page requests.
         seen_hashes.insert(format!("0x{}", hex::encode(cursor)));
     }
-    // Until the cursor is seen every candidate (all of them are newer) is
-    // skipped; without a cursor the page starts at the newest transaction.
-    // The pending pool reports its own cursor state: rows it returns are
-    // already after the cursor when it is still pending, and an unset flag
-    // means the cursor has committed (the pool is entirely newer than it).
+    // Until the cursor is seen every candidate is skipped; without a cursor
+    // the page starts at the newest transaction. The pending pool reports its
+    // own cursor state: rows it returns are already after the cursor when it
+    // is still pending, and an unset flag means the cursor left the pool
+    // (committed or dropped). Its pending position is then unknown, so the
+    // pool is skipped and the committed stream below positions it instead.
     let (pending, cursor_passed) =
         state.engine.filter_pending_transaction_records(limit, cursor, |tx| {
             matches_tx(&tx.signed_tx.transaction)
@@ -323,15 +327,18 @@ fn count_transaction_details<F, G>(
     matches_tx: F,
     matches_details: G,
     lock_context: &str,
-) -> u64
+) -> anyhow::Result<u64>
 where
     F: Fn(&Transaction) -> bool,
     G: Fn(&Transaction, &TransactionDetails) -> bool,
 {
+    const MAX_COUNT_SCAN: usize = 100_000;
     let mut count: u64 = 0;
     walk_transaction_details(
         state,
-        usize::MAX,
+        // Bound the materializing history API. A count that would need more
+        // rows is rejected rather than turned into an OOM.
+        MAX_COUNT_SCAN.saturating_add(1),
         None,
         matches_tx,
         matches_details,
@@ -341,7 +348,11 @@ where
             true
         },
     );
-    count
+    anyhow::ensure!(
+        count <= MAX_COUNT_SCAN as u64,
+        "owner-filtered transaction count exceeds {MAX_COUNT_SCAN} rows; page through kanari_getAllTransactions"
+    );
+    Ok(count)
 }
 
 /// Owner filter shared by the list and count handlers: normalized without
@@ -353,6 +364,20 @@ fn parse_owner_norm(params: &serde_json::Value) -> Option<String> {
         .map(|a| a.trim_start_matches("0x").to_lowercase())
 }
 
+/// Count every distinct transaction without enriching any of them.
+///
+/// Enrichment (module lookups, transfer decoding, effects) is what made the
+/// count hold the blockchain read lock for an unbounded time; with no owner
+/// filter every row matches, so only distinct hashes matter.
+fn count_all_transaction_details(state: &RpcServerState) -> u64 {
+    // O(1) in committed history: the chain keeps a persisted lifetime count.
+    // Only the pending pool is walked (bounded by the mempool), and a pending
+    // transaction is by definition not committed, so the sets are disjoint.
+    let committed = state.engine.transaction_count() as u64;
+    let (pending, _) = state.engine.filter_pending_transaction_records(usize::MAX, None, |_| true);
+    committed.saturating_add(pending.len() as u64)
+}
+
 /// Handle request to count all transactions matching the list filters
 pub async fn handle_count_transactions(
     state: &RpcServerState,
@@ -360,25 +385,61 @@ pub async fn handle_count_transactions(
 ) -> RpcResponse {
     let owner_norm = parse_owner_norm(&request.params);
 
+    // Without an owner filter every row matches: count hashes directly
+    // instead of enriching the whole chain.
+    if owner_norm.is_none() {
+        let count = count_all_transaction_details(state);
+        return respond_with_serialize(request.id, count);
+    }
+
+    // An owner-filtered count walks the whole committed history. Serialize it
+    // with the other expensive diagnostics so it cannot occupy every dispatch
+    // slot or hold the chain lock in parallel with itself.
+    let _permit = match crate::block::acquire_expensive_rpc(request.id).await {
+        Ok(permit) => permit,
+        Err(response) => return *response,
+    };
+
     // Same pre-filter / post-filter pair as kanari_getAllTransactions, so
     // the count equals the number of rows a cursor walk would eventually
     // produce for identical filters.
-    let count = count_transaction_details(
+    let count = match count_transaction_details(
         state,
         |tx| {
             tx_matches_owner(tx, owner_norm.as_deref())
-                || (owner_norm.is_some() && matches!(tx, Transaction::ExecuteFunction { .. }))
+                || (owner_norm.is_some()
+                    && matches!(
+                        tx,
+                        Transaction::ExecuteFunction { .. } | Transaction::Programmable { .. }
+                    ))
         },
         |tx, details| {
             tx_matches_owner(tx, owner_norm.as_deref())
                 || details_involve_owner(details, owner_norm.as_deref())
         },
         "counting transactions",
-    );
+    ) {
+        Ok(count) => count,
+        Err(error) => return invalid_params_response(request.id, error.to_string()),
+    };
     respond_with_serialize(request.id, count)
 }
 
 /// Handle request to list all transactions (committed + pending)
+///
+/// Cursor semantics: `cursor` is the hash of the last row from the previous
+/// page. Each stream positions it exactly while it is present, so a row is
+/// never emitted twice within the pending stream or within the committed
+/// stream, and rows newer than the cursor are skipped rather than replayed.
+///
+/// One case is unavoidably at-least-once: a row delivered from the pending
+/// stream before the cursor can commit *after* it (execution order is not
+/// admission order), so once committed it sorts behind the cursor and is
+/// delivered again. Pages carry no memory of earlier deliveries, so the walk
+/// cannot recognise that row; clients must dedupe by transaction hash. The
+/// mirror case is at-most-once: pending rows the cursor can no longer
+/// position (it has left the pool) are skipped and only reappear through the
+/// committed stream.
 pub async fn handle_get_all_transactions(
     state: &RpcServerState,
     request: &RpcRequest,
@@ -387,6 +448,12 @@ pub async fn handle_get_all_transactions(
         request.params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50).min(500) as usize;
 
     let owner_norm = parse_owner_norm(&request.params);
+    // Same full-history walk as the owner-filtered count; serialize it with
+    // the other expensive diagnostics.
+    let _permit = match crate::block::acquire_expensive_rpc(request.id).await {
+        Ok(permit) => permit,
+        Err(response) => return *response,
+    };
 
     // Optional resume point: the hash of the last row the client already has
     // (with or without 0x). The page then starts strictly after it, so the
@@ -423,7 +490,11 @@ pub async fn handle_get_all_transactions(
         cursor.as_deref(),
         |tx| {
             tx_matches_owner(tx, owner_norm.as_deref())
-                || (owner_norm.is_some() && matches!(tx, Transaction::ExecuteFunction { .. }))
+                || (owner_norm.is_some()
+                    && matches!(
+                        tx,
+                        Transaction::ExecuteFunction { .. } | Transaction::Programmable { .. }
+                    ))
         },
         |tx, details| {
             tx_matches_owner(tx, owner_norm.as_deref())
@@ -444,6 +515,10 @@ pub async fn handle_get_fungible_asset_transactions(
             Ok(data) => data,
             Err(response) => return *response,
         };
+    let _permit = match crate::block::acquire_expensive_rpc(request.id).await {
+        Ok(permit) => permit,
+        Err(response) => return *response,
+    };
 
     let token_type = CoinModule::normalize_token_type(&req_data.token_type);
     let limit = req_data.limit.unwrap_or(50).min(500);
@@ -463,7 +538,10 @@ pub async fn handle_get_fungible_asset_transactions(
                 return tx_mentions_token_type(tx, &token_type);
             }
             (tx_mentions_token_type(tx, &token_type) && tx_matches_owner(tx, owner_norm.as_deref()))
-                || matches!(tx, Transaction::ExecuteFunction { .. })
+                || matches!(
+                    tx,
+                    Transaction::ExecuteFunction { .. } | Transaction::Programmable { .. }
+                )
         },
         |tx, details| {
             if owner_norm.is_none() {
@@ -490,4 +568,148 @@ pub async fn handle_get_fungible_asset_transactions(
         request.id,
         FungibleAssetTransactionsResponse { token_type, transactions: results },
     )
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+    use crate::RpcServerState;
+    use kanari_core::{BlockchainEngine, Checkpoint};
+    use kanari_crypto::keys::{CurveType, KeyPair, generate_keypair};
+    use kanari_types::transaction::{ObjectRef, SignedTransaction, Transaction};
+    use std::sync::Arc;
+
+    fn list_request(limit: u64, cursor: Option<&str>) -> RpcRequest {
+        let mut params = serde_json::json!({ "limit": limit });
+        if let Some(cursor) = cursor {
+            params["cursor"] = serde_json::json!(cursor);
+        }
+        RpcRequest {
+            jsonrpc: "2.0".to_string(),
+            method: kanari_rpc_api::methods::GET_ALL_TRANSACTIONS.to_string(),
+            params,
+            id: 1,
+        }
+    }
+
+    async fn list_page(
+        state: &RpcServerState,
+        limit: u64,
+        cursor: Option<&str>,
+    ) -> Vec<serde_json::Value> {
+        let response = handle_get_all_transactions(state, &list_request(limit, cursor)).await;
+        assert!(response.error.is_none(), "unexpected error: {:?}", response.error);
+        response.result.expect("list result").as_array().expect("list array").clone()
+    }
+
+    fn hash_of(tx: &SignedTransaction) -> String {
+        format!("0x{}", hex::encode(tx.transaction_hash()))
+    }
+
+    fn page_hashes(page: &[serde_json::Value]) -> Vec<String> {
+        page.iter().map(|row| row["hash"].as_str().expect("row hash").to_string()).collect()
+    }
+
+    fn signed_transfer(sender: &KeyPair, recipient: &str, object_id: &str) -> SignedTransaction {
+        let transaction = Transaction::new_transfer_with_object_ref_and_gas(
+            sender.tagged_address(),
+            ObjectRef::new(object_id.to_string(), 1, "0xtest".to_string()),
+            recipient.to_string(),
+            1,
+            1_000_000,
+            1,
+        );
+        let mut signed = SignedTransaction::new(transaction);
+        signed.sign(&sender.private_key, sender.curve_type).expect("sign transfer");
+        signed
+    }
+
+    /// Simulates the commit that happens between two page requests: the
+    /// transactions leave the mempool and land in one checkpoint, in the
+    /// given (execution) order.
+    fn commit(engine: &BlockchainEngine, transactions: Vec<SignedTransaction>) {
+        let hashes: Vec<Vec<u8>> =
+            transactions.iter().map(|tx| tx.transaction_hash().to_vec()).collect();
+        let _ = engine.remove_pending_transactions_by_hashes(&hashes);
+        let mut chain = engine.blockchain.write().expect("chain lock");
+        let sequence = chain.latest_checkpoint().sequence + 1;
+        let prev_hash = chain.latest_checkpoint().hash().expect("checkpoint hash");
+        let checkpoint =
+            Checkpoint::new(sequence, Vec::new(), transactions, vec![9u8; 32], 42, prev_hash);
+        chain.add_checkpoint_with_validation(checkpoint, false).expect("append checkpoint");
+    }
+
+    async fn engine_with_pending(
+        object_ids: &[&str],
+    ) -> (Arc<BlockchainEngine>, Vec<SignedTransaction>) {
+        let engine = Arc::new(BlockchainEngine::new_in_memory().expect("in-memory engine"));
+        let sender = generate_keypair(CurveType::Ed25519).expect("sender keypair");
+        let recipient = generate_keypair(CurveType::Ed25519).expect("recipient keypair");
+        let batch: Vec<SignedTransaction> = object_ids
+            .iter()
+            .map(|object_id| signed_transfer(&sender, &recipient.address, object_id))
+            .collect();
+        engine.submit_transactions_batch(batch.clone()).expect("submit pending batch");
+        (engine, batch)
+    }
+
+    /// Committing the cursor row between pages must not replay rows the walk
+    /// can position: the cursor itself and everything after it in the
+    /// committed stream are emitted at most once.
+    #[tokio::test]
+    async fn committing_the_cursor_between_pages_does_not_repeat_positioned_rows() {
+        let (engine, batch) = engine_with_pending(&["0xaaa1", "0xaaa2", "0xaaa3", "0xaaa4"]).await;
+        let state = RpcServerState::new(engine.clone());
+
+        // Newest-first pending order is D, C, B, A: page one is [D, C].
+        let page_one = list_page(&state, 2, None).await;
+        let cursor = page_hashes(&page_one)[1].clone();
+        assert_eq!(cursor, hash_of(&batch[2]), "cursor is the last delivered row");
+
+        // Between pages A, B and C commit with execution order [A, B, C], so
+        // the committed walk from C continues with B then A.
+        commit(&engine, vec![batch[0].clone(), batch[1].clone(), batch[2].clone()]);
+
+        let page_two = list_page(&state, 2, Some(&cursor)).await;
+        assert_eq!(
+            page_hashes(&page_two),
+            vec![hash_of(&batch[1]), hash_of(&batch[0])],
+            "page two resumes strictly after the committed cursor"
+        );
+
+        let page_three = list_page(&state, 2, Some(&hash_of(&batch[0]))).await;
+        assert!(page_three.is_empty(), "walk stops at the oldest committed row");
+
+        let mut seen = page_hashes(&page_one);
+        for hash in page_hashes(&page_two) {
+            assert!(!seen.contains(&hash), "positioned row repeated across pages: {hash}");
+            seen.push(hash);
+        }
+        assert_eq!(seen.len(), batch.len(), "every row delivered exactly once");
+    }
+
+    /// The documented at-least-once case: a row delivered while pending can
+    /// commit *after* the cursor (execution order is not admission order) and
+    /// therefore be delivered again. Clients dedupe by hash.
+    #[tokio::test]
+    async fn pending_row_committed_after_the_cursor_is_delivered_again() {
+        let (engine, batch) = engine_with_pending(&["0xaaa1", "0xaaa2", "0xaaa3"]).await;
+        let state = RpcServerState::new(engine.clone());
+
+        // Newest-first pending order is C, B, A: page one is [C, B].
+        let page_one = list_page(&state, 2, None).await;
+        let cursor = page_hashes(&page_one)[1].clone();
+        assert_eq!(cursor, hash_of(&batch[1]));
+
+        // C commits *older* than the cursor B even though it was delivered
+        // first: the committed walk from B reaches C again.
+        commit(&engine, vec![batch[2].clone(), batch[1].clone()]);
+
+        let page_two = list_page(&state, 2, Some(&cursor)).await;
+        assert_eq!(
+            page_hashes(&page_two),
+            vec![hash_of(&batch[2])],
+            "row delivered while pending is repeated after committing behind the cursor"
+        );
+    }
 }

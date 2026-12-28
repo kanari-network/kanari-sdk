@@ -74,7 +74,7 @@ fn seed_runtime_state(state: &mut StateManager) {
             ),
             uid: None,
             id: None,
-            type_: coin_type.clone(),
+            type_name: coin_type.clone(),
             data: coin_data(300),
             version: 1,
         },
@@ -88,7 +88,7 @@ fn seed_runtime_state(state: &mut StateManager) {
             ),
             uid: None,
             id: None,
-            type_: coin_type,
+            type_name: coin_type,
             data: coin_data(200),
             version: 2,
         },
@@ -117,11 +117,13 @@ fn build_test_engine() -> Arc<BlockchainEngine> {
 }
 
 fn build_test_router() -> Router {
-    create_router(RpcServerState::new(build_test_engine()))
+    // Explicit token (none) instead of the environment: tests must not
+    // depend on the operator's KANARI_RPC_AUTH_TOKEN.
+    create_router_with_auth_token(RpcServerState::new(build_test_engine()), None)
 }
 
 fn build_anti_spam_test_router() -> Router {
-    create_router_with_anti_spam(RpcServerState::new(build_test_engine()))
+    create_router_with_anti_spam_and_auth_token(RpcServerState::new(build_test_engine()), None)
 }
 
 fn krc1155_balance_data(token_type: &str, amount: u64) -> Vec<u8> {
@@ -163,7 +165,7 @@ async fn build_krc1155_transfer_selects_balances_by_token_type() {
                 ),
                 uid: None,
                 id: None,
-                type_: format!("0x2::coin::Coin<{GAS_COIN}>"),
+                type_name: format!("0x2::coin::Coin<{GAS_COIN}>"),
                 data: coin_data(100_000),
                 version: 3,
             },
@@ -178,7 +180,7 @@ async fn build_krc1155_transfer_selects_balances_by_token_type() {
                     ),
                     uid: None,
                     id: None,
-                    type_: "0x2::krc_1155::Balance".to_string(),
+                    type_name: "0x2::krc_1155::Balance".to_string(),
                     data: krc1155_balance_data("0xa11ce", amount),
                     version,
                 },
@@ -186,7 +188,7 @@ async fn build_krc1155_transfer_selects_balances_by_token_type() {
         }
         state.apply_changeset(&cs).invariant("seed krc-1155 balances");
     }
-    let app = create_router(RpcServerState::new(engine));
+    let app = create_router_with_auth_token(RpcServerState::new(engine), None);
 
     // 40 + 60 covers exactly 100, so the RPC must spend both objects and
     // build the two-object `transfer_two` entry point.
@@ -537,6 +539,76 @@ async fn metrics_endpoint_exports_prometheus_text() {
 }
 
 #[tokio::test]
+async fn bearer_token_gates_privileged_endpoints_when_configured() {
+    let guard = test_guard().await;
+    let app = create_router_with_auth_token(
+        RpcServerState::new(build_test_engine()),
+        Some(std::sync::Arc::from("secret-token")),
+    );
+
+    // Public methods stay open without a token (Sui-style public RPC), so
+    // CLI/app clients need no credential for reads or signed submits.
+    let health = rpc_call_response(app.clone(), methods::HEALTH, serde_json::json!([]), 1).await;
+    assert!(health.get("result").is_some(), "public health failed: {health}");
+
+    // Privileged methods (here the USD faucet mint) require the token.
+    let faucet = |auth: Option<&str>| {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/rpc")
+            .header("content-type", "application/json");
+        if let Some(token) = auth {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        builder
+            .body(Body::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": methods::REQUEST_USD_FAUCET,
+                    "params": {},
+                    "id": 1
+                })
+                .to_string(),
+            ))
+            .invariant("build faucet request")
+    };
+    let response: Response = app.clone().oneshot(faucet(None)).await.invariant("rpc response");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response: Response =
+        app.clone().oneshot(faucet(Some("secret-token"))).await.invariant("rpc response");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let metrics = || {
+        Request::builder()
+            .method(Method::GET)
+            .uri("/metrics")
+            .body(Body::empty())
+            .invariant("build metrics request")
+    };
+
+    // Missing token.
+    let response: Response = app.clone().oneshot(metrics()).await.invariant("rpc response");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response.headers().get("www-authenticate").and_then(|v| v.to_str().ok()),
+        Some("Bearer")
+    );
+
+    // Wrong token.
+    let mut request = metrics();
+    request.headers_mut().insert("authorization", "Bearer wrong".parse().unwrap());
+    let response: Response = app.clone().oneshot(request).await.invariant("rpc response");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // Correct token.
+    let mut request = metrics();
+    request.headers_mut().insert("authorization", "Bearer secret-token".parse().unwrap());
+    let response: Response = app.oneshot(request).await.invariant("rpc response");
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(guard);
+}
+
+#[tokio::test]
 async fn submitted_transaction_hash_is_queryable() {
     let guard = test_guard().await;
     let app = build_test_router();
@@ -633,7 +705,7 @@ async fn transaction_cursor_walks_pages_without_repeats_or_gaps() {
     }
     engine.submit_transactions_batch(signed_batch).invariant("submit pending batch");
 
-    let app = create_router(RpcServerState::new(engine));
+    let app = create_router_with_auth_token(RpcServerState::new(engine), None);
 
     let page_one =
         rpc_call(app.clone(), methods::GET_ALL_TRANSACTIONS, serde_json::json!({ "limit": 2 }), 30)
@@ -726,7 +798,7 @@ async fn transaction_count_matches_full_cursor_walk() {
     }
     engine.submit_transactions_batch(signed_batch).invariant("submit pending batch");
 
-    let app = create_router(RpcServerState::new(engine));
+    let app = create_router_with_auth_token(RpcServerState::new(engine), None);
 
     // Unfiltered: the count equals a full cursor walk over the same rows.
     let count = rpc_call(app.clone(), methods::COUNT_TRANSACTIONS, serde_json::json!({}), 40).await;
@@ -843,7 +915,7 @@ async fn submit_transaction_can_execute_immediately() {
         )
         .invariant("submit previewed pending transaction");
 
-    let app = create_router(RpcServerState::new(Arc::new(engine)));
+    let app = create_router_with_auth_token(RpcServerState::new(Arc::new(engine)), None);
     let fetched = rpc_call(
         app.clone(),
         methods::GET_TRANSACTION,
@@ -950,18 +1022,9 @@ async fn anti_spam_router_rejects_over_budget_requests_with_429() {
 
     let build_request = || {
         Request::builder()
-            .method("POST")
-            .uri("/rpc")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": methods::GET_GAS_INFO,
-                    "params": [],
-                    "id": 1
-                })
-                .to_string(),
-            ))
+            .method(Method::GET)
+            .uri("/metrics")
+            .body(Body::empty())
             .invariant("build rpc request")
     };
 
@@ -1050,7 +1113,10 @@ async fn zklogin_pk_endpoint_serves_configured_file_and_fails_closed() {
     // Missing configured file: 404 (clients fall back to JWT bundles).
     let missing = std::env::temp_dir().join("kanari-pk-endpoint-missing.pk");
     let _ = std::fs::remove_file(&missing);
-    let app = create_router(RpcServerState::new(build_test_engine()).with_zklogin_pk_path(missing));
+    let app = create_router_with_auth_token(
+        RpcServerState::new(build_test_engine()).with_zklogin_pk_path(missing),
+        None,
+    );
     let response = get_request(app, route).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
@@ -1059,8 +1125,10 @@ async fn zklogin_pk_endpoint_serves_configured_file_and_fails_closed() {
     let pk_path =
         std::env::temp_dir().join(format!("kanari-pk-endpoint-{}.pk", std::process::id()));
     std::fs::write(&pk_path, pk_bytes).invariant("write pk fixture");
-    let app =
-        create_router(RpcServerState::new(build_test_engine()).with_zklogin_pk_path(&pk_path));
+    let app = create_router_with_auth_token(
+        RpcServerState::new(build_test_engine()).with_zklogin_pk_path(&pk_path),
+        None,
+    );
     let response = get_request(app, route).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
@@ -1078,8 +1146,10 @@ async fn zklogin_pk_endpoint_serves_configured_file_and_fails_closed() {
     file.set_len((crate::constants::MAX_ZKLOGIN_PK_BYTES + 1) as u64)
         .invariant("size oversized pk fixture");
     drop(file);
-    let app =
-        create_router(RpcServerState::new(build_test_engine()).with_zklogin_pk_path(&big_path));
+    let app = create_router_with_auth_token(
+        RpcServerState::new(build_test_engine()).with_zklogin_pk_path(&big_path),
+        None,
+    );
     let response = get_request(app, route).await;
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let _ = std::fs::remove_file(&big_path);
@@ -1126,8 +1196,10 @@ async fn zklogin_salt_endpoint_fails_closed_when_unconfigured() {
     // 503 fail-closed instead of verifying against operator-supplied keys.
     kanari_crypto::signatures::zk_authenticator::clear_zklogin_admission_policy();
     let svc = shared_crypto::salt_service::SaltService::new([9u8; 32]);
-    let app =
-        create_router(RpcServerState::new(build_test_engine()).with_zklogin_salt_service(svc));
+    let app = create_router_with_auth_token(
+        RpcServerState::new(build_test_engine()).with_zklogin_salt_service(svc),
+        None,
+    );
     let response = post_json_request(app.clone(), route, well_formed).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 
@@ -1188,4 +1260,14 @@ fn salt_master_key_file_is_created_once_and_stable() {
     assert!(load_or_create_master_key_file(&path, Some(pass)).is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn page_params_default_is_bounded() {
+    let default = PageParams::default();
+    assert_eq!(default.effective_limit(), crate::constants::DEFAULT_OBJECT_PAGE_SIZE);
+    let too_large = PageParams { limit: Some(usize::MAX), cursor: None };
+    assert_eq!(too_large.effective_limit(), crate::constants::MAX_OBJECT_PAGE_SIZE);
+    let zero = PageParams { limit: Some(0), cursor: None };
+    assert_eq!(zero.effective_limit(), 1);
 }

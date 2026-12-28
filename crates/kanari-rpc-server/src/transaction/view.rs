@@ -62,6 +62,7 @@ pub async fn handle_view_function(state: &RpcServerState, request: &RpcRequest) 
         &view_data.type_args,
         &view_data.args,
         &object_inputs,
+        view_data.sender.as_deref(),
     ) {
         Ok(result) => respond_with_serialize(
             request.id,

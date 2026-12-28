@@ -36,8 +36,13 @@ where
                     // Parse as array of numbers
                     let bytes: Result<Vec<u8>, _> = arr
                         .iter()
-                        .map(|v| v.as_u64().ok_or_else(|| de::Error::custom("Expected number")))
-                        .map(|r| r.map(|n| n as u8))
+                        .map(|v| {
+                            let n = v.as_u64().ok_or_else(|| {
+                                de::Error::custom("Expected non-negative integer")
+                            })?;
+                            u8::try_from(n)
+                                .map_err(|_| de::Error::custom("Argument byte exceeds u8 range"))
+                        })
                         .collect();
                     args.push(bytes?);
                 } else {

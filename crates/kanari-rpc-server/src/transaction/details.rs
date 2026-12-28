@@ -371,7 +371,7 @@ pub(crate) fn format_changeset_json(
                     if let Ok(Some(stored)) = state_guard.get_object(id) {
                         obj.insert(
                             "type".to_string(),
-                            serde_json::Value::String(stored.type_.clone()),
+                            serde_json::Value::String(stored.type_name.clone()),
                         );
                     }
                 }

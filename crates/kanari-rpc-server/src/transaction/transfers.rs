@@ -44,7 +44,7 @@ pub(crate) fn token_transfer_details(
 
     // 2. Live object lookup (works for pending + recent txs).
     if let Ok(Some(object)) = state.engine.state_read().get_object(&coin_object_id)
-        && let Some(token_type) = coin_token_type_from_object_type(&object.type_)
+        && let Some(token_type) = coin_token_type_from_object_type(&object.type_name)
     {
         return Some((recipient, amount, Some(token_type), coin_object_id));
     }
