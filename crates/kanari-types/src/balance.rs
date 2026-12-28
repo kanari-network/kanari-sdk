@@ -63,9 +63,10 @@ impl BalanceRecord {
         Ok(())
     }
 
-    /// Merge another balance into this one (consumes other)
-    pub fn merge(&mut self, other: BalanceRecord) {
-        self.value += other.value;
+    /// Merge another balance into this one (consumes other), rejecting
+    /// overflow instead of wrapping in release builds.
+    pub fn merge(&mut self, other: BalanceRecord) -> Result<()> {
+        self.increase(other.value)
     }
 
     /// Split off `amount` from this balance and return it as a new BalanceRecord
@@ -98,6 +99,14 @@ impl BalanceModule {
         struct_tag.address == Address::kanari_system_account_address()
             && struct_tag.module.as_str() == Self::BALANCE_MODULE
             && struct_tag.name.as_str() == Self::BALANCE_STRUCT
+    }
+
+    /// Whether a struct tag is the canonical `0x2::balance::Supply<T>`.
+    #[must_use]
+    pub fn is_supply_struct_tag(struct_tag: &StructTag) -> bool {
+        struct_tag.address == Address::kanari_system_account_address()
+            && struct_tag.module.as_str() == Self::BALANCE_MODULE
+            && struct_tag.name.as_str() == Self::SUPPLY_STRUCT
     }
 
     /// Read a `Balance<T>` value from the tail of a blob.
@@ -195,5 +204,13 @@ mod tests {
         let mut balance = BalanceRecord::new(100);
         let result = balance.decrease(200);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_merge_rejects_overflow() {
+        let mut balance = BalanceRecord::new(u64::MAX);
+        let result = balance.merge(BalanceRecord::new(1));
+        assert!(result.is_err(), "overflow must be an error, never a wrap");
+        assert_eq!(balance.value, u64::MAX, "failed merge must not mutate");
     }
 }

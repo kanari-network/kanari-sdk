@@ -14,6 +14,11 @@ pub mod gas_v3;
 
 pub mod gas_v3_1;
 
+/// Upper bound on a transaction gas price (the Move VM's own validation
+/// bound). Enforced at admission too, so a huge price cannot overflow
+/// `gas_limit * price` in the execution/failure-gas paths.
+pub const MAX_GAS_PRICE: u64 = 10_000_000_000;
+
 /// Select the active gas implementation here.
 ///
 /// Change the selector to `v1`, `v2`, `v3`, or `v3_1` to choose the active
