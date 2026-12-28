@@ -99,6 +99,17 @@ impl Indexer {
             _ => Krc1155Action::Unknown,
         };
 
+        // Slices below are action-shaped: check the exact length before
+        // indexing so a short payload can never panic the indexing thread.
+        let required_len = match action_byte {
+            1 | 2 => 73,
+            3 => 105,
+            _ => 41,
+        };
+        if event_data.len() < required_len {
+            return None;
+        }
+
         // Parse based on action type
         let (sender, recipient, owner) = match action_byte {
             1 => {
@@ -260,10 +271,26 @@ impl Indexer {
         &self.db
     }
 
-    /// Index a single block and all its transactions and events
+    /// Index a single block atomically: either the block, its transactions,
+    /// events and metadata all land, or the transaction is rolled back.
     pub fn index_block(&self, block: &Block) -> Result<()> {
+        self.db.begin_immediate().context("Failed to begin index transaction")?;
+        match self.index_block_inner(block) {
+            Ok(()) => self.db.commit().context("Failed to commit index transaction"),
+            Err(error) => {
+                let _ = self.db.rollback();
+                Err(error)
+            }
+        }
+    }
+
+    fn index_block_inner(&self, block: &Block) -> Result<()> {
         let height = block.header.height;
         debug!("Indexing block at height {}", height);
+
+        // `insert_block` is `INSERT OR REPLACE`: re-indexing one height deletes
+        // that row (children cascade) and re-inserts it atomically, so there is
+        // no separate pre-delete that could lose data if a later insert fails.
 
         // Insert block
         self.db
@@ -352,7 +379,10 @@ impl Indexer {
         info!("Starting sync from height {}", current_height);
 
         let mut synced_count = 0u64;
-        let mut height = current_height + 1;
+        // The metadata sentinel is 0 for both "fresh" and "genesis indexed".
+        // On a truly empty index start at genesis; otherwise resume after the
+        // last indexed height.
+        let mut height = if self.db.get_block_count()? == 0 { 0 } else { current_height + 1 };
 
         loop {
             match get_block_fn(height) {
@@ -538,6 +568,15 @@ mod tests {
         // Test too-short data (less than 81 bytes)
         let short_data = &minted_data[0..80];
         assert!(Indexer::parse_krc_1155_event(short_data, None, 0).is_none());
+
+        // A transferred event needs 105 bytes (sender + recipient); an
+        // 81-byte payload with action 3 must be rejected, not panic.
+        let mut truncated_transfer = vec![0u8; 81];
+        truncated_transfer[40] = 3;
+        assert!(Indexer::parse_krc_1155_event(&truncated_transfer, None, 0).is_none());
+        let mut truncated_mint = vec![0u8; 72];
+        truncated_mint[40] = 1;
+        assert!(Indexer::parse_krc_1155_event(&truncated_mint, None, 0).is_none());
 
         // Test empty data
         assert!(Indexer::parse_krc_1155_event(&[], None, 0).is_none());

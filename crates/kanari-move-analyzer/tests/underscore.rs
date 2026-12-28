@@ -93,3 +93,24 @@ fn rename_skips_already_underscored_and_missing() {
     // out of bounds line
     assert!(rename_to_underscored(&lines2, rng(99, 0, 0), "ctx").is_none());
 }
+
+#[test]
+fn rename_handles_utf16_columns_on_non_ascii_lines() {
+    // 10 `é` are 10 UTF-16 units but 20 bytes: column 20 lands mid-character
+    // if interpreted as a byte offset.
+    let lines = vec!["let s = \"éééééééééé\"; let unused = 1;"];
+    // `unused` starts at UTF-16 column 26.
+    let edits = rename_to_underscored(&lines, rng(0, 26, 32), "unused").unwrap();
+    assert_eq!(edits[0].new_text, "_unused");
+    assert_eq!(edits[0].range.start.character, 26);
+    assert_eq!(edits[0].range.end.character, 32);
+
+    // Fallback path (wrong column) must also stay panic-free and convert the
+    // found byte offset back to a UTF-16 column.
+    let edits = rename_to_underscored(&lines, rng(0, 20, 20), "unused").unwrap();
+    assert_eq!(edits[0].new_text, "_unused");
+    assert_eq!(edits[0].range.start.character, 26);
+
+    // A zero-length range at a mid-character UTF-16 column must not panic.
+    let _ = rename_to_underscored(&lines, rng(0, 21, 21), "unused");
+}

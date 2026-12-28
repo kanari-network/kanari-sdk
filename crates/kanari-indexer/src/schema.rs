@@ -67,7 +67,7 @@ fn drop_transactions_nonce_column(conn: &Connection) -> SqliteResult<()> {
     // and child tables must keep pointing at the canonical `transactions` name.
     let foreign_keys_enabled =
         conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))? != 0;
-    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;")?;
     let migration = conn.execute_batch(&format!(
         "
         DROP INDEX IF EXISTS idx_transactions_hash;
@@ -104,10 +104,19 @@ fn drop_transactions_nonce_column(conn: &Connection) -> SqliteResult<()> {
         CREATE INDEX IF NOT EXISTS idx_transactions_type ON transactions(tx_type);
         "
     ));
+    match migration {
+        Ok(()) => conn.execute_batch("COMMIT;")?,
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            if foreign_keys_enabled {
+                conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            }
+            return Err(error);
+        }
+    }
     if foreign_keys_enabled {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     }
-    migration?;
     Ok(())
 }
 
@@ -118,7 +127,8 @@ fn migrate_events_tx_hash_schema(conn: &Connection) -> SqliteResult<()> {
         return Ok(());
     }
 
-    conn.execute_batch(
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let migration = conn.execute_batch(
         "
         DROP INDEX IF EXISTS idx_events_key;
         DROP INDEX IF EXISTS idx_events_tx;
@@ -154,7 +164,14 @@ fn migrate_events_tx_hash_schema(conn: &Connection) -> SqliteResult<()> {
         CREATE INDEX IF NOT EXISTS idx_events_block ON events(block_height);
         CREATE INDEX IF NOT EXISTS idx_events_type ON events(type_tag);
         ",
-    )?;
+    );
+    match migration {
+        Ok(()) => conn.execute_batch("COMMIT;")?,
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(error);
+        }
+    }
 
     Ok(())
 }

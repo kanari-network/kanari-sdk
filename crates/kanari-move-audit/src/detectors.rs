@@ -1232,30 +1232,36 @@ fn detect_public_entry_without_signer(source: &str, file: &str, root: Node) -> V
 
 // Public API ---------------------------------------------------------------
 
+use anyhow::Context as _;
+
 /// Parse `source` (a single Move file) and run all detectors.
 pub fn audit_source(source: &str, file: &str) -> Vec<AuditFinding> {
     detect_all(source, file)
 }
 
 /// Parse every `.move` file under `dir` (recursively) and run all detectors.
-pub fn audit_directory(dir: &Path) -> Vec<AuditFinding> {
+///
+/// Fails instead of silently skipping a `.move` file that cannot be read: a
+/// "clean" audit must never hide files that were never scanned.
+pub fn audit_directory(dir: &Path) -> anyhow::Result<Vec<AuditFinding>> {
     let mut findings = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&current) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        let entries = std::fs::read_dir(&current)
+            .with_context(|| format!("cannot read directory {}", current.display()))?;
+        for entry in entries {
+            let entry = entry
+                .with_context(|| format!("cannot read directory entry in {}", current.display()))?;
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "move")
-                && let Ok(source) = std::fs::read_to_string(&path)
-            {
+            } else if path.extension().is_some_and(|ext| ext == "move") {
+                let source = std::fs::read_to_string(&path)
+                    .with_context(|| format!("cannot read Move source {}", path.display()))?;
                 let file = path.to_string_lossy().to_string();
                 findings.extend(detect_all(&source, &file));
             }
         }
     }
-    findings
+    Ok(findings)
 }

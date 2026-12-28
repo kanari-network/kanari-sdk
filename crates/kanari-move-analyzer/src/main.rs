@@ -190,7 +190,8 @@ fn main() {
                 initialize_params.root_uri.clone()
             });
         if let Some(uri) = root_uri
-            && let Some(p) = symbols::SymbolicatorRunner::root_dir(&uri_to_file_path(&uri).unwrap())
+            && let Ok(root_path) = uri_to_file_path(&uri)
+            && let Some(p) = symbols::SymbolicatorRunner::root_dir(&root_path)
             && let Ok((Some(new_symbols), _)) = symbols::get_symbols(
                 Arc::new(Mutex::new(BTreeMap::new())),
                 ide_files_root.clone(),
@@ -238,7 +239,10 @@ fn main() {
                                             )
                                         })
                                         .collect();
-                                    let uri = path_to_uri(&k).unwrap();
+                                    let Ok(uri) = path_to_uri(&k) else {
+                                        eprintln!("could not convert diagnostic path {k:?} to a uri");
+                                        continue;
+                                    };
                                     let params = lsp_types::PublishDiagnosticsParams::new(uri, v, None);
                                     let notification = Notification::new(lsp_types::notification::PublishDiagnostics::METHOD.to_string(), params);
                                     if let Err(err) = context
