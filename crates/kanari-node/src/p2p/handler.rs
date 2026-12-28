@@ -87,7 +87,9 @@ impl P2PEventHandler {
                     .kademlia
                     .add_address(&peer_id, "/ip4/127.0.0.1/tcp/0".parse::<Multiaddr>().unwrap());
                 info!("[P2P] Connected to {peer_id}");
-                if let Some(tx) = &self.sync_in_tx { let _ = tx.send(SyncInbound::PeerSeen { peer: peer_id }).await; }
+                if let Some(tx) = &self.sync_in_tx {
+                    let _ = tx.send(SyncInbound::PeerSeen { peer: peer_id }).await;
+                }
             }
             SwarmEvent::Behaviour(KanariBehaviourEvent::Identify(identify::Event::Received {
                 peer_id,

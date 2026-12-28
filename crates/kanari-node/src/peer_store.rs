@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::Result;
-use libp2p_core::{Multiaddr, PeerId};
 use kanari_core::{read_bcs_file, write_bcs_atomically};
+use libp2p_core::{Multiaddr, PeerId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -77,7 +77,6 @@ impl PeerStore {
         info!("Saved {} peers to disk", self.peers.len());
         Ok(())
     }
-
 
     /// Add or update a peer with its addresses
     /// Returns true if this is a new peer or addresses changed

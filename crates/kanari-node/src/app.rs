@@ -6,7 +6,7 @@ use kanari_core::{
     BlockchainEngine, decode_hex_exact, read_bcs_file, write_bcs_atomically, write_file_atomically,
 };
 use kanari_rpc_api::{CanonicalStateSnapshotResponse, CompareCanonicalStateSnapshotRequest};
-use kanari_rpc_server::start_server_on_listener;
+use kanari_rpc_server::start_server_on_listener_with_extra_metrics;
 use kanari_types::gas_coin::GasModule;
 use libp2p_core::Multiaddr;
 use libp2p_identity::Keypair;
@@ -824,16 +824,22 @@ pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> R
         .with_context(|| format!("Failed to bind RPC address {bind_addr}"))?;
     let engine_for_rpc = engine.clone();
     let sync_for_rpc = sync_manager.clone();
+    let sync_for_metrics = sync_manager.clone();
     tokio::spawn(async move {
-        if let Err(e) = start_server_on_listener(rpc_listener, engine_for_rpc, move |signed_tx| {
-            // No gossipsub: forward submitted tx to a selected peer via RR (Sui-like RPC/driver path), best-effort.
-            let tx_bcs = bcs::to_bytes(&signed_tx)?;
-            let sync = sync_for_rpc.clone();
-            tokio::spawn(async move {
-                let _ = sync.submit_transaction_to_peer(tx_bcs).await;
-            });
-            Ok(())
-        })
+        if let Err(e) = start_server_on_listener_with_extra_metrics(
+            rpc_listener,
+            engine_for_rpc,
+            move |signed_tx| {
+                // No gossipsub: forward submitted tx to a selected peer via RR (Sui-like RPC/driver path), best-effort.
+                let tx_bcs = bcs::to_bytes(&signed_tx)?;
+                let sync = sync_for_rpc.clone();
+                tokio::spawn(async move {
+                    let _ = sync.submit_transaction_to_peer(tx_bcs).await;
+                });
+                Ok(())
+            },
+            Some(std::sync::Arc::new(move || sync_for_metrics.export_prometheus_metrics())),
+        )
         .await
         {
             tracing::error!("RPC server error: {}", e);

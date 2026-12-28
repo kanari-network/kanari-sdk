@@ -36,12 +36,12 @@ pub struct SyncManager {
     fullnode: bool,
     peer_authorities: BTreeMap<String, String>,
     peer_heights: Mutex<BTreeMap<String, u64>>,
-    inbound_req_budget: Mutex<BTreeMap<String, (u64, u32)>>,
     peer_caps: Mutex<BTreeMap<String, PeerCaps>>,
     pending_sync: Mutex<BTreeMap<u64, oneshot::Sender<SyncResponseKind>>>,
     next_request_id: AtomicU64,
     sync_cmd_tx: Mutex<Option<mpsc::Sender<crate::p2p::SyncCommand>>>,
     peer_health: Mutex<PeerHealthTracker>,
+    security: super::security::SyncSecurityState,
 }
 
 #[derive(Debug)]
@@ -56,18 +56,22 @@ impl SyncManager {
         peer_authorities: BTreeMap<String, String>,
         fullnode: bool,
     ) -> Self {
+        let security = super::security::SyncSecurityState::new(
+            super::security::SyncSecurityConfig::load_or_default(),
+        );
+        security.load_persisted();
         Self {
             engine,
             local_peer_id,
             fullnode,
             peer_authorities,
             peer_heights: Mutex::new(BTreeMap::new()),
-            inbound_req_budget: Mutex::new(BTreeMap::new()),
             peer_caps: Mutex::new(BTreeMap::new()),
             pending_sync: Mutex::new(BTreeMap::new()),
             next_request_id: AtomicU64::new(1),
             sync_cmd_tx: Mutex::new(None),
             peer_health: Mutex::new(PeerHealthTracker::default()),
+            security,
         }
     }
     fn peer_heights_guard(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, u64>> {
@@ -90,15 +94,17 @@ impl SyncManager {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
     }
-    fn allow_inbound_request(&self, peer_id: &str) -> bool {
-        let now = Self::now_ms();
-        let mut m = self.inbound_req_budget.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = m.entry(peer_id.to_string()).or_insert((now, 0));
-        if now.saturating_sub(entry.0) >= 1000 {
-            *entry = (now, 0);
-        }
-        entry.1 += 1;
-        entry.1 <= 120
+    fn allow_inbound_request(&self, peer_id: &str, kind: &SyncRequestKind) -> bool {
+        self.security.allow_inbound_request(&self.peer_authorities, peer_id, kind)
+    }
+    fn sec_metric(&self, name: &'static str) {
+        self.security.metric(name);
+    }
+
+    pub fn export_prometheus_metrics(&self) -> String {
+        let peers = self.peer_heights_guard().len();
+        let inflight = self.pending_sync_guard().len();
+        self.security.export_prometheus_metrics(peers, inflight)
     }
     fn valid_snapshot_cursor(cursor: &Option<String>) -> bool {
         cursor
@@ -231,6 +237,8 @@ impl SyncManager {
             self.pull_dag_vertices().await;
         }
         self.pull_checkpoints().await;
+        self.harvest_checkpoint_signatures().await;
+        self.broadcast_local_checkpoint_signatures().await;
         self.verify_state_snapshot().await;
         self.sync_object_snapshot_probe().await;
     }
@@ -247,13 +255,28 @@ impl SyncManager {
         let mut any_rejected = 0usize;
         for peer in peers.into_iter().take(8) {
             let vertices = match self
-                .request_sync_from_peer(peer, SyncRequestKind::DagVerticesThroughRound { round, limit })
+                .request_sync_from_peer(
+                    peer,
+                    SyncRequestKind::DagVerticesThroughRound { round, limit },
+                )
                 .await
             {
                 Ok(SyncResponseKind::DagVerticesThroughRound(v)) => v,
-                Ok(SyncResponseKind::Error(e)) => { warn!("[PULL] DAG vertex pull error response from {peer}: {e}"); continue; }
-                Ok(other) => { warn!("[PULL] Unexpected DAG vertex pull response from {peer}: {:?}", std::mem::discriminant(&other)); continue; }
-                Err(e) => { warn!("[PULL] DAG vertex pull request failed from {peer}: {e:#}"); continue; }
+                Ok(SyncResponseKind::Error(e)) => {
+                    warn!("[PULL] DAG vertex pull error response from {peer}: {e}");
+                    continue;
+                }
+                Ok(other) => {
+                    warn!(
+                        "[PULL] Unexpected DAG vertex pull response from {peer}: {:?}",
+                        std::mem::discriminant(&other)
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    warn!("[PULL] DAG vertex pull request failed from {peer}: {e:#}");
+                    continue;
+                }
             };
             if vertices.is_empty() {
                 continue;
@@ -280,6 +303,65 @@ impl SyncManager {
         }
     }
 
+    async fn broadcast_local_checkpoint_signatures(&self) {
+        let local_height = self.engine.get_stats().height;
+        if local_height == 0 {
+            return;
+        }
+        let Some(block) = self.engine.get_full_block(local_height) else {
+            return;
+        };
+        let bundle = crate::p2p::protocol::CheckpointSignatureBundle {
+            height: block.height,
+            checkpoint_hash: block.hash.clone(),
+            signatures: block.signatures.clone(),
+        };
+        for peer in self.ranked_sync_peers().into_iter().take(4) {
+            let _ = self
+                .request_sync_from_peer(
+                    peer,
+                    SyncRequestKind::SubmitCheckpointSignatures { bundle: bundle.clone() },
+                )
+                .await;
+        }
+    }
+
+    async fn harvest_checkpoint_signatures(&self) {
+        let local_height = self.engine.get_stats().height;
+        if local_height == 0 {
+            return;
+        }
+        let start = local_height.saturating_sub(32).max(1);
+        let peers = self.ranked_sync_peers();
+        for peer in peers.into_iter().take(4) {
+            let resp = match self
+                .request_sync_from_peer(
+                    peer,
+                    SyncRequestKind::CheckpointSignatures { start_height: start, limit: 64 },
+                )
+                .await
+            {
+                Ok(SyncResponseKind::CheckpointSignatures(v)) => v,
+                _ => continue,
+            };
+            if resp.is_empty() {
+                continue;
+            }
+            let _ = self
+                .run_engine_blocking(move |engine| {
+                    for b in resp {
+                        let _ = engine.merge_checkpoint_signatures(
+                            b.height,
+                            &b.checkpoint_hash,
+                            &b.signatures,
+                        );
+                    }
+                    Ok(())
+                })
+                .await;
+        }
+    }
+
     async fn pull_checkpoints(&self) {
         let local_height = self.engine.get_stats().height;
         let mut best_height = local_height;
@@ -294,6 +376,8 @@ impl SyncManager {
         }
         let target = best_height.min(local_height + MAX_PULL_CHECKPOINTS_PER_TICK as u64);
         let mut next = local_height + 1;
+        let mut manifest_items: std::collections::BTreeMap<u64, CheckpointArtifactItem> =
+            BTreeMap::new();
         if next <= target {
             let manifest_limit = ((target - next + 1) as usize).clamp(1, 128);
             match self
@@ -307,19 +391,20 @@ impl SyncManager {
                     let expected =
                         Self::checkpoint_manifest_digest(manifest.start_height, &manifest.items);
                     if expected != manifest.manifest_digest {
+                        self.sec_metric("manifest_mismatch");
                         warn!("[PULL] Checkpoint artifact manifest digest mismatch");
                         return;
                     }
-                    let mut expected_h = manifest.start_height;
-                    for item in &manifest.items {
+                    for (expected_h, item) in (manifest.start_height..).zip(manifest.items.iter()) {
                         if item.height != expected_h
                             || item.checkpoint_hash.len() != 64
                             || item.state_root.len() != 64
                         {
+                            self.sec_metric("manifest_mismatch");
                             warn!("[PULL] Invalid checkpoint artifact manifest from peer");
                             return;
                         }
-                        expected_h += 1;
+                        manifest_items.insert(item.height, item.clone());
                     }
                     if let Ok(bytes) = bcs::to_bytes(&manifest) {
                         Self::persist_manifest_bytes(
@@ -342,12 +427,63 @@ impl SyncManager {
                     return;
                 }
                 Err(e) => {
-                    debug!("[PULL] manifest preflight failed: {e:#}");
+                    warn!("[PULL] manifest preflight failed: {e:#}");
                     return;
                 }
             }
         }
         while next <= target {
+            if !manifest_items.contains_key(&next) {
+                let manifest_limit = ((target - next + 1) as usize).clamp(1, 128);
+                match self
+                    .request_sync_with_retry(SyncRequestKind::CheckpointArtifactManifest {
+                        start_height: next,
+                        limit: manifest_limit,
+                    })
+                    .await
+                {
+                    Ok(SyncResponseKind::CheckpointArtifactManifest(manifest)) => {
+                        let expected = Self::checkpoint_manifest_digest(
+                            manifest.start_height,
+                            &manifest.items,
+                        );
+                        if expected != manifest.manifest_digest {
+                            self.sec_metric("manifest_mismatch");
+                            warn!("[PULL] Checkpoint artifact manifest digest mismatch");
+                            return;
+                        }
+                        for (expected_h, item) in (manifest.start_height..).zip(manifest.items.iter()) {
+                            if item.height != expected_h
+                                || item.checkpoint_hash.len() != 64
+                                || item.state_root.len() != 64
+                            {
+                                self.sec_metric("manifest_mismatch");
+                                warn!("[PULL] Invalid checkpoint artifact manifest from peer");
+                                return;
+                            }
+                            manifest_items.insert(item.height, item.clone());
+                        }
+                        if let Ok(bytes) = bcs::to_bytes(&manifest) {
+                            Self::persist_manifest_bytes(
+                                &format!(
+                                    "checkpoint_manifest_{}_{}.bcs",
+                                    manifest.start_height,
+                                    manifest.items.len()
+                                ),
+                                &bytes,
+                            );
+                        }
+                    }
+                    Ok(_) => {
+                        warn!("[PULL] Unexpected response for checkpoint artifact manifest");
+                        return;
+                    }
+                    Err(e) => {
+                        warn!("[PULL] manifest preflight failed: {e:#}");
+                        return;
+                    }
+                }
+            }
             let remaining = (target - next + 1) as usize;
             let batch_limit = remaining.clamp(1, 64);
             let mut blocks = match self
@@ -373,11 +509,48 @@ impl SyncManager {
                     break;
                 }
                 let h = block.height;
+                if let Some(expected) = manifest_items.get(&h) {
+                    if block.hash != expected.checkpoint_hash
+                        || block.state_root != expected.state_root
+                    {
+                        warn!(
+                            height = h,
+                            "[PULL] Block does not match checkpoint artifact manifest"
+                        );
+                        return;
+                    }
+                } else {
+                    warn!(
+                        height = h,
+                        "[PULL] Missing checkpoint artifact manifest entry for block"
+                    );
+                    return;
+                }
+                let sig_height = block.height;
+                let sig_hash = block.hash.clone();
+                let sigs = block.signatures.clone();
+                let _ = self
+                    .run_engine_blocking(move |engine| {
+                        let _ = engine.merge_checkpoint_signatures(sig_height, &sig_hash, &sigs);
+                        Ok::<(), anyhow::Error>(())
+                    })
+                    .await;
                 match checkpoint_from_full_block(&block) {
                     Ok(checkpoint) => {
+                        let expected_hash = block.hash.clone();
+                        let expected_root = block.state_root.clone();
                         let applied = self
                             .run_engine_blocking(move |engine| {
                                 engine.verify_checkpoint_quorum(&checkpoint)?;
+                                // bind checkpoint payload to manifest/fetched block identity
+                                if hex::encode(checkpoint.hash()?) != expected_hash {
+                                    return Err(anyhow!("checkpoint hash mismatch manifest/block"));
+                                }
+                                if hex::encode(&checkpoint.state_root) != expected_root {
+                                    return Err(anyhow!(
+                                        "checkpoint state_root mismatch manifest/block"
+                                    ));
+                                }
                                 engine.apply_checkpoint(checkpoint)
                             })
                             .await;
@@ -388,7 +561,8 @@ impl SyncManager {
                                 progressed = true;
                             }
                             Err(e) => {
-                                debug!("[PULL] Rejected pulled checkpoint height={h}: {e:#}");
+                                self.sec_metric("quorum_reject");
+                                warn!("[PULL] Rejected pulled checkpoint height={h}: {e:#}");
                                 return;
                             }
                         }
@@ -437,6 +611,34 @@ impl SyncManager {
                 height = local_height,
                 "State snapshot mismatch against peer"
             );
+            return;
+        }
+        let hash_bytes =
+            match decode_hex_exact("snapshot checkpoint hash", &snapshot.checkpoint_hash, 32) {
+                Ok(b) => b,
+                Err(e) => {
+                    warn!("[SYNC] invalid state snapshot checkpoint hash: {e:#}");
+                    return;
+                }
+            };
+        if snapshot.height > 0 {
+            let verify = self
+                .run_engine_blocking(move |engine| {
+                    engine.verify_checkpoint_quorum_for_hash(
+                        snapshot.height,
+                        &hash_bytes,
+                        &snapshot.checkpoint_signatures,
+                    )
+                })
+                .await;
+            if let Err(e) = verify {
+                self.sec_metric("quorum_reject");
+                warn!(
+                    security_event = "state_snapshot_quorum_reject",
+                    height = snapshot.height,
+                    "{e:#}"
+                );
+            }
         }
     }
 
@@ -471,12 +673,42 @@ impl SyncManager {
                 return;
             }
             let local_height = self.engine.get_stats().height;
-            if page.height == local_height {
-                let local_root = self.engine.latest_checkpoint_state_root_hex();
-                let local_hash = self.engine.latest_checkpoint_hash_hex();
-                if page.state_root != local_root || page.checkpoint_hash != local_hash {
+            let local_root = self.engine.latest_checkpoint_state_root_hex();
+            let local_hash = self.engine.latest_checkpoint_hash_hex();
+            let matches_local = page.height == local_height
+                && page.state_root == local_root
+                && page.checkpoint_hash == local_hash;
+            if page.height == local_height && !matches_local {
+                warn!(
+                    "[SYNC] Object snapshot page does not match local certified checkpoint state"
+                );
+                return;
+            }
+            let hash_bytes = match decode_hex_exact(
+                "object snapshot checkpoint hash",
+                &page.checkpoint_hash,
+                32,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    warn!("[SYNC] invalid object snapshot checkpoint hash: {e:#}");
+                    return;
+                }
+            };
+            let sigs = page.checkpoint_signatures.clone();
+            let seq = page.height;
+            if page.height > 0 {
+                let verify = self
+                    .run_engine_blocking(move |engine| {
+                        engine.verify_checkpoint_quorum_for_hash(seq, &hash_bytes, &sigs)
+                    })
+                    .await;
+                if let Err(e) = verify {
+                    self.sec_metric("quorum_reject");
                     warn!(
-                        "[SYNC] Object snapshot page does not match local certified checkpoint state"
+                        security_event = "object_snapshot_quorum_reject",
+                        height = page.height,
+                        "{e:#}"
                     );
                     return;
                 }
@@ -533,7 +765,10 @@ impl SyncManager {
     }
 
     fn select_sync_peer(&self) -> anyhow::Result<libp2p_identity::PeerId> {
-        self.ranked_sync_peers().into_iter().next().ok_or_else(|| anyhow!("no eligible sync peer discovered"))
+        self.ranked_sync_peers()
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("no eligible sync peer discovered"))
     }
 
     async fn request_sync_with_retry(
@@ -640,7 +875,7 @@ impl SyncManager {
                     }
                     return;
                 }
-                if !self.allow_inbound_request(&peer.to_string()) {
+                if !self.allow_inbound_request(&peer.to_string(), &request.kind) {
                     let response = SyncResponseMsg {
                         protocol_version: crate::p2p::protocol::SYNC_PROTOCOL_VERSION,
                         request_id: request.request_id,
@@ -716,14 +951,15 @@ impl SyncManager {
                         .run_engine_blocking(move |engine| {
                             let stats = engine.get_stats();
                             let h = height.unwrap_or(stats.height);
-                            let Some(_block) = engine.get_full_block(h) else {
+                            let Some(block) = engine.get_full_block(h) else {
                                 return Ok(SyncResponseKind::StateSnapshot(None));
                             };
                             Ok(SyncResponseKind::StateSnapshot(Some(StateSnapshotData {
                                 height: h,
-                                state_root: engine.latest_checkpoint_state_root_hex(),
-                                checkpoint_hash: engine.latest_checkpoint_hash_hex(),
+                                state_root: block.state_root.clone(),
+                                checkpoint_hash: block.hash.clone(),
                                 total_transactions: stats.total_transactions,
+                                checkpoint_signatures: block.signatures.clone(),
                             })))
                         })
                         .await
@@ -763,6 +999,10 @@ impl SyncManager {
                                 &cursor,
                                 &objects,
                             );
+                            let checkpoint_signatures = engine
+                                .get_full_block(height)
+                                .map(|b| b.signatures)
+                                .unwrap_or_default();
                             Ok(SyncResponseKind::ObjectSnapshot(ObjectSnapshotData {
                                 height,
                                 state_root,
@@ -770,7 +1010,26 @@ impl SyncManager {
                                 objects,
                                 next_cursor,
                                 page_digest,
+                                checkpoint_signatures,
                             }))
+                        })
+                        .await
+                        .unwrap_or_else(|e| SyncResponseKind::Error(e.to_string())),
+                    SyncRequestKind::CheckpointSignatures { start_height, limit } => self
+                        .run_engine_blocking(move |engine| {
+                            let limit = limit.clamp(1, 256);
+                            let mut out = Vec::new();
+                            for h in start_height..start_height.saturating_add(limit as u64) {
+                                let Some(block) = engine.get_full_block(h) else {
+                                    break;
+                                };
+                                out.push(crate::p2p::protocol::CheckpointSignatureBundle {
+                                    height: h,
+                                    checkpoint_hash: block.hash.clone(),
+                                    signatures: block.signatures.clone(),
+                                });
+                            }
+                            Ok(SyncResponseKind::CheckpointSignatures(out))
                         })
                         .await
                         .unwrap_or_else(|e| SyncResponseKind::Error(e.to_string())),
@@ -818,6 +1077,8 @@ impl SyncManager {
                                 &checkpoint_hash,
                                 pages,
                             );
+                            let checkpoint_signatures =
+                                engine.get_full_block(h).map(|b| b.signatures).unwrap_or_default();
                             Ok(SyncResponseKind::ObjectSnapshotArtifactManifest(
                                 ObjectSnapshotArtifactManifest {
                                     height: h,
@@ -825,13 +1086,56 @@ impl SyncManager {
                                     checkpoint_hash,
                                     expected_pages: pages,
                                     manifest_digest,
+                                    checkpoint_signatures,
                                 },
                             ))
                         })
                         .await
                         .unwrap_or_else(|e| SyncResponseKind::Error(e.to_string())),
+                    SyncRequestKind::SubmitCheckpointSignatures { bundle } => {
+                        let peer_s = peer.to_string();
+                        let is_mapped_authority = self.peer_authorities.contains_key(&peer_s);
+                        if !is_mapped_authority {
+                            self.sec_metric("unauthorized_submit");
+                            warn!(security_event = "cert_submit_unauthorized_peer", peer = %peer_s, "Rejected SubmitCheckpointSignatures from unmapped peer");
+                            SyncResponseKind::SubmitCheckpointSignaturesAck {
+                                accepted: false,
+                                error: Some("unauthorized peer".to_string()),
+                            }
+                        } else {
+                            let height = bundle.height;
+                            let hash = bundle.checkpoint_hash.clone();
+                            let sigs = bundle.signatures.clone();
+                            let res = self
+                                .run_engine_blocking(move |engine| {
+                                    engine.merge_checkpoint_signatures(height, &hash, &sigs)?;
+                                    Ok(())
+                                })
+                                .await;
+                            match res {
+                                Ok(()) => SyncResponseKind::SubmitCheckpointSignaturesAck {
+                                    accepted: true,
+                                    error: None,
+                                },
+                                Err(e) => SyncResponseKind::SubmitCheckpointSignaturesAck {
+                                    accepted: false,
+                                    error: Some(e.to_string()),
+                                },
+                            }
+                        }
+                    }
                     SyncRequestKind::SubmitTransaction { tx_bcs } => {
-                        if tx_bcs.len() > 2 * 1024 * 1024 {
+                        let peer_s = peer.to_string();
+                        let is_mapped_authority = self.peer_authorities.contains_key(&peer_s);
+                        if !is_mapped_authority {
+                            warn!(security_event = "submit_tx_unauthorized_peer", peer = %peer_s, "Rejected SubmitTransaction from unmapped peer");
+                            SyncResponseKind::SubmitTransactionAck {
+                                accepted: false,
+                                error: Some(
+                                    "unauthorized peer for transaction submission".to_string(),
+                                ),
+                            }
+                        } else if tx_bcs.len() > 2 * 1024 * 1024 {
                             SyncResponseKind::SubmitTransactionAck {
                                 accepted: false,
                                 error: Some("tx too large".to_string()),
@@ -899,6 +1203,22 @@ impl SyncManager {
                     supports_object_snapshot: true,
                     sync_protocol_version: crate::p2p::protocol::SYNC_PROTOCOL_VERSION,
                 });
+                // push-like cert exchange on peer discovery
+                let local_height = self.engine.get_stats().height;
+                if local_height > 0
+                    && let Some(block) = self.engine.get_full_block(local_height) {
+                        let bundle = crate::p2p::protocol::CheckpointSignatureBundle {
+                            height: block.height,
+                            checkpoint_hash: block.hash,
+                            signatures: block.signatures,
+                        };
+                        let _ = self
+                            .request_sync_from_peer(
+                                peer,
+                                SyncRequestKind::SubmitCheckpointSignatures { bundle },
+                            )
+                            .await;
+                    }
             }
         }
     }

@@ -37,8 +37,8 @@ pub(crate) use constants::{
     RPC_RATE_LIMIT_PER_WINDOW, RPC_RATE_LIMIT_WINDOW, RPC_RATE_LIMITER_MAX_TRACKED_IPS,
 };
 pub use rpc_bind::{
-    start_server, start_server_on_listener, start_server_with_auth_token,
-    start_server_with_transaction_broadcaster,
+    start_server, start_server_on_listener, start_server_on_listener_with_extra_metrics,
+    start_server_with_auth_token, start_server_with_transaction_broadcaster,
 };
 #[cfg(test)]
 pub(crate) use rpc_limits::RpcRateLimiter;
@@ -50,6 +50,8 @@ pub use rpc_server::{
 };
 
 type TransactionBroadcaster = Arc<dyn Fn(SignedTransaction) -> Result<()> + Send + Sync>;
+
+type MetricsProvider = Arc<dyn Fn() -> String + Send + Sync>;
 
 /// RPC server state
 #[derive(Clone)]
@@ -73,9 +75,16 @@ pub struct RpcServerState {
     /// public fullnode RPC, so CLI/app clients need no token for them.
     /// Installed by the router constructors; `None` = not configured.
     pub(crate) rpc_auth_token: Option<std::sync::Arc<str>>,
+    /// Optional extra Prometheus metrics (e.g. node sync/security counters).
+    pub(crate) extra_metrics_provider: Option<MetricsProvider>,
 }
 
 impl RpcServerState {
+    pub fn with_extra_metrics_provider(mut self, provider: MetricsProvider) -> Self {
+        self.extra_metrics_provider = Some(provider);
+        self
+    }
+
     fn build(
         engine: Arc<BlockchainEngine>,
         transaction_broadcaster: Option<TransactionBroadcaster>,
@@ -87,6 +96,7 @@ impl RpcServerState {
             zklogin_pk_path: zklogin_pk_path_from_env(),
             zklogin_salt_service: load_salt_service(),
             rpc_auth_token: None,
+            extra_metrics_provider: None,
         }
     }
 

@@ -393,10 +393,14 @@ impl BlockchainEngine {
             );
         }
         let checkpoint_sequence = checkpoint.sequence;
-        // Sui-style quorum certificate: the producing validator signs the
-        // checkpoint hash before anything is persisted, so the signature is
-        // part of the committed metadata peers later verify. Passive
-        // fullnodes (no signing key) keep the signatures they pulled.
+        // Sui-style quorum certificate: merge any known signatures for the
+        // same checkpoint hash, then add this validator's signature.
+        if let Some(existing) = self.get_full_block(checkpoint.sequence)
+            && existing.hash == hex::encode(checkpoint.hash()?) {
+                for (k, v) in existing.signatures {
+                    checkpoint.signatures.entry(k).or_insert(v);
+                }
+            }
         if let Some(signing_key) = &self.consensus_signing_key {
             use ed25519_dalek::Signer as _;
             let hash = checkpoint.hash()?;

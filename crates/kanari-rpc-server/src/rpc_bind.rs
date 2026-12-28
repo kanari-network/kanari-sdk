@@ -73,13 +73,25 @@ pub async fn start_server_on_listener(
     engine: Arc<BlockchainEngine>,
     broadcaster: impl Fn(SignedTransaction) -> Result<()> + Send + Sync + 'static,
 ) -> Result<()> {
+    start_server_on_listener_with_extra_metrics(listener, engine, broadcaster, None).await
+}
+
+pub async fn start_server_on_listener_with_extra_metrics(
+    listener: tokio::net::TcpListener,
+    engine: Arc<BlockchainEngine>,
+    broadcaster: impl Fn(SignedTransaction) -> Result<()> + Send + Sync + 'static,
+    extra_metrics_provider: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+) -> Result<()> {
     // Enforce the bind-safety rule here too: this entry point is public and
     // an embedded caller could otherwise expose a fully open RPC on a public
     // interface without a token.
     let local_addr = listener.local_addr()?;
     let env_token = rpc_auth_token_from_env();
     ensure_rpc_bind_safe(&local_addr.to_string(), env_token.as_deref())?;
-    let state = RpcServerState::with_transaction_broadcaster(engine, broadcaster);
+    let mut state = RpcServerState::with_transaction_broadcaster(engine, broadcaster);
+    if let Some(p) = extra_metrics_provider {
+        state = state.with_extra_metrics_provider(p);
+    }
     let app = create_router_with_anti_spam(state);
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())

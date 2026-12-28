@@ -47,8 +47,13 @@ tempfile = { workspace = true }
 flate2 = { workspace = true }
 zeroize = { workspace = true }
 sha3 = { workspace = true }
+opentelemetry = { version = "0.33.1", optional = true }
+opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio"], optional = true }
+opentelemetry-otlp = { version = "0.27", features = ["grpc-tonic", "metrics", "trace"], optional = true }
+tracing-opentelemetry = { version = "0.28", optional = true }
 
 [features]
 default = []
+otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
 
 [dev-dependencies]

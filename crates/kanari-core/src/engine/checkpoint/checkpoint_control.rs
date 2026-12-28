@@ -394,15 +394,29 @@ impl super::BlockchainEngine {
     /// from more than two thirds of the committee over the checkpoint hash.
     /// Fails closed when the committee/public keys are unknown — a passive
     /// node must never apply an uncertified checkpoint.
+    /// Verify a pulled checkpoint carries a quorum certificate: signatures
+    /// from more than two thirds of the committee over the checkpoint hash.
+    /// Fails closed when the committee/public keys are unknown - a passive
+    /// node must never apply an uncertified checkpoint.
     pub fn verify_checkpoint_quorum(&self, checkpoint: &Checkpoint) -> Result<()> {
+        let hash = checkpoint.hash()?;
+        self.verify_checkpoint_quorum_for_hash(checkpoint.sequence, &hash, &checkpoint.signatures)
+    }
+
+    /// Verify quorum signatures over a known checkpoint hash (used for snapshot/artifact proofs).
+    pub fn verify_checkpoint_quorum_for_hash(
+        &self,
+        sequence: u64,
+        hash: &[u8],
+        signatures: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<()> {
         use ed25519_dalek::{Signature, Verifier as _};
         let epoch = self.blockchain_read().epoch();
         let (authorities, public_keys) = self.effective_committee(epoch);
         anyhow::ensure!(!authorities.is_empty(), "checkpoint quorum: empty committee");
-        let hash = checkpoint.hash()?;
         let mut valid = 0usize;
         for authority in &authorities {
-            let Some(signature_bytes) = checkpoint.signatures.get(authority) else {
+            let Some(signature_bytes) = signatures.get(authority) else {
                 continue;
             };
             let Some(public_key) = public_keys.get(authority) else {
@@ -417,15 +431,14 @@ impl super::BlockchainEngine {
             let Ok(signature) = Signature::from_slice(signature_bytes) else {
                 continue;
             };
-            if verifying_key.verify(&hash, &signature).is_ok() {
+            if verifying_key.verify(hash, &signature).is_ok() {
                 valid += 1;
             }
         }
-        // >2/3 quorum (integer form: valid * 3 > authorities * 2).
         anyhow::ensure!(
             valid * 3 > authorities.len() * 2,
             "checkpoint {} lacks a quorum certificate ({valid}/{} valid signatures)",
-            checkpoint.sequence,
+            sequence,
             authorities.len()
         );
         Ok(())

@@ -29,6 +29,46 @@ impl super::BlockchainEngine {
         stripped
     }
 
+    /// Merge signatures into an existing checkpoint metadata entry if hashes match.
+    pub fn merge_checkpoint_signatures(
+        &self,
+        sequence: u64,
+        checkpoint_hash: &str,
+        signatures: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<bool> {
+        let Some(store) = self.persistent_store.as_ref() else {
+            return Ok(false);
+        };
+        let Some(mut existing) = store
+            .load::<Checkpoint>(&Self::checkpoint_metadata_key(sequence))
+            .context("Failed to load checkpoint metadata for signature merge")?
+        else {
+            return Ok(false);
+        };
+        if hex::encode(existing.hash()?) != checkpoint_hash {
+            return Ok(false);
+        }
+        let mut changed = false;
+        for (k, v) in signatures {
+            if !existing.signatures.contains_key(k) {
+                existing.signatures.insert(k.clone(), v.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        let updates = vec![(
+            Self::checkpoint_metadata_key(sequence),
+            bcs::to_bytes(&Self::checkpoint_without_transactions(&existing))
+                .context("Failed to encode merged checkpoint metadata")?,
+        )];
+        store
+            .apply_raw_changes(&updates, &[])
+            .context("Failed to persist merged checkpoint signatures")?;
+        Ok(true)
+    }
+
     pub(super) fn persist_checkpoint_transactions(
         store: &PersistentStore,
         checkpoint: &Checkpoint,

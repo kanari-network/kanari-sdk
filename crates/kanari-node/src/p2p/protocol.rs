@@ -8,7 +8,7 @@ fn default_sync_protocol_version() -> u16 {
     SYNC_PROTOCOL_VERSION
 }
 
-pub const SYNC_PROTOCOL_VERSION: u16 = 2;
+pub const SYNC_PROTOCOL_VERSION: u16 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncRequestMsg {
@@ -37,6 +37,10 @@ pub enum SyncRequestKind {
         height: Option<u64>,
         page_limit: usize,
     },
+    CheckpointSignatures {
+        start_height: u64,
+        limit: usize,
+    },
     DagVerticesThroughRound {
         round: u64,
         limit: usize,
@@ -53,6 +57,10 @@ pub enum SyncRequestKind {
     /// Submit a signed transaction (BCS bytes) to a peer/validator over RR (no gossipsub).
     SubmitTransaction {
         tx_bcs: Vec<u8>,
+    },
+    /// Push-like cert exchange: send local checkpoint signatures to peer.
+    SubmitCheckpointSignatures {
+        bundle: CheckpointSignatureBundle,
     },
 }
 
@@ -71,6 +79,8 @@ pub struct StateSnapshotData {
     pub state_root: String,
     pub checkpoint_hash: String,
     pub total_transactions: usize,
+    /// Quorum signatures over checkpoint_hash for this height (authenticated proof).
+    pub checkpoint_signatures: std::collections::BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +92,8 @@ pub struct ObjectSnapshotData {
     pub next_cursor: Option<String>,
     /// Deterministic digest over (height,state_root,cursor,object ids/versions/digests) for page integrity checks.
     pub page_digest: String,
+    /// Quorum signatures over checkpoint_hash for this height (authenticated proof).
+    pub checkpoint_signatures: std::collections::BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,12 +111,21 @@ pub struct CheckpointArtifactManifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointSignatureBundle {
+    pub height: u64,
+    pub checkpoint_hash: String,
+    pub signatures: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObjectSnapshotArtifactManifest {
     pub height: u64,
     pub state_root: String,
     pub checkpoint_hash: String,
     pub expected_pages: u64,
     pub manifest_digest: String,
+    /// Quorum signatures over checkpoint_hash for this height (authenticated proof).
+    pub checkpoint_signatures: std::collections::BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,10 +135,12 @@ pub enum SyncResponseKind {
     FullBlockRange(Vec<FullBlockData>),
     CheckpointArtifactManifest(CheckpointArtifactManifest),
     ObjectSnapshotArtifactManifest(ObjectSnapshotArtifactManifest),
+    CheckpointSignatures(Vec<CheckpointSignatureBundle>),
     DagVerticesThroughRound(Vec<DagVertex>),
     StateSnapshot(Option<StateSnapshotData>),
     ObjectSnapshot(ObjectSnapshotData),
     SubmitTransactionAck { accepted: bool, error: Option<String> },
+    SubmitCheckpointSignaturesAck { accepted: bool, error: Option<String> },
     Error(String),
 }
 

@@ -35,12 +35,23 @@ pub(crate) async fn handle_metrics(State(state): State<RpcServerState>) -> Respo
             )
                 .into_response()
         }
-        Ok(Ok(metrics)) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
-            metrics,
-        )
-            .into_response(),
+        Ok(Ok(mut metrics)) => {
+            if let Some(extra) = &state.extra_metrics_provider {
+                let extra = extra();
+                if !extra.is_empty() {
+                    if !metrics.ends_with('\n') {
+                        metrics.push('\n');
+                    }
+                    metrics.push_str(&extra);
+                }
+            }
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+                metrics,
+            )
+                .into_response()
+        }
     }
 }
 
