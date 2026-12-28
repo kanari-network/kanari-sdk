@@ -1,7 +1,35 @@
 use kanari_core::BlockchainEngine;
 
-use super::{configure_consensus_signing_key, load_or_create_p2p_identity, queue_network_message};
+use super::{
+    configure_consensus_signing_key, configure_engine_environment, load_or_create_p2p_identity,
+    queue_network_message,
+};
+use crate::NetworkMode;
 use crate::p2p::P2PMessage;
+
+/// Restores one process environment variable when the test ends, so tests
+/// that exercise startup configuration cannot leak into each other.
+struct EnvRestore {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvRestore {
+    fn capture(key: &'static str) -> Self {
+        Self { key, previous: std::env::var_os(key) }
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
 
 #[test]
 fn encrypted_p2p_identity_is_stable_across_restart() {
@@ -68,7 +96,50 @@ fn bounded_outgoing_queue_applies_backpressure() {
 }
 
 #[test]
-fn merge_jwks_unions_by_kid_with_fetched_priority_and_cap() {
+fn engine_environment_keeps_an_existing_state_db_without_data_dir() {
+    let _guard = super::TEST_ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let state_db = temp.path().join("existing-chain-db");
+    let _state = EnvRestore::capture("KANARI_STATE_DB");
+    let _vm = EnvRestore::capture("KANARI_MOVE_VM_DB");
+    let _wal = EnvRestore::capture("KANARI_DAG_WAL_DIR");
+    unsafe {
+        std::env::set_var("KANARI_STATE_DB", &state_db);
+        std::env::remove_var("KANARI_MOVE_VM_DB");
+        std::env::remove_var("KANARI_DAG_WAL_DIR");
+    }
+
+    configure_engine_environment(None, &NetworkMode::Devnet).unwrap();
+
+    assert_eq!(std::env::var_os("KANARI_STATE_DB"), Some(state_db.clone().into_os_string()));
+    assert_eq!(std::env::var_os("KANARI_MOVE_VM_DB"), Some(state_db.clone().into_os_string()));
+    assert_eq!(std::env::var_os("KANARI_DAG_WAL_DIR"), Some(state_db.into_os_string()));
+}
+
+#[test]
+fn explicit_data_dir_overrides_inherited_engine_paths() {
+    let _guard = super::TEST_ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let explicit = temp.path().join("explicit");
+    let _state = EnvRestore::capture("KANARI_STATE_DB");
+    let _vm = EnvRestore::capture("KANARI_MOVE_VM_DB");
+    let _wal = EnvRestore::capture("KANARI_DAG_WAL_DIR");
+    unsafe {
+        std::env::set_var("KANARI_STATE_DB", temp.path().join("inherited-state"));
+        std::env::set_var("KANARI_MOVE_VM_DB", temp.path().join("inherited-vm"));
+        std::env::set_var("KANARI_DAG_WAL_DIR", temp.path().join("inherited-wal"));
+    }
+
+    configure_engine_environment(Some(&explicit), &NetworkMode::Devnet).unwrap();
+
+    let expected = Some(explicit.into_os_string());
+    assert_eq!(std::env::var_os("KANARI_STATE_DB"), expected);
+    assert_eq!(std::env::var_os("KANARI_MOVE_VM_DB"), expected);
+    assert_eq!(std::env::var_os("KANARI_DAG_WAL_DIR"), expected);
+}
+
+#[test]
+fn merge_jwks_unions_by_kid_with_pinned_priority_and_cap() {
     use kanari_crypto::signatures::zklogin::{JwksDocument, RsaJwk};
     fn jwk(kid: &str) -> RsaJwk {
         RsaJwk {
@@ -83,7 +154,8 @@ fn merge_jwks_unions_by_kid_with_fetched_priority_and_cap() {
     let fetched = JwksDocument { keys: vec![jwk("new1"), jwk("shared")] };
     let merged = super::merge_jwks(&existing, &fetched);
     let kids: Vec<&str> = merged.keys.iter().filter_map(|k| k.kid.as_deref()).collect();
-    assert_eq!(kids, vec!["new1", "shared", "old1"]);
+    // Pinned keys win on a kid collision; the fetched set only adds new kids.
+    assert_eq!(kids, vec!["old1", "shared", "new1"]);
 
     // Cap: a hostile endpoint cannot grow the set past 16.
     let big = JwksDocument { keys: (0..32).map(|i| jwk(&format!("k{i}"))).collect() };

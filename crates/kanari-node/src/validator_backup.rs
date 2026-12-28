@@ -22,6 +22,9 @@ const BACKUP_V2_MAGIC: &[u8] = b"KANARI_VALIDATOR_BACKUP_V2\n";
 const BACKUP_V2_PAYLOAD_MAGIC: &[u8] = b"KANARI_VALIDATOR_BACKUP_PAYLOAD_V2\n";
 const BACKUP_COPY_BUFFER_SIZE: usize = 128 * 1024;
 const MAX_BACKUP_V2_COMPRESSED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Total decompressed payload budget. The compressed cap alone does not bound
+/// gzip expansion.
+const MAX_BACKUP_V2_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_BACKUP_V2_ENTRY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_BACKUP_V2_RECORDS: usize = 100_000;
 
@@ -132,6 +135,34 @@ impl<R: Read> HashingReader<R> {
     }
 }
 
+/// Caps the bytes a reader may yield, turning an over-limit stream into an
+/// error instead of letting a decompression bomb continue.
+struct BoundedReader<R: Read> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self { inner, remaining: limit }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "validator backup decompressed payload exceeds configured limit",
+            ));
+        }
+        let allowed = buf.len().min(self.remaining as usize);
+        let read = self.inner.read(&mut buf[..allowed])?;
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
 impl<R: Read> Read for HashingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(buf)?;
@@ -164,12 +195,29 @@ fn required_backup_files(
         ("network/genesis.json".to_string(), genesis.to_path_buf()),
     ];
 
-    for entry in fs::read_dir(data_dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with("mysticeti-") && name.ends_with(".wal") {
-            files.push((format!("wal/{name}"), entry.path()));
+    // Every WAL under the data dir, including epoch-tagged subdirectories
+    // (`epoch-<n>/mysticeti-<i>.wal`): a backup missing the current epoch's
+    // WAL lets the validator re-sign rounds it already signed after restore.
+    let mut stack = vec![data_dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in fs::read_dir(&current)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.starts_with("mysticeti-") && name.ends_with(".wal") {
+                let relative = path
+                    .strip_prefix(data_dir)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push((format!("wal/{relative}"), path));
+            }
         }
     }
     Ok(files)
@@ -576,7 +624,8 @@ fn import_validator_backup_v2_reader<R: Read>(
             })?;
     let mut hashing_reader = HashingReader::new(decrypting_reader, MAX_BACKUP_V2_COMPRESSED_BYTES);
     let pending_restore = {
-        let mut decoder = GzDecoder::new(&mut hashing_reader);
+        let decoder = GzDecoder::new(&mut hashing_reader);
+        let mut decoder = BoundedReader::new(decoder, MAX_BACKUP_V2_DECOMPRESSED_BYTES);
         let pending_restore =
             restore_payload_v2(&mut decoder, expected_network, data_dir, recovery_dir)?;
         io::copy(&mut decoder, &mut io::sink())?;

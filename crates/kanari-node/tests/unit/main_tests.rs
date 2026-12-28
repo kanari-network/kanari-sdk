@@ -1,6 +1,7 @@
 use super::{
-    encrypt_existing_consensus_key, load_peer_authority_map, p2p_peer_id_for_data_dir,
-    require_peer_authority_map, validate_start_authority_config,
+    encrypt_existing_consensus_key, load_peer_authority_map, normalize_authorities,
+    p2p_peer_id_for_data_dir, parse_authorities_text, require_peer_authority_map,
+    validate_start_authority_config,
 };
 use crate::NetworkMode;
 use libp2p_identity::Keypair;
@@ -121,4 +122,48 @@ fn existing_consensus_seed_encrypts_without_key_rotation() {
     unsafe {
         std::env::remove_var("KANARI_CONSENSUS_KEY_PASSWORD");
     }
+}
+
+#[test]
+fn authorities_file_parses_json_and_separated_forms() {
+    assert_eq!(
+        parse_authorities_text(r#"["0x1", "0x2", "0x3"]"#).unwrap(),
+        vec!["0x1".to_string(), "0x2".to_string(), "0x3".to_string()]
+    );
+    assert_eq!(
+        parse_authorities_text("0x1,0x2\n0x3").unwrap(),
+        vec!["0x1".to_string(), "0x2".to_string(), "0x3".to_string()]
+    );
+    assert_eq!(
+        parse_authorities_text("0x1 0x2  0x3").unwrap(),
+        vec!["0x1".to_string(), "0x2".to_string(), "0x3".to_string()]
+    );
+    // Duplicates are removed: a repeated authority must not inflate the
+    // committee.
+    assert_eq!(
+        parse_authorities_text("0x1,0x1,0x2").unwrap(),
+        vec!["0x1".to_string(), "0x2".to_string()]
+    );
+    // Malformed JSON is rejected instead of being re-split into garbage ids.
+    assert!(parse_authorities_text(r#"["0x1", 3]"#).is_err());
+    assert!(parse_authorities_text("   ").is_err());
+}
+
+#[test]
+fn validator_authority_id_must_be_in_the_committee() {
+    assert!(
+        validate_start_authority_config(
+            &Some("0x9".to_string()),
+            &Some(vec!["0x1".to_string(), "0x2".to_string()]),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn authorities_are_normalized_and_deduplicated() {
+    assert_eq!(
+        normalize_authorities(vec!["1".to_string(), "0x1".to_string(), "0x2".to_string()]),
+        vec!["0x1".to_string(), "0x2".to_string()]
+    );
 }
