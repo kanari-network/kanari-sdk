@@ -61,8 +61,7 @@ function Start-NodeProcess {
         "--genesis", $genesisPath,
         "--consensus-private-key-file", (Join-Path $keyDir "node$NodeId-consensus-private-key.key"),
         "--consensus-public-keys", (Join-Path $keyDir "consensus-public-keys.bcs"),
-        "--peer-authority", $script:peerAuthority,
-        "--authority-rpc-url", $script:authorityRpcUrls
+        "--peer-authority", $script:peerAuthority
     )
     if ($Bootstrap) {
         $arguments += @("--bootstrap", $Bootstrap)
@@ -121,10 +120,7 @@ try {
         $peerAuthorityParts += "$($peerIds[$node - 1])=0x$node"
     }
     $script:peerAuthority = $peerAuthorityParts -join ","
-    # Pull-sync: nodes fetch vertices/checkpoints from each other's RPC.
-    $script:authorityRpcUrls = ((1..4) | ForEach-Object {
-        "http://127.0.0.1:$($BaseRpcPort + (($_ - 1) * 10))"
-    }) -join ','
+    # Node-to-node catch-up uses the P2P sync protocol (discovery over connected peers).
 
     for ($node = 1; $node -le 4; $node++) {
         $dir = Join-Path $dataRoot "node$node"

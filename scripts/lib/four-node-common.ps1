@@ -380,16 +380,7 @@ function Start-KanariValidator {
         $nodeArgs += @('--bootstrap', "/ip4/127.0.0.1/tcp/$BaseP2pPort")
     }
 
-    # Pull-sync: unless the caller supplied endpoints, every validator pulls
-    # vertices/checkpoints from all four RPC endpoints. RPC ports follow
-    # BaseRpcPort + (i-1)*10, derived back from this node's own RpcPort.
-    if ($RpcPort -gt 0 -and -not ($nodeArgs -contains '--authority-rpc-url')) {
-        $baseRpcPort = $RpcPort - (($Index - 1) * 10)
-        $authorityRpcUrls = ((1..4) | ForEach-Object {
-            "http://127.0.0.1:$($baseRpcPort + (($_ - 1) * 10))"
-        }) -join ','
-        $nodeArgs += @('--authority-rpc-url', $authorityRpcUrls)
-    }
+    # Node-to-node catch-up uses the P2P sync protocol (peer discovery), no RPC URL config.
 
     $suffix = if ([string]::IsNullOrWhiteSpace($LogSuffix)) { '' } else { ".$LogSuffix" }
     $outPath = Join-Path $RunRoot "node$Index$suffix.out.log"

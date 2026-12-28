@@ -1,31 +1,6 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-pub(crate) fn env_usize_clamped(name: &str, default: usize, min: usize, max: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .map(|value| value.clamp(min, max))
-        .unwrap_or(default)
-}
-
-pub(crate) struct NodeRuntimeConfig;
-
-impl NodeRuntimeConfig {
-    pub(crate) fn p2p_channel_capacity() -> usize {
-        env_usize_clamped("KANARI_P2P_CHANNEL_CAPACITY", 1024, 16, 65_536)
-    }
-
-    pub(crate) fn max_concurrent_sync_messages() -> usize {
-        env_usize_clamped("KANARI_MAX_CONCURRENT_SYNC_MESSAGES", 128, 1, 4096)
-    }
-
-    /// Bound for one pull-based DAG vertex page (through-round fetch).
-    pub(crate) fn dag_vertices_max_response() -> usize {
-        env_usize_clamped("KANARI_DAG_VERTICES_MAX_RESPONSE", 64, 1, 64)
-    }
-}
-
 /// Operator-facing YAML configuration for a node.
 ///
 /// Values are normalized into the environment variables the engine and
@@ -52,6 +27,7 @@ pub(crate) struct NodeConfigFile {
 #[serde(deny_unknown_fields)]
 pub(crate) struct P2pSection {
     pub(crate) channel_capacity: Option<usize>,
+    #[allow(dead_code)]
     pub(crate) max_concurrent_sync_messages: Option<usize>,
     pub(crate) dag_vertices_max_response: Option<usize>,
 }

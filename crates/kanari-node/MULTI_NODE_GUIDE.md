@@ -223,27 +223,28 @@ state root before writing. It refuses to overwrite a non-empty data directory.
 - `--bootstrap <MULTIADDR>`: bootstrap peer, can be specified multiple times
 - `--genesis <PATH>`: shared genesis manifest required for safe node joining
 - `--relay-server`: enable circuit relay server mode
-- `--fullnode`: passive node with no local DAG and no signing key; it pulls quorum-certified checkpoints from authority RPC endpoints (see below)
+- `--fullnode`: passive node with no local DAG and no signing key; it pulls quorum-certified checkpoints from discovered peers over the P2P sync protocol (see below)
 
-## Sync Model (Pull-Based)
+## Sync Model (Pull-Based, P2P)
 
 Catch-up is pull-based, Sui-style — checkpoints and DAG vertices are **not**
-gossiped anymore:
+gossiped as state-sync blobs:
 
 - Validators produce checkpoints with their local Mysticeti DAG and sign
   each checkpoint hash with their consensus key (quorum certificate).
-- Every node pulls missing DAG vertices (`kanari_getDagVerticesThroughRound`)
-  and checkpoints (`kanari_getFullBlock`) from configured authority RPC
-  endpoints (`--authority-rpc-url`, repeatable/comma-separated; the
-  setup/start scripts pass these automatically).
+- Every node discovers peers via P2P (bootstrap/peer store/connected peers) and
+  pulls missing DAG vertices / checkpoints over the P2P sync protocol
+  (`SyncRequest`/`SyncResponse` messages; no operator-configured authority RPC
+  URL list, no JSON-RPC node-to-node sync transport).
 - A pulled checkpoint is applied only after signatures from more than two
   thirds of the committee verify over its hash, and passive re-execution
   reproduces its state root. There is no fallback: uncertified checkpoints
   are rejected.
 - A `--fullnode` never instantiates a local DAG and never produces
   checkpoints; it only needs `--authorities`, `--consensus-public-keys`,
-  `--genesis`, and `--authority-rpc-url`.
-- Gossip now carries only transactions and peer-height advertisements.
+  `--genesis`, and network/bootstrap peer connectivity.
+- Gossip carries transactions, peer-height advertisements, and sync
+  request/response messages over libp2p.
 
 ## Relay Server Mode
 

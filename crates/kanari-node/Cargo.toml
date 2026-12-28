@@ -28,13 +28,13 @@ ed25519-dalek = { workspace = true }
 futures = { workspace = true }
 libp2p-core = { workspace = true }
 libp2p-dcutr = { workspace = true }
-libp2p-gossipsub = { workspace = true }
 libp2p-identify = { workspace = true }
 libp2p-identity = { workspace = true }
 libp2p-kad = { workspace = true }
 libp2p-noise = { workspace = true }
 libp2p-ping = { workspace = true }
 libp2p-relay = { workspace = true }
+libp2p-request-response = { workspace = true }
 libp2p-swarm = { workspace = true }
 libp2p-tcp = { workspace = true }
 libp2p-yamux = { workspace = true }
@@ -52,4 +52,3 @@ sha3 = { workspace = true }
 default = []
 
 [dev-dependencies]
-proptest = { workspace = true }

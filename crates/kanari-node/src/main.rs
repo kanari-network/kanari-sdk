@@ -117,13 +117,10 @@ enum Commands {
         #[arg(long, conflicts_with = "authorities")]
         authorities_file: Option<std::path::PathBuf>,
         /// Fullnode mode: no local DAG and no consensus signing key; the node
-        /// only pulls quorum-certified checkpoints from authority RPC
-        /// endpoints and serves reads.
+        /// only pulls quorum-certified checkpoints from discovered peers
+        /// over the P2P sync protocol and serves reads.
         #[arg(long, default_value = "false")]
         fullnode: bool,
-        /// Authority RPC base URLs to pull DAG vertices/checkpoints from (repeatable or comma-separated).
-        #[arg(long, value_name = "URL", value_delimiter = ',')]
-        authority_rpc_url: Vec<String>,
         /// File containing an encrypted (recommended) or development-only plaintext consensus key (validator mode only)
         #[arg(long)]
         consensus_private_key_file: Option<std::path::PathBuf>,
@@ -392,20 +389,6 @@ fn require_peer_authority_map(map: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-fn normalize_authority_rpc_urls(urls: Vec<String>) -> Vec<String> {
-    let mut out = Vec::new();
-    for url in urls {
-        let normalized = url.trim().trim_end_matches('/').to_string();
-        if normalized.is_empty() {
-            continue;
-        }
-        if !out.iter().any(|existing: &String| existing == &normalized) {
-            out.push(normalized);
-        }
-    }
-    out
-}
-
 fn p2p_peer_id_for_data_dir(
     data_dir: &Option<std::path::PathBuf>,
     network: &NetworkMode,
@@ -528,7 +511,6 @@ fn main() -> Result<()> {
             authorities,
             authorities_file,
             fullnode,
-            authority_rpc_url,
             consensus_private_key_file,
             consensus_public_keys,
             peer_authority,
@@ -583,7 +565,6 @@ fn main() -> Result<()> {
             info!("Engine initialized. Configuring authority and consensus keys");
 
             let auths = authorities.invariant("validated authorities must exist");
-            let authority_rpc_urls = normalize_authority_rpc_urls(authority_rpc_url);
             let peer_authorities = load_peer_authority_map(
                 peer_authority.as_ref(),
                 peer_authority_file.as_deref(),
@@ -622,7 +603,6 @@ fn main() -> Result<()> {
                     relay_server,
                     bootstrap_peers: bootstrap,
                     peer_authorities,
-                    authority_rpc_urls,
                     fullnode,
                 },
             ))
@@ -765,7 +745,6 @@ fn main() -> Result<()> {
                     relay_server: false,
                     bootstrap_peers: None,
                     peer_authorities: BTreeMap::new(),
-                    authority_rpc_urls: Vec::new(),
                     fullnode: false,
                 },
             ))

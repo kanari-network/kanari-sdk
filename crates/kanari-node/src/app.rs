@@ -22,9 +22,8 @@ use zeroize::Zeroizing;
 pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 use crate::NetworkMode;
-use crate::config::NodeRuntimeConfig;
 use crate::indexer::NodeIndexer;
-use crate::p2p::{P2PEventHandler, P2PMessage, P2PNetwork};
+use crate::p2p::{P2PEventHandler, P2PNetwork};
 use crate::peer_store::PeerStore;
 use crate::sync::SyncManager;
 
@@ -669,7 +668,6 @@ pub struct RunNodeConfig {
     pub relay_server: bool,
     pub bootstrap_peers: Option<Vec<String>>,
     pub peer_authorities: BTreeMap<String, String>,
-    pub authority_rpc_urls: Vec<String>,
     pub fullnode: bool,
 }
 
@@ -683,7 +681,6 @@ pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> R
         relay_server,
         bootstrap_peers,
         peer_authorities,
-        authority_rpc_urls,
         fullnode,
     } = config;
     engine.validate_runtime_health()?;
@@ -718,12 +715,7 @@ pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> R
         "System addresses"
     );
 
-    // Backpressure prevents compressed-message queues from growing without bound.
-    let p2p_channel_capacity = NodeRuntimeConfig::p2p_channel_capacity();
-    let (p2p_msg_tx, mut p2p_msg_rx) =
-        tokio::sync::mpsc::channel::<crate::p2p::AuthenticatedP2PMessage>(p2p_channel_capacity);
-    let (network_tx, network_rx) =
-        tokio::sync::mpsc::channel::<crate::p2p::QueuedP2PMessage>(p2p_channel_capacity);
+    // Gossip removed: only RR state-sync remains.
 
     let keypair = load_or_create_p2p_identity(&data_dir, &network)?;
     let peer_id = keypair.public().to_peer_id().to_string();
@@ -742,16 +734,11 @@ pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> R
         }
     };
 
-    let sync_manager = Arc::new(SyncManager::new(
-        engine.clone(),
-        network_tx.clone(),
-        peer_id.clone(),
-        node_indexer.as_ref().map(|idx| idx.indexer().clone()),
-        peer_authorities,
-        authority_rpc_urls,
-        fullnode,
-    ));
-    sync_manager.clone().start().await;
+    let sync_manager =
+        Arc::new(SyncManager::new(engine.clone(), peer_id.clone(), peer_authorities, fullnode));
+
+    // Actor-style state-sync service (pull/broadcast + inbound/network command handling).
+    let sync_service_tx = sync_manager.clone().spawn_service();
 
     if p2p_port > 0 {
         let peer_store_path = PeerStore::default_path(&data_dir.display().to_string());
@@ -786,52 +773,21 @@ pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> R
         }
 
         let peer_store_arc = Arc::new(tokio::sync::Mutex::new(peer_store));
-        let mut event_handler = P2PEventHandler::new(p2p_network, p2p_msg_tx)
-            .with_outgoing(network_rx)
+        let (sync_cmd_tx, sync_cmd_rx) = tokio::sync::mpsc::channel::<crate::p2p::SyncCommand>(256);
+        let (sync_in_tx, mut sync_in_rx) =
+            tokio::sync::mpsc::channel::<crate::p2p::SyncInbound>(256);
+        sync_manager.set_sync_command_sender(sync_cmd_tx);
+        let mut event_handler = P2PEventHandler::new(p2p_network)
+            .with_sync(sync_cmd_rx, sync_in_tx)
             .with_peer_store(peer_store_arc.clone());
         tokio::spawn(async move {
             event_handler.run().await;
         });
 
-        let sync_for_messages = sync_manager.clone();
+        let sync_cmd = sync_service_tx.clone();
         tokio::spawn(async move {
-            let max_concurrent_sync_messages = NodeRuntimeConfig::max_concurrent_sync_messages();
-            let permits = Arc::new(tokio::sync::Semaphore::new(max_concurrent_sync_messages));
-            while let Some(msg) = p2p_msg_rx.recv().await {
-                let permit = match permits.clone().acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(_) => break,
-                };
-                let sync = sync_for_messages.clone();
-                let task = tokio::spawn(async move {
-                    let _permit = permit;
-                    sync.handle_message(msg).await;
-                });
-                tokio::spawn(async move {
-                    match task.await {
-                        Ok(()) => {}
-                        Err(e) if e.is_panic() => tracing::error!(
-                            "[P2P] Sync message handler panicked; continuing: {}",
-                            e
-                        ),
-                        Err(e) => tracing::error!(
-                            "[P2P] Sync message handler task failed; continuing: {}",
-                            e
-                        ),
-                    }
-                });
-            }
-            tracing::warn!(
-                "[P2P] Incoming P2P message receiver closed; network gossip will no longer reach sync manager"
-            );
-        });
-
-        let sync_for_broadcast = sync_manager.clone();
-        tokio::spawn(async move {
-            sleep(Duration::from_millis(500)).await;
-            loop {
-                sync_for_broadcast.broadcast_peer_info().await;
-                sleep(Duration::from_secs(1)).await;
+            while let Some(inbound) = sync_in_rx.recv().await {
+                let _ = sync_cmd.send(crate::sync::SyncServiceCommand::Inbound(inbound)).await;
             }
         });
     } else {
@@ -867,18 +823,15 @@ pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> R
         .await
         .with_context(|| format!("Failed to bind RPC address {bind_addr}"))?;
     let engine_for_rpc = engine.clone();
-    let network_tx_for_rpc = network_tx.clone();
+    let sync_for_rpc = sync_manager.clone();
     tokio::spawn(async move {
         if let Err(e) = start_server_on_listener(rpc_listener, engine_for_rpc, move |signed_tx| {
-            let payload = bcs::to_bytes(&signed_tx)?;
-            if let Err(error) = network_tx_for_rpc
-                .try_send(crate::p2p::QueuedP2PMessage::new(P2PMessage::NewTransaction(payload)))
-            {
-                tracing::warn!(
-                    error = %error,
-                    "P2P transaction broadcast queue is full; transaction remains accepted locally"
-                );
-            }
+            // No gossipsub: forward submitted tx to a selected peer via RR (Sui-like RPC/driver path), best-effort.
+            let tx_bcs = bcs::to_bytes(&signed_tx)?;
+            let sync = sync_for_rpc.clone();
+            tokio::spawn(async move {
+                let _ = sync.submit_transaction_to_peer(tx_bcs).await;
+            });
             Ok(())
         })
         .await

@@ -167,8 +167,9 @@ if ($peerAuthorityFileArg -ne "") {
     $nodeArgs += @("--peer-authority-file", $peerAuthorityFileArg)
 }
 
+# Node-to-node sync uses the P2P sync protocol (peer discovery), not operator RPC URLs.
 if (-not [string]::IsNullOrWhiteSpace($AuthorityRpcUrls)) {
-    $nodeArgs += @("--authority-rpc-url", $AuthorityRpcUrls)
+    Write-Host "Note: -AuthorityRpcUrls is ignored (sync uses P2P discovery/protocol)." -ForegroundColor Yellow
 }
 
 & $exePath @nodeArgs

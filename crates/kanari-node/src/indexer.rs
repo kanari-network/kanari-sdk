@@ -48,11 +48,6 @@ impl NodeIndexer {
         Ok(self.indexer.lock().typed("Failed to acquire indexer lock")?)
     }
 
-    /// Get reference to the underlying indexer
-    pub fn indexer(&self) -> &Arc<Mutex<Indexer>> {
-        &self.indexer
-    }
-
     /// Index a block
     pub fn index_block(&self, block: &kanari_types::block::Block) -> Result<()> {
         let height = block.header.height;

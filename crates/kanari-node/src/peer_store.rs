@@ -2,20 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::Result;
-use kanari_core::{read_bcs_file, write_bcs_atomically};
 use libp2p_core::{Multiaddr, PeerId};
+use kanari_core::{read_bcs_file, write_bcs_atomically};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use tracing::info;
 
 const ONE_DAY_SECS: u64 = 24 * 60 * 60;
-/// Hard bound on persisted peers: the store is filled from untrusted network
-/// input, so without a cap a peer-churn flood grows the file (and every dial
-/// pass) without limit.
-const MAX_TRACKED_PEERS: usize = 512;
-/// Hard bound on addresses kept per peer.
-const MAX_ADDRESSES_PER_PEER: usize = 8;
+#[allow(dead_code)]
+const MAX_ADDRESSES_PER_PEER: usize = 32;
+#[allow(dead_code)]
+const MAX_TRACKED_PEERS: usize = 2048;
 
 /// Persistent peer information
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,13 +78,10 @@ impl PeerStore {
         Ok(())
     }
 
-    /// Add or update a peer. Returns whether anything worth persisting
-    /// changed (a new peer or a changed address set), so callers can avoid
-    /// rewriting the whole BCS file on every connection/identify event.
-    ///
-    /// A non-empty address list replaces the stored one: Identify reports the
-    /// peer's current listen addresses, and retaining addresses it no longer
-    /// advertises would make every dial pass chase dead endpoints forever.
+
+    /// Add or update a peer with its addresses
+    /// Returns true if this is a new peer or addresses changed
+    #[allow(dead_code)]
     pub fn add_peer(&mut self, peer_id: PeerId, addresses: Vec<Multiaddr>) -> bool {
         let peer_id_str = peer_id.to_string();
         let mut addr_strs: Vec<String> =
@@ -105,8 +100,7 @@ impl PeerStore {
             existing.addresses = addr_strs;
             changed
         } else {
-            // Evict the least recently seen peer before inserting beyond the
-            // cap.
+            // Evict the least recently seen peer before inserting beyond the cap.
             if self.peers.len() >= MAX_TRACKED_PEERS
                 && let Some(oldest) = self
                     .peers
@@ -124,7 +118,6 @@ impl PeerStore {
             true
         }
     }
-
     /// Clean up old peers (not seen in last 7 days)
     pub fn cleanup_old_peers(&mut self, max_age_secs: u64) {
         let now = Self::current_timestamp();

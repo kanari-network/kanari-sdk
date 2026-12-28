@@ -1,0 +1,957 @@
+use crate::p2p::{
+    CheckpointArtifactItem, CheckpointArtifactManifest, ObjectSnapshotArtifactManifest,
+    ObjectSnapshotData, StateSnapshotData, SyncRequestKind, SyncRequestMsg, SyncResponseKind,
+    SyncResponseMsg,
+};
+use anyhow::anyhow;
+use kanari_core::{BlockchainEngine, Checkpoint, decode_hex_exact};
+use kanari_rpc_api::FullBlockData;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+use tracing::{debug, info, warn};
+
+use super::peer_health::PeerHealthTracker;
+
+const MAX_PLAUSIBLE_PEER_LEAD: u64 = 1_000_000;
+const MAX_PULL_CHECKPOINTS_PER_TICK: usize = 256;
+const PULL_TICK_INTERVAL: Duration = Duration::from_millis(500);
+const SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_INFLIGHT_SYNC_REQUESTS: usize = 32;
+const MAX_SYNC_RETRIES: usize = 3;
+
+#[derive(Debug, Clone, Default)]
+struct PeerCaps {
+    supports_range_sync: bool,
+    supports_state_snapshot: bool,
+    supports_object_snapshot: bool,
+    sync_protocol_version: u16,
+}
+
+pub struct SyncManager {
+    pub(crate) engine: Arc<BlockchainEngine>,
+    local_peer_id: String,
+    fullnode: bool,
+    peer_authorities: BTreeMap<String, String>,
+    peer_heights: Mutex<BTreeMap<String, u64>>,
+    inbound_req_budget: Mutex<BTreeMap<String, (u64, u32)>>,
+    peer_caps: Mutex<BTreeMap<String, PeerCaps>>,
+    pending_sync: Mutex<BTreeMap<u64, oneshot::Sender<SyncResponseKind>>>,
+    next_request_id: AtomicU64,
+    sync_cmd_tx: Mutex<Option<mpsc::Sender<crate::p2p::SyncCommand>>>,
+    peer_health: Mutex<PeerHealthTracker>,
+}
+
+#[derive(Debug)]
+pub enum SyncServiceCommand {
+    Inbound(crate::p2p::SyncInbound),
+}
+
+impl SyncManager {
+    pub fn new(
+        engine: Arc<BlockchainEngine>,
+        local_peer_id: String,
+        peer_authorities: BTreeMap<String, String>,
+        fullnode: bool,
+    ) -> Self {
+        Self {
+            engine,
+            local_peer_id,
+            fullnode,
+            peer_authorities,
+            peer_heights: Mutex::new(BTreeMap::new()),
+            inbound_req_budget: Mutex::new(BTreeMap::new()),
+            peer_caps: Mutex::new(BTreeMap::new()),
+            pending_sync: Mutex::new(BTreeMap::new()),
+            next_request_id: AtomicU64::new(1),
+            sync_cmd_tx: Mutex::new(None),
+            peer_health: Mutex::new(PeerHealthTracker::default()),
+        }
+    }
+    fn peer_heights_guard(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, u64>> {
+        self.peer_heights.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn pending_sync_guard(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<u64, oneshot::Sender<SyncResponseKind>>> {
+        self.pending_sync.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn peer_health_guard(&self) -> std::sync::MutexGuard<'_, PeerHealthTracker> {
+        self.peer_health.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn peer_caps_guard(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, PeerCaps>> {
+        self.peer_caps.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+    fn allow_inbound_request(&self, peer_id: &str) -> bool {
+        let now = Self::now_ms();
+        let mut m = self.inbound_req_budget.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = m.entry(peer_id.to_string()).or_insert((now, 0));
+        if now.saturating_sub(entry.0) >= 1000 {
+            *entry = (now, 0);
+        }
+        entry.1 += 1;
+        entry.1 <= 120
+    }
+    fn valid_snapshot_cursor(cursor: &Option<String>) -> bool {
+        cursor
+            .as_ref()
+            .map(|c| {
+                c.len() <= 128
+                    && c.chars().all(|ch| ch.is_ascii_hexdigit() || ch == 'x' || ch == '_')
+            })
+            .unwrap_or(true)
+    }
+    fn valid_filter(s: &Option<String>, max: usize) -> bool {
+        s.as_ref().map(|v| v.len() <= max).unwrap_or(true)
+    }
+    fn object_page_digest(
+        height: u64,
+        state_root: &str,
+        checkpoint_hash: &str,
+        cursor: &Option<String>,
+        objects: &[kanari_rpc_api::ObjectInfo],
+    ) -> String {
+        use sha3::{Digest, Sha3_256};
+        let mut h = Sha3_256::new();
+        h.update(height.to_le_bytes());
+        h.update(state_root.as_bytes());
+        h.update(checkpoint_hash.as_bytes());
+        if let Some(c) = cursor {
+            h.update(c.as_bytes());
+        }
+        for o in objects {
+            h.update(o.id.as_bytes());
+            h.update(o.version.to_le_bytes());
+            if let Some(d) = &o.digest {
+                h.update(d.as_bytes());
+            }
+            h.update(format!("{:?}", o.owner_kind).as_bytes());
+        }
+        hex::encode(h.finalize())
+    }
+    pub(crate) fn checkpoint_manifest_digest(
+        start_height: u64,
+        items: &[CheckpointArtifactItem],
+    ) -> String {
+        use sha3::{Digest, Sha3_256};
+        let mut h = Sha3_256::new();
+        h.update(start_height.to_le_bytes());
+        for it in items {
+            h.update(it.height.to_le_bytes());
+            h.update(it.checkpoint_hash.as_bytes());
+            h.update(it.state_root.as_bytes());
+        }
+        hex::encode(h.finalize())
+    }
+
+    fn object_manifest_digest(
+        height: u64,
+        state_root: &str,
+        checkpoint_hash: &str,
+        expected_pages: u64,
+    ) -> String {
+        use sha3::{Digest, Sha3_256};
+        let mut h = Sha3_256::new();
+        h.update(height.to_le_bytes());
+        h.update(state_root.as_bytes());
+        h.update(checkpoint_hash.as_bytes());
+        h.update(expected_pages.to_le_bytes());
+        hex::encode(h.finalize())
+    }
+
+    fn artifact_dir() -> std::path::PathBuf {
+        std::env::var_os("KANARI_STATE_DB")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                let home = std::env::var("HOME")
+                    .or_else(|_| std::env::var("USERPROFILE"))
+                    .unwrap_or_else(|_| ".".to_string());
+                std::path::PathBuf::from(home).join(".kanari").join("db").join("kanari-db")
+            })
+            .join("sync_artifacts")
+    }
+
+    fn persist_manifest_bytes(name: &str, bytes: &[u8]) {
+        let dir = Self::artifact_dir();
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let _ = std::fs::write(dir.join(name), bytes);
+    }
+    pub fn set_sync_command_sender(&self, tx: mpsc::Sender<crate::p2p::SyncCommand>) {
+        *self.sync_cmd_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
+    pub fn spawn_service(self: Arc<Self>) -> mpsc::Sender<SyncServiceCommand> {
+        let (tx, mut rx) = mpsc::channel::<SyncServiceCommand>(1024);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(PULL_TICK_INTERVAL);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => { self.pull_tick().await; }
+                    Some(cmd) = rx.recv() => match cmd { SyncServiceCommand::Inbound(inbound) => self.handle_sync_inbound(inbound).await },
+                    else => break,
+                }
+            }
+        });
+        tx
+    }
+
+    pub(crate) async fn pull_tick(&self) {
+        self.engine.set_observed_network_height(self.max_eligible_peer_height());
+        if !self.fullnode {
+            self.pull_dag_vertices().await;
+        }
+        self.pull_checkpoints().await;
+        self.verify_state_snapshot().await;
+        self.sync_object_snapshot_probe().await;
+    }
+
+    async fn pull_dag_vertices(&self) {
+        let round = u64::MAX;
+        let limit = 1024usize;
+        for _ in 0..MAX_SYNC_RETRIES {
+            let vertices = match self
+                .request_sync(SyncRequestKind::DagVerticesThroughRound { round, limit })
+                .await
+            {
+                Ok(SyncResponseKind::DagVerticesThroughRound(v)) => v,
+                Ok(SyncResponseKind::Error(_)) | Ok(_) => continue,
+                Err(_) => continue,
+            };
+            if vertices.is_empty() {
+                continue;
+            }
+            let accepted = self
+                .run_engine_blocking(move |engine| {
+                    let mut n = 0usize;
+                    for v in vertices {
+                        if engine.add_network_dag_vertex(v).is_ok() {
+                            n += 1;
+                        }
+                    }
+                    Ok(n)
+                })
+                .await
+                .unwrap_or(0);
+            if accepted > 0 {
+                debug!("[PULL] Imported {accepted} DAG vertices");
+                break;
+            }
+        }
+    }
+
+    async fn pull_checkpoints(&self) {
+        let local_height = self.engine.get_stats().height;
+        let mut best_height = local_height;
+        for _ in 0..2 {
+            match self.request_sync(SyncRequestKind::BlockHeight).await {
+                Ok(SyncResponseKind::BlockHeight(Some(h))) if h > best_height => best_height = h,
+                _ => {}
+            }
+        }
+        if best_height <= local_height {
+            return;
+        }
+        let target = best_height.min(local_height + MAX_PULL_CHECKPOINTS_PER_TICK as u64);
+        let mut next = local_height + 1;
+        if next <= target {
+            let manifest_limit = ((target - next + 1) as usize).clamp(1, 128);
+            match self
+                .request_sync_with_retry(SyncRequestKind::CheckpointArtifactManifest {
+                    start_height: next,
+                    limit: manifest_limit,
+                })
+                .await
+            {
+                Ok(SyncResponseKind::CheckpointArtifactManifest(manifest)) => {
+                    let expected =
+                        Self::checkpoint_manifest_digest(manifest.start_height, &manifest.items);
+                    if expected != manifest.manifest_digest {
+                        warn!("[PULL] Checkpoint artifact manifest digest mismatch");
+                        return;
+                    }
+                    let mut expected_h = manifest.start_height;
+                    for item in &manifest.items {
+                        if item.height != expected_h
+                            || item.checkpoint_hash.len() != 64
+                            || item.state_root.len() != 64
+                        {
+                            warn!("[PULL] Invalid checkpoint artifact manifest from peer");
+                            return;
+                        }
+                        expected_h += 1;
+                    }
+                    if let Ok(bytes) = bcs::to_bytes(&manifest) {
+                        Self::persist_manifest_bytes(
+                            &format!(
+                                "checkpoint_manifest_{}_{}.bcs",
+                                manifest.start_height,
+                                manifest.items.len()
+                            ),
+                            &bytes,
+                        );
+                    }
+                    info!(
+                        "[PULL] Verified checkpoint artifact manifest start={} count={}",
+                        manifest.start_height,
+                        manifest.items.len()
+                    );
+                }
+                Ok(_) => {
+                    warn!("[PULL] Unexpected response for checkpoint artifact manifest");
+                    return;
+                }
+                Err(e) => {
+                    debug!("[PULL] manifest preflight failed: {e:#}");
+                    return;
+                }
+            }
+        }
+        while next <= target {
+            let remaining = (target - next + 1) as usize;
+            let batch_limit = remaining.clamp(1, 64);
+            let mut blocks = match self
+                .request_sync_with_retry(SyncRequestKind::FullBlockRange {
+                    start_height: next,
+                    limit: batch_limit,
+                })
+                .await
+            {
+                Ok(SyncResponseKind::FullBlockRange(blocks)) if !blocks.is_empty() => blocks,
+                _ => match self
+                    .request_sync_with_retry(SyncRequestKind::FullBlock { height: next })
+                    .await
+                {
+                    Ok(SyncResponseKind::FullBlock(Some(block))) => vec![block],
+                    _ => break,
+                },
+            };
+            blocks.sort_by_key(|b| b.height);
+            let mut progressed = false;
+            for block in blocks {
+                if block.height != next {
+                    break;
+                }
+                let h = block.height;
+                match checkpoint_from_full_block(&block) {
+                    Ok(checkpoint) => {
+                        let applied = self
+                            .run_engine_blocking(move |engine| {
+                                engine.verify_checkpoint_quorum(&checkpoint)?;
+                                engine.apply_checkpoint(checkpoint)
+                            })
+                            .await;
+                        match applied {
+                            Ok(()) => {
+                                info!("[PULL] Applied certified checkpoint height={h}");
+                                next += 1;
+                                progressed = true;
+                            }
+                            Err(e) => {
+                                debug!("[PULL] Rejected pulled checkpoint height={h}: {e:#}");
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!("[PULL] Invalid pulled block height={h}: {e:#}");
+                        return;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    async fn verify_state_snapshot(&self) {
+        let local_height = self.engine.get_stats().height;
+        if local_height == 0 {
+            return;
+        }
+        let max_peer = self.max_eligible_peer_height();
+        if max_peer > local_height {
+            return;
+        }
+        let resp = match self
+            .request_sync_with_retry(SyncRequestKind::StateSnapshot { height: Some(local_height) })
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let Some(snapshot) = (match resp {
+            SyncResponseKind::StateSnapshot(s) => s,
+            _ => return,
+        }) else {
+            return;
+        };
+        let local_root = self.engine.latest_checkpoint_state_root_hex();
+        let local_hash = self.engine.latest_checkpoint_hash_hex();
+        if snapshot.height == local_height
+            && (snapshot.state_root != local_root || snapshot.checkpoint_hash != local_hash)
+        {
+            warn!(
+                security_event = "state_snapshot_mismatch",
+                height = local_height,
+                "State snapshot mismatch against peer"
+            );
+        }
+    }
+
+    async fn sync_object_snapshot_probe(&self) {
+        let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
+        let mut total_objects = 0usize;
+        while pages < 4 {
+            let req = SyncRequestKind::ObjectSnapshot {
+                owner: None,
+                type_filter: None,
+                cursor: cursor.clone(),
+                limit: 100,
+            };
+            let resp = match self.request_sync_with_retry(req).await {
+                Ok(r) => r,
+                Err(_) => return,
+            };
+            let page = match resp {
+                SyncResponseKind::ObjectSnapshot(p) => p,
+                _ => return,
+            };
+            let expected = Self::object_page_digest(
+                page.height,
+                &page.state_root,
+                &page.checkpoint_hash,
+                &cursor,
+                &page.objects,
+            );
+            if expected != page.page_digest {
+                warn!("[SYNC] Object snapshot page digest mismatch; dropping peer response");
+                return;
+            }
+            let local_height = self.engine.get_stats().height;
+            if page.height == local_height {
+                let local_root = self.engine.latest_checkpoint_state_root_hex();
+                let local_hash = self.engine.latest_checkpoint_hash_hex();
+                if page.state_root != local_root || page.checkpoint_hash != local_hash {
+                    warn!(
+                        "[SYNC] Object snapshot page does not match local certified checkpoint state"
+                    );
+                    return;
+                }
+            }
+            total_objects += page.objects.len();
+            pages += 1;
+            match page.next_cursor {
+                Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+                _ => break,
+            }
+        }
+        if pages > 0 {
+            debug!("[SYNC] Object snapshot probe completed pages={pages} objects={total_objects}");
+        }
+    }
+
+    fn select_sync_peer(&self) -> anyhow::Result<libp2p_identity::PeerId> {
+        let now = Self::now_ms();
+        let local_height = self.engine.get_stats().height;
+        let health = self.peer_health_guard();
+        let heights = self.peer_heights_guard().clone();
+        let caps = self.peer_caps_guard().clone();
+        let mut candidates: Vec<(String, i64)> = heights
+            .into_iter()
+            .map(|(peer, h)| {
+                let cap = caps.get(&peer).cloned().unwrap_or_default();
+                let score = health.score_for(
+                    &peer,
+                    super::peer_health::PeerScoreInput {
+                        now_ms: now,
+                        peer_height: h,
+                        local_height,
+                        is_authority_mapped: self.peer_authorities.contains_key(&peer),
+                        supports_range_sync: cap.supports_range_sync,
+                        supports_state_snapshot: cap.supports_state_snapshot,
+                        supports_object_snapshot: cap.supports_object_snapshot,
+                        sync_protocol_version: cap.sync_protocol_version,
+                    },
+                );
+                (peer, score)
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (peer_id, _score) in candidates {
+            if health.is_backed_off(&peer_id, now) {
+                continue;
+            }
+            if let Ok(pid) = peer_id.parse::<libp2p_identity::PeerId>() {
+                return Ok(pid);
+            }
+        }
+        Err(anyhow!("no eligible sync peer discovered"))
+    }
+
+    async fn request_sync_with_retry(
+        &self,
+        kind: SyncRequestKind,
+    ) -> anyhow::Result<SyncResponseKind> {
+        let mut last_err = None;
+        for _ in 0..MAX_SYNC_RETRIES {
+            match self.request_sync(kind.clone()).await {
+                Ok(r) => return Ok(r),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("sync request failed")))
+    }
+
+    pub async fn submit_transaction_to_peer(&self, tx_bcs: Vec<u8>) -> anyhow::Result<()> {
+        let resp =
+            self.request_sync_with_retry(SyncRequestKind::SubmitTransaction { tx_bcs }).await?;
+        match resp {
+            SyncResponseKind::SubmitTransactionAck { accepted: true, .. } => Ok(()),
+            SyncResponseKind::SubmitTransactionAck { accepted: false, error } => {
+                Err(anyhow!(error.unwrap_or_else(|| "transaction rejected".to_string())))
+            }
+            SyncResponseKind::Error(e) => Err(anyhow!(e)),
+            _ => Err(anyhow!("unexpected sync response")),
+        }
+    }
+
+    async fn request_sync(&self, kind: SyncRequestKind) -> anyhow::Result<SyncResponseKind> {
+        if self.pending_sync_guard().len() >= MAX_INFLIGHT_SYNC_REQUESTS {
+            return Err(anyhow!("sync backpressure: too many inflight requests"));
+        }
+        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending_sync_guard().insert(request_id, tx);
+        let request = SyncRequestMsg {
+            protocol_version: crate::p2p::protocol::SYNC_PROTOCOL_VERSION,
+            request_id,
+            requester_peer_id: self.local_peer_id.clone(),
+            kind,
+        };
+        let cmd_tx =
+            self.sync_cmd_tx.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(
+                || {
+                    self.pending_sync_guard().remove(&request_id);
+                    anyhow!("sync transport not configured (P2P request-response channel missing)")
+                },
+            )?;
+        let peer = match self.select_sync_peer() {
+            Ok(p) => p,
+            Err(e) => {
+                self.pending_sync_guard().remove(&request_id);
+                return Err(e);
+            }
+        };
+        let started = std::time::Instant::now();
+        if cmd_tx.send(crate::p2p::SyncCommand::SendRequest { peer, request }).await.is_err() {
+            self.pending_sync_guard().remove(&request_id);
+            self.peer_health_guard().record_failure(&peer.to_string(), Self::now_ms());
+            return Err(anyhow!("sync command channel closed"));
+        }
+        match tokio::time::timeout(SYNC_REQUEST_TIMEOUT, rx).await {
+            Ok(Ok(resp)) => {
+                self.peer_health_guard().record_success(
+                    &peer.to_string(),
+                    Self::now_ms(),
+                    started.elapsed().as_millis() as u64,
+                );
+                Ok(resp)
+            }
+            Ok(Err(_)) => {
+                self.pending_sync_guard().remove(&request_id);
+                self.peer_health_guard().record_failure(&peer.to_string(), Self::now_ms());
+                Err(anyhow!("sync response channel closed"))
+            }
+            Err(_) => {
+                self.pending_sync_guard().remove(&request_id);
+                self.peer_health_guard().record_failure(&peer.to_string(), Self::now_ms());
+                Err(anyhow!("sync request timed out"))
+            }
+        }
+    }
+
+    pub async fn handle_sync_inbound(&self, inbound: crate::p2p::SyncInbound) {
+        match inbound {
+            crate::p2p::SyncInbound::Request { peer, request, channel } => {
+                if request.protocol_version != crate::p2p::protocol::SYNC_PROTOCOL_VERSION {
+                    let response = SyncResponseMsg {
+                        protocol_version: crate::p2p::protocol::SYNC_PROTOCOL_VERSION,
+                        request_id: request.request_id,
+                        requester_peer_id: request.requester_peer_id.clone(),
+                        kind: SyncResponseKind::Error(
+                            "unsupported sync protocol version".to_string(),
+                        ),
+                    };
+                    let cmd_tx = self.sync_cmd_tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(tx) = cmd_tx {
+                        let _ = tx
+                            .send(crate::p2p::SyncCommand::SendResponse { channel, response })
+                            .await;
+                    }
+                    return;
+                }
+                if !self.allow_inbound_request(&peer.to_string()) {
+                    let response = SyncResponseMsg {
+                        protocol_version: crate::p2p::protocol::SYNC_PROTOCOL_VERSION,
+                        request_id: request.request_id,
+                        requester_peer_id: request.requester_peer_id.clone(),
+                        kind: SyncResponseKind::Error("rate limited".to_string()),
+                    };
+                    let cmd_tx = self.sync_cmd_tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(tx) = cmd_tx {
+                        let _ = tx
+                            .send(crate::p2p::SyncCommand::SendResponse { channel, response })
+                            .await;
+                    }
+                    return;
+                }
+                let response_kind = match request.kind {
+                    SyncRequestKind::BlockHeight => self
+                        .run_engine_blocking(|engine| {
+                            Ok(SyncResponseKind::BlockHeight(Some(engine.get_stats().height)))
+                        })
+                        .await
+                        .unwrap_or_else(|e| SyncResponseKind::Error(e.to_string())),
+                    SyncRequestKind::FullBlock { height } => self
+                        .run_engine_blocking(move |engine| {
+                            Ok(SyncResponseKind::FullBlock(engine.get_full_block(height)))
+                        })
+                        .await
+                        .unwrap_or_else(|e| SyncResponseKind::Error(e.to_string())),
+                    SyncRequestKind::FullBlockRange { start_height, limit } => self
+                        .run_engine_blocking(move |engine| {
+                            let limit = limit.clamp(1, 128);
+                            let mut blocks = Vec::new();
+                            for h in start_height..start_height.saturating_add(limit as u64) {
+                                match engine.get_full_block(h) {
+                                    Some(b) => blocks.push(b),
+                                    None => break,
+                                }
+                            }
+                            Ok(SyncResponseKind::FullBlockRange(blocks))
+                        })
+                        .await
+                        .unwrap_or_else(|e| SyncResponseKind::Error(e.to_string())),
+                    SyncRequestKind::CheckpointArtifactManifest { start_height, limit } => self
+                        .run_engine_blocking(move |engine| {
+                            let limit = limit.clamp(1, 256);
+                            let mut items = Vec::new();
+                            for h in start_height..start_height.saturating_add(limit as u64) {
+                                let Some(block) = engine.get_full_block(h) else {
+                                    break;
+                                };
+                                items.push(CheckpointArtifactItem {
+                                    height: h,
+                                    checkpoint_hash: block.hash.clone(),
+                                    state_root: block.state_root.clone(),
+                                });
+                            }
+                            let manifest_digest =
+                                SyncManager::checkpoint_manifest_digest(start_height, &items);
+                            Ok(SyncResponseKind::CheckpointArtifactManifest(
+                                CheckpointArtifactManifest { start_height, items, manifest_digest },
+                            ))
+                        })
+                        .await
+                        .unwrap_or_else(|e| SyncResponseKind::Error(e.to_string())),
+                    SyncRequestKind::DagVerticesThroughRound { round, limit } => self
+                        .run_engine_blocking(move |engine| {
+                            Ok(SyncResponseKind::DagVerticesThroughRound(
+                                engine.dag_vertices_through_round_for_sync(round, limit)?,
+                            ))
+                        })
+                        .await
+                        .unwrap_or_else(|e| SyncResponseKind::Error(e.to_string())),
+                    SyncRequestKind::StateSnapshot { height } => self
+                        .run_engine_blocking(move |engine| {
+                            let stats = engine.get_stats();
+                            let h = height.unwrap_or(stats.height);
+                            let Some(_block) = engine.get_full_block(h) else {
+                                return Ok(SyncResponseKind::StateSnapshot(None));
+                            };
+                            Ok(SyncResponseKind::StateSnapshot(Some(StateSnapshotData {
+                                height: h,
+                                state_root: engine.latest_checkpoint_state_root_hex(),
+                                checkpoint_hash: engine.latest_checkpoint_hash_hex(),
+                                total_transactions: stats.total_transactions,
+                            })))
+                        })
+                        .await
+                        .unwrap_or_else(|e| SyncResponseKind::Error(e.to_string())),
+                    SyncRequestKind::ObjectSnapshot { owner, type_filter, cursor, limit } => self
+                        .run_engine_blocking(move |engine| {
+                            if !SyncManager::valid_snapshot_cursor(&cursor)
+                                || !SyncManager::valid_filter(&owner, 128)
+                                || !SyncManager::valid_filter(&type_filter, 256)
+                            {
+                                return Ok(SyncResponseKind::Error(
+                                    "invalid object snapshot request".to_string(),
+                                ));
+                            }
+                            let limit = Some(limit.clamp(1, 100));
+                            let (objects, next_cursor) = engine.query_objects_paged(
+                                owner.as_deref(),
+                                None,
+                                type_filter.as_deref(),
+                                None,
+                                None,
+                                limit,
+                                cursor.as_deref(),
+                            )?;
+                            if !SyncManager::valid_snapshot_cursor(&next_cursor) {
+                                return Ok(SyncResponseKind::Error(
+                                    "invalid object snapshot cursor".to_string(),
+                                ));
+                            }
+                            let height = engine.get_stats().height;
+                            let state_root = engine.latest_checkpoint_state_root_hex();
+                            let checkpoint_hash = engine.latest_checkpoint_hash_hex();
+                            let page_digest = SyncManager::object_page_digest(
+                                height,
+                                &state_root,
+                                &checkpoint_hash,
+                                &cursor,
+                                &objects,
+                            );
+                            Ok(SyncResponseKind::ObjectSnapshot(ObjectSnapshotData {
+                                height,
+                                state_root,
+                                checkpoint_hash,
+                                objects,
+                                next_cursor,
+                                page_digest,
+                            }))
+                        })
+                        .await
+                        .unwrap_or_else(|e| SyncResponseKind::Error(e.to_string())),
+                    SyncRequestKind::ObjectSnapshotArtifactManifest { height, page_limit } => self
+                        .run_engine_blocking(move |engine| {
+                            let stats = engine.get_stats();
+                            let h = height.unwrap_or(stats.height);
+                            let Some(_block) = engine.get_full_block(h) else {
+                                return Ok(SyncResponseKind::Error(
+                                    "snapshot height not found".to_string(),
+                                ));
+                            };
+                            let state_root = engine.latest_checkpoint_state_root_hex();
+                            let checkpoint_hash = engine.latest_checkpoint_hash_hex();
+                            let page_limit = page_limit.clamp(1, 1000) as u64;
+                            let mut cursor: Option<String> = None;
+                            let mut pages = 0u64;
+                            loop {
+                                let (objs, next) = engine.query_objects_paged(
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(100),
+                                    cursor.as_deref(),
+                                )?;
+                                if objs.is_empty() && next.is_none() {
+                                    break;
+                                }
+                                pages += 1;
+                                if pages >= page_limit {
+                                    break;
+                                }
+                                match next {
+                                    Some(n) if cursor.as_deref() != Some(n.as_str()) => {
+                                        cursor = Some(n)
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            let manifest_digest = SyncManager::object_manifest_digest(
+                                h,
+                                &state_root,
+                                &checkpoint_hash,
+                                pages,
+                            );
+                            Ok(SyncResponseKind::ObjectSnapshotArtifactManifest(
+                                ObjectSnapshotArtifactManifest {
+                                    height: h,
+                                    state_root,
+                                    checkpoint_hash,
+                                    expected_pages: pages,
+                                    manifest_digest,
+                                },
+                            ))
+                        })
+                        .await
+                        .unwrap_or_else(|e| SyncResponseKind::Error(e.to_string())),
+                    SyncRequestKind::SubmitTransaction { tx_bcs } => {
+                        if tx_bcs.len() > 2 * 1024 * 1024 {
+                            SyncResponseKind::SubmitTransactionAck {
+                                accepted: false,
+                                error: Some("tx too large".to_string()),
+                            }
+                        } else {
+                            self.run_engine_blocking(move |engine| {
+                                let tx = bcs::from_bytes::<
+                                    kanari_types::transaction::SignedTransaction,
+                                >(&tx_bcs)?;
+                                engine.submit_transactions_batch(vec![tx])?;
+                                Ok(SyncResponseKind::SubmitTransactionAck {
+                                    accepted: true,
+                                    error: None,
+                                })
+                            })
+                            .await
+                            .unwrap_or_else(|e| {
+                                SyncResponseKind::SubmitTransactionAck {
+                                    accepted: false,
+                                    error: Some(e.to_string()),
+                                }
+                            })
+                        }
+                    }
+                };
+                let response = SyncResponseMsg {
+                    protocol_version: crate::p2p::protocol::SYNC_PROTOCOL_VERSION,
+                    request_id: request.request_id,
+                    requester_peer_id: request.requester_peer_id,
+                    kind: response_kind,
+                };
+                let cmd_tx = self.sync_cmd_tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(tx) = cmd_tx {
+                    let _ =
+                        tx.send(crate::p2p::SyncCommand::SendResponse { channel, response }).await;
+                }
+            }
+            crate::p2p::SyncInbound::Response { peer, response } => {
+                let peer_s = peer.to_string();
+                if response.protocol_version != crate::p2p::protocol::SYNC_PROTOCOL_VERSION {
+                    self.peer_health_guard().record_failure(&peer_s, Self::now_ms());
+                    return;
+                }
+                if response.requester_peer_id == self.local_peer_id {
+                    let kind = response.kind;
+                    self.observe_peer_response(&peer_s, &kind);
+                    if let Some(tx) = self.pending_sync_guard().remove(&response.request_id) {
+                        let _ = tx.send(kind);
+                    }
+                    self.peer_health_guard().record_success(&peer_s, Self::now_ms(), 0);
+                }
+            }
+            crate::p2p::SyncInbound::Failure { peer, error } => {
+                let peer_s = peer.to_string();
+                debug!("[SYNC] request failed with {peer}: {error}");
+                self.peer_health_guard().record_failure(&peer_s, Self::now_ms());
+                self.peer_heights_guard().entry(peer_s).or_insert(0);
+            }
+            crate::p2p::SyncInbound::PeerSeen { peer } => {
+                let peer_s = peer.to_string();
+                self.peer_heights_guard().entry(peer_s.clone()).or_insert(0);
+                self.peer_caps_guard().entry(peer_s).or_insert(PeerCaps {
+                    supports_range_sync: true,
+                    supports_state_snapshot: true,
+                    supports_object_snapshot: true,
+                    sync_protocol_version: crate::p2p::protocol::SYNC_PROTOCOL_VERSION,
+                });
+            }
+        }
+    }
+
+    async fn run_engine_blocking<T, F>(&self, operation: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<BlockchainEngine>) -> anyhow::Result<T> + Send + 'static,
+    {
+        let engine = Arc::clone(&self.engine);
+        tokio::task::spawn_blocking(move || operation(engine))
+            .await
+            .map_err(|e| anyhow!("engine blocking task failed: {e}"))?
+    }
+
+    fn max_eligible_peer_height_with(&self, heights: &BTreeMap<String, u64>) -> u64 {
+        heights.values().copied().max().unwrap_or(0)
+    }
+    fn max_eligible_peer_height(&self) -> u64 {
+        let heights = self.peer_heights_guard();
+        self.max_eligible_peer_height_with(&heights)
+    }
+
+    fn observe_peer_response(&self, peer_id: &str, kind: &SyncResponseKind) {
+        let mut observed_height = None;
+        let mut caps = self.peer_caps_guard().get(peer_id).cloned().unwrap_or(PeerCaps {
+            supports_range_sync: true,
+            supports_state_snapshot: true,
+            supports_object_snapshot: true,
+            sync_protocol_version: crate::p2p::protocol::SYNC_PROTOCOL_VERSION,
+        });
+        match kind {
+            SyncResponseKind::BlockHeight(Some(h)) => observed_height = Some(*h),
+            SyncResponseKind::FullBlock(Some(b)) => observed_height = Some(b.height),
+            SyncResponseKind::FullBlockRange(blocks) => {
+                caps.supports_range_sync = true;
+                observed_height = blocks.iter().map(|b| b.height).max();
+            }
+            SyncResponseKind::CheckpointArtifactManifest(m) => {
+                caps.supports_range_sync = true;
+                observed_height = m.items.iter().map(|i| i.height).max();
+            }
+            SyncResponseKind::StateSnapshot(Some(s)) => {
+                caps.supports_state_snapshot = true;
+                observed_height = Some(s.height);
+            }
+            SyncResponseKind::ObjectSnapshot(s) => {
+                caps.supports_object_snapshot = true;
+                observed_height = Some(s.height);
+            }
+            _ => {}
+        }
+        self.peer_caps_guard().insert(peer_id.to_string(), caps);
+        if let Some(h) = observed_height {
+            let max_plausible =
+                self.engine.get_stats().height.saturating_add(MAX_PLAUSIBLE_PEER_LEAD);
+            if h <= max_plausible {
+                self.peer_heights_guard().insert(peer_id.to_string(), h);
+            }
+        }
+    }
+}
+
+pub(crate) fn checkpoint_from_full_block(full: &FullBlockData) -> anyhow::Result<Checkpoint> {
+    let decode32 = |label: &str, value: &str| -> anyhow::Result<Vec<u8>> {
+        decode_hex_exact(label, value, 32)
+    };
+    let vertices = full
+        .vertices
+        .iter()
+        .map(|v| {
+            decode_hex_exact("checkpoint vertex id", v, 32)
+                .and_then(|b| b.try_into().map_err(|_| anyhow!("vertex id length")))
+        })
+        .collect::<anyhow::Result<Vec<[u8; 32]>>>()?;
+    let mut checkpoint = Checkpoint::new(
+        full.height,
+        vertices,
+        full.transactions.clone(),
+        decode32("state root", &full.state_root)?,
+        full.timestamp,
+        decode32("prev hash", &full.prev_hash)?,
+    )
+    .with_transaction_effects(full.transaction_effects.clone())
+    .with_object_changes(full.object_changes.clone())
+    .with_object_graph_edges(full.object_graph_edges.clone());
+    checkpoint.signatures.clone_from(&full.signatures);
+    Ok(checkpoint)
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/sync_tests.rs"]
+mod tests;

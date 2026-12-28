@@ -1,5 +1,6 @@
 use super::*;
 use kanari_types::error::KanariUnwrapExt;
+use libp2p_core::{Multiaddr, PeerId};
 use tempfile::TempDir;
 
 #[test]

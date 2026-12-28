@@ -90,13 +90,13 @@ futures = "0.3.34"
 ## P2P Networking
 libp2p-core = "0.44.0"
 libp2p-dcutr = "0.15.0"
-libp2p-gossipsub = "0.50.1"
 libp2p-identify = "0.48.0"
 libp2p-identity = { version = "0.3.1", features = ["ed25519", "peerid", "rand"] }
 libp2p-kad = "0.49.0"
 libp2p-noise = "0.47.0"
 libp2p-ping = "0.48.0"
 libp2p-relay = "0.22.0"
+libp2p-request-response = "0.30.0"
 libp2p-swarm = { version = "0.48.0", features = ["macros", "tokio"] }
 libp2p-tcp = { version = "0.45.0", features = ["tokio"] }
 libp2p-yamux = "0.48.0"
