@@ -17,6 +17,7 @@ use rand::TryRng;
 use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use std::io::{self, ErrorKind, Read, Write};
+use zeroize::Zeroize;
 
 pub const DEFAULT_STREAM_CHUNK_SIZE: usize = 1024 * 1024;
 pub const MAX_STREAM_CHUNK_SIZE: usize = 16 * 1024 * 1024;
@@ -80,7 +81,7 @@ pub struct StreamEncryptingWriter<W: Write> {
     cipher: Aes256Gcm,
     nonce_prefix: [u8; STREAM_NONCE_PREFIX_LEN],
     chunk_size: usize,
-    buffer: Vec<u8>,
+    buffer: zeroize::Zeroizing<Vec<u8>>,
     frame_index: u64,
     finished: bool,
 }
@@ -121,7 +122,7 @@ pub fn stream_encrypting_writer<W: Write>(
             cipher,
             nonce_prefix,
             chunk_size,
-            buffer: Vec::with_capacity(chunk_size),
+            buffer: zeroize::Zeroizing::new(Vec::with_capacity(chunk_size)),
             frame_index: 0,
             finished: false,
         },
@@ -146,12 +147,19 @@ impl<W: Write> StreamEncryptingWriter<W> {
             EncryptionError::InvalidInput("Invalid stream nonce length".to_string())
         })?;
         let payload = Payload { msg: &self.buffer, aad: &aad };
-        let ciphertext = self
+        let written = self
             .cipher
             .encrypt(&nonce, payload)
-            .map_err(|error| EncryptionError::AeadError(error.to_string()))?;
-        write_frame(&mut self.writer, is_last, &ciphertext)?;
-        self.buffer.clear();
+            .map_err(|error| EncryptionError::AeadError(error.to_string()))
+            .and_then(|ciphertext| write_frame(&mut self.writer, is_last, &ciphertext));
+        if let Err(error) = written {
+            // A failed frame may be partially written. Clear the plaintext and
+            // poison the writer so a retry cannot reuse the same nonce.
+            self.buffer.zeroize();
+            self.finished = true;
+            return Err(error);
+        }
+        self.buffer.zeroize();
         if !is_last {
             self.frame_index = self.frame_index.checked_add(1).ok_or_else(|| {
                 EncryptionError::InvalidInput("Encrypted stream frame counter overflow".to_string())
@@ -194,7 +202,7 @@ pub struct StreamDecryptingReader<R: Read> {
     nonce_prefix: [u8; STREAM_NONCE_PREFIX_LEN],
     chunk_size: usize,
     frame_index: u64,
-    plaintext: Vec<u8>,
+    plaintext: zeroize::Zeroizing<Vec<u8>>,
     offset: usize,
     finished_after_buffer: bool,
     ended: bool,
@@ -224,6 +232,13 @@ impl<R: Read> StreamDecryptingReader<R> {
         let chunk_size = header.chunk_size as usize;
         validate_chunk_size(chunk_size)?;
 
+        // Cap the encoded fields before base64 decoding: both come from an
+        // attacker-controlled backup/envelope header.
+        if header.salt.len() > 128 || header.nonce.len() > 32 {
+            return Err(EncryptionError::InvalidFormat(
+                "Stream salt/nonce encoding exceeds maximum allowed".to_string(),
+            ));
+        }
         let salt_bytes = super::decode_salt(&header.salt)?;
         let nonce_bytes = general_purpose::STANDARD
             .decode(&header.nonce)
@@ -246,7 +261,7 @@ impl<R: Read> StreamDecryptingReader<R> {
             nonce_prefix,
             chunk_size,
             frame_index: 0,
-            plaintext: Vec::new(),
+            plaintext: zeroize::Zeroizing::new(Vec::new()),
             offset: 0,
             finished_after_buffer: false,
             ended: false,
@@ -275,10 +290,12 @@ impl<R: Read> StreamDecryptingReader<R> {
             ))
         })?;
         let payload = Payload { msg: &current, aad: &aad };
-        self.plaintext = self
-            .cipher
-            .decrypt(&nonce, payload)
-            .map_err(|_| encryption_error_to_io(EncryptionError::DecryptionError))?;
+        self.plaintext.zeroize();
+        self.plaintext = zeroize::Zeroizing::new(
+            self.cipher
+                .decrypt(&nonce, payload)
+                .map_err(|_| encryption_error_to_io(EncryptionError::DecryptionError))?,
+        );
         self.offset = 0;
         if is_last {
             if read_frame_optional(&mut self.reader, self.chunk_size)

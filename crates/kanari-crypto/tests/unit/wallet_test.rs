@@ -156,6 +156,26 @@ fn test_wallet_sign_message() {
 }
 
 #[test]
+fn wallet_message_signature_cannot_be_replayed_as_transaction_signature() {
+    let (wallet, password) = create_test_wallet();
+    // A 32-byte message shaped exactly like a transaction hash.
+    let message = [7u8; 32];
+    let signature = wallet.sign(&message, &password).expect("sign");
+
+    assert!(wallet.verify(&message, &signature).expect("verify"));
+
+    // The untagged hash signature is what a transaction verifies. A signed
+    // message must not satisfy it, or a dApp could get a tx signature by
+    // asking the wallet to sign the hash as an opaque message.
+    let replayed =
+        signatures::verify_signature(&wallet.address.to_hex_literal(), &message, &signature);
+    assert!(
+        !replayed.unwrap_or(false),
+        "tagged message signature must not verify as a bare-hash signature"
+    );
+}
+
+#[test]
 fn test_wallet_sign_repairs_stale_hybrid_curve_metadata_by_address() {
     let keypair = generate_keypair(CurveType::Ed25519Dilithium3).unwrap();
     let mut wallet = Wallet::new(
@@ -463,4 +483,19 @@ fn test_wallet_storage_record_roundtrip_preserves_fields() {
     assert_eq!(restored.curve_type, wallet.curve_type);
     assert_eq!(restored.private_key, wallet.private_key);
     assert_eq!(restored.seed_phrase, wallet.seed_phrase);
+}
+
+#[test]
+fn validated_curve_cache_is_invalidated_when_key_fields_change() {
+    // The key fields are public; a cache keyed only by curve would keep
+    // authorizing an old key after the wallet was mutated.
+    let (mut wallet, _password) = create_test_wallet();
+    let cached = wallet.validated_signing_curve().expect("valid wallet");
+
+    wallet.private_key = zeroize::Zeroizing::new("00".to_string());
+    let revalidated = wallet.validated_signing_curve();
+    assert!(
+        revalidated.is_err(),
+        "mutated key must be re-validated, not answered from the cache ({cached:?})"
+    );
 }

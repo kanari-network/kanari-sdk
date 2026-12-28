@@ -6,11 +6,31 @@ use kanari_crypto::keystore::Keystore;
 use kanari_crypto::wallet::{load_wallet_from_keystore, save_wallet_to_keystore};
 use laza_crypto::generate_keypair;
 use move_core_types::account_address::AccountAddress;
+#[cfg(unix)]
+use std::fs;
 use std::str::FromStr;
+
+mod common;
+
+#[cfg(windows)]
+fn harden_test_dir(path: &std::path::Path) {
+    common::harden_with_current_user_sid(path);
+}
+
+#[cfg(unix)]
+fn harden_test_dir(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .expect("set owner-only directory permissions");
+}
+
+#[cfg(not(any(unix, windows)))]
+fn harden_test_dir(_path: &std::path::Path) {}
 
 #[test]
 fn wallet_save_load_roundtrip_with_temp_keystore() {
     let dir = tempfile::tempdir().expect("tempdir");
+    harden_test_dir(dir.path());
     let path = dir.path().join("k.keystore");
     let mut keystore = Keystore::load_from_path(&path).expect("load");
 
@@ -70,6 +90,7 @@ fn mnemonic_keystore_helpers_roundtrip_and_fail_closed() {
     };
 
     let dir = tempfile::tempdir().expect("tempdir");
+    harden_test_dir(dir.path());
     let path = dir.path().join("k.keystore");
     let mut keystore = Keystore::load_from_path(&path).expect("load");
 

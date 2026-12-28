@@ -22,3 +22,9 @@ pub use store::{Keystore, MnemonicStore};
 pub fn fuzz_eval_windows_icacls_acl(acl_output: &str, user: &str) -> Result<(), String> {
     storage::evaluate_windows_icacls_acl_impl(acl_output, user)
 }
+
+/// Account name (`DOMAIN\user`) from the process token, for ACL scoping.
+#[cfg(windows)]
+pub fn current_windows_account_name() -> Result<String, String> {
+    windows_security::current_account_name()
+}

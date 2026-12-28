@@ -21,7 +21,7 @@ fn test_keystore_save_uses_atomic_write() {
     // (write to temp file, then rename)
 
     let temp_dir = TempDir::new().unwrap();
-    let _keystore_path = temp_dir.path().join("kanari.keystore");
+    let _keystore_path = temp_dir.path().join("ks").join("kanari.keystore");
 
     // Note: Cannot safely set environment variables in tests due to
     // potential conflicts with other tests running in parallel.
@@ -55,6 +55,12 @@ fn test_keystore_concurrent_save_safety() {
 // ============================================================================
 
 #[test]
+fn fresh_keystore_without_a_path_cannot_overwrite_the_default() {
+    let mut keystore = Keystore::new();
+    assert!(keystore.save().is_err(), "a pathless keystore must not save");
+}
+
+#[test]
 fn test_keystore_creation() {
     let keystore = Keystore::new();
     assert_eq!(keystore.keys.len(), 0);
@@ -64,7 +70,8 @@ fn test_keystore_creation() {
 #[test]
 fn test_keystore_add_wallet() {
     let temp_dir = TempDir::new().unwrap();
-    let mut keystore = Keystore::load_from_path(temp_dir.path().join("kanari.keystore")).unwrap();
+    let mut keystore =
+        Keystore::load_from_path(temp_dir.path().join("ks").join("kanari.keystore")).unwrap();
     let address = "0x1234567890123456789012345678901234567890";
     let encrypted_data = create_test_encrypted_data();
 
@@ -89,7 +96,8 @@ fn test_keystore_get_wallet() {
 #[test]
 fn test_keystore_remove_wallet() {
     let temp_dir = TempDir::new().unwrap();
-    let mut keystore = Keystore::load_from_path(temp_dir.path().join("kanari.keystore")).unwrap();
+    let mut keystore =
+        Keystore::load_from_path(temp_dir.path().join("ks").join("kanari.keystore")).unwrap();
     let address = "0xtest";
     let encrypted_data = create_test_encrypted_data();
 
@@ -141,7 +149,8 @@ fn test_keystore_wallet_exists() {
 #[test]
 fn test_keystore_set_mnemonic() {
     let temp_dir = TempDir::new().unwrap();
-    let mut keystore = Keystore::load_from_path(temp_dir.path().join("kanari.keystore")).unwrap();
+    let mut keystore =
+        Keystore::load_from_path(temp_dir.path().join("ks").join("kanari.keystore")).unwrap();
     let encrypted_mnemonic = create_test_encrypted_data();
     let addresses = vec!["0x1".to_string(), "0x2".to_string()];
 
@@ -169,7 +178,8 @@ fn test_keystore_get_mnemonic() {
 #[test]
 fn test_keystore_remove_mnemonic() {
     let temp_dir = TempDir::new().unwrap();
-    let mut keystore = Keystore::load_from_path(temp_dir.path().join("kanari.keystore")).unwrap();
+    let mut keystore =
+        Keystore::load_from_path(temp_dir.path().join("ks").join("kanari.keystore")).unwrap();
     let encrypted_mnemonic = create_test_encrypted_data();
 
     keystore.mnemonic.mnemonic_phrase_encryption = Some(encrypted_mnemonic);
@@ -198,7 +208,8 @@ fn test_keystore_version() {
 #[test]
 fn test_keystore_last_modified_updates() {
     let temp_dir = TempDir::new().unwrap();
-    let mut keystore = Keystore::load_from_path(temp_dir.path().join("kanari.keystore")).unwrap();
+    let mut keystore =
+        Keystore::load_from_path(temp_dir.path().join("ks").join("kanari.keystore")).unwrap();
     assert!(keystore.last_modified.is_none());
 
     keystore.save().unwrap();
@@ -208,7 +219,7 @@ fn test_keystore_last_modified_updates() {
 #[test]
 fn test_explicit_path_round_trip_does_not_use_default_config() {
     let temp_dir = TempDir::new().unwrap();
-    let path = temp_dir.path().join("isolated.keystore");
+    let path = temp_dir.path().join("ks").join("isolated.keystore");
     let address = "0xisolated";
 
     let mut keystore = Keystore::load_from_path(&path).unwrap();
@@ -254,9 +265,7 @@ fn test_validate_detects_corrupted_entry_via_helper() {
     let mut keystore = Keystore::new();
     let invalid: EncryptedData = serde_json::from_value(serde_json::json!({
         "ciphertext": "not-base64",
-        "ciphertext_array": [],
         "nonce": "",
-        "nonce_array": [],
         "salt": ""
     }))
     .unwrap();
@@ -266,12 +275,86 @@ fn test_validate_detects_corrupted_entry_via_helper() {
 }
 
 #[test]
+fn validate_rejects_entries_that_decrypt_would_reject() {
+    use base64::{Engine as _, engine::general_purpose};
+
+    fn entry(version: u32, nonce_len: usize, salt_len: usize) -> EncryptedData {
+        serde_json::from_value(serde_json::json!({
+            "ciphertext": general_purpose::STANDARD.encode([1u8, 2, 3]),
+            "nonce": general_purpose::STANDARD.encode(vec![0u8; nonce_len]),
+            "salt": general_purpose::STANDARD.encode(vec![0u8; salt_len]),
+            "version": version,
+        }))
+        .unwrap()
+    }
+
+    for (label, data) in [
+        ("legacy version", entry(1, 12, 16)),
+        ("short nonce", entry(2, 8, 16)),
+        ("short salt", entry(2, 12, 8)),
+        ("long salt", entry(2, 12, 65)),
+    ] {
+        let mut keystore = Keystore::new();
+        keystore.keys.insert("0xdeadbeef".to_string(), data);
+        assert!(keystore.validate().is_err(), "{label} must not be persisted");
+    }
+
+    let mut keystore = Keystore::new();
+    keystore.keys.insert("0xdeadbeef".to_string(), entry(2, 12, 16));
+    assert!(keystore.validate().is_ok(), "a decryptable shape must pass");
+}
+
+#[test]
+fn test_keystore_transact_rechecks_existence_under_lock() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path().join("ks").join("kanari-fresh.keystore");
+    assert!(!path.exists());
+    crate::keystore::storage::ensure_parent_dir(&path).unwrap();
+
+    // Hold the exclusive lock, then let a transact() caller run: it must
+    // block on the lock, not decide "file does not exist" beforehand.
+    let guard = crate::keystore::storage::acquire_exclusive_lock(&path).unwrap();
+    let path_clone = path.clone();
+    let (started_tx, started_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let encrypted = create_test_encrypted_data();
+        Keystore::transact(&path_clone, |ks| {
+            ks.keys.insert("0x000b".to_string(), encrypted);
+            Ok(())
+        })
+    });
+    started_rx.recv().unwrap();
+    // Give the thread time to reach (and block on) the lock. If it is still
+    // encrypting, the test still passes: it only runs after the file exists.
+    thread::sleep(Duration::from_millis(100));
+
+    // Publish a keystore containing another key while the lock is held.
+    let mut keystore = Keystore::with_storage_path(Some(path.clone()));
+    keystore.keys.insert("0x000a".to_string(), create_test_encrypted_data());
+    keystore.write_locked(&path).unwrap();
+    drop(guard);
+
+    handle.join().unwrap().unwrap();
+    let loaded = Keystore::load_from_path(&path).unwrap();
+    assert!(
+        loaded.keys.contains_key("0x000a"),
+        "a concurrent first writer must not be silently overwritten"
+    );
+    assert!(loaded.keys.contains_key("0x000b"));
+}
+
+#[test]
 fn test_keystore_transact_prevents_lost_updates_and_keeps_lock_file() {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
     let temp_dir = TempDir::new().unwrap();
-    let path = temp_dir.path().join("kanari.keystore");
+    let path = temp_dir.path().join("ks").join("kanari.keystore");
 
     // Initialize the keystore file once.
     Keystore::transact(&path, |_ks| Ok(())).unwrap();
@@ -311,7 +394,7 @@ fn test_keystore_transact_prevents_lost_updates_and_keeps_lock_file() {
 #[test]
 fn test_load_does_not_rewrite_unchanged_keystore() {
     let temp_dir = TempDir::new().unwrap();
-    let path = temp_dir.path().join("kanari.keystore");
+    let path = temp_dir.path().join("ks").join("kanari.keystore");
 
     let mut ks = Keystore::load_from_path(&path).unwrap();
     ks.add_wallet("0xabc", create_test_encrypted_data()).unwrap();

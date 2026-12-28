@@ -146,11 +146,21 @@ impl Keystore {
         f: impl FnOnce(&mut Keystore) -> Result<(), KeystoreError>,
     ) -> Result<Keystore, KeystoreError> {
         let keystore_path = keystore_path.into();
-        let exists = Self::existing_regular_keystore_file(&keystore_path)?;
+        // Fail fast on an existing symlink/non-regular target before parent
+        // hardening: `ensure_parent_dir` verifies the parent directory's
+        // mode/ACL first (e.g. a keystore path directly in a shared `/tmp`
+        // would report the parent-mode error instead of "must be a regular
+        // file"), and it must not chmod a shared parent for a target it is
+        // about to reject anyway. This is only a rejection pre-check — the
+        // existence decision is re-made under the lock below.
+        let _ = Self::existing_regular_keystore_file(&keystore_path)?;
         storage::ensure_parent_dir(&keystore_path)?;
         let _guard = storage::acquire_exclusive_lock(&keystore_path)?;
 
-        let mut keystore = if exists {
+        // Decide existence only while holding the lock: a pre-lock check is
+        // stale by the time the lock is granted, and a concurrent first
+        // writer would have its keystore silently overwritten.
+        let mut keystore = if Self::existing_regular_keystore_file(&keystore_path)? {
             Self::read_locked(&keystore_path)?
         } else {
             Keystore::with_storage_path(Some(keystore_path.clone()))
@@ -164,7 +174,14 @@ impl Keystore {
 
     /// Save keystore to disk with atomic write.
     pub fn save(&mut self) -> Result<(), KeystoreError> {
-        let keystore_path = self.storage_path_or_default();
+        // A fresh `Keystore::new()` has no path. Falling back to the default
+        // path here would overwrite the user's real keystore with an empty one.
+        let keystore_path = self.storage_path.clone().ok_or_else(|| {
+            KeystoreError::InvalidPath(
+                "keystore has no storage path; load it or use transact(path)".to_string(),
+            )
+        })?;
+        storage::ensure_parent_dir(&keystore_path)?;
         let _guard = storage::acquire_exclusive_lock(&keystore_path)?;
         self.write_locked(&keystore_path)?;
         Ok(())
@@ -189,10 +206,10 @@ impl Keystore {
     }
 
     fn read_locked(path: &Path) -> Result<Keystore, KeystoreError> {
-        // NOTE: no full validate() on read: legacy keystores (e.g. array-form
-        // encrypted payloads) must stay loadable; per-use operations still
-        // fail closed (decrypt/sign reject invalid entries). validate() runs
-        // on every write so corrupt state is never persisted.
+        // Reject unknown encrypted-payload fields during deserialization
+        // (including legacy array payloads). Keep the broader keystore
+        // validation on write/use so existing load state-machine semantics
+        // remain compatible.
         let data = storage::read_to_string(path)?;
         Ok(serde_json::from_str::<Keystore>(&data)?)
     }
@@ -218,15 +235,18 @@ impl Keystore {
             Err(e) => Err(KeystoreError::IoError(e)),
         }
     }
-    fn storage_path_or_default(&self) -> PathBuf {
-        self.storage_path.clone().unwrap_or_else(get_keystore_path)
-    }
-
     fn mutate(
         &mut self,
         f: impl FnOnce(&mut Keystore) -> Result<(), KeystoreError>,
     ) -> Result<(), KeystoreError> {
-        let updated = Keystore::transact(self.storage_path_or_default(), f)?;
+        // A fresh `Keystore::new()` has no path. Falling back to the default
+        // path would silently mutate the user's real keystore.
+        let keystore_path = self.storage_path.clone().ok_or_else(|| {
+            KeystoreError::InvalidPath(
+                "keystore has no storage path; load it or use transact(path)".to_string(),
+            )
+        })?;
+        let updated = Keystore::transact(keystore_path, f)?;
         *self = updated;
         Ok(())
     }
@@ -357,86 +377,17 @@ impl Keystore {
             }
         }
         if let Some(enc) = &self.mnemonic.mnemonic_phrase_encryption {
-            match enc.get_ciphertext() {
-                Ok(ciphertext) if ciphertext.is_empty() => {
-                    return Err(KeystoreError::Corrupted("Empty mnemonic ciphertext".to_string()));
-                }
-                Err(e) => {
-                    return Err(KeystoreError::Corrupted(format!(
-                        "Invalid mnemonic ciphertext: {}",
-                        e
-                    )));
-                }
-                _ => {}
-            }
-            if let Err(e) = enc.get_nonce() {
-                return Err(KeystoreError::Corrupted(format!("Invalid mnemonic nonce: {}", e)));
-            }
+            crate::encryption::validate_encrypted_data(enc).map_err(|e| {
+                KeystoreError::Corrupted(format!("Invalid mnemonic encryption: {e}"))
+            })?;
         }
 
-        // Validate all encrypted data entries
+        // Validate all encrypted data entries with the same shape checks the
+        // decrypt path enforces (version, nonce length, salt bounds, base64).
         for (address, encrypted_data) in &self.keys {
-            match encrypted_data.get_ciphertext() {
-                Ok(ciphertext) if ciphertext.is_empty() => {
-                    return Err(KeystoreError::Corrupted(format!(
-                        "Empty ciphertext for address: {}",
-                        address
-                    )));
-                }
-                Err(e) => {
-                    return Err(KeystoreError::Corrupted(format!(
-                        "Invalid ciphertext for address {}: {}",
-                        address, e
-                    )));
-                }
-                _ => {}
-            }
-
-            match encrypted_data.get_nonce() {
-                Ok(nonce) if nonce.is_empty() => {
-                    return Err(KeystoreError::Corrupted(format!(
-                        "Empty nonce for address: {}",
-                        address
-                    )));
-                }
-                Err(e) => {
-                    return Err(KeystoreError::Corrupted(format!(
-                        "Invalid nonce for address {}: {}",
-                        address, e
-                    )));
-                }
-                _ => {}
-            }
-        }
-
-        // Validate mnemonic if present.
-        if let Some(mnemonic_enc) = &self.mnemonic.mnemonic_phrase_encryption {
-            match mnemonic_enc.get_ciphertext() {
-                Ok(ciphertext) if ciphertext.is_empty() => {
-                    return Err(KeystoreError::Corrupted(
-                        "Empty ciphertext for mnemonic".to_string(),
-                    ));
-                }
-                Err(e) => {
-                    return Err(KeystoreError::Corrupted(format!(
-                        "Invalid ciphertext for mnemonic: {}",
-                        e
-                    )));
-                }
-                _ => {}
-            }
-            match mnemonic_enc.get_nonce() {
-                Ok(nonce) if nonce.is_empty() => {
-                    return Err(KeystoreError::Corrupted("Empty nonce for mnemonic".to_string()));
-                }
-                Err(e) => {
-                    return Err(KeystoreError::Corrupted(format!(
-                        "Invalid nonce for mnemonic: {}",
-                        e
-                    )));
-                }
-                _ => {}
-            }
+            crate::encryption::validate_encrypted_data(encrypted_data).map_err(|e| {
+                KeystoreError::Corrupted(format!("Invalid encryption for address {address}: {e}"))
+            })?;
         }
 
         Ok(())

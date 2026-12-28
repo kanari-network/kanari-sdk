@@ -43,7 +43,10 @@ pub struct Wallet {
     password_verifier: Option<zeroize::Zeroizing<String>>,
     /// Cached validated signing curve to avoid repeated key derivation on every sign/verify.
     /// Invalidated on lock/key changes.
-    validated_curve_cache: std::sync::Mutex<Option<CurveType>>,
+    /// (validated curve, fingerprint of the inputs it was validated against).
+    /// The key fields are public, so the cache must detect changes instead of
+    /// trusting a bare curve value.
+    validated_curve_cache: std::sync::Mutex<Option<(CurveType, [u8; 32])>>,
 }
 
 /// On-disk TOML record for a wallet. Field names/serde attributes are
@@ -174,13 +177,27 @@ impl Wallet {
 
     /// Bind an in-memory password verifier. Signing requires a matching password.
     pub fn bind_password(&mut self, password: &str) -> Result<(), WalletError> {
+        super::validation::validate_storage_password(password)?;
+        self.bind_password_without_policy(password)
+    }
+
+    /// Bind a password whose correctness was already proven by decryption.
+    /// Legacy keystores may have passwords that do not meet today's creation
+    /// policy; they must remain loadable and usable.
+    pub(crate) fn bind_password_after_decrypt(
+        &mut self,
+        password: &str,
+    ) -> Result<(), WalletError> {
+        self.bind_password_without_policy(password)
+    }
+
+    fn bind_password_without_policy(&mut self, password: &str) -> Result<(), WalletError> {
         if self.is_locked() {
             return Err(WalletError::SigningError(
                 "Cannot bind password on a locked wallet (private key material is cleared)"
                     .to_string(),
             ));
         }
-        super::validation::validate_storage_password(password)?;
         let hash = laza_crypto::hashs::argon2::hash_password(password.as_bytes())
             .map_err(|e| WalletError::EncryptionError(e.to_string()))?;
         self.password_verifier = Some(zeroize::Zeroizing::new(hash));
@@ -242,8 +259,23 @@ impl Wallet {
         // Sign the message - use reference to avoid unnecessary clone
         // Zeroizing wrapper already protects the private_key field
         let curve_type = self.validated_signing_curve()?;
-        signatures::sign_message(&self.private_key, message, curve_type)
+        signatures::sign_message(&self.private_key, &Self::tag_message(message), curve_type)
             .map_err(|e| WalletError::SigningError(e.to_string()))
+    }
+
+    /// Domain-separate a user message from a transaction hash before signing.
+    ///
+    /// Transaction signatures are made over a bare 32-byte hash. Without a
+    /// tag, a dApp could ask a wallet to sign a 32-byte message that equals a
+    /// transaction hash and replay that signature as the transaction's. The
+    /// tag makes the two signed byte domains disjoint (the tagged message is
+    /// always longer than a hash).
+    fn tag_message(message: &[u8]) -> Vec<u8> {
+        const MESSAGE_SIGNING_DOMAIN: &[u8] = b"Kanari-Message-v1:";
+        let mut tagged = Vec::with_capacity(MESSAGE_SIGNING_DOMAIN.len() + message.len());
+        tagged.extend_from_slice(MESSAGE_SIGNING_DOMAIN);
+        tagged.extend_from_slice(message);
+        tagged
     }
 
     /// Verify a signature made with this wallet against a message
@@ -268,7 +300,7 @@ impl Wallet {
         let keypair = keypair_from_private_key(&self.private_key, curve_type)
             .map_err(|e| WalletError::VerificationError(e.to_string()))?;
 
-        signatures::verify_signature_with_keypair(&keypair, message, signature)
+        signatures::verify_signature_with_keypair(&keypair, &Self::tag_message(message), signature)
             .map_err(|e| WalletError::VerificationError(e.to_string()))
     }
 
@@ -285,8 +317,10 @@ impl Wallet {
             return Err(WalletError::KeyCurveMismatch("wallet has no private key".to_string()));
         }
 
+        let fingerprint = self.signing_key_fingerprint()?;
         if let Ok(guard) = self.validated_curve_cache.lock()
-            && let Some(curve) = *guard
+            && let Some((curve, cached_fingerprint)) = *guard
+            && constant_time_eq_32(&cached_fingerprint, &fingerprint)
         {
             return Ok(curve);
         }
@@ -322,10 +356,31 @@ impl Wallet {
         };
 
         if let Ok(mut guard) = self.validated_curve_cache.lock() {
-            *guard = Some(resolved);
+            *guard = Some((resolved, fingerprint));
         }
         Ok(resolved)
     }
+
+    /// Fingerprint of everything the validated-curve cache depends on.
+    fn signing_key_fingerprint(&self) -> Result<[u8; 32], WalletError> {
+        let curve = format!("{:?}", self.curve_type);
+        let digest = laza_crypto::hashs::hash_data_shake256_custom_chunks(
+            &[self.address.as_ref(), &[0u8], curve.as_bytes(), &[0u8], self.private_key.as_bytes()],
+            32,
+        );
+        digest.get(..32).and_then(|bytes| bytes.try_into().ok()).ok_or_else(|| {
+            WalletError::KeyCurveMismatch("SHAKE-256 returned a short fingerprint".to_string())
+        })
+    }
+}
+
+/// Compare fixed-size secret-derived fingerprints without an early exit.
+fn constant_time_eq_32(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 fn keypair_matches_wallet(
@@ -428,11 +483,16 @@ pub fn save_wallet_to_keystore(
     };
 
     // Serialize wallet record to TOML (more readable than JSON); the result
-    // is compressed and encrypted below before reaching the keystore.
-    let toml_string = toml::to_string(&wallet_data)
-        .map_err(|e| WalletError::SerializationError(e.to_string()))?;
+    // is encrypted below before reaching the keystore. The intermediate
+    // carries the private key / seed phrase, so it is zeroized on drop.
+    // Deliberately no compression: compressing a secret before encryption
+    // leaks information about its content through the ciphertext length.
+    let toml_string = zeroize::Zeroizing::new(
+        toml::to_string(&wallet_data)
+            .map_err(|e| WalletError::SerializationError(e.to_string()))?,
+    );
 
-    // Validate data size before compression to prevent DoS
+    // Validate data size before encryption to prevent DoS
     const MAX_WALLET_SIZE: usize = 1024 * 1024; // 1MB should be more than enough for wallet data
     if toml_string.len() > MAX_WALLET_SIZE {
         return Err(WalletError::SerializationError(format!(
@@ -442,12 +502,8 @@ pub fn save_wallet_to_keystore(
         )));
     }
 
-    // Compress data before encryption to reduce ciphertext size
-    let compressed_data = compression::compress_data(toml_string.as_bytes())
-        .map_err(|e| WalletError::SerializationError(format!("Compression error: {e}")))?;
-
-    // Encrypt the wallet data
-    let encrypted_data = encryption::encrypt_data(&compressed_data, password)
+    // Encrypt the wallet data.
+    let encrypted_data = encryption::encrypt_data(toml_string.as_bytes(), password)
         .map_err(|e| WalletError::EncryptionError(e.to_string()))?;
 
     // Format address with 0x prefix for consistency
@@ -508,12 +564,11 @@ pub fn load_wallet_from_keystore(
     let decrypted = encryption::decrypt_data_zeroizing(encrypted_data_ref, password)
         .map_err(|_| WalletError::InvalidPassword)?;
 
-    // Validate decrypted data integrity - should be valid UTF-8 or compressed data
+    // Validate decrypted data integrity - must be valid UTF-8 TOML.
     if decrypted.is_empty() {
         return Err(WalletError::DecryptionError("Decrypted data is empty".to_string()));
     }
 
-    // Additional integrity check: verify data structure before decompression
     const MAX_WALLET_SIZE: usize = 10 * 1024 * 1024; // 10MB max
     if decrypted.len() > MAX_WALLET_SIZE {
         return Err(WalletError::DecryptionError(
@@ -521,44 +576,44 @@ pub fn load_wallet_from_keystore(
         ));
     };
 
-    // Compressed format only. The pre-compression raw-TOML fallback was a
-    // legacy format path and has been removed: anything that does not
-    // decompress is rejected fail-closed (no plaintext-guessing parse).
-    let mut decompressed_data = compression::decompress_data(&decrypted).map_err(|e| {
-        // Don't expose potentially sensitive data in error messages.
-        WalletError::DecryptionError(format!(
-            "Decompression failed: {e}. Data length: {} bytes",
-            decrypted.len()
-        ))
-    })?;
-    drop(decrypted);
-
-    // Parse wallet data - try TOML first
-    match std::str::from_utf8(&decompressed_data) {
-        Ok(decompressed_str) => {
-            // Try to parse as TOML
-            match toml::from_str::<WalletStorageRecord>(decompressed_str) {
-                Ok(record) => {
-                    zeroize::Zeroize::zeroize(&mut decompressed_data);
-                    let mut wallet_data = Wallet::from(record);
-                    wallet_data.bind_password(password)?;
-                    Ok(wallet_data)
-                }
-                Err(e) => {
-                    zeroize::Zeroize::zeroize(&mut decompressed_data);
-                    // Don't include raw data in error to prevent sensitive data leakage
-                    Err(WalletError::SerializationError(format!(
-                        "Failed to parse wallet data as TOML: {}",
-                        e
-                    )))
-                }
-            }
+    // Current entries are encrypted TOML. Entries written by older binaries
+    // are zstd-compressed first: try the direct form, then decompress, so an
+    // upgrade never locks a user out of funds or a seed phrase.
+    let record = (|| -> Option<WalletStorageRecord> {
+        if let Ok(plaintext) = std::str::from_utf8(&decrypted)
+            && let Ok(record) = toml::from_str::<WalletStorageRecord>(plaintext)
+        {
+            return Some(record);
         }
-        Err(e) => {
-            zeroize::Zeroize::zeroize(&mut decompressed_data);
-            Err(WalletError::DecryptionError(format!("Decrypted data is not valid UTF-8: {}", e)))
-        }
+        let mut decompressed = compression::decompress_data(&decrypted).ok()?;
+        let parsed = std::str::from_utf8(&decompressed)
+            .ok()
+            .and_then(|plaintext| toml::from_str::<WalletStorageRecord>(plaintext).ok());
+        zeroize::Zeroize::zeroize(&mut decompressed);
+        parsed
+    })();
+    let Some(record) = record else {
+        // `toml::de::Error` formats the offending source line, which can
+        // contain key material: keep only a generic message.
+        return Err(WalletError::SerializationError(
+            "Failed to parse wallet data as TOML (invalid or unsupported schema)".to_string(),
+        ));
+    };
+    let mut wallet_data = Wallet::from(record);
+    wallet_data.bind_password_after_decrypt(password)?;
+    // The keystore entry key is not authenticated by the AEAD: a swapped blob
+    // must not be returned as the requested address (it would sign as a
+    // different wallet).
+    let normalized =
+        if address.starts_with("0x") { address.to_string() } else { format!("0x{address}") };
+    let requested = AccountAddress::from_hex_literal(&normalized)
+        .map_err(|_| WalletError::NotFound(address.to_string()))?;
+    if wallet_data.address != requested {
+        return Err(WalletError::NotFound(format!(
+            "keystore entry for {address} holds a different wallet"
+        )));
     }
+    Ok(wallet_data)
 }
 
 #[cfg(test)]

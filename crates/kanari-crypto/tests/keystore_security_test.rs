@@ -10,6 +10,21 @@ fn harden_test_file(path: &std::path::Path) {
     common::harden_with_current_user_sid(path);
 }
 
+#[cfg(windows)]
+fn harden_test_dir(path: &std::path::Path) {
+    common::harden_with_current_user_sid(path);
+}
+
+#[cfg(unix)]
+fn harden_test_dir(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .expect("set owner-only directory permissions");
+}
+
+#[cfg(not(any(unix, windows)))]
+fn harden_test_dir(_path: &std::path::Path) {}
+
 #[test]
 fn load_rejects_oversized_keystore_file() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -47,6 +62,7 @@ fn load_rejects_non_regular_file() {
 #[test]
 fn temp_file_is_not_left_behind_after_save() {
     let dir = tempfile::tempdir().expect("tempdir");
+    harden_test_dir(dir.path());
     let path = dir.path().join("k.keystore");
     let mut ks = Keystore::load_from_path(&path).expect("load");
     ks.is_password_empty = false;
@@ -298,6 +314,7 @@ fn dummy_encrypted() -> kanari_crypto::encryption::EncryptedData {
 #[test]
 fn transact_error_leaves_file_unchanged() {
     let dir = tempfile::tempdir().expect("tempdir");
+    harden_test_dir(dir.path());
     let path = dir.path().join("atomic.keystore");
     let mut ks = Keystore::load_from_path(&path).expect("load empty");
     ks.save().expect("save initial");
@@ -321,6 +338,7 @@ fn transact_error_leaves_file_unchanged() {
 #[test]
 fn keystore_key_limit_boundary_is_enforced() {
     let dir = tempfile::tempdir().expect("tempdir");
+    harden_test_dir(dir.path());
     let path = dir.path().join("full.keystore");
     let dummy = dummy_encrypted();
     Keystore::transact(&path, |ks| {
@@ -341,6 +359,7 @@ fn keystore_key_limit_boundary_is_enforced() {
 #[test]
 fn keystore_load_state_machine_table_driven_fail_closed() {
     let dir = tempfile::tempdir().expect("tempdir");
+    harden_test_dir(dir.path());
     // Read path must keep legacy keystores loadable where possible; the write
     // path re-validates and refuses to persist invalid state.
     let d = serde_json::to_vec(&dummy_encrypted()).unwrap();
@@ -389,6 +408,7 @@ fn keystore_load_state_machine_table_driven_fail_closed() {
 #[test]
 fn keystore_transact_state_machine_commits_only_on_ok() {
     let dir = tempfile::tempdir().expect("tempdir");
+    harden_test_dir(dir.path());
     let path = dir.path().join("tx.keystore");
     // seed valid empty
     fs::write(&path, br#"{"keys":{},"mnemonic":{"addresses":[]},"version":"0.4.2"}"#).unwrap();
@@ -415,6 +435,7 @@ fn keystore_transact_state_machine_commits_only_on_ok() {
 #[test]
 fn keystore_mnemonic_state_table_driven_fail_closed() {
     let dir = tempfile::tempdir().expect("tempdir");
+    harden_test_dir(dir.path());
     let path = dir.path().join("mn.keystore");
     fs::write(&path, br#"{"keys":{},"mnemonic":{"addresses":[]},"version":"0.4.2"}"#).unwrap();
     harden_test_file(&path);

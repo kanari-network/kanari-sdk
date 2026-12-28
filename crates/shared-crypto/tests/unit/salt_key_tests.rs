@@ -19,6 +19,17 @@ fn temp_dir(tag: &str) -> PathBuf {
 const PASS: &str = "correct horse battery staple";
 
 #[test]
+fn refuses_to_create_a_key_with_a_short_passphrase() {
+    let dir = temp_dir("short-pass");
+    let path = dir.join(SALT_KEY_FILE_NAME);
+
+    assert!(matches!(load_or_create(&path, Some("short")), Err(SaltKeyError::Encrypt(_))));
+    assert!(!path.exists(), "a rejected passphrase must not create a key file");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn creates_encrypted_key_once_and_reloads_stable() {
     let dir = temp_dir("create");
     let path = dir.join(SALT_KEY_FILE_NAME);
@@ -40,6 +51,35 @@ fn creates_encrypted_key_once_and_reloads_stable() {
     assert!(matches!(load_or_create(&path, Some("wrong")), Err(SaltKeyError::WrongPassphrase)));
     assert!(matches!(load_or_create(&path, None), Err(SaltKeyError::Locked)));
     assert_eq!(load_or_create(&path, Some(PASS)).expect("still stable").key, created.key);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_first_start_converges_on_one_key() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let dir = temp_dir("race");
+    let path = dir.join(SALT_KEY_FILE_NAME);
+    let threads = 2usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let handles: Vec<_> = (0..threads)
+        .map(|_| {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                load_or_create(&path, Some(PASS)).expect("load or create").key
+            })
+        })
+        .collect();
+    let keys: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+    assert_eq!(
+        keys[0], keys[1],
+        "a concurrent first start must adopt the winner's key, never overwrite it"
+    );
+    assert_eq!(load_or_create(&path, Some(PASS)).expect("reload").key, keys[0]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
