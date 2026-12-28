@@ -24,7 +24,7 @@ Generated keys are stored in:
 
 Files:
 
-- `consensus-public-keys.json`
+- `consensus-public-keys.bcs`
 - `node1-consensus-private-key.key`
 - `node2-consensus-private-key.key`
 - `node3-consensus-private-key.key`
@@ -62,7 +62,7 @@ cargo run --bin kanari-node -- start `
   --authority-id 0x1 `
   --authorities 0x1,0x2,0x3 `
   --consensus-private-key-file .\consensus-keys\node1-consensus-private-key.key `
-  --consensus-public-keys .\consensus-keys\consensus-public-keys.json
+  --consensus-public-keys .\consensus-keys\consensus-public-keys.bcs
 ```
 
 Start node 2:
@@ -76,7 +76,7 @@ cargo run --bin kanari-node -- start `
   --authority-id 0x2 `
   --authorities 0x1,0x2,0x3 `
   --consensus-private-key-file .\consensus-keys\node2-consensus-private-key.key `
-  --consensus-public-keys .\consensus-keys\consensus-public-keys.json `
+  --consensus-public-keys .\consensus-keys\consensus-public-keys.bcs `
   --bootstrap /ip4/<node1-ip>/tcp/19000
 ```
 
@@ -91,7 +91,7 @@ cargo run --bin kanari-node -- start `
   --authority-id 0x3 `
   --authorities 0x1,0x2,0x3 `
   --consensus-private-key-file .\consensus-keys\node3-consensus-private-key.key `
-  --consensus-public-keys .\consensus-keys\consensus-public-keys.json `
+  --consensus-public-keys .\consensus-keys\consensus-public-keys.bcs `
   --bootstrap /ip4/<node1-ip>/tcp/19000
 ```
 
@@ -114,7 +114,7 @@ RPC defaults:
 - Each node must have a separate `--data-dir`.
 - Each node must have unique P2P/RPC ports.
 - Each node must have its own consensus private key.
-- All nodes must share the same `consensus-public-keys.json`.
+- All nodes must share the same `consensus-public-keys.bcs`.
 - Do not commit private key files.
 
 See the full guide: [MULTI_NODE_GUIDE.md](MULTI_NODE_GUIDE.md)

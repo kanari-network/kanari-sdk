@@ -170,6 +170,15 @@ pub mod methods {
     )]
     pub const GET_FULL_BLOCK: &str = "kanari_getFullBlock";
     #[open_rpc_method(
+        summary = "Get DAG vertices through round",
+        description = "Returns this node's DAG vertices up to and including the given round, for pull-based sync between authority nodes.",
+        params = [("request", "Round and limit.", true, schema_object())],
+        result = ("vertices", "DAG vertices payload.", schema_array(schema_object())),
+        errors = [self::err_invalid_params(), self::err_internal_error()],
+        tags = ["block"]
+    )]
+    pub const GET_DAG_VERTICES_THROUGH_ROUND: &str = "kanari_getDagVerticesThroughRound";
+    #[open_rpc_method(
         summary = "Get current block height",
         description = "Returns the latest committed block height.",
         params = [],

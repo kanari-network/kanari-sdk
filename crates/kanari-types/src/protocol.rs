@@ -63,9 +63,6 @@ pub const MAX_RETAINED_TX_HASHES: usize = 2_000_000;
 // Query and sync bounds
 // ---------------------------------------------------------------------------
 
-pub const DEFAULT_DAG_VERTICES_PER_CHECKPOINT_SYNC: usize = 128;
-pub const MIN_DAG_VERTICES_PER_CHECKPOINT_SYNC: usize = 16;
-pub const MAX_DAG_VERTICES_PER_CHECKPOINT_SYNC: usize = 512;
 pub const MAX_REMOTE_SNAPSHOT_ENTRIES: usize = 100_000;
 pub const DEFAULT_MAX_SNAPSHOT_ENTRIES: usize = 4096;
 pub const MAX_QUERY_RESULTS: usize = 1024;

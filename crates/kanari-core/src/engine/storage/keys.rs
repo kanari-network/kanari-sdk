@@ -7,14 +7,16 @@
 //! The keys defined in this module are used for various purposes, including storing blockchain metadata, transaction payloads, and other critical data structures.
 //! The helper functions facilitate the creation of prefixed keys for transactions and other entities, allowing for efficient storage and retrieval operations.
 use super::{
-    BLOCKCHAIN_JSON_KEY, HISTORY_PERSISTED_THROUGH_KEY, HISTORY_PRUNED_THROUGH_KEY,
-    PENDING_CHECKPOINT_COMMIT_KEY, PersistentStore, RECENT_TRANSACTION_HASHES_KEY,
-    TX_INDEX_KEY_PREFIX, TX_PAYLOAD_KEY_PREFIX, env_flag, env_u64_positive_opt,
+    HISTORY_PERSISTED_THROUGH_KEY, HISTORY_PRUNED_THROUGH_KEY, PENDING_CHECKPOINT_COMMIT_KEY,
+    PersistentStore, RECENT_TRANSACTION_HASHES_KEY, TX_INDEX_KEY_PREFIX, TX_PAYLOAD_KEY_PREFIX,
+    env_flag, env_u64_positive_opt,
 };
 
 impl super::BlockchainEngine {
-    pub(crate) const fn blockchain_json_key() -> &'static [u8] {
-        BLOCKCHAIN_JSON_KEY
+    /// BCS-encoded whole-chain snapshot (in-memory stores only; RocksDB
+    /// stores use per-checkpoint BCS metadata instead).
+    pub(crate) const fn blockchain_bcs_key() -> &'static [u8] {
+        b"blockchain_bcs_v1"
     }
 
     /// Storage key for the pending checkpoint commit marker.
@@ -83,7 +85,7 @@ impl super::BlockchainEngine {
         true
     }
 
-    pub(super) fn persist_blockchain_json_snapshot_enabled(store: &PersistentStore) -> bool {
+    pub(super) fn persist_blockchain_bcs_snapshot_enabled(store: &PersistentStore) -> bool {
         // Fixed by store type (no env toggle): RocksDB production already
         // persists per-checkpoint metadata and tx batches. Rewriting the
         // whole retained chain snapshot every checkpoint duplicates large

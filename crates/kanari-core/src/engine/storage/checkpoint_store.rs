@@ -25,6 +25,7 @@ impl super::BlockchainEngine {
         .with_object_changes(checkpoint.object_changes.clone())
         .with_object_graph_edges(checkpoint.object_graph_edges.clone());
         stripped.hash_version = checkpoint.hash_version;
+        stripped.signatures = checkpoint.signatures.clone();
         stripped
     }
 
@@ -69,7 +70,7 @@ impl super::BlockchainEngine {
                 bcs::to_bytes(&epoch_state).context("Failed to encode epoch state")?,
             ));
         }
-        let deletes = vec![Self::checkpoint_metadata_json_key(checkpoint.sequence)];
+        let deletes: RawCheckpointDeletes = Vec::new();
 
         if checkpoint.transactions.is_empty() || checkpoint.sequence == 0 {
             if mark_history_persisted {
@@ -156,17 +157,6 @@ impl super::BlockchainEngine {
         store: &PersistentStore,
         sequence: u64,
     ) -> Result<Option<Checkpoint>> {
-        // Legacy JSON metadata, when present, must decode; a corrupt entry
-        // is an error, never a silent skip to another source.
-        if let Some(json) = store
-            .load::<Vec<u8>>(&Self::checkpoint_metadata_json_key(sequence))
-            .with_context(|| format!("Failed to load JSON checkpoint metadata {sequence}"))?
-        {
-            let checkpoint = serde_json::from_slice::<Checkpoint>(&json)
-                .with_context(|| format!("Failed to decode JSON checkpoint metadata {sequence}"))?;
-            return Ok(Some(checkpoint));
-        }
-
         let key = Self::checkpoint_metadata_key(sequence);
         store
             .load::<Checkpoint>(&key)
@@ -232,22 +222,20 @@ impl super::BlockchainEngine {
         // the lifetime count survives pruning and restart.
         store.save(Self::transaction_count_key(), &(chain.get_transaction_count() as u64))?;
 
-        if Self::persist_blockchain_json_snapshot_enabled(store) {
+        if Self::persist_blockchain_bcs_snapshot_enabled(store) {
             let mut slim = chain.clone();
             for checkpoint in &mut slim.dag_checkpoints {
                 if !checkpoint.transactions.is_empty() {
                     *checkpoint = Self::checkpoint_without_transactions(checkpoint);
                 }
             }
-            let blockchain_json = serde_json::to_vec(&slim)
-                .context("Failed to encode blockchain metadata as JSON")?;
             store
-                .save(Self::blockchain_json_key(), &blockchain_json)
+                .save(Self::blockchain_bcs_key(), &slim)
                 .context("Failed to persist blockchain metadata")?;
         } else {
             store
-                .delete(Self::blockchain_json_key())
-                .context("Failed to clear stale blockchain JSON snapshot")?;
+                .delete(Self::blockchain_bcs_key())
+                .context("Failed to clear stale blockchain BCS snapshot")?;
         }
         if let Some(retention) = Self::history_retention_checkpoints() {
             Self::prune_transaction_payloads(store, chain.height().saturating_sub(retention))?;

@@ -157,15 +157,15 @@ fn validator_backup_hash_mismatch_does_not_promote_restore() {
     let header_start = magic_len + 4;
     let header_end = header_start + header_len;
     let mut header: EncryptedValidatorBackupV2Header =
-        serde_json::from_slice(&bytes[header_start..header_end]).unwrap();
+        bcs::from_bytes(&bytes[header_start..header_end]).unwrap();
     header.payload_sha3_256 = "00".repeat(32);
 
     let tampered = source.path().join("validator-backup-v2-header-hash-mismatch.bin");
     let mut rewritten = Vec::new();
     rewritten.extend_from_slice(BACKUP_V2_MAGIC);
-    let header_json = serde_json::to_vec(&header).unwrap();
-    rewritten.extend_from_slice(&(header_json.len() as u32).to_be_bytes());
-    rewritten.extend_from_slice(&header_json);
+    let header_bcs = bcs::to_bytes(&header).unwrap();
+    rewritten.extend_from_slice(&(header_bcs.len() as u32).to_be_bytes());
+    rewritten.extend_from_slice(&header_bcs);
     rewritten.extend_from_slice(&bytes[header_end..]);
     std::fs::write(&tampered, rewritten).unwrap();
 
@@ -195,10 +195,10 @@ fn legacy_v1_validator_backup_is_rejected() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let _env = BackupPasswordEnvGuard::set();
 
-    // A pre-v2 (JSON/bincode) backup has no v2 magic header and must be
-    // rejected outright instead of falling back to the removed v1 path.
+    // A pre-v2 legacy backup has no v2 magic header and must be rejected
+    // outright; there is no legacy path to fall back to.
     let source = tempfile::tempdir().unwrap();
-    let backup = source.path().join("validator-backup-v1.json");
+    let backup = source.path().join("validator-backup-v1.bin");
     std::fs::write(&backup, br#"{"format_version":1,"payload_sha3_256":"x"}"#).unwrap();
 
     let restored_data = tempfile::tempdir().unwrap();

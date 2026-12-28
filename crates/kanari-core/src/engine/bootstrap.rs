@@ -9,11 +9,11 @@
 use kanari_types::error::KanariUnwrapExt;
 
 use super::{
-    Arc, BTreeMap, Blockchain, BlockchainEngine, CHECKPOINT_METADATA_JSON_KEY_PREFIX,
-    CHECKPOINT_METADATA_KEY_PREFIX, CHECKPOINT_TRANSACTIONS_KEY_PREFIX, Checkpoint, Context,
-    DEFAULT_AUTHORITY_ID, DEFAULT_MAX_RUNTIME_WORKERS, DEFAULT_PROOF_CACHE_CAPACITY,
-    GenesisAddresses, LruCache, MAX_RUNTIME_WORKERS, MempoolState, MoveRuntime, NonZeroUsize,
-    PersistentStore, Result, RwLock, StateManager, ensure, info, num_cpus,
+    Arc, BTreeMap, Blockchain, BlockchainEngine, CHECKPOINT_METADATA_KEY_PREFIX,
+    CHECKPOINT_TRANSACTIONS_KEY_PREFIX, Checkpoint, Context, DEFAULT_AUTHORITY_ID,
+    DEFAULT_MAX_RUNTIME_WORKERS, DEFAULT_PROOF_CACHE_CAPACITY, GenesisAddresses, LruCache,
+    MAX_RUNTIME_WORKERS, MempoolState, MoveRuntime, NonZeroUsize, PersistentStore, Result, RwLock,
+    StateManager, ensure, info, num_cpus,
 };
 
 impl BlockchainEngine {
@@ -21,11 +21,7 @@ impl BlockchainEngine {
         let mut sequences = Vec::new();
         // Enumerate keys per prefix instead of materializing every key/value
         // in the database just to read three key families.
-        for prefix in [
-            CHECKPOINT_METADATA_KEY_PREFIX,
-            CHECKPOINT_METADATA_JSON_KEY_PREFIX,
-            CHECKPOINT_TRANSACTIONS_KEY_PREFIX,
-        ] {
+        for prefix in [CHECKPOINT_METADATA_KEY_PREFIX, CHECKPOINT_TRANSACTIONS_KEY_PREFIX] {
             for key in store
                 .list_raw_keys_with_prefix(prefix.as_bytes())
                 .context("Failed to scan persistent store for checkpoint recovery")?
@@ -656,38 +652,35 @@ impl BlockchainEngine {
         genesis_addresses: GenesisAddresses,
     ) -> Result<Arc<RwLock<Blockchain>>> {
         if let Some(store) = store {
-            // A present JSON snapshot must load and decode. Corruption is an
+            // A present BCS snapshot must load and decode. Corruption is an
             // error, never a silent switch to another source. An absent
             // snapshot goes to authoritative recovery below.
-            if let Some(json) = store
-                .load::<Vec<u8>>(Self::blockchain_json_key())
-                .context("Failed to load JSON blockchain metadata")?
+            if let Some(mut blockchain) = store
+                .load::<Blockchain>(Self::blockchain_bcs_key())
+                .context("Failed to load BCS blockchain metadata")?
             {
-                let mut blockchain = serde_json::from_slice::<Blockchain>(&json)
-                    .context("Failed to decode JSON blockchain metadata")?;
                 // Restore genesis before any `height()` call: an older snapshot
                 // may have an empty checkpoint list and `height()` has a
                 // non-empty invariant (it would panic instead of recovering).
                 let genesis_restored = blockchain.ensure_genesis_retained();
-                // A stale JSON snapshot must not shadow newer per-checkpoint
-                // metadata (the JSON blob is only refreshed on the snapshot
-                // path, so toggling KANARI_PERSIST_BLOCKCHAIN_JSON can leave it
-                // behind the real height).
+                // A stale BCS snapshot must not shadow newer per-checkpoint
+                // metadata (the BCS blob is only refreshed on the snapshot
+                // path, so it can lag behind the real height).
                 let metadata_height = Self::recover_checkpoint_sequences_from_store(store)?
                     .last()
                     .copied()
                     .unwrap_or(0);
                 if blockchain.height() < metadata_height {
                     tracing::warn!(
-                        json_height = blockchain.height(),
+                        snapshot_height = blockchain.height(),
                         metadata_height,
-                        "Ignoring stale JSON blockchain metadata in favor of checkpoint metadata"
+                        "Ignoring stale BCS blockchain metadata in favor of checkpoint metadata"
                     );
                 } else {
                     Self::hydrate_blockchain_transactions(store, &mut blockchain)
                         .context("Failed to hydrate blockchain transactions")?;
                     info!(
-                        "Successfully loaded JSON blockchain metadata (height: {}, checkpoints: {})",
+                        "Successfully loaded BCS blockchain metadata (height: {}, checkpoints: {})",
                         blockchain.height(),
                         blockchain.dag_checkpoints.len()
                     );

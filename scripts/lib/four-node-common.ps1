@@ -1,4 +1,4 @@
-﻿# Shared helpers for the four-node local runners.
+# Shared helpers for the four-node local runners.
 #
 # Dot-source this file from scripts/run-local-four-node-*.ps1.
 # Helpers take explicit parameters and must have no top-level side effects other
@@ -373,11 +373,22 @@ function Start-KanariValidator {
         '--authorities', '0x1,0x2,0x3,0x4',
         '--genesis', $Genesis,
         '--consensus-private-key-file', (Join-Path $KeysDir "node$Index-consensus-private-key.key"),
-        '--consensus-public-keys', (Join-Path $KeysDir 'consensus-public-keys.json'),
+        '--consensus-public-keys', (Join-Path $KeysDir 'consensus-public-keys.bcs'),
         '--peer-authority', $PeerAuthorityArg
     )
     if ($Index -ne 1) {
         $nodeArgs += @('--bootstrap', "/ip4/127.0.0.1/tcp/$BaseP2pPort")
+    }
+
+    # Pull-sync: unless the caller supplied endpoints, every validator pulls
+    # vertices/checkpoints from all four RPC endpoints. RPC ports follow
+    # BaseRpcPort + (i-1)*10, derived back from this node's own RpcPort.
+    if ($RpcPort -gt 0 -and -not ($nodeArgs -contains '--authority-rpc-url')) {
+        $baseRpcPort = $RpcPort - (($Index - 1) * 10)
+        $authorityRpcUrls = ((1..4) | ForEach-Object {
+            "http://127.0.0.1:$($baseRpcPort + (($_ - 1) * 10))"
+        }) -join ','
+        $nodeArgs += @('--authority-rpc-url', $authorityRpcUrls)
     }
 
     $suffix = if ([string]::IsNullOrWhiteSpace($LogSuffix)) { '' } else { ".$LogSuffix" }

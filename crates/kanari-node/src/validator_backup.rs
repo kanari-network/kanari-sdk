@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
-use kanari_core::{BlockchainEngine, engine::StateSnapshot, read_json_file};
+use kanari_core::{BlockchainEngine, engine::StateSnapshot, read_bcs_file};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 use tracing::info;
@@ -238,7 +238,7 @@ pub fn export_validator_backup(
     let password = backup_password()?;
     let started = std::time::Instant::now();
     let temp_dir = tempfile::tempdir()?;
-    let snapshot_path = temp_dir.path().join("state-snapshot.json");
+    let snapshot_path = temp_dir.path().join("state-snapshot.bcs");
     let snapshot = engine.export_state_snapshot(&snapshot_path, network)?;
     let files =
         required_backup_files(data_dir, consensus_private_key, consensus_public_keys, genesis)?;
@@ -457,9 +457,9 @@ fn write_payload_v2<W: Write>(
         state_root: snapshot.state_root.clone(),
         included_files: files.len(),
     };
-    let manifest_json = serde_json::to_vec(&manifest)?;
-    write_len_prefixed(writer, &manifest_json)?;
-    write_payload_record(writer, "state/state-snapshot.json", snapshot_path)?;
+    let manifest_bcs = bcs::to_bytes(&manifest)?;
+    write_len_prefixed(writer, &manifest_bcs)?;
+    write_payload_record(writer, "state/state-snapshot.bcs", snapshot_path)?;
     for (archive_name, source) in files {
         write_payload_record(writer, archive_name, source)?;
     }
@@ -549,8 +549,8 @@ fn write_backup_v2_envelope(
     fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(BACKUP_V2_MAGIC)?;
-    let header_json = serde_json::to_vec(header)?;
-    write_len_prefixed(&mut temp, &header_json)?;
+    let header_bcs = bcs::to_bytes(header)?;
+    write_len_prefixed(&mut temp, &header_bcs)?;
     let mut encrypted = BufReader::new(File::open(encrypted_path)?);
     io::copy(&mut encrypted, &mut temp)?;
     temp.as_file().sync_all()?;
@@ -611,8 +611,8 @@ fn import_validator_backup_v2_reader<R: Read>(
     password: &str,
 ) -> Result<ValidatorBackupSummary> {
     let started = std::time::Instant::now();
-    let header_json = read_len_prefixed(&mut reader, 1024 * 1024)?;
-    let header: EncryptedValidatorBackupV2Header = serde_json::from_slice(&header_json)?;
+    let header_bcs = read_len_prefixed(&mut reader, 1024 * 1024)?;
+    let header: EncryptedValidatorBackupV2Header = bcs::from_bytes(&header_bcs)?;
     if header.format_version != BACKUP_FORMAT_VERSION_V2 {
         anyhow::bail!("Unsupported validator backup format {}", header.format_version);
     }
@@ -656,8 +656,8 @@ fn restore_payload_v2<R: Read>(
     if magic != BACKUP_V2_PAYLOAD_MAGIC {
         anyhow::bail!("Invalid validator backup v2 payload magic");
     }
-    let manifest_json = read_len_prefixed(reader, 1024 * 1024)?;
-    let manifest: ValidatorBackupV2Manifest = serde_json::from_slice(&manifest_json)?;
+    let manifest_bcs = read_len_prefixed(reader, 1024 * 1024)?;
+    let manifest: ValidatorBackupV2Manifest = bcs::from_bytes(&manifest_bcs)?;
     if manifest.format_version != BACKUP_FORMAT_VERSION_V2 {
         anyhow::bail!("Unsupported validator payload format {}", manifest.format_version);
     }
@@ -675,7 +675,7 @@ fn restore_payload_v2<R: Read>(
     let data_staging = create_restore_staging_dir(data_dir, ".kanari-restore-data-")?;
     let recovery_staging = create_restore_staging_dir(recovery_dir, ".kanari-restore-recovery-")?;
     let snapshot_temp = tempfile::tempdir()?;
-    let snapshot_path = snapshot_temp.path().join("state-snapshot.json");
+    let snapshot_path = snapshot_temp.path().join("state-snapshot.bcs");
     let staged_data_dir = data_staging.path().join("data-files");
     let staged_recovery_dir = recovery_staging.path().join("recovery-files");
     let mut restored_entries = 0usize;
@@ -707,10 +707,10 @@ fn restore_payload_v2<R: Read>(
         let mut expected_hash = [0u8; 32];
         reader.read_exact(&mut expected_hash)?;
 
-        if name == "state/state-snapshot.json" {
+        if name == "state/state-snapshot.bcs" {
             safe_restore_stream(
                 snapshot_temp.path(),
-                "state-snapshot.json",
+                "state-snapshot.bcs",
                 reader.by_ref(),
                 entry_len,
                 expected_hash,
@@ -768,7 +768,7 @@ fn restore_payload_v2<R: Read>(
         );
     }
 
-    let snapshot: StateSnapshot = read_json_file(&snapshot_path)?;
+    let snapshot: StateSnapshot = read_bcs_file(&snapshot_path)?;
     let imported = BlockchainEngine::import_trusted_state_snapshot(
         &snapshot_path,
         data_staging.path(),

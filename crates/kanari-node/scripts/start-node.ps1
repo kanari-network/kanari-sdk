@@ -17,7 +17,9 @@ param(
     [string]$ConsensusPublicKeys = "",
     [string]$ConsensusKeyDir = "$env:USERPROFILE\.kanari\consensus-keys",
     [string]$PeerAuthority = "",
-    [string]$PeerAuthorityFile = ""
+    [string]$PeerAuthorityFile = "",
+    [switch]$Fullnode = $false,
+    [string]$AuthorityRpcUrls = ""
 )
 
 . (Join-Path $PSScriptRoot 'node-script-common.ps1')
@@ -65,7 +67,12 @@ if ([string]::IsNullOrWhiteSpace($Authorities)) {
     exit 1
 }
 
-if ([string]::IsNullOrWhiteSpace($ConsensusPrivateKeyFile)) {
+if ($Fullnode -and [string]::IsNullOrWhiteSpace($AuthorityRpcUrls)) {
+    Write-Host 'Error: -Fullnode requires -AuthorityRpcUrls (comma-separated authority RPC endpoints to pull quorum-certified checkpoints from).' -ForegroundColor Red
+    exit 1
+}
+
+if (-not $Fullnode -and [string]::IsNullOrWhiteSpace($ConsensusPrivateKeyFile)) {
     $ConsensusPrivateKeyFile = Join-Path $ConsensusKeyDir "node$NodeId-consensus-private-key.key"
     if (-not (Test-Path $ConsensusPrivateKeyFile)) {
         $legacyPrivateKeyPath = Join-Path $ConsensusKeyDir "node$NodeId-consensus-private-key.hex"
@@ -79,13 +86,13 @@ if ([string]::IsNullOrWhiteSpace($ConsensusPrivateKeyFile)) {
     }
 }
 
-if (-not (Test-Path $ConsensusPrivateKeyFile)) {
+if (-not $Fullnode -and -not (Test-Path $ConsensusPrivateKeyFile)) {
         Write-Host "Error: consensus private key not found: $ConsensusPrivateKeyFile" -ForegroundColor Red
         exit 1
 }
 
 if ([string]::IsNullOrWhiteSpace($ConsensusPublicKeys)) {
-    $ConsensusPublicKeys = Join-Path $ConsensusKeyDir "consensus-public-keys.json"
+    $ConsensusPublicKeys = Join-Path $ConsensusKeyDir "consensus-public-keys.bcs"
 }
 
 if (-not (Test-Path $ConsensusPublicKeys)) {
@@ -109,7 +116,7 @@ if (-not [string]::IsNullOrWhiteSpace($PeerAuthorityFile)) {
     $peerAuthorityFileArg = (Resolve-Path $PeerAuthorityFile).Path
 }
 
-if ([string]::IsNullOrWhiteSpace($PeerAuthority) -and $peerAuthorityFileArg -eq "") {
+if (-not $Fullnode -and [string]::IsNullOrWhiteSpace($PeerAuthority) -and $peerAuthorityFileArg -eq "") {
     Write-Host "Error: -PeerAuthority or -PeerAuthorityFile is required; the catch-up admission gate cannot be disabled." -ForegroundColor Red
     exit 1
 }
@@ -121,19 +128,34 @@ if ($peerAuthorityFileArg -ne "") {
     Write-Host "Peer-authority file: $peerAuthorityFileArg" -ForegroundColor Yellow
 }
 
-$nodeArgs = @(
-    "start",
-    "--network", $Network,
-    "--p2p-port", $p2pPort,
-    "--rpc-port", $rpcPort,
-    "--rpc-host", $RpcHost,
-    "--data-dir", $dataDir,
-    "--authority-id", $authId,
-    "--authorities", $Authorities,
-    "--genesis", $genesisPath,
-    "--consensus-private-key-file", $ConsensusPrivateKeyFile,
-    "--consensus-public-keys", $ConsensusPublicKeys
-)
+if ($Fullnode) {
+    $nodeArgs = @(
+        "start",
+        "--network", $Network,
+        "--p2p-port", $p2pPort,
+        "--rpc-port", $rpcPort,
+        "--rpc-host", $RpcHost,
+        "--data-dir", $dataDir,
+        "--fullnode",
+        "--authorities", $Authorities,
+        "--genesis", $genesisPath,
+        "--consensus-public-keys", $ConsensusPublicKeys
+    )
+} else {
+    $nodeArgs = @(
+        "start",
+        "--network", $Network,
+        "--p2p-port", $p2pPort,
+        "--rpc-port", $rpcPort,
+        "--rpc-host", $RpcHost,
+        "--data-dir", $dataDir,
+        "--authority-id", $authId,
+        "--authorities", $Authorities,
+        "--genesis", $genesisPath,
+        "--consensus-private-key-file", $ConsensusPrivateKeyFile,
+        "--consensus-public-keys", $ConsensusPublicKeys
+    )
+}
 
 if ($Bootstrap -ne "") {
     $nodeArgs += @("--bootstrap", $Bootstrap)
@@ -143,6 +165,10 @@ if (-not [string]::IsNullOrWhiteSpace($PeerAuthority)) {
 }
 if ($peerAuthorityFileArg -ne "") {
     $nodeArgs += @("--peer-authority-file", $peerAuthorityFileArg)
+}
+
+if (-not [string]::IsNullOrWhiteSpace($AuthorityRpcUrls)) {
+    $nodeArgs += @("--authority-rpc-url", $AuthorityRpcUrls)
 }
 
 & $exePath @nodeArgs

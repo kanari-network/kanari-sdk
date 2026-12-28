@@ -5,7 +5,7 @@ use tempfile::TempDir;
 #[test]
 fn test_peer_store_save_load() {
     let temp_dir = TempDir::new().invariant("failed to create temp dir");
-    let file_path = temp_dir.path().join("peers.json");
+    let file_path = temp_dir.path().join("peers.bcs");
 
     let mut store = PeerStore::new(file_path.clone());
     let peer_id = PeerId::random();
@@ -19,7 +19,7 @@ fn test_peer_store_save_load() {
 #[test]
 fn identify_addresses_replace_stale_entries() {
     let temp_dir = TempDir::new().invariant("failed to create temp dir");
-    let mut store = PeerStore::new(temp_dir.path().join("peers.json"));
+    let mut store = PeerStore::new(temp_dir.path().join("peers.bcs"));
     let peer_id = PeerId::random();
     let first: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().invariant("valid addr");
     let second: Multiaddr = "/ip4/127.0.0.1/tcp/4002".parse().invariant("valid addr");

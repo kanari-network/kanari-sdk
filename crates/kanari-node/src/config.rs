@@ -20,28 +20,9 @@ impl NodeRuntimeConfig {
         env_usize_clamped("KANARI_MAX_CONCURRENT_SYNC_MESSAGES", 128, 1, 4096)
     }
 
-    pub(crate) fn dag_vertices_per_response() -> usize {
-        env_usize_clamped("KANARI_DAG_VERTICES_PER_RESPONSE", 8, 1, 64)
-    }
-
-    /// Absolute responder-side bound for authenticated DAG repair replies.
-    /// Ordinary repair stays at `dag_vertices_per_response`; checkpoint
-    /// recovery may request a larger bounded page to include a full quorum
-    /// commit frontier after a restart.
+    /// Bound for one pull-based DAG vertex page (through-round fetch).
     pub(crate) fn dag_vertices_max_response() -> usize {
         env_usize_clamped("KANARI_DAG_VERTICES_MAX_RESPONSE", 64, 1, 64)
-    }
-
-    pub(crate) fn p2p_max_inflight_chunked_payloads() -> usize {
-        env_usize_clamped("KANARI_P2P_MAX_INFLIGHT_CHUNKED_PAYLOADS", 16, 1, 256)
-    }
-
-    pub(crate) fn p2p_max_inflight_chunked_payloads_per_peer() -> usize {
-        env_usize_clamped("KANARI_P2P_MAX_INFLIGHT_CHUNKED_PAYLOADS_PER_PEER", 4, 1, 64)
-    }
-
-    pub(crate) fn p2p_max_concurrent_decompressions() -> usize {
-        env_usize_clamped("KANARI_P2P_MAX_CONCURRENT_DECOMPRESSIONS", 8, 1, 128)
     }
 }
 
@@ -72,18 +53,13 @@ pub(crate) struct NodeConfigFile {
 pub(crate) struct P2pSection {
     pub(crate) channel_capacity: Option<usize>,
     pub(crate) max_concurrent_sync_messages: Option<usize>,
-    pub(crate) dag_vertices_per_response: Option<usize>,
     pub(crate) dag_vertices_max_response: Option<usize>,
-    pub(crate) max_inflight_chunked_payloads: Option<usize>,
-    pub(crate) max_inflight_chunked_payloads_per_peer: Option<usize>,
-    pub(crate) max_concurrent_decompressions: Option<usize>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StorageSection {
     pub(crate) history_retention_checkpoints: Option<u64>,
-    pub(crate) persist_blockchain_json: Option<bool>,
     pub(crate) state_cf_shards: Option<usize>,
 }
 
@@ -121,7 +97,6 @@ pub(crate) struct ConsensusSection {
 #[serde(deny_unknown_fields)]
 pub(crate) struct SyncSection {
     pub(crate) admission_lag: Option<u64>,
-    pub(crate) dag_vertices_per_checkpoint_sync: Option<usize>,
 }
 
 impl NodeConfigFile {
@@ -151,32 +126,12 @@ impl NodeConfigFile {
             self.p2p.max_concurrent_sync_messages.map(|v| v.to_string()),
         );
         push(
-            "KANARI_DAG_VERTICES_PER_RESPONSE",
-            self.p2p.dag_vertices_per_response.map(|v| v.to_string()),
-        );
-        push(
             "KANARI_DAG_VERTICES_MAX_RESPONSE",
             self.p2p.dag_vertices_max_response.map(|v| v.to_string()),
         );
         push(
-            "KANARI_P2P_MAX_INFLIGHT_CHUNKED_PAYLOADS",
-            self.p2p.max_inflight_chunked_payloads.map(|v| v.to_string()),
-        );
-        push(
-            "KANARI_P2P_MAX_INFLIGHT_CHUNKED_PAYLOADS_PER_PEER",
-            self.p2p.max_inflight_chunked_payloads_per_peer.map(|v| v.to_string()),
-        );
-        push(
-            "KANARI_P2P_MAX_CONCURRENT_DECOMPRESSIONS",
-            self.p2p.max_concurrent_decompressions.map(|v| v.to_string()),
-        );
-        push(
             "KANARI_HISTORY_RETENTION_CHECKPOINTS",
             self.storage.history_retention_checkpoints.map(|v| v.to_string()),
-        );
-        push(
-            "KANARI_PERSIST_BLOCKCHAIN_JSON",
-            self.storage.persist_blockchain_json.map(|v| u8::from(v).to_string()),
         );
         push("KANARI_RPC_AUTH_TOKEN", self.rpc.auth_token.clone());
         push(
@@ -219,10 +174,6 @@ impl NodeConfigFile {
             self.consensus.dependency_apply_batch_cap.map(|v| v.to_string()),
         );
         push("KANARI_SYNC_ADMISSION_LAG", self.sync.admission_lag.map(|v| v.to_string()));
-        push(
-            "KANARI_DAG_VERTICES_PER_CHECKPOINT_SYNC",
-            self.sync.dag_vertices_per_checkpoint_sync.map(|v| v.to_string()),
-        );
         push("KANARI_STATE_CF_SHARDS", self.storage.state_cf_shards.map(|v| v.to_string()));
         out
     }

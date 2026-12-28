@@ -10,7 +10,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use kanari_core::engine::GenesisManifest;
-use kanari_core::write_json_pretty_atomically;
+use kanari_core::write_file_atomically;
 use kanari_core::{Checkpoint, genesis_root_for_addresses};
 use kanari_types::address::GenesisAddresses;
 use kanari_types::protocol::{GENESIS_MANIFEST_FORMAT_VERSION, STATE_SCHEMA_VERSION};
@@ -129,7 +129,9 @@ impl GenGenesis {
                 genesis_timestamp_ms,
             };
             let path = self.out_dir.join(format!("{network}-genesis.json"));
-            write_json_pretty_atomically(&path, &manifest)
+            let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+                .context("Failed to encode genesis manifest")?;
+            write_file_atomically(&path, &manifest_bytes)
                 .with_context(|| format!("Failed to write genesis manifest {}", path.display()))?;
             // The atomic writer leaves its sibling lock file behind; the
             // lock is already released, so clean it up.

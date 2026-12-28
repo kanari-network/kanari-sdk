@@ -6,11 +6,11 @@
 //! It includes functions for validating the snapshot format, checking the integrity of the snapshot data, and ensuring that the imported state matches the expected checkpoint and state roots.
 //! These helpers are used to facilitate the creation and restoration of state snapshots, allowing for efficient backup and recovery of the blockchain engine's state.
 use super::{
-    CHECKPOINT_METADATA_JSON_KEY_PREFIX, CHECKPOINT_METADATA_KEY_PREFIX,
-    CHECKPOINT_TRANSACTIONS_KEY_PREFIX, Context, GENESIS_MANIFEST_FORMAT_VERSION, GenesisManifest,
-    PersistentStore, Result, STATE_SCHEMA_VERSION, STATE_SNAPSHOT_FORMAT_VERSION, SnapshotEntry,
-    StateSnapshot, compatible_protocol_version, ensure, env, read_json_file,
-    write_json_pretty_atomically,
+    CHECKPOINT_METADATA_KEY_PREFIX, CHECKPOINT_TRANSACTIONS_KEY_PREFIX, Context,
+    GENESIS_MANIFEST_FORMAT_VERSION, GenesisManifest, PersistentStore, Result,
+    STATE_SCHEMA_VERSION, STATE_SNAPSHOT_FORMAT_VERSION, SnapshotEntry, StateSnapshot,
+    compatible_protocol_version, ensure, env, read_bcs_file, write_bcs_atomically,
+    write_file_atomically,
 };
 
 impl super::BlockchainEngine {
@@ -68,13 +68,13 @@ impl super::BlockchainEngine {
             entries_hash: Self::snapshot_entries_hash(&entries)?,
             entries,
         };
-        write_json_pretty_atomically(path, &snapshot)
+        write_bcs_atomically(path, &snapshot)
             .with_context(|| format!("Failed to write state snapshot {}", path.display()))?;
         Ok(snapshot)
     }
 
     pub fn read_state_snapshot(path: &std::path::Path) -> Result<StateSnapshot> {
-        read_json_file(path).with_context(|| format!("Invalid state snapshot {}", path.display()))
+        read_bcs_file(path).with_context(|| format!("Invalid state snapshot {}", path.display()))
     }
 
     pub fn import_state_snapshot(
@@ -295,21 +295,28 @@ impl super::BlockchainEngine {
         Ok(())
     }
 
-    /// Writes the genesis manifest to a JSON file.
+    /// Writes the genesis manifest to a JSON file. The manifest is an
+    /// external, human-inspectable artifact shared with the `genesis`
+    /// crate tooling, so it stays JSON while all internal formats are BCS.
     pub fn write_genesis_manifest(
         &self,
         path: &std::path::Path,
         network: impl Into<String>,
     ) -> Result<()> {
         let manifest = self.genesis_manifest(network)?;
-        write_json_pretty_atomically(path, &manifest)
+        let bytes =
+            serde_json::to_vec_pretty(&manifest).context("Failed to encode genesis manifest")?;
+        write_file_atomically(path, &bytes)
             .with_context(|| format!("Failed to write genesis manifest {}", path.display()))?;
         Ok(())
     }
 
     /// Reads and parses a genesis manifest from a JSON file.
     pub fn read_genesis_manifest(path: &std::path::Path) -> Result<GenesisManifest> {
-        read_json_file(path).with_context(|| format!("Invalid genesis manifest {}", path.display()))
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("Failed to read genesis manifest {}", path.display()))?;
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("Invalid genesis manifest {}", path.display()))
     }
 
     pub(super) fn prefixed_sequence_key(prefix: &str, sequence: u64) -> Vec<u8> {
@@ -329,9 +336,5 @@ impl super::BlockchainEngine {
 
     pub(super) fn checkpoint_metadata_key(sequence: u64) -> Vec<u8> {
         Self::prefixed_sequence_key(CHECKPOINT_METADATA_KEY_PREFIX, sequence)
-    }
-
-    pub(super) fn checkpoint_metadata_json_key(sequence: u64) -> Vec<u8> {
-        Self::prefixed_sequence_key(CHECKPOINT_METADATA_JSON_KEY_PREFIX, sequence)
     }
 }

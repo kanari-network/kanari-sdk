@@ -18,3 +18,4 @@ hex = { workspace = true }
 kanari-core = { workspace = true }
 kanari-types = { workspace = true }
 move-core-types = { workspace = true }
+serde_json = { workspace = true }

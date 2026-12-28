@@ -165,6 +165,8 @@ checkpoint synchronization for lagging nodes
 
 The node waits for a short transaction gossip window before local checkpoint
 production. This allows authorities to receive the same transaction batch.
+Catch-up (DAG vertices and checkpoints) is pull-based over authority RPC
+endpoints; gossip now carries only transactions and peer advertisements.
 
 Network DAG vertices are consensus metadata. They are stored and deduplicated,
 but they do not directly execute transactions or increment blockchain height.
@@ -192,8 +194,8 @@ flowchart TB
 
     subgraph L2["Node Layer"]
         NODE["kanari-node"]
-        P2P["libp2p gossip<br/>transactions + checkpoints"]
-        SYNC["checkpoint / DAG sync"]
+        P2P["libp2p gossip<br/>transactions + peer info"]
+        SYNC["pull-based sync<br/>DAG vertices + checkpoints via authority RPC"]
         BACKUP["validator backup / restore"]
     end
 

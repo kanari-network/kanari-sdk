@@ -2,10 +2,8 @@ use kanari_core::BlockchainEngine;
 
 use super::{
     configure_consensus_signing_key, configure_engine_environment, load_or_create_p2p_identity,
-    queue_network_message,
 };
 use crate::NetworkMode;
-use crate::p2p::P2PMessage;
 
 /// Restores one process environment variable when the test ends, so tests
 /// that exercise startup configuration cannot leak into each other.
@@ -43,7 +41,8 @@ fn encrypted_p2p_identity_is_stable_across_restart() {
     let second = load_or_create_p2p_identity(temp.path(), "devnet").unwrap();
     assert_eq!(first.public().to_peer_id(), second.public().to_peer_id());
     let stored = std::fs::read(temp.path().join("p2p-identity.key")).unwrap();
-    assert_eq!(stored.first(), Some(&b'{'));
+    // Encrypted identities are BCS-encoded EncryptedData, not JSON.
+    bcs::from_bytes::<kanari_crypto::EncryptedData>(&stored).unwrap();
 
     unsafe {
         std::env::remove_var("KANARI_NODE_IDENTITY_PASSWORD");
@@ -86,13 +85,6 @@ fn mainnet_rejects_plaintext_consensus_key_file() {
     unsafe {
         std::env::remove_var("KANARI_NETWORK");
     }
-}
-
-#[test]
-fn bounded_outgoing_queue_applies_backpressure() {
-    let (sender, _receiver) = tokio::sync::mpsc::channel(1);
-    assert!(queue_network_message(&sender, P2PMessage::CheckpointRequest(1, 1), "first"));
-    assert!(!queue_network_message(&sender, P2PMessage::CheckpointRequest(2, 2), "full"));
 }
 
 #[test]

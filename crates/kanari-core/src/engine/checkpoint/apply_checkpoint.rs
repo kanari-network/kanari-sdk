@@ -375,7 +375,7 @@ impl BlockchainEngine {
     /// Helper: Common steps for finalizing Checkpoint to database
     fn finalize_checkpoint(
         &self,
-        checkpoint: Checkpoint,
+        mut checkpoint: Checkpoint,
         mut new_state: StateManager,
         validate_supply: bool,
     ) -> Result<()> {
@@ -393,13 +393,23 @@ impl BlockchainEngine {
             );
         }
         let checkpoint_sequence = checkpoint.sequence;
+        // Sui-style quorum certificate: the producing validator signs the
+        // checkpoint hash before anything is persisted, so the signature is
+        // part of the committed metadata peers later verify. Passive
+        // fullnodes (no signing key) keep the signatures they pulled.
+        if let Some(signing_key) = &self.consensus_signing_key {
+            use ed25519_dalek::Signer as _;
+            let hash = checkpoint.hash()?;
+            let signature = signing_key.sign(&hash);
+            checkpoint.signatures.insert(self.authority_id.clone(), signature.to_vec());
+        }
         let profile = Self::env_flag_enabled("KANARI_CHECKPOINT_FINALIZE_PROFILE");
         let started_at = std::time::Instant::now();
         let inspected_at = std::time::Instant::now();
         let has_module_publish =
             Self::transactions_include_module_publish(&checkpoint.transactions);
         let inline_checkpoint_metadata = self.persistent_store.as_ref().is_some_and(|store| {
-            !Self::persist_blockchain_json_snapshot_enabled(store)
+            !Self::persist_blockchain_bcs_snapshot_enabled(store)
                 && Self::history_retention_checkpoints().is_none()
         });
         // End-of-epoch candidate for this checkpoint, computed purely

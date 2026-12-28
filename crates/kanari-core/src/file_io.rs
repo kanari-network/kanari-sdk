@@ -3,18 +3,18 @@
 
 //! File I/O utilities for Kanari.
 //!
-//! This module provides functions for reading and writing files atomically, ensuring that file operations are safe and consistent across processes. It includes functionality for locking files, creating temporary files, and replacing files in a way that avoids exposing partially written data. Additionally, it provides utilities for serializing and deserializing JSON data to and from files.
+//! This module provides functions for reading and writing files atomically, ensuring that file operations are safe and consistent across processes. It includes functionality for locking files, creating temporary files, and replacing files in a way that avoids exposing partially written data. Additionally, it provides utilities for serializing and deserializing BCS data to and from files.
 //!  
 //! The main functions provided in this module are:
 //! - `write_file_atomically`: Writes raw bytes to a file atomically.
-//! - `write_json_pretty_atomically`: Serializes a value as pretty JSON and writes it to a file atomically.
-//! - `read_json_file`: Reads and deserializes a JSON file into a specified type.
+//! - `write_bcs_atomically`: Serializes a value as BCS and writes it to a file atomically.
+//! - `read_bcs_file`: Reads and deserializes a BCS file into a specified type.
 //!
 //! The module also handles platform-specific differences in file operations, such as replacing files on Windows versus Unix-like systems, and provides mechanisms for synchronizing file writes to ensure data integrity.
 use anyhow::{Context, Result};
 use fs2::FileExt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -168,17 +168,15 @@ pub fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {
     write_file_atomically_with(path, |file| file.write_all(contents).map_err(Into::into))
 }
 
-/// Serializes a value as readable JSON and stores it atomically.
-pub fn write_json_pretty_atomically<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
-    write_file_atomically_with(path, |file| {
-        serde_json::to_writer_pretty(file, value).map_err(Into::into)
-    })
+/// Serializes a value as BCS and stores it atomically.
+pub fn write_bcs_atomically<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
+    let bytes = bcs::to_bytes(value).context("Failed to encode BCS value")?;
+    write_file_atomically(path, &bytes)
 }
 
-/// Reads and deserializes a JSON file with consistent file-path context.
-pub fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let file =
-        File::open(path).with_context(|| format!("Failed to read JSON file {}", path.display()))?;
-    serde_json::from_reader(BufReader::new(file))
-        .with_context(|| format!("Invalid JSON file {}", path.display()))
+/// Reads and deserializes a BCS file with consistent file-path context.
+pub fn read_bcs_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let bytes =
+        fs::read(path).with_context(|| format!("Failed to read BCS file {}", path.display()))?;
+    bcs::from_bytes(&bytes).with_context(|| format!("Invalid BCS file {}", path.display()))
 }

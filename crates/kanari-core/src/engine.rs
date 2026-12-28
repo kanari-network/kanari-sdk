@@ -6,7 +6,7 @@
 //! `kanari-core` provides the central [`BlockchainEngine`] that ties together the Move VM runtime, persistent state management, transaction mempool, parallel execution, and DAG-based consensus. It also exports the [`blockchain::Blockchain`] state machine, [`Checkpoint`] consensus types, and atomic file-I/O utilities.
 use crate::blockchain::Blockchain;
 use crate::consensus::Checkpoint;
-use crate::file_io::{read_json_file, write_json_pretty_atomically};
+use crate::file_io::{read_bcs_file, write_bcs_atomically, write_file_atomically};
 use ahash::AHashMap;
 use anyhow::{Context, Result, ensure};
 use kanari_adapter::changeset::{ChangeSet, CreatedObject, StateAccessSet};
@@ -85,21 +85,19 @@ fn compatible_protocol_version(manifest: &str, local: &str) -> bool {
 // Protocol bounds and format versions are owned by `kanari-types` and
 // re-exported here to keep the existing `kanari_core` public API stable.
 pub use kanari_types::protocol::{
-    AUTO_NATIVE_TRANSFER_OUTPUT_PARTS, BLOCKCHAIN_JSON_KEY, BLOCKCHAIN_KEY,
-    CHECKPOINT_METADATA_JSON_KEY_PREFIX, CHECKPOINT_METADATA_KEY_PREFIX,
+    AUTO_NATIVE_TRANSFER_OUTPUT_PARTS, BLOCKCHAIN_KEY, CHECKPOINT_METADATA_KEY_PREFIX,
     CHECKPOINT_TRANSACTIONS_KEY_PREFIX, DAG_CHAIN_ID, DAG_CLEANUP_INTERVAL_SECS,
-    DEFAULT_AUTHORITY_ID, DEFAULT_DAG_VERTICES_PER_CHECKPOINT_SYNC,
-    DEFAULT_DEPENDENCY_APPLY_BATCH_CAP, DEFAULT_MAX_DAG_VERTEX_TXS_PER_HOT_OBJECT,
-    DEFAULT_MAX_OWNED_FAST_CHECKPOINT_TRANSACTIONS, DEFAULT_MAX_RUNTIME_WORKERS,
-    DEFAULT_MAX_SNAPSHOT_ENTRIES, DEFAULT_NETWORK, DEFAULT_OWNED_FASTPATH_AUDIT_INTERVAL,
-    DEFAULT_PROOF_CACHE_CAPACITY, DEFAULT_SYNC_ADMISSION_LAG, GENESIS_MANIFEST_FORMAT_VERSION,
-    HISTORY_PERSISTED_THROUGH_KEY, HISTORY_PRUNED_THROUGH_KEY, MAX_DAG_VERTEX_TRANSACTION_BYTES,
-    MAX_DAG_VERTEX_TRANSACTIONS, MAX_DAG_VERTICES_PER_CHECKPOINT_SYNC, MAX_MEMPOOL_BYTES,
-    MAX_MEMPOOL_SIZE, MAX_PENDING_PER_PRIMARY_ACCESS_LANE, MAX_PENDING_PER_SENDER,
-    MAX_PERSISTED_RECENT_TX_HASHES, MAX_QUERY_RESULTS, MAX_REMOTE_SNAPSHOT_ENTRIES,
-    MAX_RETAINED_BLOCKS, MAX_RETAINED_TX_HASHES, MAX_RUNTIME_WORKERS, MAX_SYNC_VERTEX_JSON_BYTES,
-    MAX_TRANSACTION_BYTES, MAX_TRANSACTION_GAS_LIMIT, MAX_TRANSACTION_OBJECTS,
-    MIN_DAG_VERTICES_PER_CHECKPOINT_SYNC, NANOS_PER_MILLISECOND, NATIVE_TRANSFER_OUTPUT_ID_DOMAIN,
+    DEFAULT_AUTHORITY_ID, DEFAULT_DEPENDENCY_APPLY_BATCH_CAP,
+    DEFAULT_MAX_DAG_VERTEX_TXS_PER_HOT_OBJECT, DEFAULT_MAX_OWNED_FAST_CHECKPOINT_TRANSACTIONS,
+    DEFAULT_MAX_RUNTIME_WORKERS, DEFAULT_MAX_SNAPSHOT_ENTRIES, DEFAULT_NETWORK,
+    DEFAULT_OWNED_FASTPATH_AUDIT_INTERVAL, DEFAULT_PROOF_CACHE_CAPACITY,
+    DEFAULT_SYNC_ADMISSION_LAG, GENESIS_MANIFEST_FORMAT_VERSION, HISTORY_PERSISTED_THROUGH_KEY,
+    HISTORY_PRUNED_THROUGH_KEY, MAX_DAG_VERTEX_TRANSACTION_BYTES, MAX_DAG_VERTEX_TRANSACTIONS,
+    MAX_MEMPOOL_BYTES, MAX_MEMPOOL_SIZE, MAX_PENDING_PER_PRIMARY_ACCESS_LANE,
+    MAX_PENDING_PER_SENDER, MAX_PERSISTED_RECENT_TX_HASHES, MAX_QUERY_RESULTS,
+    MAX_REMOTE_SNAPSHOT_ENTRIES, MAX_RETAINED_BLOCKS, MAX_RETAINED_TX_HASHES, MAX_RUNTIME_WORKERS,
+    MAX_SYNC_VERTEX_JSON_BYTES, MAX_TRANSACTION_BYTES, MAX_TRANSACTION_GAS_LIMIT,
+    MAX_TRANSACTION_OBJECTS, NANOS_PER_MILLISECOND, NATIVE_TRANSFER_OUTPUT_ID_DOMAIN,
     PENDING_CHECKPOINT_COMMIT_KEY, RECENT_TRANSACTION_HASHES_KEY, STATE_SCHEMA_VERSION,
     STATE_SNAPSHOT_FORMAT_VERSION, TX_INDEX_KEY_PREFIX, TX_PAYLOAD_KEY_PREFIX,
 };
@@ -187,16 +185,6 @@ pub use produce_dag_vertex::{
     CheckpointInfo, CheckpointProductionInfo, DagEngine, DagProductionPolicy, DagVertex,
 };
 pub use runtime_guards::{RuntimeGuardConfig, RuntimeHealthReport};
-
-/// Checkpoint data exchanged during sync, including the checkpoint itself
-/// and the DAG vertices needed to reproduce the local commit.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CheckpointSyncData {
-    pub checkpoint: Checkpoint,
-    /// Signed native Mysticeti vertices needed to reproduce the local commit.
-    #[serde(default)]
-    pub dag_vertices: Vec<DagVertex>,
-}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PersistedTransactionLocation {

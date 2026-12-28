@@ -45,6 +45,13 @@ pub struct Checkpoint {
     /// Hash schema version. Older persisted checkpoints deserialize as version 0.
     #[serde(default)]
     pub hash_version: u8,
+    /// Authority signatures over [`Checkpoint::hash`] (authority id ->
+    /// ed25519 signature), collected Sui-style: a passive fullnode only
+    /// applies a pulled checkpoint once a quorum (>2/3 of the committee)
+    /// has signed its hash. Signing never feeds back into the hash itself.
+    /// Empty on genesis and on checkpoints produced before this field.
+    #[serde(default)]
+    pub signatures: std::collections::BTreeMap<String, Vec<u8>>,
 }
 
 impl Checkpoint {
@@ -70,6 +77,7 @@ impl Checkpoint {
             state_root,
             timestamp,
             prev_checkpoint_hash,
+            signatures: std::collections::BTreeMap::new(),
         }
     }
 
@@ -177,6 +185,7 @@ impl Checkpoint {
             // timestamp-independent, so this changes neither.
             timestamp: genesis_timestamp_ms(),
             prev_checkpoint_hash: vec![0u8; 32],
+            signatures: std::collections::BTreeMap::new(),
         }
     }
 }

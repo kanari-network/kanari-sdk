@@ -13,30 +13,15 @@ use kanari_rpc_api::{
 };
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::transaction::{ObjectOwnerKind, ObjectRef};
-use log::info;
 use std::sync::RwLockReadGuard;
 
 use super::{
-    AccountAddress, Context, CreatedObject, DEFAULT_DAG_VERTICES_PER_CHECKPOINT_SYNC,
-    DEFAULT_MAX_SNAPSHOT_ENTRIES, GAS_COIN, KanariUnwrapExt, MAX_DAG_VERTICES_PER_CHECKPOINT_SYNC,
-    MAX_REMOTE_SNAPSHOT_ENTRIES, MIN_DAG_VERTICES_PER_CHECKPOINT_SYNC, Result, StateManager,
-    decode_hex_exact,
+    AccountAddress, Context, CreatedObject, DEFAULT_MAX_SNAPSHOT_ENTRIES, GAS_COIN,
+    KanariUnwrapExt, MAX_REMOTE_SNAPSHOT_ENTRIES, Result, StateManager, decode_hex_exact,
 };
-use crate::{BlockchainEngine, Checkpoint, CheckpointSyncData};
+use crate::{BlockchainEngine, Checkpoint};
 
 impl BlockchainEngine {
-    fn dag_vertices_per_checkpoint_sync() -> usize {
-        // Checkpoint sync is sequential, so the receiver normally already has
-        // the previous round. Crash/restart catch-up can be further behind and
-        // needs enough signed Mysticeti evidence to rebuild the local DAG.
-        kanari_types::env::env_usize_clamped(
-            "KANARI_DAG_VERTICES_PER_CHECKPOINT_SYNC",
-            DEFAULT_DAG_VERTICES_PER_CHECKPOINT_SYNC,
-            MIN_DAG_VERTICES_PER_CHECKPOINT_SYNC,
-            MAX_DAG_VERTICES_PER_CHECKPOINT_SYNC,
-        )
-    }
-
     /// Returns the current SMT (Sparse Merkle Tree) status with optional diagnostics.
     ///
     /// An audit recomputes the canonical state root from live state and
@@ -596,6 +581,7 @@ impl BlockchainEngine {
             object_changes,
             object_graph_edges,
             vertices: checkpoint.vertices.iter().map(hex::encode).collect(),
+            signatures: checkpoint.signatures.clone(),
         }
     }
 
@@ -643,18 +629,6 @@ impl BlockchainEngine {
             .map(Self::full_block_data_from_checkpoint)
     }
 
-    /// Returns checkpoint sync data including DAG vertices for a given sequence.
-    pub fn get_checkpoint_sync(&self, sequence: u64) -> Result<Option<CheckpointSyncData>> {
-        let Some(checkpoint) = self.get_checkpoint_cloned("get_checkpoint_sync", sequence) else {
-            return Ok(None);
-        };
-        let dag_vertices = self.dag_vertices_for_checkpoint_sync(
-            &checkpoint.vertices,
-            Self::dag_vertices_per_checkpoint_sync(),
-        )?;
-        Ok(Some(CheckpointSyncData { checkpoint, dag_vertices }))
-    }
-
     /// Returns the hash of a checkpoint at the given sequence, or None if not found.
     pub fn checkpoint_hash(&self, sequence: u64) -> Result<Option<Vec<u8>>> {
         let chain = self.blockchain_read_for_query("checkpoint_hash");
@@ -694,40 +668,6 @@ impl BlockchainEngine {
             transactions: full_block.transactions.clone(),
             events: full_block.events.clone(),
         })
-    }
-
-    /// Syncs a checkpoint from provided data, verifying consistency with local state.
-    pub fn sync_checkpoint_from_data(&self, checkpoint_data: &CheckpointSyncData) -> Result<()> {
-        let stats = self.try_get_stats()?;
-        let checkpoint = &checkpoint_data.checkpoint;
-        info!(
-            "[SYNC] Attempting to sync checkpoint #{} (our height: {})",
-            checkpoint.sequence, stats.height
-        );
-
-        if checkpoint.sequence <= stats.height {
-            let Some(local) = self.get_checkpoint_sync(checkpoint.sequence)? else {
-                // Already committed but evicted from the retained window:
-                // there is nothing to compare and nothing to apply, so a peer
-                // rebroadcasting it is a no-op, not an error.
-                log::debug!(
-                    "[SYNC] Checkpoint #{} already committed (evicted from window); ignoring",
-                    checkpoint.sequence
-                );
-                return Ok(());
-            };
-            anyhow::ensure!(
-                local.checkpoint.hash()? == checkpoint.hash()?,
-                "Conflicting checkpoint #{}",
-                checkpoint.sequence
-            );
-            return Ok(());
-        }
-
-        anyhow::bail!(
-            "Checkpoint #{} has not been committed by the local Mysticeti DAG; apply its signed DAG evidence first",
-            checkpoint.sequence
-        )
     }
 
     /// Executes a read-only view function and returns its result as JSON.

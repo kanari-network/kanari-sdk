@@ -37,7 +37,7 @@ use mysticeti_dag::{
     storage::Storage as MysticetiStorage,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -48,10 +48,7 @@ use kanari_types::event::Event;
 use kanari_types::hash::blake3;
 use kanari_types::transaction::SignedTransaction;
 
-use super::{
-    BlockchainEngine, DAG_CHAIN_ID, DAG_CLEANUP_INTERVAL_SECS, DEFAULT_MAX_SNAPSHOT_ENTRIES,
-    MAX_SYNC_VERTEX_JSON_BYTES, NANOS_PER_MILLISECOND,
-};
+use super::{BlockchainEngine, DAG_CHAIN_ID, DAG_CLEANUP_INTERVAL_SECS, NANOS_PER_MILLISECOND};
 
 // ---------------------------------------------------------------------------
 // Kanari-specific DAG transport type
@@ -60,7 +57,7 @@ use super::{
 /// A DAG vertex for network transport.
 ///
 /// This is a kanari-specific type that carries kanari [`SignedTransaction`]s
-/// so they can be serialised (JSON) and exchanged over gossip.  The core DAG
+/// so they can be serialised (BCS) and exchanged over gossip.  The core DAG
 /// engine inside `DagEngine` uses `mysticeti_dag::Block` directly.
 ///
 /// Each parent entry is `(author_hex_id, digest)` — the authority ID of the
@@ -77,7 +74,7 @@ pub struct DagVertex {
     pub transactions: Arc<[SignedTransaction]>,
     pub timestamp: u64,
     pub signature: Vec<u8>,
-    /// Canonical bincode encoding of the signed native Mysticeti block.
+    /// Canonical serialized encoding of the signed native Mysticeti block.
     #[serde(default)]
     pub native_block: Vec<u8>,
     #[serde(skip)]
@@ -111,12 +108,12 @@ impl DagVertex {
         }
     }
 
-    /// Cache the exact JSON representation once. The field is `#[serde(skip)]`,
+    /// Cache the exact BCS representation once. The field is `#[serde(skip)]`,
     /// so serializing the vertex to populate it cannot recurse, and sync/size
     /// checks can reuse the bytes instead of re-encoding the whole vertex.
     fn cache_serialized_bytes(&mut self) -> anyhow::Result<()> {
         if self.cached_serialized_data.is_none() {
-            self.cached_serialized_data = Some(serde_json::to_vec(&*self)?);
+            self.cached_serialized_data = Some(bcs::to_bytes(&*self)?);
         }
         Ok(())
     }
@@ -985,42 +982,6 @@ impl DagEngine {
         });
     }
 
-    /// Returns vertices across all authorities for DAG synchronization, up to the given limit.
-    ///
-    /// Iterates from the newest round downward and stops once `limit` vertices
-    /// are collected, avoiding an unbounded full-history scan that can OOM a
-    /// remote peer on sync.
-    pub fn vertices_for_sync(&self, limit: usize) -> Result<Vec<DagVertex>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-
-        let state = lock_read(&self.state);
-        let reader = state.mysticeti.core.block_reader();
-        let highest_round = reader.highest_round();
-        let mut vertices = Vec::with_capacity(limit.min(DEFAULT_MAX_SNAPSHOT_ENTRIES));
-        // Walk newest rounds first so we serve recent evidence without scanning
-        // the entire DAG history. `vertices_through_round_for_sync` already
-        // demonstrates this bounded pattern; reuse it here.
-        for round in (1..=highest_round).rev() {
-            let mut blocks = reader.get_blocks_by_round(round);
-            blocks.sort_by_key(|block| block.author().index());
-            for block in blocks {
-                vertices.push(state.mysticeti.block_to_vertex(&block).with_context(|| {
-                    format!("Failed to convert Mysticeti block from round {round} for DAG sync")
-                })?);
-                if vertices.len() == limit {
-                    break;
-                }
-            }
-            if vertices.len() == limit {
-                break;
-            }
-        }
-        Self::sort_vertices_for_sync(&mut vertices);
-        Ok(vertices)
-    }
-
     /// Return a bounded, parent-first slice ending at `target_round`.
     ///
     /// A rejoin request names the round it is missing. Serving the newest local
@@ -1053,146 +1014,6 @@ impl DagEngine {
                 break;
             }
         }
-        Self::sort_vertices_for_sync(&mut vertices);
-        Ok(vertices)
-    }
-
-    /// Return parent rounds that are still absent from Mysticeti's
-    /// authoritative block store. This lets checkpoint catch-up request the
-    /// next ancestry page instead of repeatedly requesting buffered roots.
-    #[must_use]
-    pub fn missing_parent_rounds_for_sync(&self, vertices: &[DagVertex]) -> Vec<u64> {
-        let state = lock_read(&self.state);
-        let reader = state.mysticeti.core.block_reader();
-        let mut missing = BTreeSet::new();
-
-        for vertex in vertices {
-            for (_, parent_round, parent_id) in &vertex.parents {
-                if *parent_round == 0 {
-                    continue;
-                }
-                let present = reader
-                    .get_blocks_by_round(*parent_round)
-                    .iter()
-                    .any(|block| mysticeti_reference_to_vertex_id(block.reference()) == *parent_id);
-                if !present {
-                    missing.insert(*parent_round);
-                }
-            }
-        }
-
-        missing.into_iter().collect()
-    }
-
-    /// Return the exact checkpoint vertices plus every available non-genesis
-    /// parent required to inject them into Mysticeti. Roots are resolved from
-    /// the retained Mysticeti block store; parents are then resolved by their
-    /// explicit round/id references rather than silently omitted.
-    pub fn checkpoint_vertices_for_sync(
-        &self,
-        checkpoint_vertices: &[[u8; 32]],
-        limit: usize,
-    ) -> Result<Vec<DagVertex>> {
-        if checkpoint_vertices.is_empty() {
-            return Ok(Vec::new());
-        }
-        anyhow::ensure!(limit > 0, "Checkpoint DAG sync limit must be non-zero");
-
-        let state = lock_read(&self.state);
-        let reader = state.mysticeti.core.block_reader();
-        let highest_round = reader.highest_round();
-
-        // Resolve each checkpoint vertex by scanning rounds downward (newest
-        // first), bounded by highest_round. Do NOT build an unbounded map of
-        // all vertices in the store — that OOMs remote peers on sync.
-        let mut pending = VecDeque::with_capacity(checkpoint_vertices.len());
-        let checkpoint_roots = checkpoint_vertices.iter().copied().collect::<HashSet<_>>();
-        for vertex_id in checkpoint_vertices {
-            let mut found = None;
-            for round in (1..=highest_round).rev() {
-                for block in reader.get_blocks_by_round(round) {
-                    if mysticeti_reference_to_vertex_id(block.reference()) == *vertex_id {
-                        found = Some(state.mysticeti.block_to_vertex(&block).with_context(|| {
-                            format!(
-                                "Failed to convert Mysticeti block from round {round} for checkpoint sync vertex {}",
-                                hex::encode(vertex_id)
-                            )
-                        })?);
-                        break;
-                    }
-                }
-                if found.is_some() {
-                    break;
-                }
-            }
-            let vertex = found.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Checkpoint DAG vertex {} is missing from retained Mysticeti block store (highest_round={}); use snapshot recovery",
-                    hex::encode(vertex_id),
-                    highest_round
-                )
-            })?;
-            pending.push_back(vertex);
-        }
-
-        let mut closure = BTreeMap::new();
-        let mut encoded_bytes = 0usize;
-        let mut truncated = false;
-        while let Some(vertex) = pending.pop_front() {
-            if closure.contains_key(&vertex.id) {
-                continue;
-            }
-            if closure.len() >= limit {
-                truncated = true;
-                break;
-            }
-            let vertex_bytes = match &vertex.cached_serialized_data {
-                Some(bytes) => bytes.len(),
-                None => serde_json::to_vec(&vertex)
-                    .context("Failed to size DAG vertex for checkpoint sync")?
-                    .len(),
-            };
-            if !checkpoint_roots.contains(&vertex.id)
-                && encoded_bytes.saturating_add(vertex_bytes) > MAX_SYNC_VERTEX_JSON_BYTES
-            {
-                truncated = true;
-                break;
-            }
-            for (parent_author, parent_round, parent_id) in &vertex.parents {
-                // Mysticeti genesis references are implicit and are never sent as
-                // network blocks.
-                if *parent_round == 0 || closure.contains_key(parent_id) {
-                    continue;
-                }
-                let parent = reader
-                    .get_blocks_by_round(*parent_round)
-                    .into_iter()
-                    .find(|block| mysticeti_reference_to_vertex_id(block.reference()) == *parent_id)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Missing DAG parent {} for checkpoint vertex {}",
-                            hex::encode(parent_id),
-                            hex::encode(vertex.id)
-                        )
-                    })?;
-                let parent_vertex = state.mysticeti.block_to_vertex(&parent)?;
-                anyhow::ensure!(
-                    &parent_vertex.author == parent_author,
-                    "DAG parent author mismatch for {}",
-                    hex::encode(parent_id)
-                );
-                pending.push_back(parent_vertex);
-            }
-            encoded_bytes = encoded_bytes.saturating_add(vertex_bytes);
-            closure.insert(vertex.id, vertex);
-        }
-        if truncated {
-            log::warn!(
-                "Checkpoint DAG parent closure exceeded sync limit {limit}; sending the newest bounded evidence and relying on the receiver's verified Mysticeti parent store"
-            );
-        }
-
-        let mut vertices = closure.into_values().collect::<Vec<_>>();
         Self::sort_vertices_for_sync(&mut vertices);
         Ok(vertices)
     }

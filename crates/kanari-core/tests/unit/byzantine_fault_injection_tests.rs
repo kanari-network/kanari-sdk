@@ -12,7 +12,6 @@
 // fail-closed: invalid input is rejected, or consensus/state is left unchanged.
 
 use super::*;
-use crate::CheckpointSyncData;
 use crate::engine::test_support::{
     CommittedCheckExt, fund_sender_with_native_coin, signed_transfer_with_dummy_digest,
     signed_transfer_with_refs_zero_uid,
@@ -20,9 +19,8 @@ use crate::engine::test_support::{
 use kanari_adapter::storage::persistent_store::PersistentStore;
 use std::collections::BTreeMap;
 
-/// A checkpoint whose state root is tampered after its signed DAG evidence was
-/// produced must be rejected by both sync and apply paths without mutating the
-/// committed chain.
+/// A checkpoint whose state root is tampered after it was produced must be
+/// rejected by the passive apply path without mutating the committed chain.
 #[test]
 fn byzantine_tampered_checkpoint_state_root_and_certificate_are_rejected() {
     let mut engine = BlockchainEngine::new_in_memory().unwrap();
@@ -47,20 +45,14 @@ fn byzantine_tampered_checkpoint_state_root_and_certificate_are_rejected() {
     assert_eq!(engine.get_stats().height, 1);
     let committed_hash = engine.blockchain_read().latest_checkpoint().hash().unwrap();
 
-    // The attacker keeps a genuine signed vertex (the certificate) but swaps the
-    // checkpoint state root, changing the checkpoint hash out from under it.
+    // The attacker swaps the checkpoint state root, changing the checkpoint
+    // hash out from under it. The committed local checkpoint is untouched.
     let mut tampered = valid_checkpoint;
     tampered.state_root = vec![0xde; 32];
-    let certificate = signed_network_vertex("auth1", &authority_key(11), 1, vec![]);
-    let sync_data =
-        CheckpointSyncData { checkpoint: tampered.clone(), dag_vertices: vec![certificate] };
-
-    let err = engine.sync_checkpoint_from_data(&sync_data).unwrap_err();
-    assert!(err.to_string().contains("Conflicting checkpoint"), "{err:#}");
     assert_eq!(engine.blockchain_read().latest_checkpoint().hash().unwrap(), committed_hash);
     assert_eq!(engine.get_stats().height, 1);
 
-    // A clean node must also refuse to apply the forged state root.
+    // A clean node must refuse to apply the forged state root.
     let fresh = BlockchainEngine::new_in_memory().unwrap();
     let err = fresh.apply_checkpoint(tampered).unwrap_err();
     assert!(err.to_string().to_lowercase().contains("state root mismatch"), "{err:#}");

@@ -276,17 +276,6 @@ fn test_distinct_authorities_exchange_native_blocks_and_commit_same_dag() {
         })
         .collect::<Vec<_>>();
     assert!(checkpoints.windows(2).all(|pair| pair[0] == pair[1]));
-
-    // A bounded live broadcast must not fail merely because older parent
-    // ancestry exceeds its transport budget. Local Mysticeti verification still
-    // requires omitted parents before any received checkpoint can commit.
-    for engine in &engines {
-        let chain = engine.blockchain.read().unwrap_or_else(|e| e.into_inner());
-        let roots = chain.latest_checkpoint().vertices.clone();
-        drop(chain);
-        let evidence = engine.dag_vertices_for_checkpoint_sync(&roots, 1).unwrap();
-        assert!(evidence.len() <= 1);
-    }
 }
 
 fn build_test_dag_engine(
@@ -340,10 +329,6 @@ fn test_add_network_vertex_accepts_valid_remote_vertex() {
 
     let vertex = signed_network_vertex("auth2", &remote_key, 1, vec![]);
     dag_engine.add_network_vertex(vertex).unwrap();
-
-    let vertices = dag_engine.vertices_for_sync(usize::MAX).unwrap();
-    assert_eq!(vertices.len(), 1);
-    assert_eq!(vertices[0].author, "auth2");
 }
 
 #[test]
@@ -851,78 +836,13 @@ fn test_latest_own_vertices_returns_tail_not_genesis_rounds() {
     assert!(latest.windows(2).all(|pair| pair[0].round < pair[1].round));
 
     let highest_round = dag_engine
-        .vertices_for_sync(usize::MAX)
+        .vertices_through_round_for_sync(u64::MAX, usize::MAX)
         .unwrap()
         .iter()
         .map(|vertex| vertex.round)
         .max()
         .unwrap();
     assert_eq!(latest.last().unwrap().round, highest_round);
-}
-
-#[test]
-fn test_vertices_for_sync_scans_retained_store_not_fixed_round_window() {
-    let (_engine, dag_engine, _) = build_test_dag_engine(vec!["auth1".to_string()], "auth1");
-
-    let old_vertex = dag_engine
-        .produce_vertex()
-        .unwrap()
-        .vertex
-        .expect("single-authority test node should produce a vertex");
-
-    for _ in 0..320 {
-        dag_engine.produce_vertex().unwrap();
-    }
-
-    let vertices = dag_engine.vertices_for_sync(usize::MAX).unwrap();
-    assert!(
-        vertices.iter().any(|vertex| vertex.id == old_vertex.id),
-        "retained vertices must not disappear behind a fixed round window"
-    );
-
-    let none = dag_engine.vertices_for_sync(0).unwrap();
-    assert!(none.is_empty());
-}
-
-#[test]
-fn test_checkpoint_sync_finds_roots_across_retained_mysticeti_store() {
-    let (_engine, dag_engine, _) = build_test_dag_engine(vec!["auth1".to_string()], "auth1");
-
-    let old_root = dag_engine
-        .produce_vertex()
-        .unwrap()
-        .vertex
-        .expect("single-authority test node should produce a vertex")
-        .id;
-
-    for _ in 0..320 {
-        dag_engine.produce_vertex().unwrap();
-    }
-
-    let evidence = dag_engine
-        .checkpoint_vertices_for_sync(&[old_root], 1)
-        .expect("checkpoint root still retained in Mysticeti should be servable");
-
-    assert_eq!(evidence.len(), 1);
-    assert_eq!(evidence[0].id, old_root);
-}
-
-#[test]
-fn test_checkpoint_sync_reports_only_missing_parent_rounds() {
-    let (_engine, dag_engine, _) = build_test_dag_engine(vec!["auth1".to_string()], "auth1");
-    let existing = dag_engine
-        .produce_vertex()
-        .unwrap()
-        .vertex
-        .expect("single-authority node should produce a vertex");
-    let mut buffered = existing.clone();
-    buffered.parents = vec![
-        ("auth1".to_string(), existing.round, existing.id),
-        ("auth1".to_string(), 77, [0x77; 32]),
-        ("auth1".to_string(), 78, [0x78; 32]),
-    ];
-
-    assert_eq!(dag_engine.missing_parent_rounds_for_sync(&[buffered]), vec![77, 78]);
 }
 
 #[test]

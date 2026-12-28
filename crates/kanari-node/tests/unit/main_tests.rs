@@ -114,7 +114,7 @@ fn existing_consensus_seed_encrypts_without_key_rotation() {
 
     encrypt_existing_consensus_key(&input, &output, false).unwrap();
     let encrypted: kanari_crypto::EncryptedData =
-        serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+        bcs::from_bytes(&std::fs::read(output).unwrap()).unwrap();
     let decrypted =
         kanari_crypto::decrypt_string(&encrypted, "migration regression password").unwrap();
     assert_eq!(decrypted, seed);
@@ -125,11 +125,7 @@ fn existing_consensus_seed_encrypts_without_key_rotation() {
 }
 
 #[test]
-fn authorities_file_parses_json_and_separated_forms() {
-    assert_eq!(
-        parse_authorities_text(r#"["0x1", "0x2", "0x3"]"#).unwrap(),
-        vec!["0x1".to_string(), "0x2".to_string(), "0x3".to_string()]
-    );
+fn authorities_file_parses_separated_forms() {
     assert_eq!(
         parse_authorities_text("0x1,0x2\n0x3").unwrap(),
         vec!["0x1".to_string(), "0x2".to_string(), "0x3".to_string()]
@@ -144,8 +140,6 @@ fn authorities_file_parses_json_and_separated_forms() {
         parse_authorities_text("0x1,0x1,0x2").unwrap(),
         vec!["0x1".to_string(), "0x2".to_string()]
     );
-    // Malformed JSON is rejected instead of being re-split into garbage ids.
-    assert!(parse_authorities_text(r#"["0x1", 3]"#).is_err());
     assert!(parse_authorities_text("   ").is_err());
 }
 

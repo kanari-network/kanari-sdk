@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::consensus::Checkpoint;
 use crate::engine::test_support::{fund_account_with_coin, signed_zero_uid_transfer};
-use crate::{CheckpointSyncData, consensus::Checkpoint};
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::coin::CoinModule;
 use kanari_types::gas_coin::GAS_COIN;
@@ -193,13 +193,13 @@ fn state_snapshot_rejects_untrusted_checkpoint_hash_before_import() {
 fn state_snapshot_rejects_tampered_entries_before_import() {
     let source = BlockchainEngine::new_in_memory().unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let snapshot_path = directory.path().join("snapshot.json");
+    let snapshot_path = directory.path().join("snapshot.bcs");
     let target_dir = directory.path().join("node5");
     let _ = source.export_state_snapshot(&snapshot_path, "devnet").unwrap();
 
     let mut snapshot = BlockchainEngine::read_state_snapshot(&snapshot_path).unwrap();
     snapshot.entries[0].value.push('0');
-    std::fs::write(&snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    std::fs::write(&snapshot_path, bcs::to_bytes(&snapshot).unwrap()).unwrap();
 
     let error =
         BlockchainEngine::import_trusted_state_snapshot(&snapshot_path, &target_dir, "devnet")
@@ -211,8 +211,8 @@ fn state_snapshot_rejects_tampered_entries_before_import() {
 fn state_snapshot_failed_post_write_verification_cleans_target_dir() {
     let source = BlockchainEngine::new_in_memory().unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let snapshot_path = directory.path().join("snapshot.json");
-    let bad_snapshot_path = directory.path().join("snapshot-bad-hash.json");
+    let snapshot_path = directory.path().join("snapshot.bcs");
+    let bad_snapshot_path = directory.path().join("snapshot-bad-hash.bcs");
     let target_dir = directory.path().join("node5");
     let exported = source.export_state_snapshot(&snapshot_path, "devnet").unwrap();
 
@@ -220,7 +220,7 @@ fn state_snapshot_failed_post_write_verification_cleans_target_dir() {
     // self-consistent, so the mismatch is caught by post-write verification.
     let mut snapshot = BlockchainEngine::read_state_snapshot(&snapshot_path).unwrap();
     snapshot.checkpoint_hash = "0xdeadbeef".to_string();
-    std::fs::write(&bad_snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    std::fs::write(&bad_snapshot_path, bcs::to_bytes(&snapshot).unwrap()).unwrap();
 
     let error =
         BlockchainEngine::import_trusted_state_snapshot(&bad_snapshot_path, &target_dir, "devnet")
@@ -279,23 +279,7 @@ fn try_get_owner_info_ignores_noncanonical_owner_row() {
 }
 
 #[test]
-fn sync_checkpoint_from_data_rejects_uncertified_checkpoint() {
-    let engine = BlockchainEngine::new_in_memory().unwrap();
-    let prev_hash = {
-        let chain = engine.blockchain.read().unwrap_or_else(|e| e.into_inner());
-        chain.latest_checkpoint().hash().unwrap()
-    };
-    let state_root = engine.state.read().unwrap_or_else(|e| e.into_inner()).compute_state_root();
-    let checkpoint = Checkpoint::new(1, vec![], vec![], state_root, 42, prev_hash);
-    let sync_data = CheckpointSyncData { checkpoint, dag_vertices: Vec::new() };
-
-    let error = engine.sync_checkpoint_from_data(&sync_data).unwrap_err();
-    assert!(error.to_string().contains("has not been committed"));
-    assert_eq!(engine.get_stats().height, 0);
-}
-
-#[test]
-fn sync_checkpoint_from_data_rejects_root_mismatch() {
+fn passive_apply_rejects_root_mismatch() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let prev_hash = {
         let chain = engine.blockchain.read().unwrap_or_else(|e| e.into_inner());
@@ -306,15 +290,17 @@ fn sync_checkpoint_from_data_rejects_root_mismatch() {
         KanariAddress::parse_to_account_address(signed_tx.transaction.sender_address()).unwrap();
     fund_account_with_coin(&engine, sender, "0xaaaa", 1_000_000);
     let checkpoint = Checkpoint::new(1, vec![], vec![signed_tx], vec![9u8; 32], 42, prev_hash);
-    let sync_data = CheckpointSyncData { checkpoint, dag_vertices: Vec::new() };
 
-    let error = engine.sync_checkpoint_from_data(&sync_data).unwrap_err();
-    assert!(error.to_string().contains("has not been committed"));
+    let error = engine.apply_checkpoint(checkpoint).unwrap_err();
+    assert!(
+        error.to_string().to_lowercase().contains("state root mismatch"),
+        "unexpected error: {error:#}"
+    );
     assert_eq!(engine.get_stats().height, 0);
 }
 
 #[test]
-fn sync_checkpoint_root_mismatch_does_not_mutate_local_state() {
+fn passive_apply_root_mismatch_does_not_mutate_local_state() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let height_before = engine.get_stats().height;
     let root_before = engine.latest_checkpoint_state_root_hex();
@@ -332,11 +318,12 @@ fn sync_checkpoint_root_mismatch_does_not_mutate_local_state() {
     fund_account_with_coin(&engine, sender, "0xaaaa", 1_000_000);
     let checkpoint = Checkpoint::new(1, vec![], vec![signed_tx], vec![0xabu8; 32], 42, prev_hash);
 
-    let error = engine
-        .sync_checkpoint_from_data(&CheckpointSyncData { checkpoint, dag_vertices: Vec::new() })
-        .unwrap_err();
+    let error = engine.apply_checkpoint(checkpoint).unwrap_err();
 
-    assert!(error.to_string().contains("has not been committed"));
+    assert!(
+        error.to_string().to_lowercase().contains("state root mismatch"),
+        "unexpected error: {error:#}"
+    );
     assert_eq!(engine.get_stats().height, height_before);
     assert_eq!(engine.latest_checkpoint_state_root_hex(), root_before);
 }

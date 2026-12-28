@@ -152,7 +152,6 @@ The crate exports:
 - `BlockData`
 - `FullBlockData`
 - `Checkpoint`
-- `CheckpointSyncData`
 - `CheckpointProductionInfo`
 - `DagVertex`
 - `DagProductionPolicy`

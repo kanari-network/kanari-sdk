@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::Result;
-use kanari_core::{read_json_file, write_json_pretty_atomically};
+use kanari_core::{read_bcs_file, write_bcs_atomically};
 use libp2p_core::{Multiaddr, PeerId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -53,7 +53,7 @@ impl PeerStore {
             return Ok(Self::new(file_path));
         }
 
-        let mut store: PeerStore = read_json_file(&file_path)?;
+        let mut store: PeerStore = read_bcs_file(&file_path)?;
         store.file_path = file_path;
 
         let old_count = store.peers.len();
@@ -75,14 +75,14 @@ impl PeerStore {
 
     /// Save peer store to disk
     pub fn save(&self) -> Result<()> {
-        write_json_pretty_atomically(&self.file_path, self)?;
+        write_bcs_atomically(&self.file_path, self)?;
         info!("Saved {} peers to disk", self.peers.len());
         Ok(())
     }
 
     /// Add or update a peer. Returns whether anything worth persisting
     /// changed (a new peer or a changed address set), so callers can avoid
-    /// rewriting the whole JSON file on every connection/identify event.
+    /// rewriting the whole BCS file on every connection/identify event.
     ///
     /// A non-empty address list replaces the stored one: Identify reports the
     /// peer's current listen addresses, and retaining addresses it no longer
@@ -140,7 +140,7 @@ impl PeerStore {
 
     /// Get default file path for peer store
     pub fn default_path(data_dir: &str) -> PathBuf {
-        PathBuf::from(data_dir).join("peers.json")
+        PathBuf::from(data_dir).join("peers.bcs")
     }
 }
 

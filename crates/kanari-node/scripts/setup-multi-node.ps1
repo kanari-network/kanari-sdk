@@ -180,7 +180,7 @@ if ($ResetConsensusKeys -and (Test-Path $ConsensusKeyDir)) {
     Remove-Item -LiteralPath $ConsensusKeyDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-$publicKeysPath = Join-Path $ConsensusKeyDir "consensus-public-keys.json"
+$publicKeysPath = Join-Path $ConsensusKeyDir "consensus-public-keys.bcs"
 $missingConsensusKeys = -not (Test-Path $publicKeysPath)
 for ($i = 1; $i -le $NodeCount; $i++) {
     $privateKeyPath = Join-Path $ConsensusKeyDir "node$i-consensus-private-key.key"
@@ -295,6 +295,14 @@ if (-not [string]::IsNullOrWhiteSpace($peerAuthorityToUse)) {
 if ($peerAuthorityFileToUse -ne "") {
     $peerAuthorityCli += " -PeerAuthorityFile `"$peerAuthorityFileToUse`""
 }
+
+# Pull-sync sources: every node's RPC endpoint (checkpoint quorum signatures
+# are merged across authorities by the receiving node).
+$authorityRpcUrls = (@(1..$NodeCount) | ForEach-Object {
+    $p = Get-NodePorts -NodeId $_ -BasePeerPort $BasePeerPort -BaseRpcPort $BaseRpcPort
+    Get-NodeRpcUrl -HostIp $rpcConnectHost -RpcPort $p.RpcPort
+}) -join ','
+$peerAuthorityCli += " -AuthorityRpcUrls `"$authorityRpcUrls`""
 
 for ($i = 1; $i -le $NodeCount; $i++) {
     $ports = Get-NodePorts -NodeId $i -BasePeerPort $BasePeerPort -BaseRpcPort $BaseRpcPort

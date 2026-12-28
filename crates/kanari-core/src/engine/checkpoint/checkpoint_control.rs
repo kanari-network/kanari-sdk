@@ -265,20 +265,6 @@ impl super::BlockchainEngine {
         self.dag_engine_instance()?.vertices_through_round_for_sync(target_round, limit)
     }
 
-    /// Returns missing parent round numbers for the given vertices during sync.
-    pub fn dag_missing_parent_rounds_for_sync(&self, vertices: &[DagVertex]) -> Result<Vec<u64>> {
-        Ok(self.dag_engine_instance()?.missing_parent_rounds_for_sync(vertices))
-    }
-
-    /// Returns DAG vertices matching the given checkpoint vertex IDs for sync.
-    pub fn dag_vertices_for_checkpoint_sync(
-        &self,
-        checkpoint_vertices: &[[u8; 32]],
-        limit: usize,
-    ) -> Result<Vec<DagVertex>> {
-        self.dag_engine_instance()?.checkpoint_vertices_for_sync(checkpoint_vertices, limit)
-    }
-
     /// Adds a vertex received from the network to the DAG engine.
     pub fn add_network_dag_vertex(&self, vertex: DagVertex) -> Result<()> {
         self.dag_engine_instance()?.add_network_vertex(vertex)
@@ -374,6 +360,74 @@ impl super::BlockchainEngine {
         self.consensus_public_keys = authority_public_keys;
         self.clear_dag_engine_cache();
 
+        Ok(())
+    }
+
+    /// Install authority public keys without a signing key (fullnode mode):
+    /// this node only *verifies* checkpoint quorum certificates, it never
+    /// produces DAG vertices or checkpoints, so no `DagEngine` is created.
+    pub fn set_authority_public_keys(
+        &mut self,
+        authority_public_keys: BTreeMap<String, Vec<u8>>,
+    ) -> Result<()> {
+        let authority_public_keys: BTreeMap<String, Vec<u8>> = authority_public_keys
+            .into_iter()
+            .map(|(authority, key)| (normalize_consensus_authority_id(authority), key))
+            .collect();
+        for authority in &self.authorities {
+            let key = authority_public_keys.get(authority).ok_or_else(|| {
+                anyhow::anyhow!("Missing consensus public key for authority {authority}")
+            })?;
+            let key_bytes: [u8; 32] = key.as_slice().try_into().map_err(|_| {
+                anyhow::anyhow!("Invalid consensus public key length for {authority}")
+            })?;
+            ed25519_dalek::VerifyingKey::from_bytes(&key_bytes).map_err(|e| {
+                anyhow::anyhow!("Invalid consensus public key for {authority}: {e}")
+            })?;
+        }
+        self.consensus_public_keys = authority_public_keys;
+        self.clear_dag_engine_cache();
+        Ok(())
+    }
+
+    /// Verify a pulled checkpoint carries a quorum certificate: signatures
+    /// from more than two thirds of the committee over the checkpoint hash.
+    /// Fails closed when the committee/public keys are unknown — a passive
+    /// node must never apply an uncertified checkpoint.
+    pub fn verify_checkpoint_quorum(&self, checkpoint: &Checkpoint) -> Result<()> {
+        use ed25519_dalek::{Signature, Verifier as _};
+        let epoch = self.blockchain_read().epoch();
+        let (authorities, public_keys) = self.effective_committee(epoch);
+        anyhow::ensure!(!authorities.is_empty(), "checkpoint quorum: empty committee");
+        let hash = checkpoint.hash()?;
+        let mut valid = 0usize;
+        for authority in &authorities {
+            let Some(signature_bytes) = checkpoint.signatures.get(authority) else {
+                continue;
+            };
+            let Some(public_key) = public_keys.get(authority) else {
+                continue;
+            };
+            let Ok(key_bytes) = <[u8; 32]>::try_from(public_key.as_slice()) else {
+                continue;
+            };
+            let Ok(verifying_key) = ed25519_dalek::VerifyingKey::from_bytes(&key_bytes) else {
+                continue;
+            };
+            let Ok(signature) = Signature::from_slice(signature_bytes) else {
+                continue;
+            };
+            if verifying_key.verify(&hash, &signature).is_ok() {
+                valid += 1;
+            }
+        }
+        // >2/3 quorum (integer form: valid * 3 > authorities * 2).
+        anyhow::ensure!(
+            valid * 3 > authorities.len() * 2,
+            "checkpoint {} lacks a quorum certificate ({valid}/{} valid signatures)",
+            checkpoint.sequence,
+            authorities.len()
+        );
         Ok(())
     }
 

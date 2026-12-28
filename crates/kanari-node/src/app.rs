@@ -3,15 +3,13 @@
 
 use anyhow::{Context, Result};
 use kanari_core::{
-    BlockchainEngine, decode_hex_exact, read_json_file, write_file_atomically,
-    write_json_pretty_atomically,
+    BlockchainEngine, decode_hex_exact, read_bcs_file, write_bcs_atomically, write_file_atomically,
 };
 use kanari_rpc_api::{CanonicalStateSnapshotResponse, CompareCanonicalStateSnapshotRequest};
 use kanari_rpc_server::start_server_on_listener;
 use kanari_types::gas_coin::GasModule;
 use libp2p_core::Multiaddr;
 use libp2p_identity::Keypair;
-use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -85,25 +83,21 @@ fn sanitize_path_component(value: &str) -> String {
         .collect()
 }
 
-fn write_snapshot_dump(path: &Path, snapshot: &CanonicalStateSnapshotResponse) {
-    if let Err(error) = write_json_pretty_atomically(path, snapshot) {
-        tracing::warn!("Failed to write startup divergence snapshot {}: {}", path.display(), error);
-    } else {
-        tracing::info!("Wrote startup divergence snapshot to {}", path.display());
-    }
+fn write_snapshot_dump(path: &Path, snapshot: &CanonicalStateSnapshotResponse) -> Result<()> {
+    write_bcs_atomically(path, snapshot).with_context(|| {
+        format!("Failed to write startup divergence snapshot {}", path.display())
+    })?;
+    tracing::info!("Wrote startup divergence snapshot to {}", path.display());
+    Ok(())
 }
 
-fn emit_startup_divergence_diagnostics(engine: &Arc<BlockchainEngine>, local_peer_id: &str) {
-    let snapshot = match engine.canonical_state_snapshot_response(None, None) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            tracing::error!(
-                peer_id = local_peer_id,
-                "Failed to read startup canonical state snapshot: {error:#}"
-            );
-            return;
-        }
-    };
+fn emit_startup_divergence_diagnostics(
+    engine: &Arc<BlockchainEngine>,
+    local_peer_id: &str,
+) -> Result<()> {
+    let snapshot = engine
+        .canonical_state_snapshot_response(None, None)
+        .context("Failed to read startup canonical state snapshot")?;
 
     tracing::info!(
         height = snapshot.height,
@@ -114,46 +108,44 @@ fn emit_startup_divergence_diagnostics(engine: &Arc<BlockchainEngine>, local_pee
     );
 
     if let Some(reference_path) = divergence_reference_snapshot_path() {
-        match read_json_file::<CanonicalStateSnapshotResponse>(&reference_path).ok() {
-            Some(reference) => {
-                let diff = match engine.compare_canonical_state_snapshot(
-                    &CompareCanonicalStateSnapshotRequest { entries: reference.entries.clone() },
-                ) {
-                    Ok(diff) => diff,
-                    Err(error) => {
-                        tracing::error!(reference_file = %reference_path.display(), "Failed to compare startup canonical state snapshot: {error:#}");
-                        return;
-                    }
-                };
-                if let Some(first_divergence) = diff.first_divergence {
-                    tracing::warn!(
-                        reference_file = %reference_path.display(),
-                        reference_height = reference.height,
-                        reference_state_root = reference.state_root,
-                        first_divergence,
-                        "Startup divergence detected against reference snapshot"
-                    );
-                } else {
-                    tracing::info!(
-                        reference_file = %reference_path.display(),
-                        reference_height = reference.height,
-                        reference_state_root = reference.state_root,
-                        "Startup snapshot matches reference"
-                    );
-                }
-            }
-            None => tracing::warn!(
+        // No fallback: an unreadable reference is a startup error, not a
+        // silently skipped comparison.
+        let reference: CanonicalStateSnapshotResponse = read_bcs_file(&reference_path)
+            .with_context(|| {
+                format!(
+                    "Failed to load startup divergence reference snapshot {}",
+                    reference_path.display()
+                )
+            })?;
+        let diff = engine
+            .compare_canonical_state_snapshot(&CompareCanonicalStateSnapshotRequest {
+                entries: reference.entries.clone(),
+            })
+            .context("Failed to compare startup canonical state snapshot")?;
+        if let Some(first_divergence) = diff.first_divergence {
+            tracing::warn!(
                 reference_file = %reference_path.display(),
-                "Failed to load startup divergence reference snapshot"
-            ),
+                reference_height = reference.height,
+                reference_state_root = reference.state_root,
+                first_divergence,
+                "Startup divergence detected against reference snapshot"
+            );
+        } else {
+            tracing::info!(
+                reference_file = %reference_path.display(),
+                reference_height = reference.height,
+                reference_state_root = reference.state_root,
+                "Startup snapshot matches reference"
+            );
         }
     }
 
     if let Some(dir) = divergence_snapshot_dump_dir() {
         let filename =
-            format!("startup-h{}-{}.json", snapshot.height, sanitize_path_component(local_peer_id));
-        write_snapshot_dump(&dir.join(filename), &snapshot);
+            format!("startup-h{}-{}.bcs", snapshot.height, sanitize_path_component(local_peer_id));
+        write_snapshot_dump(&dir.join(filename), &snapshot)?;
     }
+    Ok(())
 }
 
 fn configure_engine_environment(
@@ -316,30 +308,30 @@ pub fn configure_consensus_signing_key(
     private_key_path: &std::path::Path,
     public_keys_path: &std::path::Path,
 ) -> Result<()> {
-    let key_file = Zeroizing::new(std::fs::read_to_string(private_key_path).map_err(|error| {
+    let key_file = Zeroizing::new(std::fs::read(private_key_path).map_err(|error| {
         anyhow::anyhow!(
             "Failed to read consensus private key file {}: {}",
             private_key_path.display(),
             error
         )
     })?);
-    let trimmed = key_file.trim();
-    let private_key_hex = if trimmed.starts_with('{') {
+    let trimmed = std::str::from_utf8(&key_file).unwrap_or_default().trim();
+    // Format is chosen by configuration, never by sniffing the file: with
+    // KANARI_CONSENSUS_KEY_PASSWORD set the file must be BCS-encrypted (a
+    // decode failure is an error, not a plaintext fallback); without it the
+    // file must be plaintext hex (non-mainnet dev keys only).
+    let password_env =
+        std::env::var("KANARI_CONSENSUS_KEY_PASSWORD").ok().filter(|password| !password.is_empty());
+    let private_key_hex = if let Some(password) = password_env {
         let encrypted: kanari_crypto::EncryptedData =
-            serde_json::from_str(trimmed).map_err(|error| {
+            bcs::from_bytes(&key_file).map_err(|error| {
                 anyhow::anyhow!(
-                    "Invalid encrypted consensus key file {}: {}",
+                    "Invalid encrypted consensus key file {} (expected BCS EncryptedData): {}",
                     private_key_path.display(),
                     error
                 )
             })?;
-        let password =
-            Zeroizing::new(std::env::var("KANARI_CONSENSUS_KEY_PASSWORD").map_err(|_| {
-                anyhow::anyhow!(
-                    "KANARI_CONSENSUS_KEY_PASSWORD is required to decrypt {}",
-                    private_key_path.display()
-                )
-            })?);
+        let password = Zeroizing::new(password);
         kanari_crypto::decrypt_string_zeroizing(&encrypted, &password)
             .map_err(|error| anyhow::anyhow!("Failed to decrypt consensus key: {error}"))?
     } else {
@@ -365,9 +357,23 @@ pub fn configure_consensus_signing_key(
     let private_key = Zeroizing::new(private_key_arr);
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&private_key);
 
-    let public_key_hex_by_authority: BTreeMap<String, String> = read_json_file(public_keys_path)
+    let public_keys = load_consensus_public_keys(public_keys_path)?;
+
+    engine.set_consensus_signing_key(signing_key, public_keys)?;
+
+    install_epoch_schedule_if_configured(engine)?;
+
+    Ok(())
+}
+
+/// Load + validate the BCS authority public-key map (shared by validator
+/// signing-key setup and fullnode quorum verification).
+fn load_consensus_public_keys(
+    public_keys_path: &std::path::Path,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let public_key_hex_by_authority: BTreeMap<String, String> = read_bcs_file(public_keys_path)
         .with_context(|| {
-            format!("Invalid consensus public keys JSON {}", public_keys_path.display())
+            format!("Invalid consensus public keys BCS {}", public_keys_path.display())
         })?;
 
     let mut public_keys = BTreeMap::new();
@@ -386,46 +392,48 @@ pub fn configure_consensus_signing_key(
             }
         }
     }
+    Ok(public_keys)
+}
 
-    engine.set_consensus_signing_key(signing_key, public_keys)?;
+/// Install authority public keys without a signing key (fullnode mode).
+/// The node only verifies quorum certificates on pulled checkpoints; it
+/// never produces DAG vertices, so no local DAG engine is ever created.
+pub fn configure_fullnode_public_keys(
+    engine: &mut BlockchainEngine,
+    public_keys_path: &std::path::Path,
+) -> Result<()> {
+    let public_keys = load_consensus_public_keys(public_keys_path)?;
+    engine.set_authority_public_keys(public_keys)?;
+    install_epoch_schedule_if_configured(engine)
+}
 
-    // Optional epoch committee schedule: JSON list of
-    // {"epoch":N,"authorities":[...],"public_keys":{authority:hex32}}.
+fn install_epoch_schedule_if_configured(engine: &mut BlockchainEngine) -> Result<()> {
+    // Optional epoch committee schedule: BCS list of
+    // {epoch, authorities, public_keys: {authority: hex32}}.
     // Identities/public keys only — signing secrets stay with each
     // authority. Unset = the configured roster serves every epoch.
     if let Ok(schedule_path) = std::env::var("KANARI_EPOCH_COMMITTEES_PATH") {
-        let raw: serde_json::Value = read_json_file(std::path::Path::new(&schedule_path))
-            .with_context(|| format!("Invalid epoch committees JSON {}", schedule_path))?;
-        let entries = raw.as_array().context("epoch committees file must be a JSON list")?;
+        #[derive(serde::Deserialize)]
+        struct EpochCommitteeFileEntry {
+            epoch: u64,
+            authorities: Vec<String>,
+            public_keys: BTreeMap<String, String>,
+        }
+        let entries: Vec<EpochCommitteeFileEntry> =
+            read_bcs_file(std::path::Path::new(&schedule_path))
+                .with_context(|| format!("Invalid epoch committees BCS {}", schedule_path))?;
         let mut schedule = Vec::with_capacity(entries.len());
         for entry in entries {
-            let epoch = entry
-                .get("epoch")
-                .and_then(|v| v.as_u64())
-                .context("epoch committee entry missing numeric epoch")?;
-            let authorities: Vec<String> = entry
-                .get("authorities")
-                .and_then(|v| v.as_array())
-                .context("epoch committee entry missing authorities list")?
-                .iter()
-                .map(|a| a.as_str().map(str::to_string).context("authority id must be a string"))
-                .collect::<Result<Vec<_>>>()?;
-            let keys_obj = entry
-                .get("public_keys")
-                .and_then(|v| v.as_object())
-                .context("epoch committee entry missing public_keys object")?;
             let mut committee_public_keys = BTreeMap::new();
-            for (authority, key_hex) in keys_obj {
-                let key_hex =
-                    key_hex.as_str().context("committee public key must be a hex string")?;
+            for (authority, key_hex) in &entry.public_keys {
                 committee_public_keys.insert(
                     authority.clone(),
                     decode_hex_exact("committee public key", key_hex, 32)?,
                 );
             }
             schedule.push(kanari_types::epoch_state::EpochCommittee {
-                epoch,
-                authorities,
+                epoch: entry.epoch,
+                authorities: entry.authorities,
                 public_keys: committee_public_keys,
             });
         }
@@ -464,9 +472,15 @@ pub fn load_or_create_p2p_identity(data_dir: &std::path::Path, network: &str) ->
 
     if path.exists() {
         let stored = Zeroizing::new(std::fs::read(&path)?);
-        let encoded = if stored.first() == Some(&b'{') {
-            let encrypted: kanari_crypto::EncryptedData = serde_json::from_slice(&stored)
-                .map_err(|error| anyhow::anyhow!("Invalid encrypted P2P identity: {error}"))?;
+        // Format is chosen by configuration, never by sniffing the file:
+        // with a node-secret password configured the file must be
+        // BCS-encrypted (a decode failure is an error, not a plaintext
+        // fallback); without one it must be plaintext protobuf.
+        let encoded = if node_secret_password().is_some() {
+            let encrypted: kanari_crypto::EncryptedData =
+                bcs::from_bytes(&stored).map_err(|error| {
+                    anyhow::anyhow!("Invalid encrypted P2P identity {}: {error}", path.display())
+                })?;
             let password = node_secret_password().ok_or_else(|| {
                 anyhow::anyhow!(
                     "KANARI_NODE_IDENTITY_PASSWORD (or KANARI_CONSENSUS_KEY_PASSWORD) is required to decrypt {}",
@@ -496,7 +510,7 @@ pub fn load_or_create_p2p_identity(data_dir: &std::path::Path, network: &str) ->
             .map_err(|error| anyhow::anyhow!("Failed to encode P2P identity: {error}"))?,
     );
     let stored = match node_secret_password() {
-        Some(password) => serde_json::to_vec_pretty(
+        Some(password) => bcs::to_bytes(
             &kanari_crypto::encrypt_data(&encoded, password.as_str())
                 .map_err(|error| anyhow::anyhow!("Failed to encrypt P2P identity: {error}"))?,
         )?,
@@ -510,40 +524,6 @@ pub fn load_or_create_p2p_identity(data_dir: &std::path::Path, network: &str) ->
     };
     write_file_atomically(&path, &stored)?;
     Ok(keypair)
-}
-
-fn queue_network_message(
-    network_tx: &tokio::sync::mpsc::Sender<crate::p2p::QueuedP2PMessage>,
-    msg: P2PMessage,
-    failure_context: &str,
-) -> bool {
-    match network_tx.try_send(crate::p2p::QueuedP2PMessage::new(msg)) {
-        Ok(_) => true,
-        Err(e) => {
-            tracing::warn!("{}: {}", failure_context, e);
-            false
-        }
-    }
-}
-
-fn serialize_and_queue_message<T: Serialize>(
-    network_tx: &tokio::sync::mpsc::Sender<crate::p2p::QueuedP2PMessage>,
-    value: &T,
-    wrap: impl FnOnce(String) -> P2PMessage,
-    serialize_context: &str,
-    send_context: &str,
-) -> Option<usize> {
-    match serde_json::to_string(value) {
-        Ok(payload) => {
-            let payload_len = payload.len();
-            queue_network_message(network_tx, wrap(payload), send_context);
-            Some(payload_len)
-        }
-        Err(e) => {
-            tracing::error!("{}: {}", serialize_context, e);
-            None
-        }
-    }
 }
 
 fn detect_local_ip() -> Option<String> {
@@ -661,23 +641,51 @@ fn spawn_zklogin_jwks_refresh() {
         loop {
             sleep(Duration::from_secs(12 * 3600)).await;
             if let Err(e) = refresh_zklogin_jwks_once().await {
-                tracing::warn!("zkLogin JWKS refresh failed (keeping pinned set): {e:#}");
+                // No fallback: a failed refresh disables zkLogin admission
+                // (fail-closed) instead of silently serving the stale pinned
+                // set, and the refresher stops until the node is restarted.
+                tracing::error!(
+                    "zkLogin JWKS refresh failed; disabling zkLogin admission until restart: {e:#}"
+                );
+                use kanari_crypto::signatures::zk_authenticator::{
+                    install_zklogin_admission_policy, zklogin_admission_policy,
+                };
+                if let Some(mut policy) = zklogin_admission_policy() {
+                    policy.pinned_jwks = None;
+                    install_zklogin_admission_policy(policy);
+                }
+                break;
             }
         }
     });
 }
 
-pub async fn run_node(
-    engine: Arc<BlockchainEngine>,
-    network: String,
-    p2p_port: u16,
-    rpc_port: u16,
-    rpc_host: String,
-    data_dir: std::path::PathBuf,
-    relay_server: bool,
-    bootstrap_peers: Option<Vec<String>>,
-    peer_authorities: BTreeMap<String, String>,
-) -> Result<()> {
+pub struct RunNodeConfig {
+    pub network: String,
+    pub p2p_port: u16,
+    pub rpc_port: u16,
+    pub rpc_host: String,
+    pub data_dir: std::path::PathBuf,
+    pub relay_server: bool,
+    pub bootstrap_peers: Option<Vec<String>>,
+    pub peer_authorities: BTreeMap<String, String>,
+    pub authority_rpc_urls: Vec<String>,
+    pub fullnode: bool,
+}
+
+pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> Result<()> {
+    let RunNodeConfig {
+        network,
+        p2p_port,
+        rpc_port,
+        rpc_host,
+        data_dir,
+        relay_server,
+        bootstrap_peers,
+        peer_authorities,
+        authority_rpc_urls,
+        fullnode,
+    } = config;
     engine.validate_runtime_health()?;
     let runtime_guards = engine.runtime_guard_config();
     let stats = engine.get_stats();
@@ -720,7 +728,7 @@ pub async fn run_node(
     let keypair = load_or_create_p2p_identity(&data_dir, &network)?;
     let peer_id = keypair.public().to_peer_id().to_string();
     tracing::info!(peer_id = %short_value(&peer_id), "Node peer identity ready");
-    emit_startup_divergence_diagnostics(&engine, &peer_id);
+    emit_startup_divergence_diagnostics(&engine, &peer_id)?;
     spawn_zklogin_jwks_refresh();
 
     let node_indexer = match NodeIndexer::new(data_dir.clone()) {
@@ -740,6 +748,8 @@ pub async fn run_node(
         peer_id.clone(),
         node_indexer.as_ref().map(|idx| idx.indexer().clone()),
         peer_authorities,
+        authority_rpc_urls,
+        fullnode,
     ));
     sync_manager.clone().start().await;
 
@@ -860,7 +870,7 @@ pub async fn run_node(
     let network_tx_for_rpc = network_tx.clone();
     tokio::spawn(async move {
         if let Err(e) = start_server_on_listener(rpc_listener, engine_for_rpc, move |signed_tx| {
-            let payload = serde_json::to_string(&signed_tx)?;
+            let payload = bcs::to_bytes(&signed_tx)?;
             if let Err(error) = network_tx_for_rpc
                 .try_send(crate::p2p::QueuedP2PMessage::new(P2PMessage::NewTransaction(payload)))
             {
@@ -892,7 +902,6 @@ pub async fn run_node(
     let mut last_pending_count = ready_stats.pending_transactions;
     let mut pending_gossip_ready_at: Option<Instant> = None;
     let mut last_dag_attempt = Instant::now() - Duration::from_secs(1);
-    let mut last_dag_rebroadcast = Instant::now() - Duration::from_secs(1);
 
     loop {
         let stats = engine.get_stats();
@@ -943,8 +952,10 @@ pub async fn run_node(
             // switches back to the low-latency cadence immediately.
             Duration::from_secs(2)
         };
+        // Fullnodes never produce: no local DAG is instantiated, checkpoints
+        // arrive exclusively through quorum-certified pull-sync.
         let should_produce_pending =
-            pending_gossip_ready && last_dag_attempt.elapsed() >= dag_attempt_interval;
+            !fullnode && pending_gossip_ready && last_dag_attempt.elapsed() >= dag_attempt_interval;
 
         if should_produce_pending {
             last_dag_attempt = Instant::now();
@@ -964,32 +975,10 @@ pub async fn run_node(
                         );
                     }
 
-                    if let Some(vertex) = block_info.vertex {
-                        if let Some(vertex_len) = serialize_and_queue_message(
-                            &network_tx,
-                            &vertex,
-                            P2PMessage::NewDagVertex,
-                            "Failed to serialize DAG vertex for broadcast",
-                            "Failed to queue DAG vertex broadcast",
-                        ) {
-                            if block_info.tx_count == 0 {
-                                tracing::debug!(
-                                    "Broadcasting idle DAG vertex {} (round {}, {} bytes)",
-                                    block_info.vertex_id,
-                                    block_info.round,
-                                    vertex_len
-                                );
-                            } else {
-                                tracing::info!(
-                                    "Broadcasting DAG vertex {} (round {}) to network ({} bytes)",
-                                    block_info.vertex_id,
-                                    block_info.round,
-                                    vertex_len
-                                );
-                            }
-                        }
-                    } else {
-                        tracing::warn!("No vertex in block_info to broadcast");
+                    // Produced vertices/checkpoints are not gossiped: peers
+                    // pull them from this node's RPC when they need them.
+                    if block_info.vertex.is_none() {
+                        tracing::warn!("No vertex in block_info");
                     }
 
                     if let Some(ref node_idx) = node_indexer {
@@ -1023,30 +1012,6 @@ pub async fn run_node(
                             }
                         }
                     }
-
-                    if block_info.checkpoint.is_some() {
-                        let current_height = current_chain_height(&engine);
-                        match engine.get_checkpoint_sync(current_height) {
-                            Ok(Some(checkpoint_sync)) => {
-                                serialize_and_queue_message(
-                                    &network_tx,
-                                    &checkpoint_sync,
-                                    P2PMessage::NewCheckpoint,
-                                    "Failed to serialize checkpoint for broadcast",
-                                    "Failed to queue checkpoint broadcast",
-                                );
-                            }
-                            Ok(None) => tracing::warn!(
-                                checkpoint = current_height,
-                                "Produced checkpoint is missing from the local checkpoint index; not broadcasting"
-                            ),
-                            Err(error) => tracing::error!(
-                                checkpoint = current_height,
-                                error = %error,
-                                "Failed to prepare locally produced checkpoint for broadcast"
-                            ),
-                        }
-                    }
                 }
                 Err(e) => {
                     let error_text = format!("{:#}", e);
@@ -1058,13 +1023,8 @@ pub async fn run_node(
                         if stats.pending_transactions > 0 {
                             idle_delay = Duration::from_millis(50);
                         }
-                        if last_dag_rebroadcast.elapsed() >= Duration::from_secs(1) {
-                            last_dag_rebroadcast = Instant::now();
-                            sync_manager
-                                .broadcast_latest_dag_vertices(4, "while waiting for quorum")
-                                .await;
-                            sync_manager.request_dag_vertices_for_quorum().await;
-                        }
+                        // Missing-quorum vertices are pulled from authority
+                        // RPC endpoints by the pull-sync task.
                     } else if should_drop_invalid_pending_transaction(&error_text) {
                         let failed_hash = extract_failed_tx_hash(&error_text).or_else(|| {
                             // Older/nested error wrappers may omit the tx hash. The

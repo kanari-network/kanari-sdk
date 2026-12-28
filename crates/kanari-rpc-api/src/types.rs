@@ -112,6 +112,10 @@ pub struct FullBlockData {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub object_graph_edges: Vec<ObjectGraphEdge>,
     pub vertices: Vec<String>,
+    /// Authority signatures over the checkpoint hash (quorum certificate),
+    /// merged by pull-sync clients across authority endpoints.
+    #[serde(default)]
+    pub signatures: std::collections::BTreeMap<String, Vec<u8>>,
 }
 
 /// Event emitted by Move runtime (RPC representation)

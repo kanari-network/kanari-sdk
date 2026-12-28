@@ -19,7 +19,7 @@ cargo build -p kanari-node --release
 DAG consensus no longer falls back to deterministic demo keys. Every validator must start with:
 
 - one unique private consensus signing key
-- one shared `consensus-public-keys.json` file containing the public keys for the whole authority set
+- one shared `consensus-public-keys.bcs` file containing the public keys for the whole authority set
 
 Generate local keys for a 4-node test cluster:
 
@@ -31,7 +31,7 @@ This creates:
 
 ```text
 consensus-keys/
-  consensus-public-keys.json
+  consensus-public-keys.bcs
   node1-consensus-private-key.key
   node2-consensus-private-key.key
   node3-consensus-private-key.key
@@ -72,7 +72,7 @@ Start nodes in separate terminals:
 .\scripts\start-node.ps1 -NodeId 4 -Network devnet -Authorities "0x1,0x2,0x3,0x4" -Bootstrap "/ip4/127.0.0.1/tcp/19000"
 ```
 
-`setup-multi-node.ps1` builds the required peer-authority map automatically from each node's `p2p-identity.key` and passes it to `start-node.ps1`. Use `-PeerAuthority "12D3Koo…=0x1,..."` or `-PeerAuthorityFile .\peer-authorities.json` to override it. `start-node.ps1` accepts the same two parameters and forwards `--peer-authority` / `--peer-authority-file` to `kanari-node`. A validator start without a mapping is rejected; the catch-up admission gate cannot be silently disabled.
+`setup-multi-node.ps1` builds the required peer-authority map automatically from each node's `p2p-identity.key` and passes it to `start-node.ps1`. Use `-PeerAuthority "12D3Koo…=0x1,..."` or `-PeerAuthorityFile .\peer-authorities.txt` (one `PEER_ID=AUTHORITY_ID` per line) to override it. `start-node.ps1` accepts the same two parameters and forwards `--peer-authority` / `--peer-authority-file` to `kanari-node`. A validator start without a mapping is rejected; the catch-up admission gate cannot be silently disabled.
 
 To inspect a node's peer ID without starting it:
 
@@ -82,7 +82,7 @@ cargo run --bin kanari-node -- p2p-peer-id --network devnet --data-dir "$env:USE
 
 `p2p-peer-id` loads or creates the same `p2p-identity.key` the node uses, so the printed value is the identity the validator will actually present on libp2p. Mainnet requires the identity password env var before this command can create a new encrypted identity.
 
-`start-node.ps1` passes the matching `node<N>-consensus-private-key.key` file path and the shared `consensus-public-keys.json`; private key contents never appear in process arguments. Set `KANARI_CONSENSUS_KEY_PASSWORD` before key generation/start to encrypt these files. RPC binds to `0.0.0.0` by default, so use firewall rules or a narrower `-RpcHost` outside a trusted dev network.
+`start-node.ps1` passes the matching `node<N>-consensus-private-key.key` file path and the shared `consensus-public-keys.bcs`; private key contents never appear in process arguments. Set `KANARI_CONSENSUS_KEY_PASSWORD` before key generation/start to encrypt these files. RPC binds to `0.0.0.0` by default, so use firewall rules or a narrower `-RpcHost` outside a trusted dev network.
 
 ## Manual Start
 
@@ -99,7 +99,7 @@ cargo run --bin kanari-node -- start `
   --authority-id 0x1 `
   --authorities 0x1,0x2,0x3,0x4 `
   --consensus-private-key-file .\consensus-keys\node1-consensus-private-key.key `
-  --consensus-public-keys .\consensus-keys\consensus-public-keys.json
+  --consensus-public-keys .\consensus-keys\consensus-public-keys.bcs
 ```
 
 ### Node 2
@@ -113,7 +113,7 @@ cargo run --bin kanari-node -- start `
   --authority-id 0x2 `
   --authorities 0x1,0x2,0x3,0x4 `
   --consensus-private-key-file .\consensus-keys\node2-consensus-private-key.key `
-  --consensus-public-keys .\consensus-keys\consensus-public-keys.json `
+  --consensus-public-keys .\consensus-keys\consensus-public-keys.bcs `
   --bootstrap "/ip4/<node1-ip>/tcp/19000"
 ```
 
@@ -128,7 +128,7 @@ cargo run --bin kanari-node -- start `
   --authority-id 0x3 `
   --authorities 0x1,0x2,0x3,0x4 `
   --consensus-private-key-file .\consensus-keys\node3-consensus-private-key.key `
-  --consensus-public-keys .\consensus-keys\consensus-public-keys.json `
+  --consensus-public-keys .\consensus-keys\consensus-public-keys.bcs `
   --bootstrap "/ip4/<node1-ip>/tcp/19000"
 ```
 
@@ -143,7 +143,7 @@ cargo run --bin kanari-node -- start `
   --authority-id 0x4 `
   --authorities 0x1,0x2,0x3,0x4 `
   --consensus-private-key-file .\consensus-keys\node4-consensus-private-key.key `
-  --consensus-public-keys .\consensus-keys\consensus-public-keys.json `
+  --consensus-public-keys .\consensus-keys\consensus-public-keys.bcs `
   --bootstrap "/ip4/<node1-ip>/tcp/19000"
 ```
 
@@ -212,10 +212,10 @@ state root before writing. It refuses to overwrite a non-empty data directory.
 - `--authorities <IDS>`: comma-separated committee, for example `0x1,0x2,0x3,0x4`
 - `--authorities-file <PATH>`: committee from a file (JSON array or comma/whitespace/newline separated); easier than a long CLI string for 16+ authorities
 - `--consensus-private-key-file <PATH>`: encrypted consensus key file (plaintext is rejected on mainnet)
-- `--consensus-public-keys <PATH>`: JSON map of authority ID to public key hex
+- `--consensus-public-keys <PATH>`: BCS map of authority ID to public key hex
 - `--config <PATH>`: YAML node configuration (see `config/node/*.yaml`); values are normalized into the environment once at startup
 - `--peer-authority <PEER_ID=AUTHORITY_ID>`: trusted libp2p peer mapped to a validator for admission gating; repeatable/comma-separated and never changes the committee
-- `--peer-authority-file <PATH>`: JSON map with the same `{"12D3Koo…":"0x1"}` shape
+- `--peer-authority-file <PATH>`: one `PEER_ID=AUTHORITY_ID` mapping per line
 - `--p2p-port <PORT>`: P2P networking port
 - `--rpc-port <PORT>`: RPC server port
 - `--rpc-host <HOST>`: RPC bind address
@@ -223,6 +223,27 @@ state root before writing. It refuses to overwrite a non-empty data directory.
 - `--bootstrap <MULTIADDR>`: bootstrap peer, can be specified multiple times
 - `--genesis <PATH>`: shared genesis manifest required for safe node joining
 - `--relay-server`: enable circuit relay server mode
+- `--fullnode`: passive node with no local DAG and no signing key; it pulls quorum-certified checkpoints from authority RPC endpoints (see below)
+
+## Sync Model (Pull-Based)
+
+Catch-up is pull-based, Sui-style — checkpoints and DAG vertices are **not**
+gossiped anymore:
+
+- Validators produce checkpoints with their local Mysticeti DAG and sign
+  each checkpoint hash with their consensus key (quorum certificate).
+- Every node pulls missing DAG vertices (`kanari_getDagVerticesThroughRound`)
+  and checkpoints (`kanari_getFullBlock`) from configured authority RPC
+  endpoints (`--authority-rpc-url`, repeatable/comma-separated; the
+  setup/start scripts pass these automatically).
+- A pulled checkpoint is applied only after signatures from more than two
+  thirds of the committee verify over its hash, and passive re-execution
+  reproduces its state root. There is no fallback: uncertified checkpoints
+  are rejected.
+- A `--fullnode` never instantiates a local DAG and never produces
+  checkpoints; it only needs `--authorities`, `--consensus-public-keys`,
+  `--genesis`, and `--authority-rpc-url`.
+- Gossip now carries only transactions and peer-height advertisements.
 
 ## Relay Server Mode
 
@@ -236,7 +257,7 @@ kanari-node start `
   --authority-id 0x1 `
   --authorities 0x1,0x2,0x3,0x4 `
   --consensus-private-key-file .\consensus-keys\node1-consensus-private-key.key `
-  --consensus-public-keys .\consensus-keys\consensus-public-keys.json `
+  --consensus-public-keys .\consensus-keys\consensus-public-keys.bcs `
   --relay-server
 ```
 
@@ -398,4 +419,4 @@ Check unique P2P ports, firewall rules, and `--bootstrap` multiaddrs. On the sam
 
 ### Block Sync Not Working
 
-Check logs, verify every node uses the same `--authorities` list and `consensus-public-keys.json`, then restart one follower after the source node is healthy.
+Check logs, verify every node uses the same `--authorities` list and `consensus-public-keys.bcs`, then restart one follower after the source node is healthy.

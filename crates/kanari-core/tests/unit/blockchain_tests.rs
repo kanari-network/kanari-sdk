@@ -110,9 +110,8 @@ fn transaction_count_survives_checkpoint_retention_and_index_rebuild() {
     assert_eq!(chain.retained_transaction_count(), 0);
     assert_eq!(chain.get_transaction_count(), 2);
 
-    let encoded = serde_json::to_vec(&chain).invariant("serialize blockchain");
-    let mut restarted: Blockchain =
-        serde_json::from_slice(&encoded).invariant("deserialize blockchain");
+    let encoded = bcs::to_bytes(&chain).invariant("serialize blockchain");
+    let mut restarted: Blockchain = bcs::from_bytes(&encoded).invariant("deserialize blockchain");
     restarted.rebuild_tx_hash_index();
 
     assert_eq!(restarted.get_transaction_count(), 2);

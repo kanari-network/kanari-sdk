@@ -1608,38 +1608,25 @@ fn legacy_genesis_database_is_always_refused() {
     // prev-hash to it, and drop the blockchain snapshot blobs so
     // recovery must rebuild the chain from per-checkpoint records.
     {
-        use kanari_types::protocol::{
-            BLOCKCHAIN_JSON_KEY, BLOCKCHAIN_KEY, CHECKPOINT_METADATA_JSON_KEY_PREFIX,
-            CHECKPOINT_METADATA_KEY_PREFIX,
-        };
+        use kanari_types::protocol::{BLOCKCHAIN_KEY, CHECKPOINT_METADATA_KEY_PREFIX};
         let store = PersistentStore::open_with_path(Some(temp_dir.path().to_path_buf())).unwrap();
         let meta_key =
             |seq: u64| format!("{CHECKPOINT_METADATA_KEY_PREFIX}/{seq:020}").into_bytes();
-        let meta_json_key =
-            |seq: u64| format!("{CHECKPOINT_METADATA_JSON_KEY_PREFIX}/{seq:020}").into_bytes();
 
-        // Mirror load_checkpoint_metadata: JSON record first, then BCS.
         let load_cp = |seq: u64| -> Option<Checkpoint> {
-            if let Ok(Some(bytes)) = store.load::<Vec<u8>>(&meta_json_key(seq))
-                && let Ok(cp) = serde_json::from_slice::<Checkpoint>(&bytes)
-            {
-                return Some(cp);
-            }
             store.load::<Checkpoint>(&meta_key(seq)).unwrap_or(None)
         };
         let mut genesis = load_cp(0).unwrap_or_else(Checkpoint::genesis);
         genesis.state_root = vec![9u8; 32];
         let genesis_hash = genesis.hash().unwrap();
         store.save(&meta_key(0), &genesis).unwrap();
-        store.save(&meta_json_key(0), &serde_json::to_vec(&genesis).unwrap()).unwrap();
 
         let mut first: Checkpoint = load_cp(1).expect("checkpoint 1 metadata exists");
         first.prev_checkpoint_hash = genesis_hash;
         store.save(&meta_key(1), &first).unwrap();
-        store.save(&meta_json_key(1), &serde_json::to_vec(&first).unwrap()).unwrap();
 
         store.delete(BLOCKCHAIN_KEY).unwrap();
-        store.delete(BLOCKCHAIN_JSON_KEY).unwrap();
+        store.delete(b"blockchain_bcs_v1").unwrap();
     }
 
     // Startup refuses with the reset guidance.

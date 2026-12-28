@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 // Main entry point for Kanari blockchain node
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use kanari_core::{decode_hex_exact, write_file_atomically, write_json_pretty_atomically};
+use kanari_core::{decode_hex_exact, write_bcs_atomically, write_file_atomically};
 use kanari_crypto::keys::{CurveType, LAZA_KEY_PREFIX, generate_keypair};
 use kanari_types::encoding::normalize_0x_prefixed_id;
 use kanari_types::error::{KanariError, KanariUnwrapExt};
@@ -22,8 +22,9 @@ mod peer_store;
 mod sync;
 mod validator_backup;
 use app::{
-    configure_consensus_signing_key, create_engine, create_engine_required,
-    create_engine_with_genesis, load_or_create_p2p_identity, resolve_data_dir, run_node,
+    RunNodeConfig, configure_consensus_signing_key, configure_fullnode_public_keys, create_engine,
+    create_engine_required, create_engine_with_genesis, load_or_create_p2p_identity,
+    resolve_data_dir, run_node,
 };
 use validator_backup::{export_validator_backup, import_validator_backup};
 
@@ -84,6 +85,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// start the node
     Start {
@@ -114,9 +116,17 @@ enum Commands {
         /// File with authority IDs: JSON array or comma/whitespace/newline separated
         #[arg(long, conflicts_with = "authorities")]
         authorities_file: Option<std::path::PathBuf>,
-        /// File containing an encrypted (recommended) or development-only plaintext consensus key
+        /// Fullnode mode: no local DAG and no consensus signing key; the node
+        /// only pulls quorum-certified checkpoints from authority RPC
+        /// endpoints and serves reads.
+        #[arg(long, default_value = "false")]
+        fullnode: bool,
+        /// Authority RPC base URLs to pull DAG vertices/checkpoints from (repeatable or comma-separated).
+        #[arg(long, value_name = "URL", value_delimiter = ',')]
+        authority_rpc_url: Vec<String>,
+        /// File containing an encrypted (recommended) or development-only plaintext consensus key (validator mode only)
         #[arg(long)]
-        consensus_private_key_file: std::path::PathBuf,
+        consensus_private_key_file: Option<std::path::PathBuf>,
         /// JSON file mapping authority IDs to Ed25519 consensus public keys as hex
         #[arg(long)]
         consensus_public_keys: std::path::PathBuf,
@@ -230,23 +240,24 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread().enable_all().build()?)
 }
 
-/// Parse an authorities file: a JSON array of strings, or ids separated by
-/// commas/whitespace/newlines.
+/// Parse an authorities file: ids separated by commas/whitespace/newlines.
 ///
-/// Malformed JSON arrays are rejected (not silently re-split into garbage ids),
-/// duplicates are removed (a duplicated authority would inflate the committee
+/// Duplicates are removed (a duplicated authority would inflate the committee
 /// and skew quorum math), and an empty result is an error.
 fn parse_authorities_text(text: &str) -> Result<Vec<String>> {
     let trimmed = text.trim();
-    let ids: Vec<String> = if trimmed.starts_with('[') {
-        serde_json::from_str::<Vec<String>>(trimmed).context("Invalid authorities JSON array")?
-    } else {
-        trimmed
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|id| !id.is_empty())
-            .map(str::to_string)
-            .collect()
-    };
+    // `#` starts a comment to end-of-line, so operator files can annotate
+    // which authority belongs to which node.
+    let uncommented = trimmed
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ids: Vec<String> = uncommented
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect();
     let mut seen = std::collections::BTreeSet::new();
     let ids: Vec<String> = ids.into_iter().filter(|id| seen.insert(id.clone())).collect();
     anyhow::ensure!(!ids.is_empty(), "Authorities list is empty");
@@ -331,12 +342,23 @@ fn load_peer_authority_map(
     let mut map = BTreeMap::new();
 
     if let Some(path) = file {
+        // One `PEER_ID=AUTHORITY_ID` mapping per line (same syntax as the
+        // `--peer-authority` CLI entries); blank lines and `#` comments are
+        // ignored.
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read peer authority file {}", path.display()))?;
-        let file_map: BTreeMap<String, String> = serde_json::from_str(&text)
-            .with_context(|| format!("Invalid peer authority JSON in {}", path.display()))?;
-        for (peer_id, authority) in file_map {
-            insert_peer_authority(&mut map, &peer_id, &authority, authorities)
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or_default().trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (peer_id, authority) = line.split_once('=').ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid peer authority line {line:?} in {}; expected PEER_ID=AUTHORITY_ID",
+                    path.display()
+                )
+            })?;
+            insert_peer_authority(&mut map, peer_id, authority, authorities)
                 .with_context(|| format!("Invalid peer authority entry in {}", path.display()))?;
         }
     }
@@ -370,6 +392,20 @@ fn require_peer_authority_map(map: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
+fn normalize_authority_rpc_urls(urls: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for url in urls {
+        let normalized = url.trim().trim_end_matches('/').to_string();
+        if normalized.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing == &normalized) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
 fn p2p_peer_id_for_data_dir(
     data_dir: &Option<std::path::PathBuf>,
     network: &NetworkMode,
@@ -388,7 +424,7 @@ fn write_consensus_key_files(
         anyhow::bail!("--node-count must be at least 1");
     }
 
-    let public_keys_path = output_dir.join("consensus-public-keys.json");
+    let public_keys_path = output_dir.join("consensus-public-keys.bcs");
     if public_keys_path.exists() && !force {
         anyhow::bail!(
             "{} already exists; pass --force to overwrite consensus keys",
@@ -417,26 +453,26 @@ fn write_consensus_key_files(
             );
         }
 
-        let key_file = match std::env::var("KANARI_CONSENSUS_KEY_PASSWORD") {
+        let key_file: Vec<u8> = match std::env::var("KANARI_CONSENSUS_KEY_PASSWORD") {
             Ok(password) if !password.is_empty() => {
                 let password = Zeroizing::new(password);
                 let encrypted = kanari_crypto::encrypt_string(&private_seed, &password)
                     .map_err(|error| anyhow::anyhow!("Failed to encrypt consensus key: {error}"))?;
-                serde_json::to_string_pretty(&encrypted)?
+                bcs::to_bytes(&encrypted)?
             }
             _ => {
                 tracing::warn!(
                     path = %private_key_path.display(),
                     "Writing a plaintext development consensus key; set KANARI_CONSENSUS_KEY_PASSWORD to encrypt it"
                 );
-                private_seed.to_string()
+                private_seed.as_bytes().to_vec()
             }
         };
-        write_file_atomically(&private_key_path, key_file.as_bytes())?;
+        write_file_atomically(&private_key_path, &key_file)?;
         public_keys.insert(authority, keypair.public_key);
     }
 
-    write_json_pretty_atomically(&public_keys_path, &public_keys)?;
+    write_bcs_atomically(&public_keys_path, &public_keys)?;
 
     tracing::info!("Generated {} consensus key(s) in {}", node_count, output_dir.display());
     Ok(())
@@ -463,7 +499,7 @@ fn encrypt_existing_consensus_key(
     }
     let encrypted = kanari_crypto::encrypt_string(&private_seed, &password)
         .map_err(|error| anyhow::anyhow!("Failed to encrypt consensus key: {error}"))?;
-    write_json_pretty_atomically(output, &encrypted)?;
+    write_bcs_atomically(output, &encrypted)?;
     Ok(())
 }
 
@@ -491,6 +527,8 @@ fn main() -> Result<()> {
             authority_id,
             authorities,
             authorities_file,
+            fullnode,
+            authority_rpc_url,
             consensus_private_key_file,
             consensus_public_keys,
             peer_authority,
@@ -518,7 +556,23 @@ fn main() -> Result<()> {
                 None => authorities,
             }
             .map(normalize_authorities);
-            validate_start_authority_config(&authority_id, &authorities)?;
+            if fullnode {
+                anyhow::ensure!(
+                    authority_id.is_none() && consensus_private_key_file.is_none(),
+                    "--fullnode takes neither --authority-id nor --consensus-private-key-file: \
+                     a fullnode has no consensus identity and never signs"
+                );
+                anyhow::ensure!(
+                    authorities.as_ref().is_some_and(|a| !a.is_empty()),
+                    "--fullnode requires --authorities (or --authorities-file) for quorum verification"
+                );
+            } else {
+                validate_start_authority_config(&authority_id, &authorities)?;
+                anyhow::ensure!(
+                    consensus_private_key_file.is_some(),
+                    "validator start requires --consensus-private-key-file"
+                );
+            }
             let data_dir_path = resolve_data_dir(data_dir.as_deref());
             let node_label = authority_id
                 .as_deref()
@@ -528,33 +582,49 @@ fn main() -> Result<()> {
             let mut engine = create_engine_with_genesis(&data_dir, &network, genesis.as_deref())?;
             info!("Engine initialized. Configuring authority and consensus keys");
 
-            let id = authority_id.invariant("validated authority_id must exist");
             let auths = authorities.invariant("validated authorities must exist");
+            let authority_rpc_urls = normalize_authority_rpc_urls(authority_rpc_url);
             let peer_authorities = load_peer_authority_map(
                 peer_authority.as_ref(),
                 peer_authority_file.as_deref(),
                 &auths,
             )?;
-            require_peer_authority_map(&peer_authorities)?;
-            tracing::info!("Configuring Authority ID: {} with {} authorities", id, auths.len());
-            engine.set_authorities(id, auths);
-            configure_consensus_signing_key(
-                &mut engine,
-                &consensus_private_key_file,
-                &consensus_public_keys,
-            )?;
+            if fullnode {
+                // No signing key, no local DAG: public keys only, so pulled
+                // checkpoints can be quorum-verified. The nominal local
+                // authority id is never used to sign or produce anything.
+                engine.set_authorities(auths[0].clone(), auths);
+                configure_fullnode_public_keys(&mut engine, &consensus_public_keys)?;
+                tracing::info!("Fullnode mode: local DAG disabled, pull-sync only");
+            } else {
+                require_peer_authority_map(&peer_authorities)?;
+                let id = authority_id.invariant("validated authority_id must exist");
+                tracing::info!("Configuring Authority ID: {} with {} authorities", id, auths.len());
+                engine.set_authorities(id, auths);
+                configure_consensus_signing_key(
+                    &mut engine,
+                    consensus_private_key_file
+                        .as_deref()
+                        .invariant("validated consensus_private_key_file must exist"),
+                    &consensus_public_keys,
+                )?;
+            }
             info!("Consensus keys configured. Entering node runtime");
 
             runtime()?.block_on(run_node(
                 std::sync::Arc::new(engine),
-                network.as_str().to_string(),
-                p2p_port,
-                rpc_port,
-                rpc_host,
-                data_dir_path,
-                relay_server,
-                bootstrap,
-                peer_authorities,
+                RunNodeConfig {
+                    network: network.as_str().to_string(),
+                    p2p_port,
+                    rpc_port,
+                    rpc_host,
+                    data_dir: data_dir_path,
+                    relay_server,
+                    bootstrap_peers: bootstrap,
+                    peer_authorities,
+                    authority_rpc_urls,
+                    fullnode,
+                },
             ))
         }
         Commands::P2pPeerId { network, data_dir } => {
@@ -663,7 +733,7 @@ fn main() -> Result<()> {
             let mut engine = create_engine(&data_dir, &NetworkMode::Devnet)?;
             let consensus_dir = data_dir_path.join("consensus-keys");
             let private_key_path = consensus_dir.join("node1-consensus-private-key.key");
-            let public_keys_path = consensus_dir.join("consensus-public-keys.json");
+            let public_keys_path = consensus_dir.join("consensus-public-keys.bcs");
             match (private_key_path.exists(), public_keys_path.exists()) {
                 (false, false) => {
                     write_consensus_key_files(1, &consensus_dir, false)?;
@@ -686,14 +756,18 @@ fn main() -> Result<()> {
             info!("Engine initialized. Local consensus key configured; starting RPC node");
             runtime()?.block_on(run_node(
                 std::sync::Arc::new(engine),
-                NetworkMode::Devnet.as_str().to_string(),
-                0,
-                LOCAL_RPC_PORT,
-                LOCAL_RPC_HOST.to_string(),
-                data_dir_path,
-                false,
-                None,
-                BTreeMap::new(),
+                RunNodeConfig {
+                    network: NetworkMode::Devnet.as_str().to_string(),
+                    p2p_port: 0,
+                    rpc_port: LOCAL_RPC_PORT,
+                    rpc_host: LOCAL_RPC_HOST.to_string(),
+                    data_dir: data_dir_path,
+                    relay_server: false,
+                    bootstrap_peers: None,
+                    peer_authorities: BTreeMap::new(),
+                    authority_rpc_urls: Vec::new(),
+                    fullnode: false,
+                },
             ))
         }
     }
