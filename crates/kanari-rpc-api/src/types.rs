@@ -63,7 +63,7 @@ pub struct ObjectInfo {
     pub id: String,
     pub owner: String,
     pub owner_kind: ObjectOwnerKind,
-    pub type_: String,
+    pub type_name: String,
     pub data: Vec<u8>,
     pub version: u64,
     #[serde(skip_serializing_if = "Option::is_none")]

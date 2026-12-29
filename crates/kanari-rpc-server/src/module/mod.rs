@@ -60,7 +60,7 @@ fn build_object_info(id: String, obj: kanari_adapter::changeset::CreatedObject) 
         id,
         owner: format!("{:#x}", obj.owner),
         owner_kind: obj.owner_kind,
-        type_: obj.type_name,
+        type_name: obj.type_name,
         data: obj.data,
         version: obj.version,
         digest: Some(digest),

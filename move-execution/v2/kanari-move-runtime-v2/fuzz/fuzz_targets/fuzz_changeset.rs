@@ -67,7 +67,7 @@ impl From<ArbitraryCreatedObject> for CreatedObject {
             owner_kind: arb.owner_kind.into(),
             uid: None,
             id: None,
-            type_: arb.type_str,
+            type_name: arb.type_str,
             data: arb.data,
             version: arb.version,
         }

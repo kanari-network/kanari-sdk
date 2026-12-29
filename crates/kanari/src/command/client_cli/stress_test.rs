@@ -37,7 +37,7 @@ const RATE_LIMIT_RETRY_DELAY_MS: u64 = 1_000;
 fn native_coin_object_count(owner: &kanari_rpc_api::OwnerInfo) -> usize {
     let native_coin_type = CoinModule::coin_type(GAS_COIN);
     owner.owned_objects.as_ref().map_or(0, |objects| {
-        objects.iter().filter(|object| object.type_ == native_coin_type).count()
+        objects.iter().filter(|object| object.type_name == native_coin_type).count()
     })
 }
 

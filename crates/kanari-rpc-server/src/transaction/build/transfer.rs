@@ -125,7 +125,7 @@ fn select_coin_join_objects(
     let mut token_coins: Vec<(kanari_rpc_api::ObjectInfo, u64)> = owned_objects
         .iter()
         .filter(|object| {
-            coin_token_type_from_object_type(&object.type_)
+            coin_token_type_from_object_type(&object.type_name)
                 .map(|object_token| CoinModule::normalize_token_type(&object_token) == wanted_token)
                 .unwrap_or(false)
         })
@@ -724,7 +724,7 @@ pub async fn handle_build_nft_transfer(
     let package = Address::KANARI_SYSTEM_ADDRESS.to_string();
     let module = TransferModule::TRANSFER_MODULE.to_string();
     let function = TransferModule::ENTRY_TRANSFER.to_string();
-    let type_args = vec![owned_nft.type_.clone()];
+    let type_args = vec![owned_nft.type_name.clone()];
     let mut args = vec![vec![]];
     let object_inputs = vec![nft_input];
 
@@ -970,7 +970,7 @@ mod tests {
             id: format!("0x{index:x}"),
             owner: "0xa".to_string(),
             owner_kind: ObjectOwnerKind::AddressOwner("0xa".to_string()),
-            type_: CoinModule::coin_type(token_type),
+            type_name: CoinModule::coin_type(token_type),
             data,
             version: 1,
             digest: Some(format!("d{index}")),

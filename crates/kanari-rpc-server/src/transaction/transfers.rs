@@ -95,10 +95,10 @@ pub(crate) fn transfers_from_effect(
     let buckets = [&effect.transferred, &effect.mutated, &effect.created, &effect.object_changes];
     for bucket in buckets {
         for change in bucket.iter() {
-            let Some(type_) = change.type_.as_deref() else {
+            let Some(object_type) = change.type_name.as_deref() else {
                 continue;
             };
-            let Some(token_type) = coin_token_type_from_object_type(type_) else {
+            let Some(token_type) = coin_token_type_from_object_type(object_type) else {
                 continue;
             };
             let recipient = match &change.owner {

@@ -44,7 +44,7 @@ pub fn spendable_coin_objects(
     let mut coins = Vec::new();
 
     for obj in owned_objects {
-        if obj.type_ != coin_type {
+        if obj.type_name != coin_type {
             continue;
         }
 
@@ -278,7 +278,7 @@ pub fn build_gas_payment_auto(
         if excluded.contains(&obj.id.to_ascii_lowercase()) {
             continue;
         }
-        let Some(token) = CoinModule::token_type_of_coin_object(&obj.type_) else {
+        let Some(token) = CoinModule::token_type_of_coin_object(&obj.type_name) else {
             continue;
         };
         let Some(balance) = read_coin_balance(&obj.data) else {

@@ -234,7 +234,7 @@ async fn list_coins(
     }
     let mut coins = Vec::new();
     for obj in objects {
-        if !kanari_types::coin::CoinModule::is_coin_object_type(&obj.type_) {
+        if !kanari_types::coin::CoinModule::is_coin_object_type(&obj.type_name) {
             continue;
         }
         let balance = coin_balance_from_data(&obj.data).unwrap_or(0);
@@ -253,9 +253,16 @@ async fn wallet_coin_type(client: &RpcClient, wallet_id: &str) -> Result<String>
         .await
         .with_context(|| format!("Failed to fetch wallet object {}", normalized))?;
     // Type looks like `0x2::multisig::MultisigWallet<0xABC::james::JAMES>`.
-    let inner = obj.type_.split_once('<').and_then(|(_, rest)| rest.strip_suffix('>')).ok_or_else(
-        || anyhow::anyhow!("Object {} is not a multisig wallet (type: {})", normalized, obj.type_),
-    )?;
+    let inner =
+        obj.type_name.split_once('<').and_then(|(_, rest)| rest.strip_suffix('>')).ok_or_else(
+            || {
+                anyhow::anyhow!(
+                    "Object {} is not a multisig wallet (type: {})",
+                    normalized,
+                    obj.type_name
+                )
+            },
+        )?;
     Ok(inner.trim().to_string())
 }
 

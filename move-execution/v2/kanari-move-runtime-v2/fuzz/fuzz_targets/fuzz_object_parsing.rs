@@ -33,7 +33,7 @@ fuzz_target!(|data: &[u8]| {
             owner_kind: owner_kind.clone(),
             uid: Some(UIDRecord::new(AccountAddress::new([1u8; 32]))),
             id: Some(IDRecord::new(AccountAddress::new([2u8; 32]))),
-            type_: type_str.clone(),
+            type_name: type_str.clone(),
             data: payload.clone(),
             version,
         };
@@ -43,7 +43,7 @@ fuzz_target!(|data: &[u8]| {
             if let Ok(roundtripped) = deserialized {
                 assert_eq!(roundtripped.data, created.data);
                 assert_eq!(roundtripped.version, created.version);
-                assert_eq!(roundtripped.type_, created.type_);
+                assert_eq!(roundtripped.type_name, created.type_name);
             }
         }
 
@@ -71,7 +71,7 @@ fuzz_target!(|data: &[u8]| {
             owner_kind,
             uid: None,
             id: None,
-            type_: type_str,
+            type_name: type_str,
             data: payload,
             version,
         };

@@ -126,7 +126,7 @@ impl ChangeSet {
     pub fn add_created_object(
         &mut self,
         owner: AccountAddress,
-        type_: String,
+        type_name: String,
         data: Vec<u8>,
         version: u64,
         uid: Option<UIDRecord>,
@@ -142,7 +142,7 @@ impl ChangeSet {
         } else {
             let mut input = Vec::new();
             input.extend_from_slice(owner.as_ref());
-            input.extend_from_slice(type_.as_bytes());
+            input.extend_from_slice(type_name.as_bytes());
             let hash = blake3(&input);
             object_id_for_address(&AccountAddress::new(hash))
         };
@@ -158,7 +158,7 @@ impl ChangeSet {
             }
             existing_obj.data = data;
             existing_obj.version = version;
-            existing_obj.type_name = type_;
+            existing_obj.type_name = type_name.clone();
             if let Some(u) = uid {
                 existing_obj.uid = Some(u);
             }
@@ -173,7 +173,7 @@ impl ChangeSet {
                     uid,
                     id,
                     owner_kind: ObjectOwnerKind::address_owner(&owner),
-                    type_name: type_,
+                    type_name,
                     data,
                     version,
                 },
@@ -218,7 +218,7 @@ impl ChangeSet {
                     ObjectChangeKind::Created => None,
                     _ => self.previous_object_refs.get(object_id).cloned(),
                 },
-                type_: Some(created.type_name.clone()),
+                type_name: Some(created.type_name.clone()),
                 owner: Some(created.owner_kind()),
                 previous_owner: None,
                 previous_version: match change_type {
@@ -238,7 +238,7 @@ impl ChangeSet {
                 change_type: ObjectChangeKind::Deleted,
                 object_ref: previous_object_ref.clone(),
                 previous_object_ref: Some(previous_object_ref),
-                type_: None,
+                type_name: None,
                 owner: None,
                 previous_owner: None,
                 previous_version: None,
@@ -270,7 +270,7 @@ impl ChangeSet {
                 change_type,
                 object_ref: object.object_ref(&field_id),
                 previous_object_ref: previous.clone(),
-                type_: Some(object.type_name.clone()),
+                type_name: Some(object.type_name.clone()),
                 owner: Some(object.owner_kind),
                 previous_owner: None,
                 previous_version: previous.as_ref().map(|reference| reference.version),
@@ -287,7 +287,7 @@ impl ChangeSet {
                     change_type: ObjectChangeKind::Deleted,
                     object_ref: previous_object_ref.clone(),
                     previous_object_ref: Some(previous_object_ref),
-                    type_: None,
+                    type_name: None,
                     owner: None,
                     previous_owner: None,
                     previous_version: None,

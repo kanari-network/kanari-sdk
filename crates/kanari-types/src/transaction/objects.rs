@@ -360,7 +360,7 @@ pub struct ObjectChange {
     pub change_type: ObjectChangeKind,
     pub object_ref: ObjectRef,
     pub previous_object_ref: Option<ObjectRef>,
-    pub type_: Option<String>,
+    pub type_name: Option<String>,
     pub owner: Option<ObjectOwnerKind>,
     pub previous_owner: Option<ObjectOwnerKind>,
     pub previous_version: Option<u64>,

@@ -44,7 +44,7 @@ fn make_changeset(
         change_type: ObjectChangeKind::Created,
         object_ref,
         previous_object_ref: None,
-        type_: Some(CoinModule::coin_type(GAS_COIN)),
+        type_name: Some(CoinModule::coin_type(GAS_COIN)),
         owner: Some(ObjectOwnerKind::address_owner(&owner)),
         previous_owner: None,
         previous_version: None,

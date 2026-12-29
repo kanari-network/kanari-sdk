@@ -822,7 +822,7 @@ fn selects_distinct_native_transfer_and_gas_objects_when_one_coin_is_insufficien
             id: "0x1".to_string(),
             owner: "0xa".to_string(),
             owner_kind: ObjectOwnerKind::AddressOwner("0xa".to_string()),
-            type_: CoinModule::coin_type(GAS_COIN),
+            type_name: CoinModule::coin_type(GAS_COIN),
             data: {
                 let mut bytes = vec![0u8; 40];
                 bytes[32..40].copy_from_slice(&100u64.to_le_bytes());
@@ -835,7 +835,7 @@ fn selects_distinct_native_transfer_and_gas_objects_when_one_coin_is_insufficien
             id: "0x2".to_string(),
             owner: "0xa".to_string(),
             owner_kind: ObjectOwnerKind::AddressOwner("0xa".to_string()),
-            type_: CoinModule::coin_type(GAS_COIN),
+            type_name: CoinModule::coin_type(GAS_COIN),
             data: {
                 let mut bytes = vec![0u8; 40];
                 bytes[32..40].copy_from_slice(&50u64.to_le_bytes());
@@ -871,7 +871,7 @@ fn native_transfer_prefers_one_coin_for_transfer_and_gas() {
         id: id.to_string(),
         owner: "0xa".to_string(),
         owner_kind: ObjectOwnerKind::AddressOwner("0xa".to_string()),
-        type_: CoinModule::coin_type(GAS_COIN),
+        type_name: CoinModule::coin_type(GAS_COIN),
         data: {
             let mut bytes = vec![0u8; 40];
             bytes[32..40].copy_from_slice(&balance.to_le_bytes());
@@ -908,7 +908,7 @@ fn native_transfer_selection_skips_pending_object_refs() {
             id: id.to_string(),
             owner: "0xa".to_string(),
             owner_kind: ObjectOwnerKind::AddressOwner("0xa".to_string()),
-            type_: CoinModule::coin_type(GAS_COIN),
+            type_name: CoinModule::coin_type(GAS_COIN),
             data: {
                 let mut bytes = vec![0u8; 40];
                 bytes[32..40].copy_from_slice(&100u64.to_le_bytes());
@@ -946,7 +946,7 @@ fn allows_native_transfer_when_one_coin_covers_transfer_and_gas() {
         id: "0x1".to_string(),
         owner: "0xa".to_string(),
         owner_kind: ObjectOwnerKind::AddressOwner("0xa".to_string()),
-        type_: CoinModule::coin_type(GAS_COIN),
+        type_name: CoinModule::coin_type(GAS_COIN),
         data: {
             let mut bytes = vec![0u8; 40];
             bytes[32..40].copy_from_slice(&100u64.to_le_bytes());
@@ -982,7 +982,7 @@ fn native_transfer_uses_one_coin_when_pair_refs_are_locked() {
             id: id.to_string(),
             owner: "0xa".to_string(),
             owner_kind: ObjectOwnerKind::AddressOwner("0xa".to_string()),
-            type_: CoinModule::coin_type(GAS_COIN),
+            type_name: CoinModule::coin_type(GAS_COIN),
             data: {
                 let mut bytes = vec![0u8; 40];
                 bytes[32..40].copy_from_slice(&balance.to_le_bytes());
@@ -1032,7 +1032,7 @@ fn native_transfer_selection_skips_client_excluded_object_refs() {
             id: id.to_string(),
             owner: "0xa".to_string(),
             owner_kind: ObjectOwnerKind::AddressOwner("0xa".to_string()),
-            type_: CoinModule::coin_type(GAS_COIN),
+            type_name: CoinModule::coin_type(GAS_COIN),
             data: {
                 let mut bytes = vec![0u8; 40];
                 bytes[32..40].copy_from_slice(&100u64.to_le_bytes());
@@ -1075,7 +1075,7 @@ fn coin_change(
             "0xdigest".to_string(),
         ),
         previous_object_ref: None,
-        type_: Some(format!("0x2::coin::Coin<{token_type}>")),
+        type_name: Some(format!("0x2::coin::Coin<{token_type}>")),
         owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner(owner.to_string())),
         previous_owner: None,
         previous_version: Some(1),
@@ -1500,7 +1500,7 @@ fn coin_object_info(object_id: &str, token_type: &str, balance: u64) -> kanari_r
         id: object_id.to_string(),
         owner: "0xa".to_string(),
         owner_kind: kanari_types::transaction::ObjectOwnerKind::AddressOwner("0xa".to_string()),
-        type_: kanari_types::coin::CoinModule::coin_type(token_type),
+        type_name: kanari_types::coin::CoinModule::coin_type(token_type),
         data,
         version: 1,
         digest: Some("digest".to_string()),
@@ -1528,7 +1528,7 @@ fn krc1155_balance_object_info(
         id: object_id.to_string(),
         owner: "0xa".to_string(),
         owner_kind: kanari_types::transaction::ObjectOwnerKind::AddressOwner("0xa".to_string()),
-        type_: "0x2::krc_1155::Balance".to_string(),
+        type_name: "0x2::krc_1155::Balance".to_string(),
         data,
         version: 1,
         digest: Some(format!("{object_id}:digest")),

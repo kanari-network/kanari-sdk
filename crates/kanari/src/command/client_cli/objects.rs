@@ -9,9 +9,9 @@ use kanari_rpc_api::{
 };
 
 /// Format token type for display - shows full type string
-fn format_token_type(type_: &str) -> String {
+fn format_token_type(type_name: &str) -> String {
     // Always show full token type for consistency
-    type_.to_string()
+    type_name.to_string()
 }
 
 /// List objects owned by one owner
@@ -102,7 +102,7 @@ impl Objects {
             eprintln!("Object #{}:", i + 1);
             eprintln!("  ID: {}", obj.id);
             eprintln!("  Owner: {}", obj.owner);
-            eprintln!("  Type: {}", format_token_type(&obj.type_));
+            eprintln!("  Type: {}", format_token_type(&obj.type_name));
             eprintln!("  Version: {}", obj.version);
             if self.detailed
                 && let Some(digest) = &obj.digest

@@ -19,7 +19,7 @@ fn address_owner(owner: AccountAddress) -> ObjectOwnerKind {
 /// one call: the ownership metadata is derived, not re-stated per test.
 fn address_owned_object(
     owner: AccountAddress,
-    type_: String,
+    type_name: String,
     data: Vec<u8>,
     version: u64,
 ) -> CreatedObject {
@@ -28,7 +28,7 @@ fn address_owned_object(
         owner_kind: address_owner(owner),
         uid: None,
         id: None,
-        type_name: type_,
+        type_name,
         data,
         version,
     }

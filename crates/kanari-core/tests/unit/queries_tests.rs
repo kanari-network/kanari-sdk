@@ -247,7 +247,7 @@ fn assert_fresh_engine_exposes_single_genesis_native_gas_coin(engine: &Blockchai
     let owned_objects = owner_info.owned_objects.expect("owner query should include object list");
     let native_coin_ids: Vec<_> = owned_objects
         .into_iter()
-        .filter(|object| object.type_ == native_coin_type)
+        .filter(|object| object.type_name == native_coin_type)
         .map(|object| object.id)
         .collect();
 
@@ -340,7 +340,7 @@ fn block_queries_include_checkpoint_object_changes() {
             change_type: ObjectChangeKind::Created,
             object_ref: ObjectRef::new("0x1", 1, "0xabc".to_string()),
             previous_object_ref: None,
-            type_: Some("0x2::test::Thing".to_string()),
+            type_name: Some("0x2::test::Thing".to_string()),
             owner: None,
             previous_owner: None,
             previous_version: None,

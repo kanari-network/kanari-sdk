@@ -77,7 +77,7 @@ pub(crate) fn select_native_gas_payment(
         required_amount,
         &excluded,
         pending_access_keys,
-        |object| object.type_ == native_coin_type,
+        |object| object.type_name == native_coin_type,
     )?
     .ok_or_else(|| {
         anyhow::anyhow!(
@@ -183,7 +183,7 @@ pub(crate) fn select_gas_payment_with_table(
             &excluded,
             pending_access_keys,
             |object| {
-                CoinModule::token_type_of_coin_object(&object.type_)
+                CoinModule::token_type_of_coin_object(&object.type_name)
                     .is_some_and(|token| CoinModule::normalize_token_type(&token) == usd_coin)
             },
         )? {
@@ -254,7 +254,7 @@ pub(crate) fn select_native_transfer_and_gas_payment(
     let mut native_coins: Vec<(ObjectRef, u64)> = Vec::new();
     for object in owned_objects
         .iter()
-        .filter(|object| object.type_ == native_coin_type)
+        .filter(|object| object.type_name == native_coin_type)
         .filter(|object| !excluded_object_ids.contains(&object.id))
         .filter(|object| !pending_access_keys.contains(&format!("mut:object:{}", object.id)))
         .filter(|object| !pending_access_keys.contains(&format!("mut:gas:{}", object.id)))
@@ -357,7 +357,7 @@ pub(crate) fn select_coin_object_for_token(
     let mut largest: Option<(ObjectRef, u64)> = None;
 
     for object in owned_objects {
-        let Some(obj_token) = coin_token_type_from_object_type(&object.type_) else {
+        let Some(obj_token) = coin_token_type_from_object_type(&object.type_name) else {
             continue;
         };
         if obj_token != wanted_token {
@@ -416,7 +416,7 @@ pub(crate) fn select_krc1155_balances<'a>(
     let wanted = normalize_addr(token_type);
     let mut candidates: Vec<(&kanari_rpc_api::ObjectInfo, u64)> = Vec::new();
     for object in owned_objects {
-        if !Krc1155Module::is_krc1155_object_type(&object.type_) {
+        if !Krc1155Module::is_krc1155_object_type(&object.type_name) {
             continue;
         }
         let Some(object_token) = Krc1155Module::token_type_from_balance_bcs(&object.data) else {

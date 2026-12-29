@@ -185,7 +185,7 @@ pub async fn handle_build_programmable_transaction(
             let canonical = kanari_types::object::canonical_object_id(&input.object_ref.object_id);
             let is_supported_coin = owned_objects.iter().any(|object| {
                 kanari_types::object::canonical_object_id(&object.id) == canonical
-                    && kanari_types::coin::CoinModule::token_type_of_coin_object(&object.type_)
+                    && kanari_types::coin::CoinModule::token_type_of_coin_object(&object.type_name)
                         .is_some_and(|token| {
                             kanari_types::gas_market::GasPriceTable::protocol().is_supported(
                                 &kanari_types::coin::CoinModule::normalize_token_type(&token),

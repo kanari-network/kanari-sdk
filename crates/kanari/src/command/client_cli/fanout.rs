@@ -79,7 +79,7 @@ impl Fanout {
             .owned_objects
             .unwrap_or_default()
             .into_iter()
-            .filter(|object| object.type_ == native_coin_type)
+            .filter(|object| object.type_name == native_coin_type)
             .filter_map(|object| {
                 // Coin<T> is a structured BCS value.  Its balance is not the
                 // trailing eight bytes (the UID occupies the tail), so always

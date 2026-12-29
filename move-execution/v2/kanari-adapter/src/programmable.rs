@@ -490,7 +490,7 @@ fn ptb_materialize_returned_coins(
         .created_objects
         .iter()
         .map(|(_, created)| created.type_name.clone())
-        .filter(|type_| kanari_types::coin::CoinModule::is_coin_object_type(type_))
+        .filter(|object_type| kanari_types::coin::CoinModule::is_coin_object_type(object_type))
         .collect();
     if coin_types.len() > 1 {
         anyhow::bail!(

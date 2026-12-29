@@ -151,7 +151,7 @@ fn main() {
         println!(" event type={} data(hex)={}", ev.type_tag, hex::encode(&ev.event_data));
     }
 
-    // Try robust treasury detection by inspecting both `type_` and decoded native data
+    // Try robust treasury detection by inspecting both `type_name` and decoded native data
     for (id, obj) in publish_cs.created_objects.iter() {
         // Print raw data hex for inspection
         println!(

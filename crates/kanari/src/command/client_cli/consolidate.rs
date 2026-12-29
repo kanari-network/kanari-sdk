@@ -72,7 +72,7 @@ async fn list_spendable_coins(
     }
     let mut coins: Vec<(String, u64)> = objects
         .iter()
-        .filter(|object| CoinModule::is_coin_object_type(&object.type_))
+        .filter(|object| CoinModule::is_coin_object_type(&object.type_name))
         .filter_map(|object| {
             CoinModule::read_balance(&object.data)
                 .filter(|balance| *balance > 0)
