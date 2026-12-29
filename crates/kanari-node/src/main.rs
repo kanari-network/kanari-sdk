@@ -490,7 +490,9 @@ fn encrypt_existing_consensus_key(
 fn main() -> Result<()> {
     // Initialize tracing subscriber first so all commands have log output
     tracing_subscriber::fmt().with_ansi(true).with_level(true).with_target(true).compact().init();
-    let _otel = otel::init_otel("kanari-node");
+    if let Err(error) = otel::init_otel("kanari-node") {
+        eprintln!("OpenTelemetry initialization failed: {error:#}");
+    }
 
     let cli = Cli::parse();
 

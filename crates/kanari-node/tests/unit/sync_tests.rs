@@ -55,6 +55,24 @@ fn sync_request_kinds_bcs_roundtrip() {
 }
 
 #[test]
+fn malformed_sync_bcs_corpus_never_panics() {
+    // Deterministic parser-fuzz regression corpus. Keep this cheap enough for
+    // every CI run; cargo-fuzz can extend it with arbitrary byte generation.
+    let mut seed = 0x9e37_79b9_u64;
+    for len in 0..4096usize {
+        let mut bytes = vec![0u8; len];
+        for byte in &mut bytes {
+            seed ^= seed << 7;
+            seed ^= seed >> 9;
+            seed ^= seed << 8;
+            *byte = seed as u8;
+        }
+        let _ = bcs::from_bytes::<crate::p2p::SyncRequestMsg>(&bytes);
+        let _ = bcs::from_bytes::<crate::p2p::SyncResponseMsg>(&bytes);
+    }
+}
+
+#[test]
 fn checkpoint_manifest_digest_is_stable() {
     let items = vec![
         crate::p2p::CheckpointArtifactItem {

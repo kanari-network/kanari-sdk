@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 
 use crate::packages_config::get_package_configs;
 
-const RPD_MAGIC: &[u8] = b"KANARI_RPD\0v1\n";
+// v2 uses BCS instead of unmaintained bincode. Readers must reject v1 rather
+// than silently guessing a legacy format.
+const RPD_MAGIC: &[u8] = b"KANARI_RPD\0v2\n";
 
 /// Kanari Package Data
 #[derive(Serialize, Deserialize)]
@@ -129,8 +131,7 @@ pub fn compile_package(
 }
 
 fn encode_rpd_package(package: &KanariPackage) -> Result<Vec<u8>> {
-    let payload = bincode::serde::encode_to_vec(package, bincode::config::standard())
-        .context("Failed to serialize package to binary")?;
+    let payload = bcs::to_bytes(package).context("Failed to serialize package to binary")?;
     let mut data = Vec::with_capacity(RPD_MAGIC.len() + payload.len());
     data.extend_from_slice(RPD_MAGIC);
     data.extend_from_slice(&payload);

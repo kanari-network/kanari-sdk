@@ -63,7 +63,7 @@ use anyhow::{Result, anyhow};
 use codespan_reporting::files::SimpleFiles;
 use crossbeam::channel::Sender;
 use derivative::*;
-use im::ordmap::OrdMap;
+use imbl::ordmap::OrdMap;
 use lsp_server::{Request, RequestId};
 use lsp_types::{
     Diagnostic, DocumentSymbol, DocumentSymbolParams, GotoDefinitionParams, Hover, HoverContents,

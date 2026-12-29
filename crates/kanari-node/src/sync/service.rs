@@ -1095,12 +1095,26 @@ impl SyncManager {
                     SyncRequestKind::SubmitCheckpointSignatures { bundle } => {
                         let peer_s = peer.to_string();
                         let is_mapped_authority = self.peer_authorities.contains_key(&peer_s);
+                        let valid_bundle = bundle.checkpoint_hash.len() == 64
+                            && bundle.signatures.len() <= 256
+                            && bundle.signatures.values().all(|sig| sig.len() == 64);
                         if !is_mapped_authority {
                             self.sec_metric("unauthorized_submit");
                             warn!(security_event = "cert_submit_unauthorized_peer", peer = %peer_s, "Rejected SubmitCheckpointSignatures from unmapped peer");
                             SyncResponseKind::SubmitCheckpointSignaturesAck {
                                 accepted: false,
                                 error: Some("unauthorized peer".to_string()),
+                            }
+                        } else if !valid_bundle {
+                            self.sec_metric("manifest_mismatch");
+                            warn!(
+                                security_event = "invalid_checkpoint_signature_bundle",
+                                peer = %peer_s,
+                                "Rejected malformed checkpoint signature bundle"
+                            );
+                            SyncResponseKind::SubmitCheckpointSignaturesAck {
+                                accepted: false,
+                                error: Some("invalid checkpoint signature bundle".to_string()),
                             }
                         } else {
                             let height = bundle.height;
@@ -1122,6 +1136,11 @@ impl SyncManager {
                                     error: Some(e.to_string()),
                                 },
                             }
+                        }
+                    }
+                    SyncRequestKind::SecurityPolicy => {
+                        SyncResponseKind::SecurityPolicy {
+                            digest: self.security.policy_digest(),
                         }
                     }
                     SyncRequestKind::SubmitTransaction { tx_bcs } => {
@@ -1218,6 +1237,21 @@ impl SyncManager {
                                 SyncRequestKind::SubmitCheckpointSignatures { bundle },
                             )
                             .await;
+                    }
+                    if let Ok(SyncResponseKind::SecurityPolicy { digest }) =
+                        self.request_sync_from_peer(peer, SyncRequestKind::SecurityPolicy).await
+                    {
+                        let local = self.security.policy_digest();
+                        if digest != local {
+                            self.sec_metric("policy_mismatch");
+                            warn!(
+                                security_event = "security_policy_mismatch",
+                                peer = %peer,
+                                local = %local,
+                                remote = %digest,
+                                "Authority peers are using different sync security policies"
+                            );
+                        }
                     }
             }
         }

@@ -62,6 +62,8 @@ pub enum SyncRequestKind {
     SubmitCheckpointSignatures {
         bundle: CheckpointSignatureBundle,
     },
+    /// Exchange the active security-policy fingerprint with authority peers.
+    SecurityPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +143,7 @@ pub enum SyncResponseKind {
     ObjectSnapshot(ObjectSnapshotData),
     SubmitTransactionAck { accepted: bool, error: Option<String> },
     SubmitCheckpointSignaturesAck { accepted: bool, error: Option<String> },
+    SecurityPolicy { digest: String },
     Error(String),
 }
 

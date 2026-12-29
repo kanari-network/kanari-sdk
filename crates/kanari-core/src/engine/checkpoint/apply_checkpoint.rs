@@ -262,7 +262,7 @@ impl BlockchainEngine {
         kanari_crypto::signatures::zk_authenticator::set_zklogin_chain_epoch(
             self.blockchain_read().epoch(),
         );
-        let profile = Self::env_flag_enabled("KANARI_CHECKPOINT_PREPARE_PROFILE");
+        let profile = crate::engine::EngineConfig::get().checkpoint_prepare_profile;
         let started_at = std::time::Instant::now();
         // The inherited state was validated strictly at startup, and the exact
         // post-execution candidate is validated below before it can be committed.
@@ -407,7 +407,7 @@ impl BlockchainEngine {
             let signature = signing_key.sign(&hash);
             checkpoint.signatures.insert(self.authority_id.clone(), signature.to_vec());
         }
-        let profile = Self::env_flag_enabled("KANARI_CHECKPOINT_FINALIZE_PROFILE");
+        let profile = crate::engine::EngineConfig::get().checkpoint_finalize_profile;
         let started_at = std::time::Instant::now();
         let inspected_at = std::time::Instant::now();
         let has_module_publish =
@@ -632,7 +632,7 @@ impl BlockchainEngine {
         checkpoint_metadata_already_persisted: bool,
         ordered_tx_hashes: Vec<Vec<u8>>,
     ) -> Result<()> {
-        let profile = Self::env_flag_enabled("KANARI_CHECKPOINT_METADATA_PROFILE");
+        let profile = crate::engine::EngineConfig::get().checkpoint_metadata_profile;
         let started_at = std::time::Instant::now();
         let tx_count = checkpoint.transactions.len();
         let checkpoint_sequence = checkpoint.sequence;

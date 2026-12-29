@@ -7,6 +7,7 @@ pub struct SyncSecurityMetrics {
     sec_rate_limited: AtomicU64,
     sec_manifest_mismatch: AtomicU64,
     sec_quorum_reject: AtomicU64,
+    sec_policy_mismatch: AtomicU64,
 }
 
 impl SyncSecurityMetrics {
@@ -18,8 +19,15 @@ impl SyncSecurityMetrics {
             "manifest_mismatch" => self.sec_manifest_mismatch.fetch_add(1, Ordering::Relaxed) + 1,
             "quorum_reject" => self.sec_quorum_reject.fetch_add(1, Ordering::Relaxed) + 1,
             "rate_limited" => self.sec_rate_limited.fetch_add(1, Ordering::Relaxed) + 1,
+            "policy_mismatch" => self.sec_policy_mismatch.fetch_add(1, Ordering::Relaxed) + 1,
             _ => return,
         };
+        #[cfg(feature = "otel")]
+        {
+            let meter = opentelemetry::global::meter("kanari.sync");
+            let counter = meter.u64_counter(format!("kanari_sync_{name}_total")).build();
+            counter.add(1, &[]);
+        }
         if v == 1 || v % 25 == 0 {
             warn!(security_event = name, count = v, "sync security metric");
         }
@@ -48,7 +56,10 @@ impl SyncSecurityMetrics {
                 "kanari_sync_manifest_mismatch_total {}\n",
                 "# HELP kanari_sync_quorum_reject_total Checkpoint quorum/apply reject events.\n",
                 "# TYPE kanari_sync_quorum_reject_total counter\n",
-                "kanari_sync_quorum_reject_total {}\n"
+                "kanari_sync_quorum_reject_total {}\n",
+                "# HELP kanari_sync_policy_mismatch_total Security policy fingerprint mismatches.\n",
+                "# TYPE kanari_sync_policy_mismatch_total counter\n",
+                "kanari_sync_policy_mismatch_total {}\n"
             ),
             peers,
             inflight,
@@ -57,6 +68,7 @@ impl SyncSecurityMetrics {
             self.sec_rate_limited.load(Ordering::Relaxed),
             self.sec_manifest_mismatch.load(Ordering::Relaxed),
             self.sec_quorum_reject.load(Ordering::Relaxed),
+            self.sec_policy_mismatch.load(Ordering::Relaxed),
         )
     }
 }

@@ -105,6 +105,24 @@ impl Checkpoint {
         self
     }
 
+    /// Merge certificate signatures, keeping any existing signature for an
+    /// authority. Returns `true` when at least one new signature was added.
+    /// This is the single merge rule shared by the durable checkpoint store
+    /// and the in-memory serving view so both expose the same certificate.
+    pub fn merge_signatures(
+        &mut self,
+        signatures: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> bool {
+        let mut changed = false;
+        for (authority, signature) in signatures {
+            if !self.signatures.contains_key(authority) {
+                self.signatures.insert(authority.clone(), signature.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Refuse checkpoints produced under different execution semantics.
     /// Genesis (sequence 0) is exempt: it is the anchor, not re-executed work.
     pub fn require_current_protocol(&self) -> Result<()> {

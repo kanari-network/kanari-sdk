@@ -29,6 +29,27 @@ impl super::BlockchainEngine {
         stripped
     }
 
+    /// BCS-encode checkpoint metadata (transactions stripped) for storage.
+    pub(super) fn encode_checkpoint_metadata(
+        checkpoint: &Checkpoint,
+        context: &'static str,
+    ) -> Result<Vec<u8>> {
+        bcs::to_bytes(&Self::checkpoint_without_transactions(checkpoint))
+            .with_context(|| context.to_string())
+    }
+
+    /// Append the history-persisted-through marker for `sequence`.
+    pub(super) fn push_history_persisted_marker(
+        updates: &mut RawCheckpointUpdates,
+        sequence: u64,
+    ) -> Result<()> {
+        updates.push((
+            Self::history_persisted_through_key().to_vec(),
+            bcs::to_bytes(&sequence).context("Failed to encode history persisted marker")?,
+        ));
+        Ok(())
+    }
+
     /// Merge signatures into an existing checkpoint metadata entry if hashes match.
     pub fn merge_checkpoint_signatures(
         &self,
@@ -39,33 +60,34 @@ impl super::BlockchainEngine {
         let Some(store) = self.persistent_store.as_ref() else {
             return Ok(false);
         };
-        let Some(mut existing) = store
-            .load::<Checkpoint>(&Self::checkpoint_metadata_key(sequence))
-            .context("Failed to load checkpoint metadata for signature merge")?
+        let Some(mut existing) = Self::load_checkpoint_metadata_with_context(
+            store,
+            sequence,
+            "Failed to load checkpoint metadata for signature merge".to_string(),
+        )?
         else {
             return Ok(false);
         };
         if hex::encode(existing.hash()?) != checkpoint_hash {
             return Ok(false);
         }
-        let mut changed = false;
-        for (k, v) in signatures {
-            if !existing.signatures.contains_key(k) {
-                existing.signatures.insert(k.clone(), v.clone());
-                changed = true;
-            }
-        }
-        if !changed {
+        if !existing.merge_signatures(signatures) {
             return Ok(false);
         }
         let updates = vec![(
             Self::checkpoint_metadata_key(sequence),
-            bcs::to_bytes(&Self::checkpoint_without_transactions(&existing))
-                .context("Failed to encode merged checkpoint metadata")?,
+            Self::encode_checkpoint_metadata(
+                &existing,
+                "Failed to encode merged checkpoint metadata",
+            )?,
         )];
         store
             .apply_raw_changes(&updates, &[])
             .context("Failed to persist merged checkpoint signatures")?;
+        // Keep the in-memory serving view consistent with durable metadata.
+        // Otherwise get_full_block/object snapshots can serve the old 1/N
+        // certificate until the node is restarted.
+        self.blockchain_write().merge_checkpoint_signatures(sequence, signatures);
         Ok(true)
     }
 
@@ -101,8 +123,7 @@ impl super::BlockchainEngine {
         let mut updates = RawCheckpointUpdates::new();
         updates.push((
             Self::checkpoint_metadata_key(checkpoint.sequence),
-            bcs::to_bytes(&Self::checkpoint_without_transactions(checkpoint))
-                .context("Failed to encode checkpoint metadata")?,
+            Self::encode_checkpoint_metadata(checkpoint, "Failed to encode checkpoint metadata")?,
         ));
         if let Some(epoch_state) = epoch_state {
             updates.push((
@@ -114,11 +135,7 @@ impl super::BlockchainEngine {
 
         if checkpoint.transactions.is_empty() || checkpoint.sequence == 0 {
             if mark_history_persisted {
-                updates.push((
-                    Self::history_persisted_through_key().to_vec(),
-                    bcs::to_bytes(&checkpoint.sequence)
-                        .context("Failed to encode history persisted marker")?,
-                ));
+                Self::push_history_persisted_marker(&mut updates, checkpoint.sequence)?;
             }
             return Ok((updates, deletes));
         }
@@ -160,11 +177,7 @@ impl super::BlockchainEngine {
                 .context("Failed to encode checkpoint transaction payload")?,
         ));
         if mark_history_persisted {
-            updates.push((
-                Self::history_persisted_through_key().to_vec(),
-                bcs::to_bytes(&checkpoint.sequence)
-                    .context("Failed to encode history persisted marker")?,
-            ));
+            Self::push_history_persisted_marker(&mut updates, checkpoint.sequence)?;
         }
 
         Ok((updates, deletes))
@@ -197,10 +210,20 @@ impl super::BlockchainEngine {
         store: &PersistentStore,
         sequence: u64,
     ) -> Result<Option<Checkpoint>> {
+        Self::load_checkpoint_metadata_with_context(
+            store,
+            sequence,
+            format!("Failed to load checkpoint metadata {sequence}"),
+        )
+    }
+
+    pub(super) fn load_checkpoint_metadata_with_context(
+        store: &PersistentStore,
+        sequence: u64,
+        context: String,
+    ) -> Result<Option<Checkpoint>> {
         let key = Self::checkpoint_metadata_key(sequence);
-        store
-            .load::<Checkpoint>(&key)
-            .with_context(|| format!("Failed to load checkpoint metadata {sequence}"))
+        store.load::<Checkpoint>(&key).with_context(|| context)
     }
 
     pub(super) fn load_checkpoint_transactions(

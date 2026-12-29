@@ -484,7 +484,7 @@ impl BlockchainEngine {
         };
 
         log::info!("Initializing runtime pool with {workers} workers (independent VMs sharing DB)");
-        let verbose_startup = Self::env_flag_enabled("KANARI_VERBOSE_STARTUP");
+        let verbose_startup = crate::engine::EngineConfig::get().verbose_startup;
         tracing::info!(workers, "Move runtime pool initializing");
         runtime_pool.push(base_runtime.clone());
 

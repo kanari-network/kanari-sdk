@@ -54,7 +54,7 @@ impl super::BlockchainEngine {
         let authority_count = self.effective_committee(epoch).0.len();
         Self::multi_authority_requirement(
             authority_count,
-            Self::env_flag_enabled("KANARI_REQUIRE_MULTI_AUTHORITY"),
+            crate::engine::EngineConfig::get().require_multi_authority,
         )?;
         if !self.locally_produces_at_epoch(epoch) {
             // Rotated out of the committee for this epoch: sync-only.
@@ -111,7 +111,7 @@ impl super::BlockchainEngine {
         started_at: std::time::Instant,
         selected_at: std::time::Instant,
     ) -> Result<CheckpointProductionInfo> {
-        let profile = Self::env_flag_enabled("KANARI_OWNED_FASTPATH_PROFILE");
+        let profile = crate::engine::EngineConfig::get().owned_fastpath_profile;
         if transactions.is_empty() {
             return Ok(CheckpointProductionInfo {
                 vertex_id: "owned-fastpath-empty".to_string(),

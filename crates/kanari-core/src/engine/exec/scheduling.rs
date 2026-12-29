@@ -197,7 +197,7 @@ impl super::BlockchainEngine {
 
     /// Opt-in until the adaptive window is benchmarked on production shapes.
     pub(super) fn blockstm_estimation_enabled() -> bool {
-        Self::env_flag_enabled("KANARI_BLOCKSTM_ESTIMATION")
+        crate::engine::EngineConfig::get().blockstm_estimation
     }
 
     /// Initial speculative window; adapted per wave by the executor.

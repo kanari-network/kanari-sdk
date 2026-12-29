@@ -11,7 +11,7 @@ use crate::{
     access_path::{AbsAddr, AccessPath, AccessPathMap, FootprintDomain, Offset, Root},
     dataflow_domains::{AbstractDomain, JoinResult, MapDomain},
 };
-use im::ordmap::Entry;
+use imbl::ordmap::Entry;
 use move_core_types::language_storage::TypeTag;
 use move_model::{
     ast::TempIndex,
@@ -89,7 +89,10 @@ impl<T: FootprintDomain> TrieNode<T> {
         &self.children
     }
 
-    pub fn entry(&'_ mut self, o: Offset) -> Entry<'_, Offset, TrieNode<T>> {
+    pub fn entry(
+        &'_ mut self,
+        o: Offset,
+    ) -> Entry<'_, Offset, TrieNode<T>, imbl::shared_ptr::DefaultSharedPtr> {
         self.children.entry(o)
     }
 

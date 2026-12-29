@@ -42,7 +42,7 @@ impl super::BlockchainEngine {
         persist_objects: bool,
         selection_already_validated: bool,
     ) -> Result<(usize, usize, Vec<TransactionEffects>)> {
-        let profile = Self::env_flag_enabled("KANARI_CONFLICT_FREE_EXECUTOR_PROFILE");
+        let profile = crate::engine::EngineConfig::get().conflict_free_executor_profile;
         let started_at = std::time::Instant::now();
         if transactions.is_empty() {
             return Ok((0, 0, Vec::new()));

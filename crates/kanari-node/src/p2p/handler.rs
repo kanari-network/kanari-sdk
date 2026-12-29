@@ -4,6 +4,7 @@ use libp2p_dcutr as dcutr;
 use libp2p_identify as identify;
 use libp2p_relay as relay;
 use libp2p_swarm::SwarmEvent;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -44,6 +45,7 @@ impl P2PEventHandler {
 
     pub async fn run(&mut self) {
         let mut sync_cmd_rx = self.sync_cmd_rx.take();
+        let mut connected_peers = HashSet::new();
         let mut peer_store_save = tokio::time::interval(Duration::from_secs(60));
         let mut maintenance = tokio::time::interval(Duration::from_secs(60));
         loop {
@@ -71,6 +73,28 @@ impl P2PEventHandler {
                     }
                 }
                 event = self.network.swarm.select_next_some() => {
+                    match &event {
+                        SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                            const MAX_CONNECTED_SYNC_PEERS: usize = 64;
+                            if connected_peers.len() >= MAX_CONNECTED_SYNC_PEERS
+                                && !connected_peers.contains(peer_id)
+                            {
+                                warn!(
+                                    security_event = "connection_limit_reached",
+                                    peer = %peer_id,
+                                    limit = MAX_CONNECTED_SYNC_PEERS,
+                                    "Rejecting inbound peer connection over connection limit"
+                                );
+                                let _ = self.network.swarm.disconnect_peer_id(*peer_id);
+                                continue;
+                            }
+                            connected_peers.insert(*peer_id);
+                        }
+                        SwarmEvent::ConnectionClosed { peer_id, .. } => {
+                            connected_peers.remove(peer_id);
+                        }
+                        _ => {}
+                    }
                     self.handle_swarm_event(event).await;
                 }
             }
@@ -81,11 +105,20 @@ impl P2PEventHandler {
         match event {
             SwarmEvent::NewListenAddr { address, .. } => info!("[P2P] Listening on {address}"),
             SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-                self.network
-                    .swarm
-                    .behaviour_mut()
-                    .kademlia
-                    .add_address(&peer_id, "/ip4/127.0.0.1/tcp/0".parse::<Multiaddr>().unwrap());
+                self.network.swarm.behaviour_mut().kademlia.add_address(
+                    &peer_id,
+                    match "/ip4/127.0.0.1/tcp/0".parse::<Multiaddr>() {
+                        Ok(address) => address,
+                        Err(error) => {
+                            warn!(
+                                security_event = "invalid_internal_multiaddr",
+                                %error,
+                                "Skipping invalid internal Kademlia address"
+                            );
+                            return;
+                        }
+                    },
+                );
                 info!("[P2P] Connected to {peer_id}");
                 if let Some(tx) = &self.sync_in_tx {
                     let _ = tx.send(SyncInbound::PeerSeen { peer: peer_id }).await;

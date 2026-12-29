@@ -117,7 +117,6 @@ toml = { version = "1.2.3", default-features = true }
 
 ## Blockchain-specific serialization
 bcs = { version = "0.2.2" }
-bincode = { version = "2.0.1", features = ["serde", "alloc"] }
 
 # ============================================================================
 # Cryptography - Classical (ECC, Signatures, Hashing)
@@ -170,14 +169,14 @@ zstd = "0.14.5"                                                                 
 # ============================================================================
 # Caching & Performance Optimization
 # ============================================================================
-lru = "0.19.2"                                                                      # LRU cache
+lru = "0.19.3"                                                                      # LRU cache
 ahash = "0.8.17"                                                                    # Fast non-cryptographic hasher
 
 # ============================================================================
 # Error Handling & Result Types
 # ============================================================================
 anyhow = "1.0.105"
-thiserror = { version = "2.0.24", default-features = true }
+thiserror = { version = "2.0.27", default-features = true }
 better_any = { version = "0.2.1", features = ["derive"] }
 
 # ============================================================================
@@ -226,7 +225,7 @@ num-integer = { version = "0.1.47" }
 # ============================================================================
 # Compression & Data Optimization
 # ============================================================================
-flate2 = "1.1.11"    # DEFLATE compression (gzip/zlib)
+flate2 = "1.2.0"    # DEFLATE compression (gzip/zlib)
 
 # ============================================================================
 # Mobile & Cross-Platform Bridge
@@ -249,14 +248,14 @@ rusqlite = { version = "0.44.0", features = ["bundled", "chrono", "serde_json"] 
 # ============================================================================
 # Proc Macro Dependencies
 # ============================================================================
-proc-macro2 = "1.0.107"
+proc-macro2 = "1.0.113"
 quote = "1.0.47"
-syn = { version = "3.0.10", features = ["full"] }
+syn = { version = "3.0.12", features = ["full"] }
 
 # ============================================================================
 # Miscellaneous Utilities
 # ============================================================================
-uniffi = { version = "0.32.2" }
+uniffi = { version = "0.33.0" }
 
 # ============================================================================
 # Move LSP (kanari-move-analyzer)

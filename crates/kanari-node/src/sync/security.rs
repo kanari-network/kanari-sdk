@@ -99,6 +99,7 @@ impl SyncSecurityState {
                 !self.cfg.submit_requires_authority || role == "authority"
             }
             SyncRequestKind::SubmitCheckpointSignatures { .. } => role == "authority",
+            SyncRequestKind::SecurityPolicy => role == "authority",
             SyncRequestKind::BlockHeight
             | SyncRequestKind::FullBlock { .. }
             | SyncRequestKind::FullBlockRange { .. }
@@ -117,6 +118,7 @@ impl SyncSecurityState {
         match kind {
             SyncRequestKind::SubmitTransaction { .. } => "submit_tx",
             SyncRequestKind::SubmitCheckpointSignatures { .. } => "heavy",
+            SyncRequestKind::SecurityPolicy => "normal",
             SyncRequestKind::ObjectSnapshot { .. }
             | SyncRequestKind::ObjectSnapshotArtifactManifest { .. }
             | SyncRequestKind::CheckpointSignatures { .. }
@@ -184,6 +186,13 @@ impl SyncSecurityState {
 
     pub fn metric(&self, name: &'static str) {
         self.metrics.inc(name);
+    }
+
+    /// Stable fingerprint used to detect policy drift between authorities.
+    pub fn policy_digest(&self) -> String {
+        use sha3::{Digest, Sha3_256};
+        let bytes = serde_json::to_vec(&self.cfg).unwrap_or_default();
+        hex::encode(Sha3_256::digest(bytes))
     }
 
     pub fn banned_count(&self) -> usize {

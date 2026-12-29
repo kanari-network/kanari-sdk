@@ -61,7 +61,10 @@ file_diff = "1.0.0"
 getrandom = "0.4.4"
 hex = "0.4.3"
 hex-literal = "1.1.0"
-im = "15.1.0"
+# `im` is unmaintained and has an unsound aliasing advisory.  Move's use is
+# limited to persistent ordered maps/sets, which are provided by the maintained
+# compatible fork.
+imbl = "7.1.0"
 itertools = "0.16.0"
 leb128 = "0.2.7"
 libfuzzer-sys = "0.4.13"

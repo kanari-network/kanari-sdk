@@ -80,7 +80,6 @@ pub const DEFAULT_DEPENDENCY_APPLY_BATCH_CAP: usize = 100_000;
 pub const NANOS_PER_MILLISECOND: u64 = 1_000_000;
 pub const DAG_CHAIN_ID: &str = "kanari-v2-mysticeti";
 pub const DAG_CLEANUP_INTERVAL_SECS: u64 = 10;
-pub const MAX_SYNC_VERTEX_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 pub const DEFAULT_NETWORK: &str = "testnet";
 pub const DEFAULT_AUTHORITY_ID: &str = "0xDEFAULT_AUTHORITY";
@@ -91,14 +90,12 @@ pub const DEFAULT_AUTHORITY_ID: &str = "0xDEFAULT_AUTHORITY";
 
 pub const CHECKPOINT_TRANSACTIONS_KEY_PREFIX: &str = "checkpoint_txs";
 pub const CHECKPOINT_METADATA_KEY_PREFIX: &str = "checkpoint_meta";
-pub const CHECKPOINT_METADATA_JSON_KEY_PREFIX: &str = "checkpoint_meta_json_v1";
 /// Hash of a checkpoint whose transaction payload was pruned. Recovery
 /// recomputes checkpoint hashes from transactions, so without this record a
 /// pruned database could never validate the next checkpoint's prev-hash.
 pub const PRUNED_CHECKPOINT_HASH_KEY_PREFIX: &str = "checkpoint_pruned_hash";
 
 pub const BLOCKCHAIN_KEY: &[u8] = b"blockchain";
-pub const BLOCKCHAIN_JSON_KEY: &[u8] = b"blockchain_json_v1";
 pub const PENDING_CHECKPOINT_COMMIT_KEY: &[u8] = b"runtime:pending_checkpoint_commit_v1";
 pub const TX_PAYLOAD_KEY_PREFIX: &[u8] = b"tx_payload/";
 pub const TX_INDEX_KEY_PREFIX: &[u8] = b"tx_index/";

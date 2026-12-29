@@ -4,7 +4,7 @@
 
 //! This module defines traits and representations of domains used in dataflow analysis.
 
-use im::{OrdMap, OrdSet, ordmap, ordset};
+use imbl::{OrdMap, OrdSet, ordmap, ordset};
 use itertools::Itertools;
 use std::{
     borrow::Borrow,
@@ -114,7 +114,8 @@ impl<E: Ord + Clone> std::iter::FromIterator<E> for SetDomain<E> {
 
 impl<E: Ord + Clone> std::iter::IntoIterator for SetDomain<E> {
     type Item = E;
-    type IntoIter = im::ordset::ConsumingIter<E>;
+    type IntoIter =
+        imbl::ordset::ConsumingIter<E, imbl::shared_ptr::DefaultSharedPtr>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
@@ -146,7 +147,7 @@ impl<E: Ord + Clone> SetDomain<E> {
 
     /// Implements set difference, which is not following standard APIs for rust sets in OrdSet
     pub fn difference<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'a E> {
-        self.iter().filter(move |e| !other.contains(e))
+        self.iter().filter(move |e| !other.contains(*e))
     }
 
     /// Implements is_disjoint which is not available in OrdSet
@@ -218,7 +219,8 @@ impl<K: Ord + Clone, V: AbstractDomain + Clone> std::iter::FromIterator<(K, V)>
 
 impl<K: Ord + Clone, V: AbstractDomain + Clone> std::iter::IntoIterator for MapDomain<K, V> {
     type Item = (K, V);
-    type IntoIter = im::ordmap::ConsumingIter<(K, V)>;
+    type IntoIter =
+        imbl::ordmap::ConsumingIter<K, V, imbl::shared_ptr::DefaultSharedPtr>;
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
     }

@@ -9,7 +9,7 @@
 use super::{
     HISTORY_PERSISTED_THROUGH_KEY, HISTORY_PRUNED_THROUGH_KEY, PENDING_CHECKPOINT_COMMIT_KEY,
     PersistentStore, RECENT_TRANSACTION_HASHES_KEY, TX_INDEX_KEY_PREFIX, TX_PAYLOAD_KEY_PREFIX,
-    env_flag, env_u64_positive_opt,
+    env_u64_positive_opt,
 };
 
 impl super::BlockchainEngine {
@@ -66,14 +66,6 @@ impl super::BlockchainEngine {
 
     pub(super) fn history_retention_checkpoints() -> Option<u64> {
         env_u64_positive_opt("KANARI_HISTORY_RETENTION_CHECKPOINTS")
-    }
-
-    /// Reads a boolean feature flag from the environment. Only the explicit
-    /// truthy spellings count; anything else (including unset) is false.
-    pub(crate) fn env_flag_enabled(var: &str) -> bool {
-        // Typed, once-read config for the known flags; direct env read for
-        // dynamic/test-only names.
-        crate::engine::EngineConfig::get().flag(var).unwrap_or_else(|| env_flag(var))
     }
 
     pub(super) fn persist_transaction_hash_index_enabled(_store: &PersistentStore) -> bool {

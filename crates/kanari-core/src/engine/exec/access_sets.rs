@@ -166,7 +166,7 @@ impl super::BlockchainEngine {
         changesets: &mut [ChangeSet],
         indices: &[usize],
     ) -> Result<()> {
-        let profile = Self::env_flag_enabled("KANARI_DEPENDENCY_APPLY_PROFILE");
+        let profile = crate::engine::EngineConfig::get().dependency_apply_profile;
         let started_at = std::time::Instant::now();
         match indices {
             [] => Ok(()),
@@ -207,7 +207,7 @@ impl super::BlockchainEngine {
         changesets: &mut [ChangeSet],
         precomputed_access_sets: Option<&[StateAccessSet]>,
     ) -> Result<(usize, usize)> {
-        let profile = Self::env_flag_enabled("KANARI_DEPENDENCY_APPLY_PROFILE");
+        let profile = crate::engine::EngineConfig::get().dependency_apply_profile;
         let started_at = std::time::Instant::now();
         let batches =
             Self::schedule_dependency_aware_apply_batches(changesets, precomputed_access_sets);

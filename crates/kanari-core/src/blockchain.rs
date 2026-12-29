@@ -499,6 +499,20 @@ impl Blockchain {
         self.dag_checkpoints.iter().find(|checkpoint| checkpoint.sequence == sequence)
     }
 
+    /// Merge certificate signatures into the retained serving view.
+    pub fn merge_checkpoint_signatures(
+        &mut self,
+        sequence: u64,
+        signatures: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> bool {
+        let Some(checkpoint) =
+            self.dag_checkpoints.iter_mut().find(|checkpoint| checkpoint.sequence == sequence)
+        else {
+            return false;
+        };
+        checkpoint.merge_signatures(signatures)
+    }
+
     /// Seed the lifetime transaction counter from persisted metadata.
     ///
     /// Monotonic: a lower seed never reduces the count already derived from

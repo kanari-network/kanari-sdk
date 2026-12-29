@@ -14,16 +14,27 @@ use std::sync::OnceLock;
 /// each accessor.
 #[derive(Debug, Clone, Default)]
 pub struct EngineConfig {
+    /// Enable Block-STM estimation-based scheduling.
     pub blockstm_estimation: bool,
+    /// Print timing for checkpoint finalization.
     pub checkpoint_finalize_profile: bool,
+    /// Print timing for checkpoint metadata persistence.
     pub checkpoint_metadata_profile: bool,
+    /// Print timing for checkpoint state preparation.
     pub checkpoint_prepare_profile: bool,
+    /// Print timing for the conflict-free executor.
     pub conflict_free_executor_profile: bool,
+    /// Print timing for dependency-graph application.
     pub dependency_apply_profile: bool,
+    /// Print timing for execution-wave scheduling.
     pub execution_waves_profile: bool,
+    /// Print timing for mempool admission.
     pub mempool_admission_profile: bool,
+    /// Print timing for the owned-object fast path.
     pub owned_fastpath_profile: bool,
+    /// Refuse checkpoint production unless multiple authorities are configured.
     pub require_multi_authority: bool,
+    /// Verbose framework/module startup logging.
     pub verbose_startup: bool,
 }
 
@@ -61,40 +72,5 @@ impl EngineConfig {
     /// Returns the rejected configuration when one is already installed.
     pub fn install(config: Self) -> Result<(), Self> {
         CONFIG.set(config)
-    }
-
-    /// Typed lookup by the historical environment-variable name.
-    /// `None` means the name is not part of the typed surface (callers fall
-    /// back to a direct environment read for dynamic/unknown names).
-    #[must_use]
-    #[allow(clippy::match_same_arms)]
-    pub fn flag(&self, name: &str) -> Option<bool> {
-        Some(match name {
-            "KANARI_BLOCKSTM_ESTIMATION" => self.blockstm_estimation,
-            "KANARI_CHECKPOINT_FINALIZE_PROFILE" => self.checkpoint_finalize_profile,
-            "KANARI_CHECKPOINT_METADATA_PROFILE" => self.checkpoint_metadata_profile,
-            "KANARI_CHECKPOINT_PREPARE_PROFILE" => self.checkpoint_prepare_profile,
-            "KANARI_CONFLICT_FREE_EXECUTOR_PROFILE" => self.conflict_free_executor_profile,
-            "KANARI_DEPENDENCY_APPLY_PROFILE" => self.dependency_apply_profile,
-            "KANARI_EXECUTION_WAVES_PROFILE" => self.execution_waves_profile,
-            "KANARI_MEMPOOL_ADMISSION_PROFILE" => self.mempool_admission_profile,
-            "KANARI_OWNED_FASTPATH_PROFILE" => self.owned_fastpath_profile,
-            "KANARI_REQUIRE_MULTI_AUTHORITY" => self.require_multi_authority,
-            "KANARI_VERBOSE_STARTUP" => self.verbose_startup,
-            _ => return None,
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn flag_lookup_covers_known_names_and_falls_back_for_unknown() {
-        let config = super::EngineConfig::default();
-        assert_eq!(config.flag("KANARI_BLOCKSTM_ESTIMATION"), Some(false));
-        assert_eq!(config.flag("KANARI_UNKNOWN_FLAG"), None);
-        // Removed safety-check bypass knobs must not be recognized.
-        assert_eq!(config.flag("KANARI_OWNED_FASTPATH_STRICT_FINALIZE"), None);
-        assert_eq!(config.flag("KANARI_VALIDATE_OWNED_FASTPATH_SUPPLY"), None);
     }
 }

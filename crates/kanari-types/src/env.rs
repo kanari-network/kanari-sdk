@@ -16,32 +16,6 @@ pub fn env_flag(name: &str) -> bool {
     std::env::var(name).as_deref().is_ok_and(flag_enabled)
 }
 
-/// Whether `name` is set to an explicit truthy value, accepting `on` and
-/// trimming/case-folding the value.
-///
-/// Kept separate from [`env_flag`] because safety-guard overrides historically
-/// accepted `on`; silent policy widening is not appropriate for other flags.
-#[must_use]
-pub fn env_flag_loose(name: &str) -> bool {
-    std::env::var(name).as_deref().is_ok_and(flag_enabled_loose)
-}
-
-/// Whether `name` is set to exactly `expected`.
-///
-/// Used where an override is intentionally narrow (for example a compatibility
-/// escape hatch that requires the literal value `1`).
-#[must_use]
-pub fn env_exact(name: &str, expected: &str) -> bool {
-    std::env::var(name).ok().as_deref() == Some(expected)
-}
-
-/// Whether `name` is enabled by default and only disabled by an explicit
-/// falsy value.
-#[must_use]
-pub fn env_flag_default_true(name: &str) -> bool {
-    std::env::var(name).as_deref().map_or(true, flag_default_true)
-}
-
 /// Default-on interval override. An explicit `0` disables the interval;
 /// unset/invalid values keep `default`.
 #[must_use]
@@ -71,27 +45,8 @@ pub fn env_usize_positive(name: &str, default: usize) -> usize {
     std::env::var(name).ok().as_deref().and_then(positive_usize).unwrap_or(default)
 }
 
-/// Positive `usize` override clamped to `min..=max`.
-///
-/// Unset and invalid values keep `default`; values outside the range are
-/// clamped rather than discarded.
-#[must_use]
-pub fn env_usize_clamped(name: &str, default: usize, min: usize, max: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .map(|value| value.clamp(min, max))
-        .unwrap_or(default)
-}
-
 fn flag_enabled(value: &str) -> bool {
     matches!(value, "1" | "true" | "TRUE" | "yes" | "YES")
-}
-
-/// Loose truthy parser used by safety-guard overrides.
-#[must_use]
-pub fn flag_enabled_loose(value: &str) -> bool {
-    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
 /// Strict boolean parser for safety-critical overrides.
@@ -103,10 +58,6 @@ pub fn parse_bool_flag(value: &str) -> Option<bool> {
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
     }
-}
-
-fn flag_default_true(value: &str) -> bool {
-    !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
 }
 
 fn positive_u64(value: &str) -> Option<u64> {
@@ -132,31 +83,11 @@ mod tests {
     }
 
     #[test]
-    fn loose_flags_preserve_guard_override_spellings() {
-        for value in ["1", " true ", "ON", "yes"] {
-            assert!(flag_enabled_loose(value), "expected {value} to be truthy");
-        }
-        for value in ["0", "off", "", "maybe"] {
-            assert!(!flag_enabled_loose(value), "expected {value} to be falsy");
-        }
-    }
-
-    #[test]
     fn parse_bool_flag_is_strict() {
         assert_eq!(parse_bool_flag("true"), Some(true));
         assert_eq!(parse_bool_flag(" OFF "), Some(false));
         assert_eq!(parse_bool_flag("maybe"), None);
         assert_eq!(parse_bool_flag(""), None);
-    }
-
-    #[test]
-    fn default_true_only_honors_explicit_falsy_values() {
-        for value in ["0", "false", "FALSE", "no", "NO", "off", " OFF "] {
-            assert!(!flag_default_true(value), "expected {value} to disable the flag");
-        }
-        for value in ["1", "true", "yes", "", "maybe"] {
-            assert!(flag_default_true(value), "expected {value} to keep the flag enabled");
-        }
     }
 
     #[test]

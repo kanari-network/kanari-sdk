@@ -170,7 +170,7 @@ impl BlockchainEngine {
         if signed_txs.is_empty() {
             return Ok(Vec::new());
         }
-        let profile = Self::env_flag_enabled("KANARI_MEMPOOL_ADMISSION_PROFILE");
+        let profile = crate::engine::EngineConfig::get().mempool_admission_profile;
         let started_at = std::time::Instant::now();
 
         if self.is_far_behind_observed_network() {

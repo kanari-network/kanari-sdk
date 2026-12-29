@@ -53,7 +53,7 @@ impl super::BlockchainEngine {
         fail_hard: bool,
         estimation_window: Option<usize>,
     ) -> Result<(usize, usize, Vec<TransactionEffects>)> {
-        let profile = Self::env_flag_enabled("KANARI_EXECUTION_WAVES_PROFILE");
+        let profile = crate::engine::EngineConfig::get().execution_waves_profile;
         let execution_started_at = std::time::Instant::now();
         let mut executed_count = 0;
         let mut failed_count = 0;

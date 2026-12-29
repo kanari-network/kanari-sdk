@@ -18,7 +18,7 @@ use kanari_types::address::{Address as KanariAddress, GenesisAddresses};
 use kanari_types::coin::CoinModule;
 use kanari_types::collection::CollectionModule;
 use kanari_types::env::{
-    env_flag, env_u64_interval, env_u64_positive, env_u64_positive_opt, env_usize_positive,
+    env_u64_interval, env_u64_positive, env_u64_positive_opt, env_usize_positive,
 };
 use kanari_types::epoch_state::EpochCommittee;
 use kanari_types::error::KanariUnwrapExt;
@@ -96,7 +96,7 @@ pub use kanari_types::protocol::{
     MAX_MEMPOOL_BYTES, MAX_MEMPOOL_SIZE, MAX_PENDING_PER_PRIMARY_ACCESS_LANE,
     MAX_PENDING_PER_SENDER, MAX_PERSISTED_RECENT_TX_HASHES, MAX_QUERY_RESULTS,
     MAX_REMOTE_SNAPSHOT_ENTRIES, MAX_RETAINED_BLOCKS, MAX_RETAINED_TX_HASHES, MAX_RUNTIME_WORKERS,
-    MAX_SYNC_VERTEX_JSON_BYTES, MAX_TRANSACTION_BYTES, MAX_TRANSACTION_GAS_LIMIT,
+    MAX_TRANSACTION_BYTES, MAX_TRANSACTION_GAS_LIMIT,
     MAX_TRANSACTION_OBJECTS, NANOS_PER_MILLISECOND, NATIVE_TRANSFER_OUTPUT_ID_DOMAIN,
     PENDING_CHECKPOINT_COMMIT_KEY, RECENT_TRANSACTION_HASHES_KEY, STATE_SCHEMA_VERSION,
     STATE_SNAPSHOT_FORMAT_VERSION, TX_INDEX_KEY_PREFIX, TX_PAYLOAD_KEY_PREFIX,
