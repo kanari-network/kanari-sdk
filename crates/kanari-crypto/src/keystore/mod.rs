@@ -13,7 +13,7 @@ pub(crate) mod store;
 mod windows_security;
 
 pub use error::KeystoreError;
-pub use path::{get_keystore_path, keystore_exists};
+pub use path::get_keystore_path;
 pub use store::{Keystore, MnemonicStore};
 
 /// Hidden parser entrypoint for fuzz harnesses. Not a stable API.

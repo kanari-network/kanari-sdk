@@ -142,9 +142,9 @@ impl StateManager {
                     .insert(key.to_vec(), ids.into_iter().collect());
             }
         }
-        Ok(std::sync::Arc::make_mut(&mut self.index_cache)
+        std::sync::Arc::make_mut(&mut self.index_cache)
             .get_mut(key)
-            .expect("index cache entry was just ensured"))
+            .ok_or_else(|| anyhow::anyhow!("index cache entry missing after initialization"))
     }
 
     /// Persist the cached set immediately, or mark it for one flush at the end

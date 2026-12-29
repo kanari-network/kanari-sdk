@@ -1,4 +1,4 @@
-﻿use std::collections::BTreeMap;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use tracing::warn;
@@ -50,9 +50,10 @@ impl SyncSecurityConfig {
     pub fn load_or_default() -> Self {
         let path = Self::config_path();
         if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(cfg) = serde_json::from_slice::<Self>(&bytes) {
-                return cfg;
-            }
+            && let Ok(cfg) = serde_json::from_slice::<Self>(&bytes)
+        {
+            return cfg;
+        }
         let cfg = Self::default();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);

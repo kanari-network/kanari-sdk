@@ -248,6 +248,12 @@ impl super::BlockchainEngine {
             incarnation_results.into_iter().map(|result| result.ok()).collect();
         let mut read_logs: Vec<Option<ReadVersionLog>> = incarnation_read_logs;
         read_logs.resize_with(wave.len(), || None);
+        // StateManager clones are copy-on-write snapshots. Keep one at the
+        // wave boundary so an unexpected low-level apply failure can roll
+        // back every speculative commit in this wave without cloning the
+        // state for each transaction.
+        let wave_start_state = state_arc.read().invariant("lock poisoned").clone();
+        let wave_start_effects = transaction_effects.len();
         let mut epoch_broken = reason == Some("epoch_changed");
         // The epoch only detects *external* state changes: our own speculative
         // commits advance it too, so the local copy is refreshed after each of
@@ -277,17 +283,50 @@ impl super::BlockchainEngine {
                     let mut state_write = state_arc.write().invariant("lock poisoned");
                     if state_write.access_epoch() == access_epoch {
                         let pre_overlay = state_write.overlay.clone();
-                        let mut candidate = state_write.clone();
                         let mut one = vec![cs.clone()];
-                        let apply_ok =
-                            Self::apply_dependency_aware_changesets_without_supply_validation(
-                                &mut candidate,
-                                &mut one,
-                                None,
-                            )
-                            .is_ok();
-                        if apply_ok && candidate.validate_supply_invariants().is_ok() {
-                            *state_write = candidate;
+                        // The strict supply boundary validates the complete
+                        // checkpoint candidate after wave execution. Cloning
+                        // the entire StateManager and scanning its inventory
+                        // for every committed transaction made BlockSTM
+                        // quadratic for otherwise independent transfers.
+                        // Apply the already-validated changeset directly;
+                        // this is the same no-supply-validation primitive used
+                        // by the conflict-free batch executor.
+                        if let Err(error) = state_write
+                            .apply_changeset_without_supply_validation_with_audit(&mut one[0])
+                        {
+                            // This state is a private checkpoint candidate.
+                            // Restore the wave and retry its transactions
+                            // serially. This preserves liveness for a
+                            // deterministic internal apply failure while
+                            // ensuring no partially-applied state is reused.
+                            drop(state_write);
+                            *state_arc.write().invariant("lock poisoned") = wave_start_state;
+                            mv_state.truncate_from(0);
+                            transaction_effects.truncate(wave_start_effects);
+                            let fallback_results = wave
+                                .iter()
+                                .map(|_| {
+                                    Err(anyhow::anyhow!(
+                                        "BlockSTM apply failed; forcing serial replay: {error}"
+                                    ))
+                                })
+                                .collect();
+                            return self.execute_wave_blockstm(
+                                wave,
+                                fallback_results,
+                                vec![None; wave.len()],
+                                Some("apply_rejected"),
+                                access_epoch,
+                                mv_state,
+                                state_arc,
+                                timestamp,
+                                persist_objects,
+                                fail_hard,
+                                transaction_effects,
+                            );
+                        }
+                        {
                             access_epoch = state_write.access_epoch();
                             let changed = install_committed_version(
                                 mv_state,

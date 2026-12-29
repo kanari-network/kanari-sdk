@@ -1608,7 +1608,7 @@ fn legacy_genesis_database_is_always_refused() {
     // prev-hash to it, and drop the blockchain snapshot blobs so
     // recovery must rebuild the chain from per-checkpoint records.
     {
-        use kanari_types::protocol::{BLOCKCHAIN_KEY, CHECKPOINT_METADATA_KEY_PREFIX};
+        use kanari_types::protocol::CHECKPOINT_METADATA_KEY_PREFIX;
         let store = PersistentStore::open_with_path(Some(temp_dir.path().to_path_buf())).unwrap();
         let meta_key =
             |seq: u64| format!("{CHECKPOINT_METADATA_KEY_PREFIX}/{seq:020}").into_bytes();
@@ -1625,7 +1625,6 @@ fn legacy_genesis_database_is_always_refused() {
         first.prev_checkpoint_hash = genesis_hash;
         store.save(&meta_key(1), &first).unwrap();
 
-        store.delete(BLOCKCHAIN_KEY).unwrap();
         store.delete(b"blockchain_bcs_v1").unwrap();
     }
 
@@ -2111,7 +2110,7 @@ fn epoch_committee_rotation_rebuilds_dag_engine_at_boundary() {
     // Advance the stored epoch to the boundary first (as a checkpoint
     // commit crossing it would), then rotate.
     {
-        let genesis_ts = engine.blockchain_read().genesis_timestamp();
+        let genesis_ts = engine.blockchain_read().genesis_timestamp().unwrap();
         engine.blockchain_write().set_epoch_state(
             1,
             genesis_ts,

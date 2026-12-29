@@ -128,7 +128,7 @@ pub use wallet::{
 #[cfg(windows)]
 #[doc(hidden)]
 pub use keystore::fuzz_eval_windows_icacls_acl;
-pub use keystore::{Keystore, get_keystore_path, keystore_exists};
+pub use keystore::{Keystore, get_keystore_path};
 
 // Re-export security policy helpers
 pub use security::{

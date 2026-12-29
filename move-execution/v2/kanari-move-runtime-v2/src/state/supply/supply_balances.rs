@@ -195,52 +195,104 @@ impl StateManager {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        // One parallel classification pass per object. Each helper used to
+        // re-parse `StructTag` from the type string, and the loops below
+        // called them up to three times per object serially; on a 30k-object
+        // state that parsing dominated strict checkpoint validation. The
+        // indexed parallel collect keeps results aligned with `objects`, so
+        // every loop below consumes identical values in identical order.
+        struct Classified {
+            cap: Option<(String, u64)>,
+            balance: Option<(String, u64)>,
+            is_coin: bool,
+            holder: bool,
+        }
+        let classified: Vec<Classified> = objects
+            .par_iter()
+            .map(|(_, object)| {
+                let balance = Self::balance_token_amount(&object.type_name, &object.data);
+                let is_coin = balance.is_some()
+                    && StructTag::from_str(&object.type_name)
+                        .is_ok_and(|tag| CoinModule::is_coin_struct_tag(&tag));
+                let holder = balance.is_none()
+                    && !kanari_types::package::PackageModule::is_package_type(&object.type_name)
+                    && Self::is_object_locked_coin_holder_type(&object.type_name);
+                Classified {
+                    cap: Self::treasury_cap_token_supply(&object.type_name, &object.data),
+                    balance,
+                    is_coin,
+                    holder,
+                }
+            })
+            .collect();
+
         // Derive total issued supply from the same canonical object pass. Sui's
         // accumulator design keeps this running value instead of re-reading the
         // object store once per token during validation. Duplicate caps remain
         // a protocol error, so a stale or ambiguous authority cannot pass.
         let mut issued = BTreeMap::<String, u64>::new();
-        for (object_id, object) in &objects {
-            let Some((cap_token, cap_supply)) =
-                Self::treasury_cap_token_supply(&object.type_name, &object.data)
-            else {
+        for ((object_id, _), classified) in objects.iter().zip(&classified) {
+            let Some((cap_token, cap_supply)) = &classified.cap else {
                 continue;
             };
-            let token_type = CoinModule::normalize_token_type(&cap_token);
+            let token_type = CoinModule::normalize_token_type(cap_token);
             ensure!(
-                issued.insert(token_type.clone(), cap_supply).is_none(),
+                issued.insert(token_type.clone(), *cap_supply).is_none(),
                 "Duplicate TreasuryCap objects for token {token_type}: {object_id}"
             );
         }
 
+        // Build standalone entries in parallel (canonical-id formatting and
+        // payload slicing are per-object and independent), then insert
+        // serially in the original order so duplicate-key overwrite and
+        // first-error semantics are unchanged.
+        enum Standalone {
+            Coin(String, String, u64, Vec<u8>),
+            Balance(String, String, u64, [u8; MOVE_U64_BYTES]),
+        }
+        let standalone_entries: Vec<Option<Result<Standalone>>> = objects
+            .par_iter()
+            .zip(&classified)
+            .map(|((object_id, object), classified)| {
+                let Some((token_type, amount)) = &classified.balance else {
+                    return None;
+                };
+                let (token_type, amount) = (token_type.clone(), *amount);
+                Some((|| -> Result<Standalone> {
+                    let canonical_id = Self::canonical_owned_object_id(object_id)?;
+                    if classified.is_coin {
+                        let blob = object
+                            .data
+                            .get(
+                                ..kanari_types::layout::MOVE_UID_BYTES
+                                    + kanari_types::layout::MOVE_U64_BYTES,
+                            )
+                            .context("Malformed Coin object payload")?
+                            .to_vec();
+                        Ok(Standalone::Coin(canonical_id, token_type, amount, blob))
+                    } else {
+                        let value = kanari_types::layout::read_tail_u64(&object.data)
+                            .context("Malformed Balance object payload")?
+                            .to_le_bytes();
+                        Ok(Standalone::Balance(canonical_id, token_type, amount, value))
+                    }
+                })())
+            })
+            .collect();
+
         let mut standalone_coins = BTreeMap::<String, (String, u64, Vec<u8>)>::new();
         let mut standalone_balances =
             BTreeMap::<String, (String, u64, [u8; MOVE_U64_BYTES])>::new();
-
-        for (object_id, object) in &objects {
-            let Some((token_type, amount)) =
-                Self::balance_token_amount(&object.type_name, &object.data)
-            else {
-                continue;
-            };
-            let canonical_id = Self::canonical_owned_object_id(object_id)?;
-            let struct_tag = StructTag::from_str(&object.type_name)
-                .context("Malformed canonical coin object type")?;
-            if CoinModule::is_coin_struct_tag(&struct_tag) {
-                let blob = object
-                    .data
-                    .get(
-                        ..kanari_types::layout::MOVE_UID_BYTES
-                            + kanari_types::layout::MOVE_U64_BYTES,
-                    )
-                    .context("Malformed Coin object payload")?
-                    .to_vec();
-                standalone_coins.insert(canonical_id, (token_type, amount, blob));
-            } else {
-                let value = kanari_types::layout::read_tail_u64(&object.data)
-                    .context("Malformed Balance object payload")?
-                    .to_le_bytes();
-                standalone_balances.insert(canonical_id, (token_type, amount, value));
+        for entry in standalone_entries {
+            match entry {
+                Some(Ok(Standalone::Coin(id, token_type, amount, blob))) => {
+                    standalone_coins.insert(id, (token_type, amount, blob));
+                }
+                Some(Ok(Standalone::Balance(id, token_type, amount, value))) => {
+                    standalone_balances.insert(id, (token_type, amount, value));
+                }
+                Some(Err(error)) => return Err(error),
+                None => {}
             }
         }
 
@@ -256,13 +308,10 @@ impl StateManager {
 
         let mut module_cache = ModuleCache::new();
         let mut locked_values: Vec<LockedValue> = Vec::new();
-        for (object_id, object) in &objects {
-            if Self::balance_token_amount(&object.type_name, &object.data).is_some()
-                // Package objects are runtime metadata, not Move structs with a
-                // published field layout. They cannot hold a coin.
-                || kanari_types::package::PackageModule::is_package_type(&object.type_name)
-                || !Self::is_object_locked_coin_holder_type(&object.type_name)
-            {
+        for ((object_id, object), classified) in objects.iter().zip(&classified) {
+            // `holder` already excludes standalone coins/balances and Package
+            // objects (runtime metadata, not Move structs that can hold a coin).
+            if !classified.holder {
                 continue;
             }
             let holder_types = Self::holder_token_types(&object.type_name);

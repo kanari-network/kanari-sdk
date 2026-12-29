@@ -45,12 +45,6 @@ pub fn bytes32_exact(bytes: &[u8], label: &str) -> Result<[u8; 32]> {
     bytes.try_into().with_context(|| format!("{label} must be 32 bytes"))
 }
 
-/// Exact-length conversion that fails closed by panicking.
-#[must_use]
-pub fn bytes32_expect(bytes: &[u8], label: &'static str) -> [u8; 32] {
-    bytes.try_into().unwrap_or_else(|_| panic!("{label} must be 32 bytes"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -61,6 +61,12 @@ impl StateManager {
             object_keys: [Vec<u8>; 4],
             object_bytes: [Vec<u8>; 4],
             new_owned: [(AccountAddress, String); 2],
+            // Net change to visible `GAS_COIN` supply from this transaction:
+            // recipient + fee created, minus source and gas coins' decreases.
+            // The conservation checks in prepare prove this is zero, but the
+            // accumulator below applies the measured delta (Sui-style)
+            // instead of trusting that proof blindly.
+            visible_delta: i128,
         }
 
         let profile = crate::config::RuntimeConfig::get().pay_split_apply_profile;
@@ -325,9 +331,14 @@ impl StateManager {
                 // above, and fee owner is the DAO. Re-serializing the same
                 // address four times per transaction only fed the derived owner
                 // index; clone the validated hex instead.
+                let visible_delta = i128::from(recipient_balance)
+                    + i128::from(fee_balance)
+                    - i128::from(source_existing_balance - source_balance)
+                    - i128::from(fee_balance);
                 Ok(Some(PaySplitUpdate {
                     object_keys,
                     object_bytes,
+                    visible_delta,
                     new_owned: [
                         (recipient_created.owner, recipient_id),
                         (fee_created.owner, fee_id),
@@ -352,6 +363,7 @@ impl StateManager {
         // preparation reads the pre-state snapshot, so a repeated object id
         // would also make those reads stale for later writes; both cases
         // must be detected up front.
+        let mut total_visible_delta: i128 = 0;
         {
             let mut seen_keys: ahash::AHashSet<&Vec<u8>> =
                 ahash::AHashSet::with_capacity(prepared.len() * 4);
@@ -364,6 +376,12 @@ impl StateManager {
                 if !update.object_keys.iter().all(|key| seen_keys.insert(key)) {
                     return Ok(false);
                 }
+                let Some(next) = total_visible_delta.checked_add(update.visible_delta) else {
+                    // Falling back to the generic apply (full rescan) is the
+                    // safe response to an implausible accumulator overflow.
+                    return Ok(false);
+                };
+                total_visible_delta = next;
             }
         }
 
@@ -383,11 +401,36 @@ impl StateManager {
         }
         let overlay_inserted_at = std::time::Instant::now();
 
-        // The coin inventory is cached separately from the index cache: this
-        // fast path rewrote coin blobs directly, so a previously validated
-        // inventory no longer describes the state (visible/locked split
-        // depends on exact Coin bytes).
-        self.invalidate_supply_inventory_cache();
+        // Sui-style supply accumulator: every entry in this batch was proven
+        // to only rewrite standalone `Coin<KANARI>` objects with conserved
+        // balances (no caps, holders, deletes or mints/burns), so the cached
+        // inventory carries forward with the measured net visible delta
+        // applied under checked arithmetic — the same pattern the native
+        // burn batch uses. A missing cache stays missing (the checkpoint
+        // boundary scan will rebuild it); an implausible delta invalidates
+        // instead of trusting a corrupt accumulator.
+        match self.cached_object_supply_inventory() {
+            Some(mut inventory) => {
+                let visible = inventory.visible.entry(GAS_COIN.to_string()).or_insert(0);
+                let adjusted = if total_visible_delta >= 0 {
+                    u64::try_from(total_visible_delta)
+                        .ok()
+                        .and_then(|delta| visible.checked_add(delta))
+                } else {
+                    u64::try_from(total_visible_delta.unsigned_abs())
+                        .ok()
+                        .and_then(|delta| visible.checked_sub(delta))
+                };
+                match adjusted {
+                    Some(next_visible) => {
+                        *visible = next_visible;
+                        self.set_object_supply_inventory_cache(inventory);
+                    }
+                    None => self.invalidate_supply_inventory_cache(),
+                }
+            }
+            None => self.invalidate_supply_inventory_cache(),
+        }
 
         // Derived indexes are memory-only caches: instead of materializing
         // every touched set (a full live-object scan) and rewriting it, just

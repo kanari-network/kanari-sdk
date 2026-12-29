@@ -134,8 +134,12 @@ impl Blockchain {
     /// anchor epoch boundaries are scheduled from. Genesis is always
     /// retained, so this is stable for the life of the chain.
     #[must_use]
-    pub fn genesis_timestamp(&self) -> u64 {
-        self.get_checkpoint(0).expect("invariant violated: genesis checkpoint missing").timestamp
+    pub fn genesis_timestamp(&self) -> Option<u64> {
+        // Genesis is retained for the life of the chain (eviction keeps
+        // sequence 0). A missing value is corruption, but read paths remain
+        // total and callers can fail or recover explicitly instead of
+        // confusing corruption with a real timestamp of zero.
+        self.get_checkpoint(0).map(|genesis| genesis.timestamp)
     }
 
     /// Adopt the manifest-pinned genesis timestamp on a fresh chain
@@ -203,7 +207,9 @@ impl Blockchain {
         // (start differs from genesis) normal scheduled math applies.
         if self.epoch == 0
             && self.height() <= 1
-            && self.epoch_start_timestamp_ms == self.genesis_timestamp()
+            && self
+                .genesis_timestamp()
+                .is_some_and(|timestamp| self.epoch_start_timestamp_ms == timestamp)
         {
             return (0, timestamp_ms, duration);
         }

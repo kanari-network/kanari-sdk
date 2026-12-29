@@ -10,7 +10,7 @@ fn stored_epoch_advances_on_scheduled_boundaries() {
     use kanari_types::tx_context::TxContextModule;
     let day = TxContextModule::EPOCH_DURATION_MS;
     let mut chain = Blockchain::new();
-    let anchor = chain.genesis_timestamp();
+    let anchor = chain.genesis_timestamp().unwrap();
 
     // Genesis epoch 0 anchored at the genesis checkpoint timestamp.
     assert_eq!(chain.epoch(), 0);

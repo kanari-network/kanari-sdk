@@ -12,7 +12,34 @@ use super::{
 };
 use kanari_types::error::KanariUnwrapExt;
 
+/// Turns the runtime deny-policy memo back off when the conflict-free batch
+/// scope exits (including fallbacks, which run the wave executor where
+/// snapshots evolve mid-batch and cached reads would be unsafe).
+struct DenyPolicyCacheGuard<'a>(&'a super::BlockchainEngine);
+
+impl Drop for DenyPolicyCacheGuard<'_> {
+    fn drop(&mut self) {
+        self.0.runtime_pool[0].set_deny_policy_cache_enabled(false);
+    }
+}
+
 impl super::BlockchainEngine {
+    fn fallback_to_deterministic_waves(
+        &self,
+        transactions: &[SignedTransaction],
+        state_arc: &Arc<RwLock<StateManager>>,
+        timestamp: Option<u64>,
+        persist_objects: bool,
+    ) -> Result<(usize, usize, Vec<TransactionEffects>)> {
+        self.runtime_pool[0].set_deny_policy_cache_enabled(false);
+        self.execute_tx_waves_deterministic_parallel_with_effects(
+            transactions.to_vec(),
+            state_arc,
+            timestamp,
+            persist_objects,
+        )
+    }
+
     /// Executes transactions in deterministic parallel waves and returns their effects.
     pub(crate) fn execute_tx_waves_deterministic_parallel_with_effects(
         &self,
@@ -47,6 +74,13 @@ impl super::BlockchainEngine {
         if transactions.is_empty() {
             return Ok((0, 0, Vec::new()));
         }
+        // This batch executes against one fixed snapshot (`state_overlay`
+        // below), so framework deny-list reads are memoizable for its
+        // duration. Clear any prior batch's entries, enable, and let the
+        // guard disable on every exit path (fallbacks included).
+        self.runtime_pool[0].clear_deny_policy_cache();
+        self.runtime_pool[0].set_deny_policy_cache_enabled(true);
+        let _deny_cache_guard = DenyPolicyCacheGuard(self);
         let (access_epoch, state_overlay) = {
             let state = state_arc.read().invariant("lock poisoned");
             (state.access_epoch(), (!state.overlay.is_empty()).then(|| state.overlay.clone()))
@@ -72,8 +106,8 @@ impl super::BlockchainEngine {
         let executed_at = std::time::Instant::now();
 
         if results.iter().any(Result::is_err) {
-            return self.execute_tx_waves_deterministic_parallel_with_effects(
-                transactions.to_vec(),
+            return self.fallback_to_deterministic_waves(
+                transactions,
                 state_arc,
                 timestamp,
                 persist_objects,
@@ -101,8 +135,8 @@ impl super::BlockchainEngine {
             None
         } else {
             if !conflict_keys_ok {
-                return self.execute_tx_waves_deterministic_parallel_with_effects(
-                    transactions.to_vec(),
+                return self.fallback_to_deterministic_waves(
+                    transactions,
                     state_arc,
                     timestamp,
                     persist_objects,
@@ -110,8 +144,8 @@ impl super::BlockchainEngine {
             }
             let sets = kanari_adapter::changeset::deterministic_access_sets(changesets.iter());
             if Self::access_sets_conflict(&sets) {
-                return self.execute_tx_waves_deterministic_parallel_with_effects(
-                    transactions.to_vec(),
+                return self.fallback_to_deterministic_waves(
+                    transactions,
                     state_arc,
                     timestamp,
                     persist_objects,
@@ -125,8 +159,8 @@ impl super::BlockchainEngine {
         let mut candidate = {
             let state_read = state_arc.read().invariant("lock poisoned");
             if state_read.access_epoch() != access_epoch {
-                return self.execute_tx_waves_deterministic_parallel_with_effects(
-                    transactions.to_vec(),
+                return self.fallback_to_deterministic_waves(
+                    transactions,
                     state_arc,
                     timestamp,
                     persist_objects,
@@ -174,8 +208,8 @@ impl super::BlockchainEngine {
         let validate_result = apply_result.map(|_| ());
         let validated_at = std::time::Instant::now();
         if validate_result.is_err() {
-            return self.execute_tx_waves_deterministic_parallel_with_effects(
-                transactions.to_vec(),
+            return self.fallback_to_deterministic_waves(
+                transactions,
                 state_arc,
                 timestamp,
                 persist_objects,
@@ -184,8 +218,8 @@ impl super::BlockchainEngine {
         let mut state_write = state_arc.write().invariant("lock poisoned");
         if state_write.access_epoch() != access_epoch {
             drop(state_write);
-            return self.execute_tx_waves_deterministic_parallel_with_effects(
-                transactions.to_vec(),
+            return self.fallback_to_deterministic_waves(
+                transactions,
                 state_arc,
                 timestamp,
                 persist_objects,

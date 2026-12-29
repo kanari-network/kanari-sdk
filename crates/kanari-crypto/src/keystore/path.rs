@@ -56,21 +56,6 @@ fn default_keystore_path() -> PathBuf {
     path
 }
 
-/// Check if keystore file exists without following a symlinked keystore path.
-pub fn keystore_exists() -> bool {
-    let path = get_keystore_path();
-    match fs::symlink_metadata(&path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                log::warn!("keystore path is a symlink; treating as absent: {}", path.display());
-                return false;
-            }
-            meta.is_file()
-        }
-        Err(_) => false,
-    }
-}
-
 /// Reject symlinks in existing path components. Missing trailing components are
 /// allowed (the file may not exist yet).
 pub(super) fn verify_no_symlinks_in_path(path: &Path) -> Result<(), super::KeystoreError> {

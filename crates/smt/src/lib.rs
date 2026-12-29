@@ -13,7 +13,6 @@
 //! IMPLEMENTATION DETAILS:
 //! - SMT uses domain-separated hashing: H(0x00 || ...) for leaves, H(0x01 || ...) for nodes.
 //! - Persistence is backed by RocksDB for high-throughput batched writes.
-//! - Transaction tree supports standard inclusion proofs for light clients.
 
 pub mod db;
 pub use db::open_or_get_db;
@@ -26,10 +25,5 @@ pub use sparse_merkle::default_hashes;
 pub use sparse_merkle::verify_proof;
 pub use sparse_merkle::{compute_sparse_root, compute_sparse_root_refs};
 
-pub use hash::*;
 mod merkle;
-pub use merkle::{
-    CompressedMerkleProof, batch_verify_merkle_proofs, compute_merkle_root,
-    compute_merkle_root_optimized, generate_merkle_multiproof, generate_merkle_proof,
-    verify_merkle_proof,
-};
+pub use merkle::compute_merkle_root;

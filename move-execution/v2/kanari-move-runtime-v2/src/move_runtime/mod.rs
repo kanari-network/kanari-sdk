@@ -59,6 +59,9 @@ use move_vm_types::loaded_data::runtime_types::Type as RuntimeType;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+type DenyPolicyCacheKey = (u8, String, Vec<u8>, [u8; 32]);
+type DenyPolicyCache = HashMap<DenyPolicyCacheKey, bool>;
+
 mod constructors;
 mod entry;
 mod init;
@@ -78,6 +81,19 @@ pub struct MoveRuntime {
     pub(crate) object_storage: Arc<dyn ObjectStore>,
     // Cache parsed type tags to avoid repeated string parsing.
     pub(crate) type_tag_cache: Arc<RwLock<HashMap<String, TypeTag>>>,
+    /// Batch-scoped memo for framework deny-list flag reads (paused/denied
+    /// per coin type + subject). Entries are keyed by a digest of the
+    /// deny-list singleton object bytes, and callers must clear the cache
+    /// whenever the execution snapshot changes (batch/wave/incarnation
+    /// boundaries): within one snapshot the underlying deny entries are
+    /// immutable, so a hit is exact; across snapshots the cache is wiped
+    /// rather than trusted. Bounded: cleared wholesale when full.
+    pub(crate) deny_policy_cache: Arc<RwLock<DenyPolicyCache>>,
+    /// Cache is only consulted while a caller has enabled it for one
+    /// fixed-snapshot batch (see `clear_deny_policy_cache` docs in
+    /// protocol.rs). Default off: speculative/wave paths whose views
+    /// evolve during execution always read framework state fresh.
+    pub(crate) deny_policy_cache_enabled: Arc<std::sync::atomic::AtomicBool>,
     // Serialize module publishes so compatibility checks and storage writes cannot race.
     pub(crate) module_publish_lock: Arc<Mutex<()>>,
     /// Chain timestamp (ms) this runtime was constructed at: the latest

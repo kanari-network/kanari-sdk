@@ -44,7 +44,11 @@ impl RpcRateLimiter {
         let mut windows = self
             .windows
             .lock()
-            .unwrap_or_else(|e| panic!("invariant violated: rpc rate limiter lock poisoned: {e}"));
+            // A poisoned limiter must not crash the RPC process. The map is
+            // only rate-limit bookkeeping; recovering it keeps the security
+            // boundary available and the next request re-establishes a
+            // consistent window entry.
+            .unwrap_or_else(|e| e.into_inner());
         if windows.len() >= RPC_RATE_LIMITER_MAX_TRACKED_IPS && !windows.contains_key(&ip) {
             // Opportunistically drop expired windows so a long-lived public
             // node does not accumulate one entry per source address forever.
@@ -354,12 +358,19 @@ pub(crate) fn cors_layer() -> CorsLayer {
         // node from a visitor's browser. Explicit opt-in only.
         None | Some("") | Some("none") | Some("NONE") => CorsLayer::new(),
         Some("*") => CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any),
-        Some(origin) => {
-            let value: header::HeaderValue = origin
-                .parse()
-                .unwrap_or_else(|_| panic!("Invalid KANARI_RPC_CORS_ORIGIN: {origin}"));
-            CorsLayer::new().allow_origin(value).allow_methods(Any).allow_headers(Any)
-        }
+        Some(origin) => origin.parse::<header::HeaderValue>().map_or_else(
+            |error| {
+                // Invalid operator configuration must fail closed, not crash
+                // the RPC process during layer construction.
+                tracing::warn!(
+                    origin,
+                    %error,
+                    "Ignoring invalid KANARI_RPC_CORS_ORIGIN; CORS remains closed"
+                );
+                CorsLayer::new()
+            },
+            |value| CorsLayer::new().allow_origin(value).allow_methods(Any).allow_headers(Any),
+        ),
     }
 }
 

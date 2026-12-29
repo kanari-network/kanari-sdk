@@ -452,7 +452,9 @@ impl SyncManager {
                             warn!("[PULL] Checkpoint artifact manifest digest mismatch");
                             return;
                         }
-                        for (expected_h, item) in (manifest.start_height..).zip(manifest.items.iter()) {
+                        for (expected_h, item) in
+                            (manifest.start_height..).zip(manifest.items.iter())
+                        {
                             if item.height != expected_h
                                 || item.checkpoint_hash.len() != 64
                                 || item.state_root.len() != 64
@@ -941,6 +943,11 @@ impl SyncManager {
                         .unwrap_or_else(|e| SyncResponseKind::Error(e.to_string())),
                     SyncRequestKind::DagVerticesThroughRound { round, limit } => self
                         .run_engine_blocking(move |engine| {
+                            // Peer-supplied limit: clamp to the same bound the
+                            // honest pull client uses, otherwise one request
+                            // can force materializing the whole vertex history
+                            // into a single response.
+                            let limit = limit.clamp(1, 1024);
                             Ok(SyncResponseKind::DagVerticesThroughRound(
                                 engine.dag_vertices_through_round_for_sync(round, limit)?,
                             ))
@@ -1139,9 +1146,7 @@ impl SyncManager {
                         }
                     }
                     SyncRequestKind::SecurityPolicy => {
-                        SyncResponseKind::SecurityPolicy {
-                            digest: self.security.policy_digest(),
-                        }
+                        SyncResponseKind::SecurityPolicy { digest: self.security.policy_digest() }
                     }
                     SyncRequestKind::SubmitTransaction { tx_bcs } => {
                         let peer_s = peer.to_string();
@@ -1225,34 +1230,35 @@ impl SyncManager {
                 // push-like cert exchange on peer discovery
                 let local_height = self.engine.get_stats().height;
                 if local_height > 0
-                    && let Some(block) = self.engine.get_full_block(local_height) {
-                        let bundle = crate::p2p::protocol::CheckpointSignatureBundle {
-                            height: block.height,
-                            checkpoint_hash: block.hash,
-                            signatures: block.signatures,
-                        };
-                        let _ = self
-                            .request_sync_from_peer(
-                                peer,
-                                SyncRequestKind::SubmitCheckpointSignatures { bundle },
-                            )
-                            .await;
+                    && let Some(block) = self.engine.get_full_block(local_height)
+                {
+                    let bundle = crate::p2p::protocol::CheckpointSignatureBundle {
+                        height: block.height,
+                        checkpoint_hash: block.hash,
+                        signatures: block.signatures,
+                    };
+                    let _ = self
+                        .request_sync_from_peer(
+                            peer,
+                            SyncRequestKind::SubmitCheckpointSignatures { bundle },
+                        )
+                        .await;
+                }
+                if let Ok(SyncResponseKind::SecurityPolicy { digest }) =
+                    self.request_sync_from_peer(peer, SyncRequestKind::SecurityPolicy).await
+                {
+                    let local = self.security.policy_digest();
+                    if digest != local {
+                        self.sec_metric("policy_mismatch");
+                        warn!(
+                            security_event = "security_policy_mismatch",
+                            peer = %peer,
+                            local = %local,
+                            remote = %digest,
+                            "Authority peers are using different sync security policies"
+                        );
                     }
-                    if let Ok(SyncResponseKind::SecurityPolicy { digest }) =
-                        self.request_sync_from_peer(peer, SyncRequestKind::SecurityPolicy).await
-                    {
-                        let local = self.security.policy_digest();
-                        if digest != local {
-                            self.sec_metric("policy_mismatch");
-                            warn!(
-                                security_event = "security_policy_mismatch",
-                                peer = %peer,
-                                local = %local,
-                                remote = %digest,
-                                "Authority peers are using different sync security policies"
-                            );
-                        }
-                    }
+                }
             }
         }
     }

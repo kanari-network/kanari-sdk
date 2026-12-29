@@ -95,15 +95,16 @@ impl StateManager {
             match (store_iter.peek(), overlay_iter.peek()) {
                 (Some((store_id, _)), Some((overlay_id, _))) => {
                     if overlay_id.as_str() < store_id.as_str() {
-                        let (id, object) = overlay_iter.next().expect("peeked overlay entry");
+                        let Some((id, object)) = overlay_iter.next() else { break };
                         if let Some(object) = object {
                             merged.push((id, object));
                         }
                     } else if store_id.as_str() < overlay_id.as_str() {
-                        merged.push(store_iter.next().expect("peeked store entry"));
+                        let Some(entry) = store_iter.next() else { break };
+                        merged.push(entry);
                     } else {
                         store_iter.next();
-                        let (id, object) = overlay_iter.next().expect("peeked overlay entry");
+                        let Some((id, object)) = overlay_iter.next() else { break };
                         if let Some(object) = object {
                             merged.push((id, object));
                         }

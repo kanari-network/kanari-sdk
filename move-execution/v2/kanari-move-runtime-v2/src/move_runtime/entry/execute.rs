@@ -141,14 +141,9 @@ impl MoveRuntime {
             epoch,
         } = options;
 
-        // When no explicit tx hash is provided, derive a unique one per execution
-        // so object ids derived via `tx_context::fresh_object_address` do not
-        // collide across transactions sharing the same sender/timestamp.
-        if tx_hash.is_none() {
-            anyhow::bail!("tx_hash is required (no default derivation)");
-        }
-
-        let tx_hash = tx_hash.unwrap();
+        // When no explicit tx hash is provided, object ids derived via
+        // `tx_context::fresh_object_address` are unsafe to execute.
+        let tx_hash = tx_hash.require("tx_hash is required (no default derivation)")?;
         // One meter spans policy gate reads and entry execution, so deny-list
         // work is charged to the transaction instead of running for free.
         let provided_gas_limit = gas_info

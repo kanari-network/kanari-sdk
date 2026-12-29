@@ -385,10 +385,15 @@ impl super::MoveRuntime {
         self.state.clear_pending_framework_updates()
     }
 
-    pub(crate) fn deny_list_singleton_full_id() -> String {
-        let addr = kanari_types::deny_list::DenyListModule::deny_list_object_id()
-            .expect("deny-list singleton object id from kanari-types is valid");
-        kanari_types::object::object_id_for_address(&addr)
+    pub(crate) fn deny_list_singleton_full_id() -> anyhow::Result<String> {
+        let addr =
+            kanari_types::deny_list::DenyListModule::deny_list_object_id().map_err(|error| {
+                kanari_types::error::KanariError::operation_failed_msg(
+                    "deny-list singleton object id",
+                    error,
+                )
+            })?;
+        Ok(kanari_types::object::object_id_for_address(&addr))
     }
 
     /// Load the deny-list snapshot used by host-enforced protocol policy.
@@ -396,7 +401,7 @@ impl super::MoveRuntime {
         &self,
         state_view: Option<&crate::StateViewRef>,
     ) -> anyhow::Result<Option<PolicyObjectSnapshot>> {
-        let object_id = Self::deny_list_singleton_full_id();
+        let object_id = Self::deny_list_singleton_full_id()?;
         Ok(self
             .get_object_for_execution(&object_id, state_view)?
             .map(|stored| PolicyObjectSnapshot { type_name: stored.type_name, data: stored.data }))

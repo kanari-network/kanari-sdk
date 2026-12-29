@@ -108,7 +108,7 @@ impl StateManager {
             }
             while let Some((base_key, _)) = base_iter.peek() {
                 if base_key.as_slice() < key.as_slice() {
-                    let (base_key, base_val) = base_iter.next().expect("peeked entry");
+                    let Some((base_key, base_val)) = base_iter.next() else { break };
                     refs.push((base_key.as_slice(), base_val.as_slice()));
                 } else {
                     break;

@@ -73,6 +73,64 @@ impl MoveRuntime {
         self.create_session_with_resolver(vm_guard, resolver, state_view, Some(read_trace.clone()))
     }
 
+    /// Memoized deny-list flag reads. The framework reads (`paused` /
+    /// `contains`) execute Move code against the snapshot; within one
+    /// execution snapshot those results are immutable, so repeating the
+    /// same (kind, coin type, subject) read is exact memoization, not a
+    /// policy shortcut. Callers clear the cache at every snapshot boundary
+    /// (batch/wave/incarnation start); the singleton digest in the key is a
+    /// second line of defense if a caller forgets.
+    pub fn clear_deny_policy_cache(&self) {
+        let mut cache =
+            self.deny_policy_cache.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.clear();
+    }
+
+    /// Enable/disable consulting the deny-policy memo. Only enable for a
+    /// batch whose execution snapshot cannot change mid-batch; the caller
+    /// must clear at batch start and disable when the batch ends.
+    pub fn set_deny_policy_cache_enabled(&self, enabled: bool) {
+        self.deny_policy_cache_enabled.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn deny_policy_cache_active(&self) -> bool {
+        self.deny_policy_cache_enabled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn deny_policy_cached(
+        &self,
+        kind: u8,
+        coin_type: &str,
+        subject: &[u8],
+        singleton_digest: [u8; 32],
+    ) -> Option<bool> {
+        if !self.deny_policy_cache_active() {
+            return None;
+        }
+        let cache = self.deny_policy_cache.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.get(&(kind, coin_type.to_string(), subject.to_vec(), singleton_digest)).copied()
+    }
+
+    fn deny_policy_store(
+        &self,
+        kind: u8,
+        coin_type: &str,
+        subject: &[u8],
+        singleton_digest: [u8; 32],
+        value: bool,
+    ) {
+        if !self.deny_policy_cache_active() {
+            return;
+        }
+        const DENY_POLICY_CACHE_MAX: usize = 65_536;
+        let mut cache =
+            self.deny_policy_cache.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= DENY_POLICY_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert((kind, coin_type.to_string(), subject.to_vec(), singleton_digest), value);
+    }
+
     /// Enforce the regulated-coin and KRC-721 input policies for objects that
     /// did not go through the VM entry path (PTB native commands).
     pub fn enforce_input_policy_for_objects(
@@ -92,7 +150,7 @@ impl MoveRuntime {
             })
             .collect();
         let singleton = self
-            .get_object_for_execution(&Self::deny_list_singleton_full_id(), state_view.as_ref())?
+            .get_object_for_execution(&Self::deny_list_singleton_full_id()?, state_view.as_ref())?
             .map(|object| PolicyObjectSnapshot { type_name: object.type_name, data: object.data });
         self.enforce_coin_input_policy(
             &mut session,
@@ -325,7 +383,7 @@ impl MoveRuntime {
         let Some(singleton) = singleton_snapshot else {
             anyhow::bail!(
                 "KRC-721 policy: shared deny-list singleton {} is missing; refusing NFT movement",
-                Self::deny_list_singleton_full_id(),
+                Self::deny_list_singleton_full_id()?,
             );
         };
         let sender_bytes = bcs::to_bytes(&sender)?;
@@ -422,7 +480,7 @@ impl MoveRuntime {
             anyhow::bail!(
                 "deny-list policy: shared deny-list singleton {} is missing; \
                  refusing to execute a transaction that moves regulated coins",
-                Self::deny_list_singleton_full_id(),
+                Self::deny_list_singleton_full_id()?,
             );
         };
         let coin_module = ModuleId::new(
@@ -431,6 +489,7 @@ impl MoveRuntime {
         );
         let coin_fns = CoinModule::function_names();
         let sender_bytes = bcs::to_bytes(&sender)?;
+        let singleton_digest = kanari_types::hash::blake3(&singleton.data);
 
         for inner in &coin_types {
             let tag = match move_core_types::language_storage::TypeTag::from_str(inner) {
@@ -454,15 +513,24 @@ impl MoveRuntime {
 
             // Each read fails closed: a read that cannot run rejects the
             // transaction instead of waving it through.
-            let paused = Self::read_deny_list_flag(
-                session,
-                &coin_module,
-                coin_fns.deny_list_paused,
-                ty.clone(),
-                vec![singleton.data.clone()],
-                &mut policy_gas,
-                inner,
-            )?;
+            let paused = match self.deny_policy_cached(0, inner, &[], singleton_digest) {
+                Some(cached) => Some(cached),
+                None => {
+                    let read = Self::read_deny_list_flag(
+                        session,
+                        &coin_module,
+                        coin_fns.deny_list_paused,
+                        ty.clone(),
+                        vec![singleton.data.clone()],
+                        &mut policy_gas,
+                        inner,
+                    )?;
+                    if let Some(value) = read {
+                        self.deny_policy_store(0, inner, &[], singleton_digest, value);
+                    }
+                    read
+                }
+            };
             let Some(paused) = paused else {
                 anyhow::bail!(
                     "deny-list policy: the paused state for coin type {inner} \
@@ -477,15 +545,24 @@ impl MoveRuntime {
                 );
             }
 
-            let denied = Self::read_deny_list_flag(
-                session,
-                &coin_module,
-                coin_fns.deny_list_contains,
-                ty,
-                vec![singleton.data.clone(), sender_bytes.clone()],
-                &mut policy_gas,
-                inner,
-            )?;
+            let denied = match self.deny_policy_cached(1, inner, &sender_bytes, singleton_digest) {
+                Some(cached) => Some(cached),
+                None => {
+                    let read = Self::read_deny_list_flag(
+                        session,
+                        &coin_module,
+                        coin_fns.deny_list_contains,
+                        ty,
+                        vec![singleton.data.clone(), sender_bytes.clone()],
+                        &mut policy_gas,
+                        inner,
+                    )?;
+                    if let Some(value) = read {
+                        self.deny_policy_store(1, inner, &sender_bytes, singleton_digest, value);
+                    }
+                    read
+                }
+            };
             let Some(denied) = denied else {
                 anyhow::bail!(
                     "deny-list policy: the denied state for coin type {inner} \
@@ -553,14 +630,15 @@ impl MoveRuntime {
         }
 
         let Some(singleton) = self
-            .get_object_for_execution(&Self::deny_list_singleton_full_id(), state_view.as_ref())?
+            .get_object_for_execution(&Self::deny_list_singleton_full_id()?, state_view.as_ref())?
         else {
             anyhow::bail!(
                 "deny-list output policy: shared deny-list singleton {} is missing; \
                  refusing the transaction that moves regulated coins",
-                Self::deny_list_singleton_full_id(),
+                Self::deny_list_singleton_full_id()?,
             );
         };
+        let singleton_digest = kanari_types::hash::blake3(&singleton.data);
         let mut session = self.deny_policy_session(vm_guard, state_view, read_trace);
         let coin_module = ModuleId::new(
             kanari_types::address::Address::kanari_system_account_address(),
@@ -590,15 +668,25 @@ impl MoveRuntime {
                 }
             };
 
-            let paused = Self::read_deny_list_flag(
-                &mut session,
-                &coin_module,
-                coin_fns.deny_list_paused,
-                ty.clone(),
-                vec![singleton.data.clone()],
-                &mut policy_gas,
-                &inner,
-            )?;
+            let recipient_bytes = bcs::to_bytes(&recipient)?;
+            let paused = match self.deny_policy_cached(0, &inner, &[], singleton_digest) {
+                Some(cached) => Some(cached),
+                None => {
+                    let read = Self::read_deny_list_flag(
+                        &mut session,
+                        &coin_module,
+                        coin_fns.deny_list_paused,
+                        ty.clone(),
+                        vec![singleton.data.clone()],
+                        &mut policy_gas,
+                        &inner,
+                    )?;
+                    if let Some(value) = read {
+                        self.deny_policy_store(0, &inner, &[], singleton_digest, value);
+                    }
+                    read
+                }
+            };
             let Some(paused) = paused else {
                 anyhow::bail!(
                     "deny-list output policy: the paused state for coin type {inner} \
@@ -613,16 +701,31 @@ impl MoveRuntime {
                 );
             }
 
-            let recipient_bytes = bcs::to_bytes(&recipient)?;
-            let denied = Self::read_deny_list_flag(
-                &mut session,
-                &coin_module,
-                coin_fns.deny_list_contains,
-                ty,
-                vec![singleton.data.clone(), recipient_bytes],
-                &mut policy_gas,
-                &inner,
-            )?;
+            let denied =
+                match self.deny_policy_cached(1, &inner, &recipient_bytes, singleton_digest) {
+                    Some(cached) => Some(cached),
+                    None => {
+                        let read = Self::read_deny_list_flag(
+                            &mut session,
+                            &coin_module,
+                            coin_fns.deny_list_contains,
+                            ty,
+                            vec![singleton.data.clone(), recipient_bytes.clone()],
+                            &mut policy_gas,
+                            &inner,
+                        )?;
+                        if let Some(value) = read {
+                            self.deny_policy_store(
+                                1,
+                                &inner,
+                                &recipient_bytes,
+                                singleton_digest,
+                                value,
+                            );
+                        }
+                        read
+                    }
+                };
             let Some(denied) = denied else {
                 anyhow::bail!(
                     "deny-list output policy: the denied state for coin type {inner} \
@@ -690,11 +793,11 @@ impl MoveRuntime {
         }
 
         let Some(singleton) = self
-            .get_object_for_execution(&Self::deny_list_singleton_full_id(), state_view.as_ref())?
+            .get_object_for_execution(&Self::deny_list_singleton_full_id()?, state_view.as_ref())?
         else {
             anyhow::bail!(
                 "KRC-721 output policy: shared deny-list singleton {} is missing; refusing NFT delivery",
-                Self::deny_list_singleton_full_id(),
+                Self::deny_list_singleton_full_id()?,
             );
         };
         let mut session = self.deny_policy_session(vm_guard, state_view, read_trace);

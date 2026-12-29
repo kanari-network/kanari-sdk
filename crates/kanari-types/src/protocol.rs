@@ -95,7 +95,6 @@ pub const CHECKPOINT_METADATA_KEY_PREFIX: &str = "checkpoint_meta";
 /// pruned database could never validate the next checkpoint's prev-hash.
 pub const PRUNED_CHECKPOINT_HASH_KEY_PREFIX: &str = "checkpoint_pruned_hash";
 
-pub const BLOCKCHAIN_KEY: &[u8] = b"blockchain";
 pub const PENDING_CHECKPOINT_COMMIT_KEY: &[u8] = b"runtime:pending_checkpoint_commit_v1";
 pub const TX_PAYLOAD_KEY_PREFIX: &[u8] = b"tx_payload/";
 pub const TX_INDEX_KEY_PREFIX: &[u8] = b"tx_index/";

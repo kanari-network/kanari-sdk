@@ -23,9 +23,9 @@ mod peer_store;
 mod sync;
 mod validator_backup;
 use app::{
-    RunNodeConfig, configure_consensus_signing_key, configure_fullnode_public_keys, create_engine,
-    create_engine_required, create_engine_with_genesis, load_or_create_p2p_identity,
-    resolve_data_dir, run_node,
+    RunNodeConfig, configure_consensus_signing_key, configure_fullnode_public_keys,
+    consensus_key_password, create_engine, create_engine_required, create_engine_with_genesis,
+    load_or_create_p2p_identity, resolve_data_dir, run_node,
 };
 use validator_backup::{export_validator_backup, import_validator_backup};
 
@@ -437,8 +437,8 @@ fn write_consensus_key_files(
             );
         }
 
-        let key_file: Vec<u8> = match std::env::var("KANARI_CONSENSUS_KEY_PASSWORD") {
-            Ok(password) if !password.is_empty() => {
+        let key_file: Vec<u8> = match consensus_key_password() {
+            Some(password) => {
                 let password = Zeroizing::new(password);
                 let encrypted = kanari_crypto::encrypt_string(&private_seed, &password)
                     .map_err(|error| anyhow::anyhow!("Failed to encrypt consensus key: {error}"))?;
@@ -447,7 +447,7 @@ fn write_consensus_key_files(
             _ => {
                 tracing::warn!(
                     path = %private_key_path.display(),
-                    "Writing a plaintext development consensus key; set KANARI_CONSENSUS_KEY_PASSWORD to encrypt it"
+                    "Writing a plaintext development consensus key; set KANARI_CONSENSUS_KEY_PASSWORD or KANARI_CONSENSUS_KEY_PASSWORD_FILE to encrypt it"
                 );
                 private_seed.as_bytes().to_vec()
             }
@@ -474,12 +474,13 @@ fn encrypt_existing_consensus_key(
     let private_seed = Zeroizing::new(private_seed.trim().to_string());
     let _decoded =
         Zeroizing::new(decode_hex_exact("consensus private key seed", &private_seed, 32)?);
-    let password =
-        Zeroizing::new(std::env::var("KANARI_CONSENSUS_KEY_PASSWORD").map_err(|_| {
-            anyhow::anyhow!("KANARI_CONSENSUS_KEY_PASSWORD is required to encrypt a consensus key")
-        })?);
+    let password = Zeroizing::new(consensus_key_password().ok_or_else(|| {
+        anyhow::anyhow!(
+            "KANARI_CONSENSUS_KEY_PASSWORD (or KANARI_CONSENSUS_KEY_PASSWORD_FILE) is required to encrypt a consensus key"
+        )
+    })?);
     if password.len() < 12 {
-        anyhow::bail!("KANARI_CONSENSUS_KEY_PASSWORD must contain at least 12 characters");
+        anyhow::bail!("consensus key password must contain at least 12 characters");
     }
     let encrypted = kanari_crypto::encrypt_string(&private_seed, &password)
         .map_err(|error| anyhow::anyhow!("Failed to encrypt consensus key: {error}"))?;

@@ -15,6 +15,7 @@ use kanari_adapter::state::StateManager;
 use kanari_types::error::KanariUnwrapExt;
 use kanari_types::transaction::SignedTransaction;
 use log::info;
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
@@ -90,8 +91,8 @@ impl BlockchainEngine {
 
 /// Checkpoint transaction hashes are canonical 32-byte digests. Converting once
 /// here keeps the fixed-size set allocations out of the hot finalize path.
-fn committed_hash_key(hash: &[u8], label: &'static str) -> [u8; 32] {
-    kanari_types::hash::bytes32_expect(hash, label)
+fn committed_hash_key(hash: &[u8], label: &'static str) -> Option<[u8; 32]> {
+    kanari_types::hash::bytes32_exact(hash, label).ok()
 }
 
 pub struct PreparedCheckpointState {
@@ -281,8 +282,8 @@ impl BlockchainEngine {
         let has_transactions = !candidate_txs.is_empty();
         // One committed-index lookup per checkpoint instead of one per tx.
         // Results keep candidate order, so execution order is unchanged.
-        let hashes =
-            candidate_txs.iter().map(|tx| tx.transaction_hash().to_vec()).collect::<Vec<_>>();
+        let hashes: Vec<Vec<u8>> =
+            candidate_txs.par_iter().map(|tx| tx.transaction_hash().to_vec()).collect();
         let committed = self.try_are_transactions_committed(&hashes)?;
         let to_execute = candidate_txs
             .into_iter()
@@ -292,12 +293,17 @@ impl BlockchainEngine {
 
         // The public apply path may receive a checkpoint that never passed
         // through the DAG/mempool verifier. Authenticate every transaction
-        // before its sender field is trusted for object ownership.
-        for signed_tx in &to_execute {
+        // before its sender field is trusted for object ownership. The
+        // checks are independent per transaction (each re-derives the hash
+        // from the exact transaction bytes, so a cached admission verdict
+        // cannot be smuggled past a mutated transaction), so run them in
+        // parallel; any failure still aborts the whole prepare.
+        to_execute.par_iter().try_for_each(|signed_tx| {
             signed_tx
                 .verified_transaction_hash()
                 .with_context(|| "Checkpoint contains a transaction with an invalid signature")?;
-        }
+            Ok::<(), anyhow::Error>(())
+        })?;
 
         if !consensus_ordered
             && to_execute.iter().any(|signed_tx| signed_tx.transaction.has_shared_object_input())
@@ -396,11 +402,12 @@ impl BlockchainEngine {
         // Sui-style quorum certificate: merge any known signatures for the
         // same checkpoint hash, then add this validator's signature.
         if let Some(existing) = self.get_full_block(checkpoint.sequence)
-            && existing.hash == hex::encode(checkpoint.hash()?) {
-                for (k, v) in existing.signatures {
-                    checkpoint.signatures.entry(k).or_insert(v);
-                }
+            && existing.hash == hex::encode(checkpoint.hash()?)
+        {
+            for (k, v) in existing.signatures {
+                checkpoint.signatures.entry(k).or_insert(v);
             }
+        }
         if let Some(signing_key) = &self.consensus_signing_key {
             use ed25519_dalek::Signer as _;
             let hash = checkpoint.hash()?;
@@ -649,7 +656,12 @@ impl BlockchainEngine {
         // checkpoint hashes are canonical 32-byte digests.
         let committed_hashes: ahash::AHashSet<[u8; 32]> = ordered_tx_hashes
             .iter()
-            .map(|hash| committed_hash_key(hash, "transaction hash"))
+            .map(|hash| {
+                committed_hash_key(hash, "transaction hash")
+                    .ok_or_else(|| anyhow::anyhow!("committed transaction hash must be 32 bytes"))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
             .collect();
         // 1. Update blockchain metadata in-memory. Duplicate detection and the
         // vertex index key are prepared before taking the write lock; only
@@ -727,7 +739,8 @@ impl BlockchainEngine {
                 let mut kept = Vec::with_capacity(pending.len());
                 let mut removed_bytes = 0usize;
                 for tx in pending {
-                    if !committed_hashes.contains(&committed_hash_key(&tx.tx_hash, "pending hash"))
+                    if !committed_hash_key(&tx.tx_hash, "pending hash")
+                        .is_some_and(|key| committed_hashes.contains(&key))
                     {
                         kept.push(tx);
                         continue;
@@ -759,7 +772,8 @@ impl BlockchainEngine {
                 mempool.pending_txs = kept;
                 mempool.pending_bytes = mempool.pending_bytes.saturating_sub(removed_bytes);
                 mempool.pending_tx_hashes.retain(|hash| {
-                    !committed_hashes.contains(&committed_hash_key(hash, "pending hash"))
+                    !committed_hash_key(hash, "pending hash")
+                        .is_some_and(|key| committed_hashes.contains(&key))
                 });
             }
         }

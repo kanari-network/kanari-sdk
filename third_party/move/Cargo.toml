@@ -31,7 +31,7 @@ members = [
 [workspace.dependencies]
 anyhow = "1.0.105"
 arbitrary = { version = "1.5.0", features = ["derive", "derive_arbitrary"] }
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 bcs = "0.2.2"
 better_any = { version = "0.2.1", features = ["derive"] }
 clap = { version = "4.6.10", features = ["derive"] }
@@ -43,7 +43,7 @@ criterion-cpu-time = { path = "tools/criterion-cpu-time" }
 crossbeam = "0.8.5"
 crossbeam-channel = "0.5.17"
 crossterm = "0.29.0"
-curve25519-dalek = { version = "5.1.0", default-features = false }
+curve25519-dalek = { version = "5.1.1", default-features = false }
 datatest-stable = "0.3.4"
 derivative = "2.2.0"
 difference = "2.0.0"
@@ -103,10 +103,10 @@ simplelog = "0.12.2"
 similar = "3.3.0"
 smallvec = "2.0.0"
 stacker = "0.1.25"
-syn = { version = "3.0.10", features = ["derive"] }
+syn = { version = "3.0.12", features = ["derive"] }
 tempfile = "3.27.0"
-thiserror = "2.0.24"
-tokio = { version = "1.55.0", features = ["full"] }
+thiserror = "2.0.27"
+tokio = { version = "1.55.1", features = ["full"] }
 toml = "1.2.3"
 toml_edit = { version = "0.25.22" }
 tracing = "0.1.45"

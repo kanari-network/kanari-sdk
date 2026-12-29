@@ -3,12 +3,19 @@
 
 use super::*;
 
+/// Fixture builder: legacy payloads were produced with zstd level 10.
+/// Production writers no longer compress; this only constructs inputs
+/// for the decompression reader.
+fn legacy_compress(data: &[u8]) -> Vec<u8> {
+    zstd::bulk::compress(data, 10).unwrap()
+}
+
 #[test]
-fn test_compression_roundtrip() {
+fn test_decompress_roundtrip() {
     let original = b"This is some test data that should compress well due to repetition. \
                      This is some test data that should compress well due to repetition.";
 
-    let compressed = compress_data(original).unwrap();
+    let compressed = legacy_compress(original);
     let decompressed = decompress_data(&compressed).unwrap();
 
     assert_eq!(decompressed, original);
@@ -16,8 +23,8 @@ fn test_compression_roundtrip() {
 }
 
 #[test]
-fn test_compression_empty_roundtrip() {
-    let compressed = compress_data(b"").unwrap();
+fn test_decompress_empty_roundtrip() {
+    let compressed = legacy_compress(b"");
     let decompressed = decompress_data(&compressed).unwrap();
     assert!(decompressed.is_empty());
 }
@@ -28,9 +35,9 @@ fn test_decompress_invalid_data_fails() {
 }
 
 #[test]
-fn test_compression_roundtrip_binary() {
+fn test_decompress_binary_roundtrip() {
     let original: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
-    let compressed = compress_data(&original).unwrap();
+    let compressed = legacy_compress(&original);
     let decompressed = decompress_data(&compressed).unwrap();
     assert_eq!(decompressed, original);
 }

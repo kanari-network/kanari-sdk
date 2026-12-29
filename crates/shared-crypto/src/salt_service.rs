@@ -35,8 +35,6 @@ use kanari_crypto::signatures::zklogin::{
 
 /// Domain separator for the ephemeral-signature message.
 pub const SALT_SERVICE_SIGNING_DOMAIN: &[u8] = b"kanari-salt-service-v1";
-/// Domain separator for the identity lookup key.
-pub const SALT_IDENTITY_DOMAIN: &[u8] = b"kanari-salt-identity-v1";
 /// Domain separator for derived salts (HMAC message prefix).
 pub const SALT_DERIVE_DOMAIN: &[u8] = b"kanari-salt-derive-v1";
 
@@ -48,20 +46,6 @@ pub fn salt_service_signing_message(jwt: &str) -> [u8; 32] {
     hasher.update(SALT_SERVICE_SIGNING_DOMAIN);
     hasher.update([0u8]);
     hasher.update(jwt.as_bytes());
-    hasher.finalize().into()
-}
-
-/// Opaque lookup key for one `(iss, aud, sub)` identity:
-/// `SHA256(domain || len64le(iss)||iss || len64le(aud)||aud || len64le(sub)||sub)`.
-/// Length-prefixed so field boundaries can never be smuggled across.
-#[must_use]
-pub fn salt_identity_key(iss: &str, aud: &str, sub: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(SALT_IDENTITY_DOMAIN);
-    for field in [iss, aud, sub] {
-        hasher.update((field.len() as u64).to_le_bytes());
-        hasher.update(field.as_bytes());
-    }
     hasher.finalize().into()
 }
 
@@ -103,7 +87,7 @@ impl std::fmt::Debug for SaltServiceRequest {
 /// per-user storage, and unforgeable without the master key even
 /// though every input except the key is public.
 #[must_use]
-pub fn derive_salt(master_key: &[u8; 32], iss: &str, aud: &str, sub: &str) -> [u8; 32] {
+pub(crate) fn derive_salt(master_key: &[u8; 32], iss: &str, aud: &str, sub: &str) -> [u8; 32] {
     fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
         let mut ipad = [0x36u8; 64];
         let mut opad = [0x5cu8; 64];
@@ -338,14 +322,5 @@ mod tests {
 
         // The honest request still resolves after every failing axis.
         assert!(svc.resolve_salt(&req, &jwks, &issuers, &audiences, 1_000_000, 0).is_ok());
-    }
-
-    #[test]
-    fn identity_key_is_domain_separated_and_field_bound() {
-        let a = salt_identity_key(ISS, AUD, SUB);
-        assert_ne!(a, salt_identity_key(ISS, AUD, "12345"));
-        assert_ne!(a, salt_identity_key(ISS, "kanari-test-clientx", SUB));
-        // Boundary smuggling: ("ab","c") vs ("a","bc") must differ.
-        assert_ne!(salt_identity_key("ab", "c", SUB), salt_identity_key("a", "bc", SUB));
     }
 }

@@ -331,13 +331,6 @@ impl super::BlockchainEngine {
         }
     }
 
-    /// Replace the observed peer height (peers disconnect or are quarantined):
-    /// the value must be able to go DOWN, otherwise one bad claim blocks
-    /// transaction admission forever.
-    pub fn reset_observed_network_height(&self, height: u64) {
-        self.observed_network_height.store(height, Ordering::Relaxed);
-    }
-
     /// Highest peer height observed by sync.
     #[must_use]
     pub fn observed_network_height(&self) -> u64 {

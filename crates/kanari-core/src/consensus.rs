@@ -147,19 +147,6 @@ impl Checkpoint {
                 &self.state_root,
                 &self.prev_checkpoint_hash,
             ))?
-        } else if self.hash_version == 1 {
-            bcs::to_bytes(&(
-                self.hash_version,
-                self.sequence,
-                &self.vertices,
-                &tx_hashes,
-                &self.transaction_effects,
-                &self.object_changes,
-                &self.object_graph_edges,
-                &self.state_root,
-                self.timestamp,
-                &self.prev_checkpoint_hash,
-            ))?
         } else {
             bcs::to_bytes(&(
                 self.hash_version,

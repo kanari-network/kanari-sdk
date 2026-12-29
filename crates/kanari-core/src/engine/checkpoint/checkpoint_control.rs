@@ -87,7 +87,20 @@ impl super::BlockchainEngine {
 
     /// Produces a checkpoint using the owned-only fast path without DAG consensus.
     pub fn produce_owned_fast_checkpoint(&self) -> Result<CheckpointProductionInfo> {
-        if !self.locally_produces_at_epoch(self.blockchain_read().epoch()) {
+        let epoch = self.blockchain_read().epoch();
+        let authority_count = self.effective_committee(epoch).0.len();
+        Self::multi_authority_requirement(
+            authority_count,
+            crate::engine::EngineConfig::get().require_multi_authority,
+        )?;
+        // Keep this public compatibility entry point safe for existing
+        // integrations: in a multi-authority deployment it must never create
+        // an uncertified owned-only checkpoint. Route through the normal
+        // producer, which selects Mysticeti/DAG consensus.
+        if authority_count > 1 {
+            return self.produce_checkpoint();
+        }
+        if !self.locally_produces_at_epoch(epoch) {
             return Ok(CheckpointProductionInfo {
                 vertex_id: "not-in-committee".to_string(),
                 round: 0,
@@ -246,6 +259,9 @@ impl super::BlockchainEngine {
     }
 
     /// Returns the current DAG production policy for this authority.
+    ///
+    /// Kept as a compatibility API for integrations that inspect consensus
+    /// readiness without producing a checkpoint.
     pub fn dag_production_policy(&self) -> Result<DagProductionPolicy> {
         let dag_engine = self.dag_engine_instance()?;
         Ok(dag_engine.production_policy())

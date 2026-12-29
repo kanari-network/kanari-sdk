@@ -7,6 +7,7 @@ use kanari_core::{
 };
 use kanari_rpc_api::{CanonicalStateSnapshotResponse, CompareCanonicalStateSnapshotRequest};
 use kanari_rpc_server::start_server_on_listener_with_extra_metrics;
+use kanari_types::error::KanariError;
 use kanari_types::gas_coin::GasModule;
 use libp2p_core::Multiaddr;
 use libp2p_identity::Keypair;
@@ -319,8 +320,7 @@ pub fn configure_consensus_signing_key(
     // KANARI_CONSENSUS_KEY_PASSWORD set the file must be BCS-encrypted (a
     // decode failure is an error, not a plaintext fallback); without it the
     // file must be plaintext hex (non-mainnet dev keys only).
-    let password_env =
-        std::env::var("KANARI_CONSENSUS_KEY_PASSWORD").ok().filter(|password| !password.is_empty());
+    let password_env = consensus_key_password();
     let private_key_hex = if let Some(password) = password_env {
         let encrypted: kanari_crypto::EncryptedData =
             bcs::from_bytes(&key_file).map_err(|error| {
@@ -336,7 +336,7 @@ pub fn configure_consensus_signing_key(
     } else {
         if BlockchainEngine::network_name().eq_ignore_ascii_case("mainnet") {
             anyhow::bail!(
-                "Mainnet refuses plaintext consensus key file {}; encrypt it by setting KANARI_CONSENSUS_KEY_PASSWORD when running consensus-keygen",
+                "Mainnet refuses plaintext consensus key file {}; encrypt it by setting KANARI_CONSENSUS_KEY_PASSWORD (or KANARI_CONSENSUS_KEY_PASSWORD_FILE) when running consensus-keygen",
                 private_key_path.display()
             );
         }
@@ -457,11 +457,30 @@ fn genesis_root_info(engine: &BlockchainEngine) -> (String, usize) {
     }
 }
 
-fn node_secret_password() -> Option<Zeroizing<String>> {
-    std::env::var("KANARI_NODE_IDENTITY_PASSWORD")
-        .or_else(|_| std::env::var("KANARI_CONSENSUS_KEY_PASSWORD"))
+/// Read a password from the file named by `var` (trimmed). File-based
+/// secrets avoid exposing the password to child processes via the
+/// environment; inline env still wins when both are configured.
+fn password_from_file_env(var: &str) -> Option<String> {
+    let path = std::env::var(var).ok().filter(|value| !value.is_empty())?;
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|content| content.trim().to_string())
+        .filter(|password| !password.is_empty())
+}
+
+pub(crate) fn consensus_key_password() -> Option<String> {
+    std::env::var("KANARI_CONSENSUS_KEY_PASSWORD")
         .ok()
         .filter(|password| !password.is_empty())
+        .or_else(|| password_from_file_env("KANARI_CONSENSUS_KEY_PASSWORD_FILE"))
+}
+
+fn node_secret_password() -> Option<Zeroizing<String>> {
+    std::env::var("KANARI_NODE_IDENTITY_PASSWORD")
+        .ok()
+        .filter(|password| !password.is_empty())
+        .or_else(|| password_from_file_env("KANARI_NODE_IDENTITY_PASSWORD_FILE"))
+        .or_else(consensus_key_password)
         .map(Zeroizing::new)
 }
 
@@ -799,10 +818,19 @@ pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> R
     let auth_configured =
         std::env::var("KANARI_RPC_AUTH_TOKEN").ok().is_some_and(|v| !v.trim().is_empty());
     let allow_insecure_public = match std::env::var("KANARI_RPC_ALLOW_INSECURE_PUBLIC") {
-        Ok(v) => kanari_types::env::parse_bool_flag(v.trim())
-            .unwrap_or_else(|| panic!("Invalid KANARI_RPC_ALLOW_INSECURE_PUBLIC: {v}")),
+        Ok(v) => kanari_types::env::parse_bool_flag(v.trim()).ok_or_else(|| {
+            KanariError::invariant_violation(format!(
+                "Invalid KANARI_RPC_ALLOW_INSECURE_PUBLIC value: {v}"
+            ))
+        })?,
         Err(std::env::VarError::NotPresent) => false,
-        Err(e) => panic!("Invalid KANARI_RPC_ALLOW_INSECURE_PUBLIC: {e}"),
+        Err(e) => {
+            return Err(KanariError::operation_failed(
+                "Failed to read KANARI_RPC_ALLOW_INSECURE_PUBLIC",
+                e,
+            )
+            .into());
+        }
     };
     if !is_loopback_host && !auth_configured && !allow_insecure_public {
         anyhow::bail!(

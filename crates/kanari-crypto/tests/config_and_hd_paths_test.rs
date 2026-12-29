@@ -1,8 +1,8 @@
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use kanari_crypto::get_keystore_path;
 use kanari_crypto::wallet::{check_wallet_exists, get_selected_wallet, list_wallet_files};
-use kanari_crypto::{get_keystore_path, keystore_exists};
 
 #[test]
 fn default_path_read_only_helpers_do_not_panic() {
@@ -10,7 +10,6 @@ fn default_path_read_only_helpers_do_not_panic() {
     let path = get_keystore_path();
     assert!(path.to_string_lossy().contains("kanari.keystore"));
 
-    let _exists = keystore_exists();
     let _has_wallets = check_wallet_exists();
     let _selected = get_selected_wallet();
     let listed = list_wallet_files();

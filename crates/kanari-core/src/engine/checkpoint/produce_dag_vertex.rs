@@ -998,7 +998,14 @@ impl DagEngine {
         let state = lock_read(&self.state);
         let reader = state.mysticeti.core.block_reader();
         let target_round = target_round.min(reader.highest_round());
-        let mut vertices = Vec::with_capacity(limit);
+        // `limit` may come from a peer sync request (or a test passing
+        // usize::MAX): never pre-allocate from it directly. At most one
+        // block per authority per round can exist, which bounds the hint.
+        let capacity_hint = usize::try_from(target_round)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(self.authorities.len())
+            .min(limit);
+        let mut vertices = Vec::with_capacity(capacity_hint);
         for round in (1..=target_round).rev() {
             let mut blocks = reader.get_blocks_by_round(round);
             blocks.sort_by_key(|block| block.author().index());

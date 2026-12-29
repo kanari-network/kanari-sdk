@@ -109,6 +109,8 @@ impl MoveRuntime {
             published_modules: Arc::new(RwLock::new(published_modules)),
             object_storage,
             type_tag_cache: Arc::new(RwLock::new(HashMap::new())),
+            deny_policy_cache: Arc::new(RwLock::new(HashMap::new())),
+            deny_policy_cache_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             module_publish_lock: Arc::new(Mutex::new(())),
             construction_timestamp_ms,
             construction_epoch,
@@ -363,6 +365,8 @@ impl MoveRuntime {
             published_modules: self.published_modules.clone(),
             object_storage: self.object_storage.clone(),
             type_tag_cache: self.type_tag_cache.clone(),
+            deny_policy_cache: self.deny_policy_cache.clone(),
+            deny_policy_cache_enabled: self.deny_policy_cache_enabled.clone(),
             module_publish_lock: self.module_publish_lock.clone(),
             construction_timestamp_ms: self.construction_timestamp_ms,
             construction_epoch: self.construction_epoch,
@@ -398,6 +402,8 @@ impl MoveRuntime {
             published_modules: self.published_modules.clone(),
             object_storage,
             type_tag_cache: Arc::new(RwLock::new(HashMap::new())),
+            deny_policy_cache: Arc::new(RwLock::new(HashMap::new())),
+            deny_policy_cache_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             // Share the base runtime's publish lock: an isolated worker still
             // publishes into the same store, so a fresh lock would void the
             // invariant that module publishes are serialized.

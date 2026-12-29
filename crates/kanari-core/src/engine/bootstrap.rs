@@ -437,7 +437,7 @@ impl BlockchainEngine {
                 // commit advance epoch by now/duration (~25000).
                 anyhow::ensure!(
                     !(epoch_start == 0
-                        && chain.genesis_timestamp() == 0
+                        && chain.genesis_timestamp().map_or(true, |timestamp| timestamp == 0)
                         && chain.height() > 1
                         && chain.latest_checkpoint().timestamp > 0),
                     "persisted epoch state is synthetic (epoch_start=0 at height {}); rebuild the database",
@@ -706,7 +706,7 @@ impl BlockchainEngine {
                 }
             }
 
-            // Legacy `BLOCKCHAIN_KEY` BCS blobs are no longer read: no
+            // Legacy whole-chain BCS blobs are no longer read: no
             // current writer produces them (per-checkpoint metadata + tx
             // batches are the authoritative persistence, rebuilt by the
             // recovery path below). A store holding only a legacy blob has

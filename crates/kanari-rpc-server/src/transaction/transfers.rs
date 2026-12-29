@@ -208,18 +208,19 @@ pub(crate) fn enrich_transfer_from_effect(
         if entry.transfer_amount.is_some()
             && let Some(transfers) = details.transfers.as_mut()
             && let Some(existing) = transfers.iter_mut().find(|e| {
+                let (Some(existing_type), Some(entry_type)) =
+                    (e.transfer_token_type.as_deref(), entry.transfer_token_type.as_deref())
+                else {
+                    return false;
+                };
                 e.previous_owner.is_none()
                     && e.coin_object_id.is_some()
                     && entry.coin_object_id.is_some()
                     && e.coin_object_id != entry.coin_object_id
                     && e.transfer_amount == entry.transfer_amount
                     && same_addr(e.recipient.as_deref(), entry.recipient.as_deref().unwrap_or(""))
-                    && e.transfer_token_type.is_some()
-                    && entry.transfer_token_type.is_some()
-                    && CoinModule::normalize_token_type(e.transfer_token_type.as_deref().unwrap())
-                        == CoinModule::normalize_token_type(
-                            entry.transfer_token_type.as_deref().unwrap(),
-                        )
+                    && CoinModule::normalize_token_type(existing_type)
+                        == CoinModule::normalize_token_type(entry_type)
             })
         {
             if existing.transfer_token_type.is_none() {

@@ -65,7 +65,6 @@ fn shared_node_index(db: &Arc<rocksdb::DB>) -> Arc<SharedNodeIndex> {
 }
 
 const ROOT_NODE_KEY: [u8; 4] = [b'n', b':', 0, 0];
-const NODE_INDEX_VERSION_KEY: &[u8] = b"meta:node_index_version";
 
 fn key_bit_position(depth: usize) -> (usize, usize) {
     let bit_index = depth - 1;
@@ -337,23 +336,6 @@ impl SparseMerkleTree {
         }
     }
 
-    fn purge_legacy_persisted_node_index(&self) -> Result<()> {
-        if self.db.get(NODE_INDEX_VERSION_KEY)?.is_none() {
-            return Ok(());
-        }
-
-        let mut batch = WriteBatch::default();
-        for item in self.db.iterator(IteratorMode::Start) {
-            let (key, _) = item?;
-            if key.starts_with(b"n:") && key.as_ref() != ROOT_NODE_KEY {
-                batch.delete(key);
-            }
-        }
-        batch.delete(NODE_INDEX_VERSION_KEY);
-        self.db.write(batch)?;
-        Ok(())
-    }
-
     fn ensure_node_index(&self) -> Result<()> {
         if self.node_index.ready.load(Ordering::Acquire) {
             return Ok(());
@@ -380,7 +362,6 @@ impl SparseMerkleTree {
         *cache = rebuilt;
         self.node_index.ready.store(true, Ordering::Release);
         drop(cache);
-        self.purge_legacy_persisted_node_index()?;
         Ok(())
     }
 
@@ -426,7 +407,6 @@ impl SparseMerkleTree {
                 batch.delete(key);
             }
         }
-        batch.delete(NODE_INDEX_VERSION_KEY);
         self.db.write(batch)?;
         self.node_index.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
         self.node_index.ready.store(false, Ordering::Release);
@@ -587,7 +567,6 @@ impl SparseMerkleTree {
 
         let root = self.node_hash_from_overlay(&cache, &overlay, &[0u8; 32], 0);
         batch.put(ROOT_NODE_KEY, root);
-        batch.delete(NODE_INDEX_VERSION_KEY);
         self.db.write(batch)?;
         self.apply_node_overlay_to_cache(&mut cache, overlay);
         Ok(())
@@ -630,7 +609,6 @@ impl SparseMerkleTree {
             "verified SMT root mismatch while applying incremental node changes"
         );
         batch.put(ROOT_NODE_KEY, root);
-        batch.delete(NODE_INDEX_VERSION_KEY);
         self.db.write(batch)?;
         self.apply_node_overlay_to_cache(&mut cache, overlay);
         Ok(())
@@ -701,7 +679,6 @@ impl SparseMerkleTree {
             batch.put(data_key(&digest(key)), value);
         }
         batch.put(ROOT_NODE_KEY, root);
-        batch.delete(NODE_INDEX_VERSION_KEY);
         Ok(())
     }
 
@@ -748,7 +725,6 @@ impl SparseMerkleTree {
 
         let root = self.node_hash_from_overlay(&cache, &overlay, &[0u8; 32], 0);
         batch.put(ROOT_NODE_KEY, root);
-        batch.delete(NODE_INDEX_VERSION_KEY);
         self.db.write(batch)?;
         self.apply_node_overlay_to_cache(&mut cache, overlay);
         Ok(())
@@ -837,102 +813,6 @@ fn compute_sparse_subtree_root_parallel(
     hash_node(&left, &right)
 }
 
-#[cfg(test)]
-fn compute_sparse_root_legacy_reference(entries: &[(Vec<u8>, Vec<u8>)]) -> [u8; 32] {
-    if entries.is_empty() {
-        return DEFAULT_HASHES[0];
-    }
-    if entries.len() >= 2_048 {
-        return compute_sparse_root_parallel_byte_legacy(entries);
-    }
-    compute_sparse_subtree_root(
-        &entries.iter().map(|(key, value)| (digest(key), value.as_slice())).collect::<Vec<_>>(),
-        0,
-    )
-}
-
-#[cfg(test)]
-fn compute_sparse_root_parallel_byte_legacy(entries: &[(Vec<u8>, Vec<u8>)]) -> [u8; 32] {
-    const PARALLEL_BUCKET_DEPTH: usize = 12;
-    let mut buckets =
-        (0..(1usize << PARALLEL_BUCKET_DEPTH)).map(|_| Vec::new()).collect::<Vec<_>>();
-    for (key, value) in entries {
-        let key_hash = digest(key);
-        buckets[top_bits(&key_hash, PARALLEL_BUCKET_DEPTH)].push((key_hash, value.as_slice()));
-    }
-
-    let mut roots = buckets
-        .par_iter()
-        .map(|bucket| compute_sparse_subtree_root(bucket, PARALLEL_BUCKET_DEPTH))
-        .collect::<Vec<_>>();
-
-    for depth in (1..=PARALLEL_BUCKET_DEPTH).rev() {
-        roots = roots.as_chunks::<2>().0.iter().map(|pair| hash_node(&pair[0], &pair[1])).collect();
-        debug_assert_eq!(roots.len(), 1usize << (depth - 1));
-    }
-
-    roots[0]
-}
-
-#[cfg(test)]
-fn compute_sparse_subtree_root(entries: &[([u8; 32], &[u8])], subtree_depth: usize) -> [u8; 32] {
-    if entries.is_empty() {
-        return DEFAULT_HASHES[subtree_depth];
-    }
-    if entries.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
-        return compute_sparse_subtree_root_sorted(entries, subtree_depth);
-    }
-
-    let mut sorted = entries.to_vec();
-    sorted.sort_by_key(|entry| entry.0);
-    compute_sparse_subtree_root_sorted(&sorted, subtree_depth)
-}
-
-#[cfg(test)]
-fn compute_sparse_subtree_root_sorted(
-    entries: &[([u8; 32], &[u8])],
-    subtree_depth: usize,
-) -> [u8; 32] {
-    debug_assert!(!entries.is_empty());
-    if entries.len() == 1 {
-        let (key_hash, value) = entries[0];
-        let mut current = hash_leaf(&key_hash, value);
-        for depth in ((subtree_depth + 1)..=256).rev() {
-            let (byte_idx, bit_in_byte) = key_bit_position(depth);
-            let bit_is_left = ((key_hash[byte_idx] >> bit_in_byte) & 1u8) == 0;
-            current = if bit_is_left {
-                hash_node(&current, &DEFAULT_HASHES[depth])
-            } else {
-                hash_node(&DEFAULT_HASHES[depth], &current)
-            };
-        }
-        return current;
-    }
-
-    if subtree_depth == 256 {
-        return hash_leaf(&entries[0].0, entries[0].1);
-    }
-
-    let next_depth = subtree_depth + 1;
-    let (byte_idx, bit_in_byte) = key_bit_position(next_depth);
-    let split =
-        entries.partition_point(|(key_hash, _)| ((key_hash[byte_idx] >> bit_in_byte) & 1u8) == 0);
-
-    let left = if split == 0 {
-        DEFAULT_HASHES[next_depth]
-    } else {
-        compute_sparse_subtree_root_sorted(&entries[..split], next_depth)
-    };
-    let right = if split == entries.len() {
-        DEFAULT_HASHES[next_depth]
-    } else {
-        compute_sparse_subtree_root_sorted(&entries[split..], next_depth)
-    };
-    hash_node(&left, &right)
-}
-
-/// Verify a proof (membership or non-membership) against a given root.
-/// `proof` is the tuple returned by `proof()`: `(is_member, leaf_hash, siblings)`.
 pub fn verify_proof(root: &[u8; 32], key: &[u8], proof: (bool, [u8; 32], Vec<[u8; 32]>)) -> bool {
     let (is_member, leaf, siblings) = proof;
     // The tree is always 256 levels deep. Any other sibling count cannot
@@ -982,7 +862,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parallel_sparse_root_matches_legacy_algorithm() {
+    fn test_sparse_root_refs_matches_owned() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = || {
             state ^= state << 13;
@@ -998,11 +878,6 @@ mod tests {
                 let value = next().to_le_bytes().to_vec();
                 entries.push((key, value));
             }
-            assert_eq!(
-                compute_sparse_root(&entries),
-                compute_sparse_root_legacy_reference(&entries),
-                "root changed for {len} entries"
-            );
             let refs: Vec<(&[u8], &[u8])> =
                 entries.iter().map(|(key, value)| (key.as_slice(), value.as_slice())).collect();
             assert_eq!(
@@ -1257,25 +1132,6 @@ mod tests {
         assert_eq!(compute_sparse_root(&replacement), smt.root_hash()?);
         assert!(!smt.proof(b"stale")?.0);
         assert!(smt.proof(b"keep")?.0);
-        Ok(())
-    }
-
-    #[test]
-    fn test_cache_rebuild_purges_legacy_persisted_node_index() -> Result<()> {
-        let dir = tempdir()?;
-        let smt = open_test_db(dir.path());
-        smt.insert(&[(b"keep".to_vec(), b"value".to_vec())])?;
-        let root = smt.root_hash()?;
-
-        smt.db.put(b"n:legacy-node", [7u8; 32])?;
-        smt.db.put(NODE_INDEX_VERSION_KEY, b"1")?;
-        smt.node_index.ready.store(false, Ordering::Release);
-        smt.node_index.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
-
-        assert!(smt.proof(b"keep")?.0);
-        assert_eq!(smt.db.get(ROOT_NODE_KEY)?.as_deref(), Some(root.as_slice()));
-        assert!(smt.db.get(b"n:legacy-node")?.is_none());
-        assert!(smt.db.get(NODE_INDEX_VERSION_KEY)?.is_none());
         Ok(())
     }
 
