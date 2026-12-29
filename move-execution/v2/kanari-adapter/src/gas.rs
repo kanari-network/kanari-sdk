@@ -431,10 +431,6 @@ pub fn execute_backend_native_transfer(
     gas_cost: u64,
     changeset: &mut ChangeSet,
 ) -> Result<()> {
-    ensure!(amount > 0, "Native transfer amount must be non-zero");
-    // The transferred coin stays KANARI (`kanari::transfer` semantics) while
-    // gas may settle in any selected coin.
-    let gas_coin = tx_gas_coin_type(tx);
     let gas_payment = tx.gas_payment().context("Native transfer requires prepared gas payment")?;
     let gas_object_ref = gas_payment
         .payment_objects
@@ -443,6 +439,37 @@ pub fn execute_backend_native_transfer(
     let transfer_object = state
         .get_object(coin_object_id)?
         .with_context(|| format!("Native transfer coin object {coin_object_id} was not found"))?;
+    let gas_object = state.get_object(&gas_object_ref.object_id)?.with_context(|| {
+        format!("Native transfer gas object {} was not found", gas_object_ref.object_id)
+    })?;
+    execute_backend_native_transfer_with_objects(
+        tx,
+        sender_addr,
+        coin_object_id,
+        recipient,
+        amount,
+        gas_cost,
+        changeset,
+        &transfer_object,
+        &gas_object,
+    )
+}
+
+pub fn execute_backend_native_transfer_with_objects(
+    tx: &Transaction,
+    sender_addr: AccountAddress,
+    coin_object_id: &str,
+    recipient: &str,
+    amount: u64,
+    gas_cost: u64,
+    changeset: &mut ChangeSet,
+    transfer_object: &CreatedObject,
+    gas_object: &CreatedObject,
+) -> Result<()> {
+    ensure!(amount > 0, "Native transfer amount must be non-zero");
+    // The transferred coin stays KANARI (`kanari::transfer` semantics) while
+    // gas may settle in any selected coin.
+    let gas_coin = tx_gas_coin_type(tx);
     ensure!(
         is_native_gas_coin_type(&transfer_object.type_name),
         "Native transfer object {} must be Coin<{}>, found {}",
@@ -457,9 +484,11 @@ pub fn execute_backend_native_transfer(
         sender_addr.to_hex_literal()
     );
 
-    let gas_object = state.get_object(&gas_object_ref.object_id)?.with_context(|| {
-        format!("Native transfer gas object {} was not found", gas_object_ref.object_id)
-    })?;
+    let gas_payment = tx.gas_payment().context("Native transfer requires prepared gas payment")?;
+    let gas_object_ref = gas_payment
+        .payment_objects
+        .first()
+        .context("Native transfer requires one prepared gas payment object")?;
     ensure!(
         is_gas_coin_type(&gas_object.type_name, &gas_coin),
         "Native transfer gas object {} must be Coin<{}>, found {}",
@@ -531,8 +560,8 @@ pub fn execute_backend_native_transfer(
             CreatedObject {
                 owner: recipient_addr,
                 owner_kind: ObjectOwnerKind::AddressOwner(object_id_for_address(&recipient_addr)),
-                uid: transfer_object.uid,
-                id: transfer_object.id,
+                uid: transfer_object.uid.clone(),
+                id: transfer_object.id.clone(),
                 type_name: coin_type.clone(),
                 data,
                 version: transfer_object.version.saturating_add(1),
@@ -559,9 +588,9 @@ pub fn execute_backend_native_transfer(
             coin_object_id.to_string(),
             CreatedObject {
                 owner: transfer_object.owner,
-                owner_kind: transfer_object.owner_kind,
-                uid: transfer_object.uid,
-                id: transfer_object.id,
+                owner_kind: transfer_object.owner_kind.clone(),
+                uid: transfer_object.uid.clone(),
+                id: transfer_object.id.clone(),
                 type_name: coin_type.clone(),
                 data: native_coin_data_with_balance(
                     coin_object_id,

@@ -789,9 +789,9 @@ fn compute_sparse_subtree_root_parallel(
     }
 
     // Only controls when recursion is split across rayon tasks; it never
-    // changes the root bytes. 16 amortises task overhead better than 32 on the
-    // canonical state-root workload.
-    const PARALLEL_SPLIT_THRESHOLD: usize = 16;
+    // changes the root bytes. A lower threshold keeps the full-state root
+    // computation busy on wide machines without changing the algorithm.
+    const PARALLEL_SPLIT_THRESHOLD: usize = 8;
     let next_depth = subtree_depth + 1;
     let (byte_idx, bit_in_byte) = key_bit_position(next_depth);
     let split =

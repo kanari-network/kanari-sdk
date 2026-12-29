@@ -13,6 +13,7 @@ pub const GAS_COIN: &str = "0x2::kanari::KANARI";
 
 impl GasModule {
     pub const GAS_MODULE: &'static str = "kanari";
+    pub const MODULE_PATH: &'static str = "0x2::kanari";
     /// Name of the coin witness struct in Move `kanari.move`.
     pub const KANARI_STRUCT: &'static str = "KANARI";
 
@@ -46,7 +47,7 @@ impl GasModule {
 
     /// Fully qualified Move module path for `0x2::kanari`.
     pub fn module_path() -> String {
-        format!("{}::{}", Address::KANARI_SYSTEM_ADDRESS, Self::GAS_MODULE)
+        Self::MODULE_PATH.to_owned()
     }
 
     /// Get function names used in gas module

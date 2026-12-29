@@ -342,8 +342,7 @@ impl Transaction {
             return None;
         };
 
-        let kanari_module = GasModule::module_path();
-        if module != &kanari_module {
+        if module.as_str() != GasModule::MODULE_PATH {
             return None;
         }
 

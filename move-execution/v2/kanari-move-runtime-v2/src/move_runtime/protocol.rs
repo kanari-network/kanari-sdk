@@ -466,7 +466,22 @@ impl MoveRuntime {
         // through the same path, so they must be policed too).
         let mut coin_types: Vec<String> = Vec::new();
         for snapshot in input_snapshots.iter().chain(arg_snapshots.iter()) {
-            Self::collect_embedded_token_types(session, snapshot, &mut coin_types)?;
+            if CoinModule::is_coin_object_type(&snapshot.type_name) {
+                // A direct canonical Coin<T> already carries the authoritative
+                // token type in its object type. Avoid a full annotated Move
+                // layout deserialize on this hot path; malformed bytes are
+                // still rejected by the object/runtime decoder and transfer
+                // backend before the state can be committed.
+                let Some(inner) = CoinModule::inner_type(&snapshot.type_name) else {
+                    anyhow::bail!(
+                        "deny-list policy: malformed direct coin type {}; refusing execution",
+                        snapshot.type_name
+                    );
+                };
+                coin_types.push(inner);
+            } else {
+                Self::collect_embedded_token_types(session, snapshot, &mut coin_types)?;
+            }
         }
         coin_types.sort();
         coin_types.dedup();

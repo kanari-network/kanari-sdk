@@ -122,10 +122,15 @@ impl super::BlockchainEngine {
             && Self::owned_conflict_keys_are_disjoint(transactions, selection_already_validated);
         let native_fast_apply =
             conflict_keys_ok && Self::is_native_owned_fast_apply_shape(&changesets);
+        let transfer_fast_apply = !native_fast_apply
+            && conflict_keys_ok
+            && Self::is_owned_transfer_fast_apply_shape(&changesets);
         let pay_split_fast_apply = !native_fast_apply
+            && !transfer_fast_apply
             && conflict_keys_ok
             && Self::is_owned_pay_split_fast_apply_shape(&changesets);
-        let structured_fast_apply = native_fast_apply || pay_split_fast_apply;
+        let structured_fast_apply =
+            native_fast_apply || transfer_fast_apply || pay_split_fast_apply;
 
         // Structured owned batches have dedicated apply paths and do not need
         // change manifests. Every other owned-object shape still stays on the
@@ -172,6 +177,15 @@ impl super::BlockchainEngine {
         let apply_result = if native_fast_apply {
             match candidate.try_apply_owned_native_burn_batch_without_supply_validation(&changesets)
             {
+                Ok(true) => Ok((usize::from(!changesets.is_empty()), changesets.len())),
+                Ok(false) => Self::apply_single_changeset_batch_without_supply_validation(
+                    &mut candidate,
+                    &mut changesets,
+                ),
+                Err(error) => Err(error),
+            }
+        } else if transfer_fast_apply {
+            match candidate.try_apply_owned_transfer_batch_without_supply_validation(&changesets) {
                 Ok(true) => Ok((usize::from(!changesets.is_empty()), changesets.len())),
                 Ok(false) => Self::apply_single_changeset_batch_without_supply_validation(
                     &mut candidate,

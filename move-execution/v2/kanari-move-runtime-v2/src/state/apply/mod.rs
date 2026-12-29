@@ -33,6 +33,7 @@ mod apply_treasury;
 mod core;
 mod native_burn;
 mod pay_split;
+mod transfer;
 
 /// Gas context resolved once per changeset from the referenced `Coin` objects.
 ///

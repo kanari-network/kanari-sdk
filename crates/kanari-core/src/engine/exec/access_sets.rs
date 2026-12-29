@@ -81,6 +81,27 @@ impl super::BlockchainEngine {
         })
     }
 
+    /// Narrow shape handled by the owned `transfer::transfer` fast apply.
+    pub(super) fn is_owned_transfer_fast_apply_shape(changesets: &[ChangeSet]) -> bool {
+        changesets.iter().all(|changeset| {
+            changeset.success
+                && changeset.events.is_empty()
+                && changeset.shared_inputs.is_empty()
+                && changeset.immutable_inputs.is_empty()
+                && changeset.deleted_objects.is_empty()
+                && changeset.created_objects.len() == 2
+                && changeset.explicit_object_changes.len() == 2
+                && changeset.gas_fee_coins.len() == 1
+                && changeset.gas_object_refs.len() == 1
+                && changeset.input_objects.len() == 1
+                && changeset.input_objects[0].mutable
+                && changeset.gas_payment.is_some()
+                && changeset.added_dynamic_fields.is_empty()
+                && changeset.removed_dynamic_fields.is_empty()
+                && changeset.move_writes.is_empty()
+        })
+    }
+
     /// Exact conservative conflict check over precomputed change manifests.
     pub(super) fn access_sets_conflict(access_sets: &[StateAccessSet]) -> bool {
         let mut reserved_reads =

@@ -8,9 +8,10 @@
 
 use crate::failed_changeset::{changeset_deletes_gas_coin, failed_changeset_for_error};
 use crate::gas::{
-    apply_gas_settlement, execute_backend_native_burn, execute_backend_native_transfer,
-    gas_coin_move_input_id, gas_payment_object_balance, gas_unit_price_for_coin,
-    overlay_with_reserved_gas, refund_reserved_gas, tx_gas_coin_type,
+    apply_gas_settlement, execute_backend_native_burn,
+    execute_backend_native_transfer_with_objects, gas_coin_move_input_id,
+    gas_payment_object_balance, gas_unit_price_for_coin, overlay_with_reserved_gas,
+    refund_reserved_gas, tx_gas_coin_type,
 };
 use crate::move_runtime::{EntryFunctionObjectContext, MoveRuntime};
 use crate::object_access::{
@@ -223,37 +224,50 @@ pub fn execute_transaction_to_changeset(
                 amount,
             }) = native_call.clone()
             {
-                let mut policy_ids = vec![coin_object_id.clone()];
                 if let Some(payment) = tx.gas_payment() {
-                    policy_ids.extend(
-                        payment.payment_objects.iter().map(|object| object.object_id.clone()),
-                    );
-                }
-                let mut policy_objects = Vec::new();
-                for id in policy_ids {
-                    if let Some(object) = state.get_object(&id)? {
-                        policy_objects.push((object.type_name, object.data));
+                    let transfer_object =
+                        state.get_object(&coin_object_id)?.with_context(|| {
+                            format!("Native transfer coin object {coin_object_id} was not found")
+                        })?;
+                    let gas_object_ref = payment
+                        .payment_objects
+                        .first()
+                        .context("Native transfer requires one prepared gas payment object")?;
+                    let gas_object =
+                        state.get_object(&gas_object_ref.object_id)?.with_context(|| {
+                            format!(
+                                "Native transfer gas object {} was not found",
+                                gas_object_ref.object_id
+                            )
+                        })?;
+                    let policy_objects = vec![
+                        (transfer_object.type_name.clone(), transfer_object.data.clone()),
+                        (gas_object.type_name.clone(), gas_object.data.clone()),
+                    ];
+                    runtime.enforce_input_policy_for_objects(
+                        sender_addr,
+                        &policy_objects,
+                        execution_view.clone(),
+                    )?;
+                    match execute_backend_native_transfer_with_objects(
+                        tx,
+                        sender_addr,
+                        &coin_object_id,
+                        &recipient,
+                        amount,
+                        base_gas_cost,
+                        &mut changeset,
+                        &transfer_object,
+                        &gas_object,
+                    ) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            changeset.mark_failed(format!("Execution failed: {e}"));
+                        }
                     }
-                }
-                runtime.enforce_input_policy_for_objects(
-                    sender_addr,
-                    &policy_objects,
-                    execution_view.clone(),
-                )?;
-                match execute_backend_native_transfer(
-                    &state,
-                    tx,
-                    sender_addr,
-                    &coin_object_id,
-                    &recipient,
-                    amount,
-                    base_gas_cost,
-                    &mut changeset,
-                ) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        changeset.mark_failed(format!("Execution failed: {e}"));
-                    }
+                } else {
+                    changeset
+                        .mark_failed("Native transfer requires prepared gas payment".to_string());
                 }
                 apply_gas_settlement(
                     dao,
