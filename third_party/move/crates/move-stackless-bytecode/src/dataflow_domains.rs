@@ -114,8 +114,7 @@ impl<E: Ord + Clone> std::iter::FromIterator<E> for SetDomain<E> {
 
 impl<E: Ord + Clone> std::iter::IntoIterator for SetDomain<E> {
     type Item = E;
-    type IntoIter =
-        imbl::ordset::ConsumingIter<E, imbl::shared_ptr::DefaultSharedPtr>;
+    type IntoIter = imbl::ordset::ConsumingIter<E, imbl::shared_ptr::DefaultSharedPtr>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
@@ -219,8 +218,7 @@ impl<K: Ord + Clone, V: AbstractDomain + Clone> std::iter::FromIterator<(K, V)>
 
 impl<K: Ord + Clone, V: AbstractDomain + Clone> std::iter::IntoIterator for MapDomain<K, V> {
     type Item = (K, V);
-    type IntoIter =
-        imbl::ordmap::ConsumingIter<K, V, imbl::shared_ptr::DefaultSharedPtr>;
+    type IntoIter = imbl::ordmap::ConsumingIter<K, V, imbl::shared_ptr::DefaultSharedPtr>;
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
     }

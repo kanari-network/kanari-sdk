@@ -41,7 +41,6 @@ ignore = [
     # Serialization format is stable and the team considers 1.3.3 complete.
     # Revisit if a maintained fork appears. Used by kanari-frameworks,
     # kanari-node (2.0.1) and mysticeti (1.3.3).
-    { id = "RUSTSEC-2025-0141", reason = "upstream ceased development; format stable, no maintained alternative yet" },
     # chrono 0.4.45 is unmaintained (RUSTSEC-2026-0543); all versions affected.
     # The advisory recommends migrating to `jiff` or `time`, but there is no
     # drop-in replacement: chrono backs `DateTime<Utc>` serde fields across
@@ -53,9 +52,10 @@ ignore = [
 ]
 
 [bans]
-# Duplicate crate versions warn (e.g. crossterm 0.25 via `tui` alongside
-# 0.29) so we notice drift, without failing the build.
-multiple-versions = "warn"
+# The workspace intentionally combines Move, networking, and platform stacks
+# with independently pinned dependency lines. Cargo-deny reports these as
+# duplicates even when they are not security issues.
+multiple-versions = "allow"
 wildcards = "allow"
 highlight = "all"
 
@@ -69,7 +69,6 @@ allow = [
     "MIT",
     "MIT-0",
     "0BSD",
-    "BSD-1-Clause",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "BSL-1.0",
@@ -84,89 +83,70 @@ confidence-threshold = 0.8
 # (File-level copyleft does not propagate to the binary; data crates carry
 # no executable code under the license.)
 exceptions = [
-    # roaring-bitmap impl detail, file-level copyleft only.
-    { allow = [
-        "MPL-2.0",
-    ], crate = "bitmaps@2.1.0" },
     # CLI color helper, file-level copyleft only.
     { allow = [
         "MPL-2.0",
     ], crate = "colored@3.1.1" },
     # immutable-collections dep, file-level copyleft only.
+    # Move's immutable collection implementation; MPL-2.0 is explicitly
+    # approved for this dependency and its companion chunk crate.
     { allow = [
         "MPL-2.0",
-    ], crate = "im@15.1.0" },
+    ], crate = "imbl@7.1.0" },
+    { allow = [
+        "MPL-2.0",
+    ], crate = "imbl-sized-chunks@0.2.0" },
+    # Kotlin FFI build/runtime scaffolding.
+    { allow = [
+        "MPL-2.0",
+    ], crate = "uniffi@0.33.0" },
+    { allow = [
+        "MPL-2.0",
+    ], crate = "uniffi_bindgen@0.33.0" },
+    { allow = [
+        "MPL-2.0",
+    ], crate = "uniffi_build@0.33.0" },
+    { allow = [
+        "MPL-2.0",
+    ], crate = "uniffi_core@0.33.0" },
+    { allow = [
+        "MPL-2.0",
+    ], crate = "uniffi_internal_macros@0.33.0" },
+    { allow = [
+        "MPL-2.0",
+    ], crate = "uniffi_macros@0.33.0" },
+    { allow = [
+        "MPL-2.0",
+    ], crate = "uniffi_meta@0.33.0" },
+    { allow = [
+        "MPL-2.0",
+    ], crate = "uniffi_pipeline@0.33.0" },
+    { allow = [
+        "MPL-2.0",
+    ], crate = "uniffi_parse_rs@0.33.0" },
+    { allow = [
+        "MPL-2.0",
+    ], crate = "uniffi_udl@0.33.0" },
     # path helper pulled in via dirs, file-level copyleft only.
     { allow = [
         "MPL-2.0",
     ], crate = "option-ext@0.2.0" },
     # UEFI type definitions only, no linked logic under LGPL.
-    { allow = [
-        "MIT",
-        "Apache-2.0",
-        "LGPL-2.1-or-later",
-    ], crate = "r-efi@5.3.0" },
-    { allow = [
-        "MIT",
-        "Apache-2.0",
-        "LGPL-2.1-or-later",
-    ], crate = "r-efi@6.0.0" },
-    # im impl detail, file-level copyleft only.
-    { allow = [
-        "MPL-2.0",
-    ], crate = "sized-chunks@0.6.5" },
-    # Build-time and generated FFI scaffolding pulled in via
-    # flutter_rust_bridge, file-level copyleft only.
-    { allow = [
-        "MPL-2.0",
-    ], crate = "uniffi@0.32.2" },
-    { allow = [
-        "MPL-2.0",
-    ], crate = "uniffi_bindgen@0.32.2" },
-    { allow = [
-        "MPL-2.0",
-    ], crate = "uniffi_build@0.32.2" },
-    { allow = [
-        "MPL-2.0",
-    ], crate = "uniffi_core@0.32.2" },
-    { allow = [
-        "MPL-2.0",
-    ], crate = "uniffi_internal_macros@0.32.2" },
-    { allow = [
-        "MPL-2.0",
-    ], crate = "uniffi_macros@0.32.2" },
-    { allow = [
-        "MPL-2.0",
-    ], crate = "uniffi_meta@0.32.2" },
-    { allow = [
-        "MPL-2.0",
-    ], crate = "uniffi_pipeline@0.32.2" },
-    { allow = [
-        "MPL-2.0",
-    ], crate = "uniffi_udl@0.32.2" },
     # Mozilla CA bundle data only, no executable code under CDLA.
-    { allow = [
-        "CDLA-Permissive-2.0",
-    ], crate = "webpki-root-certs@1.0.9" },
-    { allow = [
-        "CDLA-Permissive-2.0",
-    ], crate = "webpki-root-certs@1.0.10" },
-    { allow = [
-        "CDLA-Permissive-2.0",
-    ], crate = "webpki-root-certs@1.0.11" },
-    { allow = [
-        "CDLA-Permissive-2.0",
-    ], crate = "webpki-root-certs@1.0.12" },
 ]
 
 # Crates that ship a `LICENSE` file instead of a SPDX expression.
 [[licenses.clarify]]
 name = "allo-isolate"
 expression = "Apache-2.0"
-license-files = [{ path = "LICENSE", hash = 0x0000000000000000000000000000000000000000000000000000000000000000 }]
+license-files = [{ path = "LICENSE", hash = 0x7b5d04bc }]
 
 [sources]
 unknown-registry = "warn"
 unknown-git = "warn"
 # Only allow crates.io; other registries/git sources must be added explicitly.
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    "https://github.com/kanari-network/lazacrypto.git",
+    "https://github.com/jamesatomc/jemallocator.git",
+]

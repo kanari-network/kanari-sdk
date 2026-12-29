@@ -437,7 +437,7 @@ impl BlockchainEngine {
                 // commit advance epoch by now/duration (~25000).
                 anyhow::ensure!(
                     !(epoch_start == 0
-                        && chain.genesis_timestamp().map_or(true, |timestamp| timestamp == 0)
+                        && chain.genesis_timestamp().is_none_or(|timestamp| timestamp == 0)
                         && chain.height() > 1
                         && chain.latest_checkpoint().timestamp > 0),
                     "persisted epoch state is synthetic (epoch_start=0 at height {}); rebuild the database",
