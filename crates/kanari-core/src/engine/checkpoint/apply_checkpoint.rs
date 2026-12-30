@@ -692,6 +692,15 @@ impl BlockchainEngine {
             }
             (previous_epoch, new_epoch, crossed)
         };
+        if let Some(block) = self.get_full_block(checkpoint_sequence)
+            && let Err(e) =
+                self.drain_buffered_checkpoint_signatures(checkpoint_sequence, &block.hash)
+        {
+            tracing::warn!(
+                checkpoint = checkpoint_sequence,
+                "Failed to drain buffered checkpoint signatures: {e:#}"
+            );
+        }
         if crossed > 0 {
             self.rotate_committee_if_scheduled(previous_epoch, new_epoch);
         }

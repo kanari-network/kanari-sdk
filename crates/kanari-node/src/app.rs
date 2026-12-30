@@ -916,7 +916,11 @@ pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> R
         let mut idle_delay = Duration::from_millis(50);
 
         if stats.pending_transactions > last_pending_count {
-            pending_gossip_ready_at = Some(Instant::now() + Duration::from_millis(150));
+            // Keep the original gossip window for the first newly-arrived txs.
+            // Do not extend it on every subsequent arrival, or continuous load
+            // starves block production and drains pending txs one-by-one.
+            pending_gossip_ready_at
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(50));
         } else if stats.pending_transactions == 0 {
             pending_gossip_ready_at = None;
         }
@@ -927,17 +931,16 @@ pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> R
             None => true,
         };
 
-        if stats.pending_transactions > 0 && !pending_gossip_ready {
+        if stats.pending_transactions > 0 {
             idle_delay = Duration::from_millis(10);
         }
 
         let dag_attempt_interval = if stats.pending_transactions > 0 && pending_gossip_ready {
-            Duration::from_millis(100)
+            Duration::from_millis(25)
         } else {
-            // Keep Mysticeti warm while idle without continuously signing,
-            // serializing, and gossiping empty blocks. Pending work still
-            // switches back to the low-latency cadence immediately.
-            Duration::from_secs(2)
+            // Keep Mysticeti warm with a low-rate heartbeat so rounds can still
+            // advance/commit without busy-spinning when there is no pending work.
+            Duration::from_millis(250)
         };
         // Fullnodes never produce: no local DAG is instantiated, checkpoints
         // arrive exclusively through quorum-certified pull-sync.

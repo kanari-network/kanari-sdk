@@ -57,22 +57,48 @@ impl super::BlockchainEngine {
         checkpoint_hash: &str,
         signatures: &std::collections::BTreeMap<String, Vec<u8>>,
     ) -> Result<bool> {
+        Ok(self.merge_or_buffer_checkpoint_signatures(sequence, checkpoint_hash, signatures)?
+            == "merged")
+    }
+
+    /// Merge signatures now, or buffer them when local checkpoint metadata is missing.
+    /// Returns: "merged", "buffered", "duplicate", "hash_mismatch", "missing_checkpoint", "store_unavailable".
+    pub fn merge_or_buffer_checkpoint_signatures(
+        &self,
+        sequence: u64,
+        checkpoint_hash: &str,
+        signatures: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<&'static str> {
         let Some(store) = self.persistent_store.as_ref() else {
-            return Ok(false);
+            return Ok("store_unavailable");
         };
+        let verified =
+            self.filter_verified_checkpoint_signatures(sequence, checkpoint_hash, signatures)?;
+        if verified.is_empty() {
+            anyhow::bail!("no valid checkpoint signatures for height {sequence}");
+        }
         let Some(mut existing) = Self::load_checkpoint_metadata_with_context(
             store,
             sequence,
             "Failed to load checkpoint metadata for signature merge".to_string(),
         )?
         else {
-            return Ok(false);
+            self.buffer_pending_checkpoint_signatures(sequence, checkpoint_hash, &verified);
+            return Ok("buffered");
         };
-        if hex::encode(existing.hash()?) != checkpoint_hash {
-            return Ok(false);
+        let local_hash =
+            self.get_full_block(sequence).map(|block| block.hash).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "checkpoint {sequence} missing local block hash for signature merge"
+                )
+            })?;
+        if local_hash != checkpoint_hash {
+            anyhow::bail!(
+                "checkpoint hash mismatch for height {sequence}: local={local_hash} remote={checkpoint_hash}"
+            );
         }
-        if !existing.merge_signatures(signatures) {
-            return Ok(false);
+        if !existing.merge_signatures(&verified) {
+            return Ok("duplicate");
         }
         let updates = vec![(
             Self::checkpoint_metadata_key(sequence),
@@ -88,7 +114,102 @@ impl super::BlockchainEngine {
         // Otherwise get_full_block/object snapshots can serve the old 1/N
         // certificate until the node is restarted.
         self.blockchain_write().merge_checkpoint_signatures(sequence, signatures);
-        Ok(true)
+        Ok("merged")
+    }
+
+    fn filter_verified_checkpoint_signatures(
+        &self,
+        sequence: u64,
+        checkpoint_hash: &str,
+        signatures: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
+        use ed25519_dalek::{Signature, Verifier as _};
+        let hash = hex::decode(checkpoint_hash)
+            .context("invalid checkpoint hash hex for signature merge")?;
+        anyhow::ensure!(hash.len() == 32, "invalid checkpoint hash length for signature merge");
+        let epoch = self
+            .get_full_block(sequence)
+            .map(|_| self.blockchain_read().epoch())
+            .unwrap_or_else(|| self.blockchain_read().epoch());
+        let (authorities, public_keys) = self.effective_committee(epoch);
+        let mut out = std::collections::BTreeMap::new();
+        for (authority, signature_bytes) in signatures {
+            if !authorities.iter().any(|a| a == authority) {
+                continue;
+            }
+            let Some(public_key) = public_keys.get(authority) else {
+                continue;
+            };
+            let Ok(key_bytes) = <[u8; 32]>::try_from(public_key.as_slice()) else {
+                continue;
+            };
+            let Ok(verifying_key) = ed25519_dalek::VerifyingKey::from_bytes(&key_bytes) else {
+                continue;
+            };
+            let Ok(signature) = Signature::from_slice(signature_bytes) else {
+                continue;
+            };
+            if verifying_key.verify(&hash, &signature).is_ok() {
+                out.insert(authority.clone(), signature_bytes.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    fn buffer_pending_checkpoint_signatures(
+        &self,
+        sequence: u64,
+        checkpoint_hash: &str,
+        signatures: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) {
+        const MAX_PENDING_HEIGHTS: usize = 256;
+        const MAX_SIGS_PER_CHECKPOINT: usize = 256;
+        let local_height = self.blockchain_read().height();
+        // Bound far-future/far-old buffers to reduce DoS surface.
+        if sequence > local_height.saturating_add(256) || sequence + 256 < local_height {
+            return;
+        }
+        let mut guard = self
+            .pending_checkpoint_signatures
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (sequence, checkpoint_hash.to_string());
+        let entry = guard.entry(key).or_default();
+        for (authority, sig) in signatures {
+            if entry.len() >= MAX_SIGS_PER_CHECKPOINT && !entry.contains_key(authority) {
+                continue;
+            }
+            entry.entry(authority.clone()).or_insert_with(|| sig.clone());
+        }
+        while guard.len() > MAX_PENDING_HEIGHTS {
+            // Drop farthest-from-local entries first.
+            let Some(evict) = guard.keys().max_by_key(|(h, _)| h.abs_diff(local_height)).cloned()
+            else {
+                break;
+            };
+            guard.remove(&evict);
+        }
+    }
+
+    /// Drain buffered signatures for a checkpoint height/hash and merge them if present.
+    pub fn drain_buffered_checkpoint_signatures(
+        &self,
+        sequence: u64,
+        checkpoint_hash: &str,
+    ) -> Result<usize> {
+        let signatures = {
+            let mut guard = self
+                .pending_checkpoint_signatures
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(&(sequence, checkpoint_hash.to_string()))
+        };
+        let Some(signatures) = signatures else {
+            return Ok(0);
+        };
+        let status =
+            self.merge_or_buffer_checkpoint_signatures(sequence, checkpoint_hash, &signatures)?;
+        Ok(usize::from(status == "merged"))
     }
 
     pub(super) fn persist_checkpoint_transactions(

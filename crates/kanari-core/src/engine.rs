@@ -231,6 +231,8 @@ pub(crate) struct MempoolState {
     pending_congestion_access_counts: AHashMap<String, u64>,
 }
 
+type PendingCheckpointSignatures = BTreeMap<(u64, String), BTreeMap<String, Vec<u8>>>;
+
 /// Complete blockchain engine with Move VM integration.
 ///
 /// Manages the blockchain state, transaction mempool, parallel execution,
@@ -261,6 +263,9 @@ pub struct BlockchainEngine {
     /// Epoch the cached DAG engine was built for (shared with DAG clones, so
     /// a rotation on the inner clone triggers an outer rebuild).
     dag_engine_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Buffered checkpoint signatures received before local checkpoint metadata exists.
+    /// Keyed by (height, checkpoint_hash_hex). Bounded to prevent untrusted growth.
+    pending_checkpoint_signatures: Arc<RwLock<PendingCheckpointSignatures>>,
     // Authority ID for this node (used in DAG mode)
     authority_id: String,
     // List of all authorities (validators) in the network

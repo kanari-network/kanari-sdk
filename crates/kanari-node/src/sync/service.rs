@@ -245,7 +245,7 @@ impl SyncManager {
 
     async fn pull_dag_vertices(&self) {
         let round = u64::MAX;
-        let limit = 1024usize;
+        let limit = 512usize;
         let peers = self.ranked_sync_peers();
         if peers.is_empty() {
             warn!("[PULL] DAG vertex pull skipped: no eligible sync peer discovered");
@@ -253,7 +253,7 @@ impl SyncManager {
         }
         let mut any_accepted = 0usize;
         let mut any_rejected = 0usize;
-        for peer in peers.into_iter().take(8) {
+        for peer in peers.into_iter().take(2) {
             let vertices = match self
                 .request_sync_from_peer(
                     peer,
@@ -316,13 +316,36 @@ impl SyncManager {
             checkpoint_hash: block.hash.clone(),
             signatures: block.signatures.clone(),
         };
-        for peer in self.ranked_sync_peers().into_iter().take(4) {
-            let _ = self
+        for peer in self.ranked_sync_peers().into_iter().take(16) {
+            match self
                 .request_sync_from_peer(
                     peer,
                     SyncRequestKind::SubmitCheckpointSignatures { bundle: bundle.clone() },
                 )
-                .await;
+                .await
+            {
+                Ok(SyncResponseKind::SubmitCheckpointSignaturesAck { accepted: true, .. }) => {}
+                Ok(SyncResponseKind::SubmitCheckpointSignaturesAck { accepted: false, error }) => {
+                    warn!(
+                        "[SYNC] checkpoint signature submit rejected by {} height={} err={}",
+                        peer,
+                        bundle.height,
+                        error.unwrap_or_else(|| "unknown".to_string())
+                    );
+                }
+                Ok(other) => {
+                    warn!(
+                        "[SYNC] unexpected checkpoint signature ack from {} height={}: {:?}",
+                        peer, bundle.height, other
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        "[SYNC] checkpoint signature submit failed to {} height={}: {e:#}",
+                        peer, bundle.height
+                    );
+                }
+            }
         }
     }
 
@@ -332,8 +355,9 @@ impl SyncManager {
             return;
         }
         let start = local_height.saturating_sub(32).max(1);
-        let peers = self.ranked_sync_peers();
-        for peer in peers.into_iter().take(4) {
+        let peers: Vec<_> = self.ranked_sync_peers().into_iter().take(16).collect();
+        let mut merged = 0usize;
+        for peer in peers {
             let resp = match self
                 .request_sync_from_peer(
                     peer,
@@ -347,18 +371,28 @@ impl SyncManager {
             if resp.is_empty() {
                 continue;
             }
-            let _ = self
+            let accepted = self
                 .run_engine_blocking(move |engine| {
+                    let mut count = 0usize;
                     for b in resp {
-                        let _ = engine.merge_checkpoint_signatures(
+                        if engine.merge_checkpoint_signatures(
                             b.height,
                             &b.checkpoint_hash,
                             &b.signatures,
-                        );
+                        )? {
+                            count += 1;
+                        }
                     }
-                    Ok(())
+                    Ok(count)
                 })
-                .await;
+                .await
+                .unwrap_or(0);
+            merged += accepted;
+        }
+        if merged > 0 {
+            info!(
+                "[SYNC] merged checkpoint signature bundles={merged} up_to_height={local_height}"
+            );
         }
     }
 
@@ -1129,12 +1163,22 @@ impl SyncManager {
                             let sigs = bundle.signatures.clone();
                             let res = self
                                 .run_engine_blocking(move |engine| {
-                                    engine.merge_checkpoint_signatures(height, &hash, &sigs)?;
-                                    Ok(())
+                                    let status = engine.merge_or_buffer_checkpoint_signatures(
+                                        height, &hash, &sigs,
+                                    )?;
+                                    match status {
+                                        "merged" | "buffered" | "duplicate" => Ok(status),
+                                        "store_unavailable" => {
+                                            anyhow::bail!("checkpoint signature store unavailable")
+                                        }
+                                        other => anyhow::bail!(
+                                            "checkpoint signature merge failed: {other}"
+                                        ),
+                                    }
                                 })
                                 .await;
                             match res {
-                                Ok(()) => SyncResponseKind::SubmitCheckpointSignaturesAck {
+                                Ok(_status) => SyncResponseKind::SubmitCheckpointSignaturesAck {
                                     accepted: true,
                                     error: None,
                                 },

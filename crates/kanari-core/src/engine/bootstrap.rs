@@ -590,6 +590,9 @@ impl BlockchainEngine {
             state,
             mempool,
             invalid_pending_drop_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            pending_checkpoint_signatures: Arc::new(std::sync::RwLock::new(
+                std::collections::BTreeMap::new(),
+            )),
             blockstm_reexecuted_txs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             blockstm_serial_retry_txs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             persistent_store,

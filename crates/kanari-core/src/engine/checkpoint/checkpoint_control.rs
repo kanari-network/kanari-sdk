@@ -292,6 +292,7 @@ impl super::BlockchainEngine {
             state: self.state.clone(),
             mempool: self.mempool.clone(),
             invalid_pending_drop_count: self.invalid_pending_drop_count.clone(),
+            pending_checkpoint_signatures: self.pending_checkpoint_signatures.clone(),
             blockstm_reexecuted_txs: self.blockstm_reexecuted_txs.clone(),
             blockstm_serial_retry_txs: self.blockstm_serial_retry_txs.clone(),
             persistent_store: self.persistent_store.clone(),
@@ -431,31 +432,42 @@ impl super::BlockchainEngine {
         let (authorities, public_keys) = self.effective_committee(epoch);
         anyhow::ensure!(!authorities.is_empty(), "checkpoint quorum: empty committee");
         let mut valid = 0usize;
+        let mut missing = Vec::new();
+        let mut invalid = Vec::new();
         for authority in &authorities {
             let Some(signature_bytes) = signatures.get(authority) else {
+                missing.push(authority.clone());
                 continue;
             };
             let Some(public_key) = public_keys.get(authority) else {
+                invalid.push(format!("{authority}:missing_public_key"));
                 continue;
             };
             let Ok(key_bytes) = <[u8; 32]>::try_from(public_key.as_slice()) else {
+                invalid.push(format!("{authority}:bad_public_key"));
                 continue;
             };
             let Ok(verifying_key) = ed25519_dalek::VerifyingKey::from_bytes(&key_bytes) else {
+                invalid.push(format!("{authority}:bad_public_key"));
                 continue;
             };
             let Ok(signature) = Signature::from_slice(signature_bytes) else {
+                invalid.push(format!("{authority}:bad_signature_bytes"));
                 continue;
             };
             if verifying_key.verify(hash, &signature).is_ok() {
                 valid += 1;
+            } else {
+                invalid.push(format!("{authority}:signature_verify_failed"));
             }
         }
         anyhow::ensure!(
             valid * 3 > authorities.len() * 2,
-            "checkpoint {} lacks a quorum certificate ({valid}/{} valid signatures)",
+            "checkpoint {} lacks a quorum certificate ({valid}/{} valid signatures); missing=[{}] invalid=[{}]",
             sequence,
-            authorities.len()
+            authorities.len(),
+            missing.join(","),
+            invalid.join(",")
         );
         Ok(())
     }
