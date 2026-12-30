@@ -2512,19 +2512,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "genesis"
-version = "0.4.2"
-dependencies = [
- "anyhow",
- "clap",
- "hex",
- "kanari-core",
- "kanari-types",
- "move-core-types",
- "serde_json",
-]
-
-[[package]]
 name = "getrandom"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3473,6 +3460,7 @@ dependencies = [
  "kanari-types",
  "log",
  "lru",
+ "metrics",
  "minibytes",
  "move-binary-format",
  "move-compiler",
@@ -3592,6 +3580,19 @@ dependencies = [
  "serde",
  "tempfile",
  "termcolor",
+]
+
+[[package]]
+name = "kanari-genesis"
+version = "0.4.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hex",
+ "kanari-core",
+ "kanari-types",
+ "move-core-types",
+ "serde_json",
 ]
 
 [[package]]
@@ -3724,6 +3725,7 @@ dependencies = [
  "libp2p-swarm",
  "libp2p-tcp",
  "libp2p-yamux",
+ "metrics",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
@@ -3828,6 +3830,7 @@ dependencies = [
  "kanari-crypto",
  "kanari-rpc-api",
  "kanari-types",
+ "metrics",
  "move-binary-format",
  "move-core-types",
  "proptest",
@@ -4498,6 +4501,14 @@ dependencies = [
  "keccak 0.1.6",
  "rand_core 0.6.4",
  "zeroize",
+]
+
+[[package]]
+name = "metrics"
+version = "0.4.2"
+dependencies = [
+ "prometheus",
+ "tracing",
 ]
 
 [[package]]

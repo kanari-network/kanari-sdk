@@ -12,8 +12,25 @@ use axum::{
 };
 use kanari_types::{GAS_MODEL, GasConfig, effective_gas_price};
 
-/// Handle Prometheus metrics
-pub(crate) async fn handle_metrics(State(state): State<RpcServerState>) -> Response {
+/// Handle Prometheus metrics.
+///
+/// When an RPC auth token is configured, the same bearer token required
+/// for privileged methods also gates this endpoint (operational counts
+/// are not public data). With no token configured the endpoint stays
+/// open for local Prometheus scraping, matching prior behavior.
+pub(crate) async fn handle_metrics(
+    State(state): State<RpcServerState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if let Some(expected) = state.rpc_auth_token.as_deref()
+        && !crate::rpc_limits::bearer_token_is_valid(
+            headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()),
+            Some(expected),
+        )
+    {
+        return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")], "unauthorized")
+            .into_response();
+    }
     let result =
         run_rpc_dispatch(async move { state.engine.export_consensus_metrics_prometheus() }).await;
     match result {
@@ -44,6 +61,14 @@ pub(crate) async fn handle_metrics(State(state): State<RpcServerState>) -> Respo
                     }
                     metrics.push_str(&extra);
                 }
+            }
+            // Process-global facade series (e.g. RPC request counters).
+            let global = metrics::render();
+            if !global.is_empty() {
+                if !metrics.ends_with('\n') {
+                    metrics.push('\n');
+                }
+                metrics.push_str(&global);
             }
             (
                 StatusCode::OK,

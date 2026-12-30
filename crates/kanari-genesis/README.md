@@ -31,10 +31,10 @@ drift from what nodes compute at startup.
 
 ```powershell
 # Build
-cargo build -p genesis
+cargo build -p kanari-genesis
 
 # Regenerate all canonical manifests (run from the repo root)
-cargo run -p genesis
+cargo run -p kanari-genesis
 
 # Or run the built binary directly
 .\target\debug\genesis.exe --network devnet
@@ -49,33 +49,33 @@ Usage: genesis [OPTIONS]
 
 Options:
       --network <NETWORK>          Networks to generate (comma-separated; default: devnet,testnet,mainnet)
-      --out-dir <OUT_DIR>          Output directory (default: crates/genesis) [default: crates/genesis]
+      --out-dir <OUT_DIR>          Output directory (default: crates/kanari-genesis) [default: crates/kanari-genesis]
       --dev-address <DEV_ADDRESS>  Genesis dev wallet override (default: canonical dev wallet)
       --dao-address <DAO_ADDRESS>  Genesis DAO fee-collector override (default: canonical DAO wallet)
   -h, --help                       Print help
 ```
 
-| Flag            | Description                                                                                                                        |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `--network`     | Comma-separated network names. Each name `N` produces `<out-dir>/N-genesis.json`. Default: `devnet,testnet,mainnet`.               |
-| `--out-dir`     | Output directory, relative to the current working directory. Default: `crates/genesis` (correct when run from the repo root).      |
-| `--dev-address` | Override the genesis dev wallet (receives the initial KANARI supply and the `TreasuryCap<KANARI>`). Default: canonical dev wallet. |
-| `--dao-address` | Override the DAO fee collector (receives every gas fee). Default: canonical DAO wallet.                                            |
+| Flag            | Description                                                                                                                          |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `--network`     | Comma-separated network names. Each name `N` produces `<out-dir>/N-genesis.json`. Default: `devnet,testnet,mainnet`.                 |
+| `--out-dir`     | Output directory, relative to the current working directory. Default: `crates/kanari-genesis` (correct when run from the repo root). |
+| `--dev-address` | Override the genesis dev wallet (receives the initial KANARI supply and the `TreasuryCap<KANARI>`). Default: canonical dev wallet.   |
+| `--dao-address` | Override the DAO fee collector (receives every gas fee). Default: canonical DAO wallet.                                              |
 
 ## Quick start — canonical manifests
 
 From the repo root:
 
 ```powershell
-cargo run -p genesis
+cargo run -p kanari-genesis
 ```
 
 Output:
 
 ```
-wrote crates/genesis\devnet-genesis.json (state_root=f639…, checkpoint_hash=cf0a…)
-wrote crates/genesis\testnet-genesis.json (state_root=f639…, checkpoint_hash=cf0a…)
-wrote crates/genesis\mainnet-genesis.json (state_root=f639…, checkpoint_hash=cf0a…)
+wrote crates/kanari-genesis\devnet-genesis.json (state_root=f639…, checkpoint_hash=cf0a…)
+wrote crates/kanari-genesis\testnet-genesis.json (state_root=f639…, checkpoint_hash=cf0a…)
+wrote crates/kanari-genesis\mainnet-genesis.json (state_root=f639…, checkpoint_hash=cf0a…)
 ```
 
 With no address overrides the tool regenerates the canonical pins checked
@@ -90,7 +90,7 @@ that deployment, distribute them to every node, and start each node with
 matching environment variables **at genesis creation time**:
 
 ```powershell
-cargo run -p genesis -- --dev-address 0x<your-dev-wallet> --dao-address 0x<your-dao-wallet>
+cargo run -p kanari-genesis -- --dev-address 0x<your-dev-wallet> --dao-address 0x<your-dao-wallet>
 
 $env:KANARI_GENESIS_DEV_ADDRESS = "0x<your-dev-wallet>"
 $env:KANARI_GENESIS_DAO_ADDRESS = "0x<your-dao-wallet>"

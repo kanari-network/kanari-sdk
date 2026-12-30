@@ -167,7 +167,7 @@ fuzz_target!(|data: &[u8]| {
             assert!(!digest.is_empty(), "digest must never be empty");
             let object_ref = created.object_ref(object_id);
             assert_eq!(object_ref.object_id, *object_id);
-            assert_eq!(object_ref.version, created.version);
+            assert_eq!(object_ref.version, created.initial_version());
             assert_eq!(object_ref.digest, digest);
         }
 

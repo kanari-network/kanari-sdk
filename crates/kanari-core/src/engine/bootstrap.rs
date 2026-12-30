@@ -585,16 +585,27 @@ impl BlockchainEngine {
             genesis_addresses.dao().to_hex_literal()
         );
 
+        let metrics = Arc::new(metrics::Metrics::new());
         let engine = Self {
             blockchain,
             state,
             mempool,
-            invalid_pending_drop_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            invalid_pending_drop_count: metrics.counter(
+                "dropped_invalid_pending_tx_total",
+                "Total invalid pending transactions dropped after deterministic execution failure",
+            ),
             pending_checkpoint_signatures: Arc::new(std::sync::RwLock::new(
                 std::collections::BTreeMap::new(),
             )),
-            blockstm_reexecuted_txs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            blockstm_serial_retry_txs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            blockstm_reexecuted_txs: metrics.counter(
+                "blockstm_reexecuted_txs_total",
+                "Block-STM incarnations re-executed after failed validation",
+            ),
+            blockstm_serial_retry_txs: metrics.counter(
+                "blockstm_serial_retry_txs_total",
+                "Block-STM transactions retried serially after the re-execution cap",
+            ),
+            metrics,
             persistent_store,
             genesis_addresses,
             runtime_pool,

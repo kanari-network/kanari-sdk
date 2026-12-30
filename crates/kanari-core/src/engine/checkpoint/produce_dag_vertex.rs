@@ -584,6 +584,9 @@ pub struct DagEngine {
     authority_id: String,
     /// All authorities in the committee (hex strings).
     authorities: Vec<String>,
+    /// Local metrics registry for DAG production gauges, rendered via the
+    /// shared `metrics` facade.
+    metrics: Arc<metrics::Metrics>,
 }
 
 impl DagEngine {
@@ -653,6 +656,7 @@ impl DagEngine {
             finalization_lock: Arc::new(Mutex::new(())),
             authority_id,
             authorities,
+            metrics: Arc::new(metrics::Metrics::new()),
         };
         Ok(dag_engine)
     }
@@ -705,7 +709,9 @@ impl DagEngine {
         self.authorities.get(idx).cloned().unwrap_or_else(|| format!("auth{}", idx + 1))
     }
 
-    /// Export metrics as a Prometheus string via mysticeti.
+    /// Export metrics as a Prometheus string via the shared `metrics`
+    /// facade. Values are current totals (highest round / chain height),
+    /// so they are gauges set on export rather than incremented counters.
     #[must_use]
     pub fn metrics_prometheus(&self) -> String {
         let state = lock_read(&self.state);
@@ -713,14 +719,13 @@ impl DagEngine {
         let round = block_reader.highest_round();
         let chain = lock_read(&self.engine.blockchain);
         let checkpoint_count = chain.height();
-        format!(
-            "# HELP dag_vertices_created_total Total DAG vertices created\n\
-             # TYPE dag_vertices_created_total counter\n\
-             dag_vertices_created_total {round}\n\
-             # HELP dag_checkpoints_created_total Total DAG checkpoints created\n\
-             # TYPE dag_checkpoints_created_total counter\n\
-             dag_checkpoints_created_total {checkpoint_count}\n",
-        )
+        self.metrics
+            .gauge("dag_vertices_created_total", "Total DAG vertices created")
+            .set(round as i64);
+        self.metrics
+            .gauge("dag_checkpoints_created_total", "Total DAG checkpoints created")
+            .set(checkpoint_count as i64);
+        self.metrics.render()
     }
 
     /// Produces a new DAG vertex containing pending transactions.

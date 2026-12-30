@@ -172,6 +172,7 @@ pub(crate) async fn handle_rpc(
     }
 
     let request_id = request.id;
+    let method_name = request.method.clone();
     let is_vm_heavy = is_vm_heavy_rpc(&request.method);
     let dispatch = async move {
         // Hold the VM permit for the duration of the work, not of the HTTP
@@ -320,6 +321,23 @@ pub(crate) async fn handle_rpc(
                 .into_response();
         }
     };
+
+    // Method/outcome counters via the shared metrics facade (global
+    // registry, rendered by the /metrics endpoint). Unknown methods are
+    // bucketed as "unknown" so client-supplied method strings cannot
+    // explode series cardinality.
+    let (method_label, status_label) = match &response.error {
+        Some(e) if e.code == kanari_rpc_api::METHOD_NOT_FOUND_CODE => ("unknown", "error"),
+        Some(_) => (method_name.as_str(), "error"),
+        None => (method_name.as_str(), "ok"),
+    };
+    metrics::counter_vec(
+        "kanari_rpc_requests_total",
+        "Total JSON-RPC requests by method and outcome",
+        &["method", "status"],
+    )
+    .with_label_values(&[method_label, status_label])
+    .inc();
 
     (StatusCode::OK, Json(response)).into_response()
 }

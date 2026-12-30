@@ -37,7 +37,8 @@ fuzz_target!(|data: &[u8]| {
                 "0x{}",
                 hex::encode(kanari_types::hash::blake3(format!("fuzz-package:{i}").as_bytes()))
             );
-            let object_address = AccountAddress::from_hex_literal(&object_id).unwrap_or_default();
+            let object_address = AccountAddress::from_hex_literal(&object_id)
+                .unwrap_or_else(|_| AccountAddress::new([0u8; 32]));
             let data = bcs::to_bytes(&kanari_types::package::Package::new(
                 object_address,
                 address,
@@ -71,11 +72,11 @@ fuzz_target!(|data: &[u8]| {
             .int_in_range(0..=(owners.len().saturating_sub(1)) as u32)
             .unwrap_or(0);
         if let Some(&owner) = owners.get(owner_slot as usize) {
-            let token_type = format!(
+            let _token_type = format!(
                 "0x1::coin::TEST{}",
                 unstructured.int_in_range(0..=100).unwrap_or(0)
             );
-            let balance = unstructured.int_in_range(0..=10000).unwrap_or(0) as u64;
+            let _balance = unstructured.int_in_range(0..=10000).unwrap_or(0) as u64;
             let obj_count: u32 = unstructured.int_in_range(0..=5).unwrap_or(0);
             for _ in 0..obj_count {
                 let mut obj_bytes = [0u8; 32];

@@ -392,10 +392,8 @@ impl super::BlockchainEngine {
         }
 
         // Export Block-STM work counters as Prometheus metrics.
-        self.blockstm_reexecuted_txs
-            .fetch_add(reexecuted_txs as u64, std::sync::atomic::Ordering::Relaxed);
-        self.blockstm_serial_retry_txs
-            .fetch_add(serial_retry_txs as u64, std::sync::atomic::Ordering::Relaxed);
+        self.blockstm_reexecuted_txs.inc_by(reexecuted_txs as u64);
+        self.blockstm_serial_retry_txs.inc_by(serial_retry_txs as u64);
 
         if wave_count > 0 {
             log::info!(

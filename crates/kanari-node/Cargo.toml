@@ -18,6 +18,7 @@ kanari-rpc-api = { workspace = true }
 kanari-rpc-server = { workspace = true }
 kanari-types = { workspace = true }
 kanari-crypto = { workspace = true }
+metrics = { workspace = true }
 kanari-indexer = { path = "../kanari-indexer" }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }

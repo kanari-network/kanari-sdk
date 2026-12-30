@@ -6,7 +6,7 @@
 //! It is used by the blockchain engine to coordinate checkpoint production and validation across authorities in the network.
 use super::{
     Arc, BTreeMap, Checkpoint, CheckpointInfo, CheckpointProductionInfo, Context,
-    DagProductionPolicy, DagVertex, Ordering, Result, RwLock, SignedTransaction, ensure,
+    DagProductionPolicy, DagVertex, Result, RwLock, SignedTransaction, ensure,
     normalize_consensus_authority_id,
 };
 use kanari_types::epoch_state::{EpochCommittee, committee_for_epoch};
@@ -295,6 +295,7 @@ impl super::BlockchainEngine {
             pending_checkpoint_signatures: self.pending_checkpoint_signatures.clone(),
             blockstm_reexecuted_txs: self.blockstm_reexecuted_txs.clone(),
             blockstm_serial_retry_txs: self.blockstm_serial_retry_txs.clone(),
+            metrics: self.metrics.clone(),
             persistent_store: self.persistent_store.clone(),
             genesis_addresses: self.genesis_addresses,
             runtime_pool: self.runtime_pool.clone(),
@@ -584,53 +585,42 @@ impl super::BlockchainEngine {
 
     /// Exports consensus metrics in Prometheus text format.
     pub fn export_consensus_metrics_prometheus(&self) -> Result<String> {
-        let invalid_pending_drop_count = self.invalid_pending_drop_count.load(Ordering::Relaxed);
-        let blockstm_reexecuted = self.blockstm_reexecuted_txs.load(Ordering::Relaxed);
-        let blockstm_serial_retry = self.blockstm_serial_retry_txs.load(Ordering::Relaxed);
         let pending_txs = self.pending_transaction_len();
         let pruned_through = self
             .persistent_store
             .as_ref()
             .and_then(|store| store.load::<u64>(Self::history_pruned_through_key()).ok().flatten())
             .unwrap_or(0);
-        let blockstm_metrics = format!(
-            "# HELP blockstm_reexecuted_txs_total Block-STM incarnations re-executed after failed validation\n\
-             # TYPE blockstm_reexecuted_txs_total counter\n\
-             blockstm_reexecuted_txs_total {blockstm_reexecuted}\n\
-             # HELP blockstm_serial_retry_txs_total Block-STM transactions retried serially after the re-execution cap\n\
-             # TYPE blockstm_serial_retry_txs_total counter\n\
-             blockstm_serial_retry_txs_total {blockstm_serial_retry}\n\
-             # HELP mempool_pending_txs Transactions waiting in the mempool\n\
-             # TYPE mempool_pending_txs gauge\n\
-             mempool_pending_txs {pending_txs}\n\
-             # HELP history_pruned_through_checkpoint Highest checkpoint whose payloads were pruned\n\
-             # TYPE history_pruned_through_checkpoint gauge\n\
-             history_pruned_through_checkpoint {pruned_through}\n"
-        );
+        self.metrics
+            .gauge("mempool_pending_txs", "Transactions waiting in the mempool")
+            .set(pending_txs as i64);
+        self.metrics
+            .gauge(
+                "history_pruned_through_checkpoint",
+                "Highest checkpoint whose payloads were pruned",
+            )
+            .set(pruned_through as i64);
+        let (height, epoch) = {
+            let chain = self.blockchain_read();
+            (chain.height(), chain.epoch())
+        };
+        self.metrics.gauge("kanari_chain_height", "Latest checkpoint height").set(height as i64);
+        self.metrics.gauge("kanari_chain_epoch", "Current epoch").set(epoch as i64);
+        let core_metrics = self.metrics.render();
         let dag_engine_guard = self
             .dag_engine
             .read()
             .invariant("DAG engine lock poisoned in export_consensus_metrics_prometheus");
 
         if let Some(dag_engine) = dag_engine_guard.as_ref() {
-            return Ok(format!(
-                "{}{blockstm_metrics}# HELP dropped_invalid_pending_tx_total Total invalid pending transactions dropped after deterministic execution failure\n\
-                 # TYPE dropped_invalid_pending_tx_total counter\n\
-                 dropped_invalid_pending_tx_total {}\n",
-                dag_engine.metrics_prometheus(),
-                invalid_pending_drop_count,
-            ));
+            return Ok(format!("{}{core_metrics}", dag_engine.metrics_prometheus()));
         }
 
-        Ok(format!(
-            "{blockstm_metrics}# HELP dropped_invalid_pending_tx_total Total invalid pending transactions dropped after deterministic execution failure\n\
-             # TYPE dropped_invalid_pending_tx_total counter\n\
-             dropped_invalid_pending_tx_total {invalid_pending_drop_count}\n",
-        ))
+        Ok(core_metrics)
     }
 
     /// Records the count of invalid pending transactions that were dropped.
     pub(crate) fn record_invalid_pending_drop(&self, removed: usize) {
-        self.invalid_pending_drop_count.fetch_add(removed as u64, Ordering::Relaxed);
+        self.invalid_pending_drop_count.inc_by(removed as u64);
     }
 }

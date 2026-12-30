@@ -23,13 +23,7 @@ $ErrorActionPreference = 'Stop'
 # Run a cargo command and fail the campaign immediately if it fails.
 # Windows PowerShell does not stop on native-command non-zero exits under
 # $ErrorActionPreference, so check $LASTEXITCODE explicitly (fail fast).
-function Invoke-CheckedCargo {
-    param([string[]]$CargoArgs)
-    & cargo @CargoArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo $($CargoArgs -join ' ') failed with exit code $LASTEXITCODE"
-    }
-}
+. (Join-Path $PSScriptRoot 'lib/campaign-common.ps1')
 
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
 

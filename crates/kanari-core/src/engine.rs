@@ -242,12 +242,16 @@ pub struct BlockchainEngine {
     pub blockchain: Arc<RwLock<Blockchain>>,
     pub state: Arc<RwLock<StateManager>>,
     mempool: Arc<RwLock<MempoolState>>,
-    invalid_pending_drop_count: Arc<AtomicU64>,
+    /// Local metrics registry backing the counters below and the exported
+    /// gauges; rendered as Prometheus text by
+    /// `export_consensus_metrics_prometheus`.
+    metrics: Arc<metrics::Metrics>,
+    invalid_pending_drop_count: metrics::IntCounter,
     /// Block-STM incarnation re-executions (validation failures), exported
     /// as a Prometheus counter for estimation/observability.
-    blockstm_reexecuted_txs: Arc<AtomicU64>,
+    blockstm_reexecuted_txs: metrics::IntCounter,
     /// Block-STM serial retries after the re-execution cap.
-    blockstm_serial_retry_txs: Arc<AtomicU64>,
+    blockstm_serial_retry_txs: metrics::IntCounter,
     pub persistent_store: Option<Arc<PersistentStore>>,
     /// Deployment genesis addresses fixed at genesis creation (dev supply
     /// recipient + DAO fee collector). Persisted in the chain store for

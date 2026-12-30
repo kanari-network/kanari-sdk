@@ -3,8 +3,8 @@
 
 //! Generate genesis manifest JSON files pinning the genesis checkpoint
 //! hash and state root for a deployment genesis-address pair.
-//! `cargo run -p genesis` (from the repo root) rewrites
-//! `crates/genesis/<network>-genesis.json` for devnet/testnet/mainnet,
+//! `cargo run -p kanari-genesis` (from the repo root) rewrites
+//! `crates/kanari-genesis/<network>-genesis.json` for devnet/testnet/mainnet,
 //! replacing the manual paste-the-computed-pins workflow.
 
 use anyhow::{Context, Result, ensure};
@@ -22,7 +22,7 @@ const DEFAULT_NETWORKS: [&str; 3] = ["devnet", "testnet", "mainnet"];
 /// Generate genesis manifest JSON files pinning genesis root/hash.
 #[derive(Parser, Debug)]
 #[command(
-    name = "genesis",
+    name = "kanari-genesis",
     about = "Generate genesis manifest JSON files pinning the genesis checkpoint hash and state root"
 )]
 struct GenGenesis {
@@ -30,8 +30,8 @@ struct GenGenesis {
     #[arg(long, value_delimiter = ',')]
     network: Vec<String>,
 
-    /// Output directory (default: crates/genesis)
-    #[arg(long, default_value = "crates/genesis")]
+    /// Output directory (default: crates/kanari-genesis)
+    #[arg(long, default_value = "crates/kanari-genesis")]
     out_dir: PathBuf,
 
     /// Genesis dev wallet override (default: canonical dev wallet)
