@@ -146,8 +146,7 @@ impl MoveRuntime {
         let tx_hash = tx_hash.require("tx_hash is required (no default derivation)")?;
         // One meter spans policy gate reads and entry execution, so deny-list
         // work is charged to the transaction instead of running for free.
-        let provided_gas_limit = gas_info
-            .map_or(super::super::protocol::DEFAULT_EXECUTION_GAS_LIMIT, |(limit, _)| limit);
+        let provided_gas_limit = super::super::protocol::gas_limit_or_default(gas_info);
         let mut metered_gas = crate::kanari_gas_meter::KanariGasMeter::new(provided_gas_limit);
         let vm_guard = self.read_vm();
         let (resolver, resolver_trace) =
@@ -199,7 +198,7 @@ impl MoveRuntime {
             .filter_map(|arg| kanari_types::object::object_id_from_address_bytes(arg))
             .collect::<Vec<_>>();
         deterministic_reads
-            .extend(arg_object_ids.iter().map(|id| format!("object:{id}").into_bytes()));
+            .extend(arg_object_ids.iter().map(|id| crate::common::keys::object_latest_key(id)));
         let singleton_policy_snapshot = self.preload_well_known_singletons(state_view.as_ref())?;
         let tx_context_bytes =
             self.build_tx_context_bytes(sender, timestamp, Some(&tx_hash), ids_created, epoch)?;
@@ -815,7 +814,6 @@ impl MoveRuntime {
                 self.add_transferred_objects_to_changeset(
                     &mut cs,
                     transferred,
-                    persist_runtime_state,
                     state_view.as_ref(),
                 )?;
 
@@ -824,6 +822,7 @@ impl MoveRuntime {
                     native_events,
                     native_deleted,
                     native_dynamic_fields,
+                    state_view.as_ref(),
                 );
 
                 self.record_session_metadata_writes(
@@ -862,7 +861,28 @@ impl MoveRuntime {
                     });
                     let returned = canonical.as_ref().is_some_and(|id| returned_ids.contains(id));
                     if !still_present && !already_deleted && !returned {
-                        cs.deleted_objects.push(consumed_id.clone());
+                        // Consumed objects were loaded as declared inputs (or
+                        // are readable from the execution view), so record the
+                        // deletion with its full pre-consumption ref when known.
+                        let declared_ref = object_inputs
+                            .iter()
+                            .map(|input| &input.object_ref)
+                            .find(|object_ref| {
+                                crate::common::ids::canonical_object_id(&object_ref.object_id)
+                                    == canonical
+                            })
+                            .cloned();
+                        match declared_ref.or_else(|| {
+                            SessionNativeOutputs::resolve_deleted_ref(
+                                &cs,
+                                consumed_id,
+                                None,
+                                state_view.as_ref(),
+                            )
+                        }) {
+                            Some(object_ref) => cs.add_deleted_object_ref(object_ref),
+                            None => cs.deleted_objects.push(consumed_id.clone()),
+                        }
                     }
                 }
 
@@ -876,7 +896,7 @@ impl MoveRuntime {
                 cs.set_gas_used(cs.gas_used.max(vm_gas_used));
 
                 if persist_runtime_state {
-                    self.apply_and_persist_move_changeset(move_changeset, &cs)?;
+                    self.commit_standalone_changeset(&cs)?;
                 }
 
                 let reads = match resolver_trace.lock() {
@@ -885,6 +905,45 @@ impl MoveRuntime {
                 };
                 cs.record_resolver_reads(reads);
                 cs.record_resolver_reads(deterministic_reads);
+                // Capture the exact owner/parent index key each deletion
+                // mutates (from the pre-delete object), so the access
+                // manifest can skip the coarse global deletion fences when
+                // every deletion is covered. Unresolvable deletions simply
+                // stay uncovered and keep the fences (fail-closed).
+                for deleted_id in cs.deleted_objects.clone() {
+                    // Pre-delete owner from committed/speculative state, or
+                    // from an object created earlier in this same changeset.
+                    let resolved =
+                        match self.get_object_for_execution(&deleted_id, state_view.as_ref()) {
+                            Ok(Some(stored)) => Some((stored.owner, stored.owner_kind)),
+                            _ => cs
+                                .created_objects
+                                .iter()
+                                .find(|(created_id, _)| {
+                                    crate::common::ids::canonical_object_id(created_id)
+                                        == crate::common::ids::canonical_object_id(&deleted_id)
+                                })
+                                .map(|(_, created)| (created.owner, created.owner_kind.clone())),
+                        };
+                    if let Some((owner, owner_kind)) = resolved {
+                        let key = match &owner_kind {
+                            ObjectOwnerKind::ObjectOwner(parent) => {
+                                crate::common::ids::canonical_object_id(parent)
+                                    .and_then(|parent| {
+                                        AccountAddress::from_hex_literal(&parent).ok()
+                                    })
+                                    .map(|addr| {
+                                        crate::common::keys::object_owned_objects_key(&addr)
+                                    })
+                            }
+                            ObjectOwnerKind::Shared { .. } => None,
+                            ObjectOwnerKind::AddressOwner(_) | ObjectOwnerKind::Immutable => {
+                                Some(crate::common::keys::owner_access_key(&owner.to_hex_literal()))
+                            }
+                        };
+                        cs.record_deleted_object_index_key(&deleted_id, key);
+                    }
+                }
                 // Every dynamic-field read in this transaction (including the
                 // consensus policy gates) used the shared trace above, so the
                 // access manifest can drop the blanket dynamic-field fence.
@@ -902,9 +961,6 @@ impl MoveRuntime {
                         0,
                         0,
                     );
-                    if persist_runtime_state {
-                        self.persist_created_objects(&cs)?;
-                    }
                 }
                 Err(anyhow::anyhow!("exec error: {e:?}"))
             }
@@ -1061,7 +1117,9 @@ impl MoveRuntime {
             );
 
             used_inputs.insert(binding_index);
-            deterministic_reads.insert(format!("object:{canonical_id}").into_bytes());
+            deterministic_reads.insert(crate::common::keys::object_latest_key(&canonical_id));
+            deterministic_reads
+                .insert(crate::common::keys::object_versioned_key(&canonical_id, stored.version));
             // vector<Coin<T>> is passed by value: an owned coin element is
             // consumed exactly like a by-value scalar argument, so a later
             // use or a stash must not leave it as a live top-level object.
@@ -1129,7 +1187,7 @@ mod coin_vector_binding_owner_regression_tests {
         let shared_id = "0xc5fd69ee1ac3b3e43b0348b5c59202059404f529a23d4c054d56841193fdb45a";
         let immutable_id = "0xd5fd69ee1ac3b3e43b0348b5c59202059404f529a23d4c054d56841193fdb45a";
 
-        runtime.object_storage.store_object(StoredObject {
+        runtime.seed_stored_object(StoredObject {
             id: shared_id.to_string(),
             owner: AccountAddress::ZERO,
             owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
@@ -1137,7 +1195,7 @@ mod coin_vector_binding_owner_regression_tests {
             data: coin_data(shared_id, 11)?,
             version: 1,
         })?;
-        runtime.object_storage.store_object(StoredObject {
+        runtime.seed_stored_object(StoredObject {
             id: immutable_id.to_string(),
             owner: AccountAddress::ZERO,
             owner_kind: ObjectOwnerKind::Immutable,

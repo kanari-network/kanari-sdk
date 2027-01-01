@@ -791,6 +791,24 @@ pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> R
             }
         }
 
+        // Re-dial previously discovered peers (best-effort) so a restart does
+        // not depend solely on bootstrap config. Addresses are stored from
+        // Identify and may be stale; dial failures are non-fatal.
+        for info in peer_store.peers.values() {
+            for addr_str in &info.addresses {
+                match addr_str.parse::<Multiaddr>() {
+                    Ok(addr) => {
+                        if let Err(e) = p2p_network.swarm.dial(addr.clone()) {
+                            tracing::debug!("Failed to dial stored peer {}: {}", addr, e);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!("Invalid stored peer addr {}: {}", addr_str, e);
+                    }
+                }
+            }
+        }
+
         let peer_store_arc = Arc::new(tokio::sync::Mutex::new(peer_store));
         let (sync_cmd_tx, sync_cmd_rx) = tokio::sync::mpsc::channel::<crate::p2p::SyncCommand>(256);
         let (sync_in_tx, mut sync_in_rx) =

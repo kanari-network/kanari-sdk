@@ -4,7 +4,7 @@
 //! Transaction execution wave scheduling and parallel execution helpers for the blockchain engine.
 //! This module provides functionality for executing transactions in parallel using a wave-based scheduling approach.
 //! It includes functions for scheduling transactions into waves based on their access patterns, executing each wave in parallel, and applying the resulting changesets to the blockchain state.
-//! The module also handles error recovery, including retrying failed transactions serially and ensuring that the final state is consistent and valid.
+//! The module also handles error recovery and ensures that the final state is consistent and valid.
 //! The wave-based execution model allows for efficient parallel processing of transactions while maintaining the correctness and integrity
 //! of the blockchain state.
 
@@ -195,7 +195,10 @@ impl super::BlockchainEngine {
         !tx.transaction.has_shared_object_input()
     }
 
-    /// Opt-in until the adaptive window is benchmarked on production shapes.
+    /// On by default (see `EngineConfig::from_env`): the batch runs as one
+    /// logical wave subdivided into adaptive estimation windows, instead
+    /// of a fixed speculative cap. Opt out with
+    /// `KANARI_BLOCKSTM_ESTIMATION_DISABLED=1`.
     pub(super) fn blockstm_estimation_enabled() -> bool {
         crate::engine::EngineConfig::get().blockstm_estimation
     }
@@ -259,7 +262,7 @@ impl super::BlockchainEngine {
             }
         }
         // Cloning the selected transactions is independent per record; do it
-        // in parallel instead of serially on the checkpoint critical path.
+        // in parallel on the checkpoint critical path.
         selected_indices
             .par_iter()
             .map(|index| mempool.pending_txs[*index].signed_tx.clone())
@@ -274,7 +277,7 @@ impl super::BlockchainEngine {
             return Vec::new();
         }
         // Lane-aware ordering is the only selection order: it groups by lane
-        // rank first so unrelated senders do not serialize behind one lane.
+        // rank first so unrelated senders do not queue behind one lane.
         let mut keyed: Vec<(_, SignedTransaction)> =
             transactions.into_iter().map(|tx| (Self::pending_sort_key(&tx), tx)).collect();
         keyed.sort_by(|a, b| a.0.cmp(&b.0));

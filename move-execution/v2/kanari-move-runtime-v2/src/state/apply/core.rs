@@ -7,7 +7,7 @@
 use super::{
     AccountAddress, BTreeMap, BTreeSet, ChangeSet, Context, FromStr, GAS_COIN, OBJECT_INDEX_KEY,
     OWNER_INDEX_KEY, PACKAGE_INDEX_KEY, Result, StateManager, StructTag, ensure,
-    extract_balance_from_object_bytes, object_key, owned_index_key,
+    extract_balance_from_object_bytes, owned_index_key,
 };
 use kanari_storage::keys::{MODULE_KEY_PREFIX, SYSTEM_KEY_PREFIX};
 use kanari_system_natives::types::CLAIMED_WITNESSES_KEY;
@@ -213,7 +213,15 @@ impl StateManager {
             let existing_owner_kind =
                 existing_obj.as_ref().map(|(_, existing)| existing.owner_kind.clone());
             let canonical_obj_id = Self::canonical_owned_object_id(obj_id)?;
-            let obj_key = object_key(&canonical_obj_id);
+            // Create-then-delete in the same changeset: deletion phase already
+            // ran (and may have removed indexes/pointer). Do not resurrect it.
+            let deleted_same_tx = changeset.deleted_objects.iter().any(|id| {
+                crate::common::ids::canonical_object_id(id).as_deref()
+                    == Some(canonical_obj_id.as_str())
+            });
+            if deleted_same_tx {
+                continue;
+            }
 
             match &new_obj.owner_kind {
                 ObjectOwnerKind::ObjectOwner(parent_id) => {
@@ -420,8 +428,7 @@ impl StateManager {
                     )?;
                 }
                 if stored_id != canonical_obj_id {
-                    std::sync::Arc::make_mut(&mut self.overlay)
-                        .insert(object_key(&stored_id), None);
+                    self.delete_object_overlay(&stored_id);
                 }
             } else {
                 // A brand-new object always starts at the initial version. A
@@ -431,7 +438,7 @@ impl StateManager {
                 new_obj.version = kanari_types::object::INITIAL_OBJECT_VERSION;
             }
             let stored_obj = new_obj.to_stored_object(&canonical_obj_id, new_obj.version);
-            self.save_internal(&obj_key, &stored_obj)?;
+            self.save_object_record(&stored_obj)?;
             object_index_additions.push(canonical_obj_id.clone());
             if kanari_types::package::PackageModule::is_package_type(&new_obj.type_name) {
                 self.add_to_index_list(PACKAGE_INDEX_KEY, canonical_obj_id.clone())?;
@@ -569,18 +576,14 @@ impl StateManager {
             next_object.id = canonical_gas_id.clone();
             next_object.data = next_data;
             // A gas object already written by Move in this changeset was saved
-            // at pre + 1 by apply_created_objects; bumping again would skip a
-            // version and disagree with the effects. The native path is
-            // skipped earlier via native_object_gas_adjusted.
-            let move_already_bumped = created_object_owners_by_id.contains_key(&canonical_gas_id);
-            next_object.version = if move_already_bumped {
-                existing.version
-            } else {
-                existing.version.saturating_add(1)
-            };
-            self.save_internal(&object_key(&canonical_gas_id), &next_object)?;
+            // at pre + 1 by apply_created_objects. Native gas adjustment must
+            // write the same version (pre + 1), not pre (downgrade) and not
+            // pre + 2 (skip). The native path is skipped earlier via
+            // native_object_gas_adjusted.
+            next_object.version = existing.version.saturating_add(1);
+            self.save_object_record(&next_object)?;
             if stored_id != canonical_gas_id {
-                std::sync::Arc::make_mut(&mut self.overlay).insert(object_key(&stored_id), None);
+                self.delete_object_overlay(&stored_id);
             }
             object_index_additions.push(canonical_gas_id);
             if matches!(next_object.owner_kind, ObjectOwnerKind::AddressOwner(_)) {

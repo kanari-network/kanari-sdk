@@ -54,8 +54,12 @@ fn coin_vector_binding_substitutes_stored_balance_and_marks_inputs_used() -> Res
             &AccountAddress::from_hex_literal(object_id)?,
         );
         assert!(
-            deterministic_reads.contains(&format!("object:{canonical}").into_bytes()),
-            "each bound coin must record an object read"
+            deterministic_reads.contains(&crate::common::keys::object_latest_key(&canonical)),
+            "each bound coin must record its latest-pointer read"
+        );
+        assert!(
+            deterministic_reads.contains(&crate::common::keys::object_versioned_key(&canonical, 1)),
+            "each bound coin must record its versioned-entry read"
         );
     }
     Ok(())
@@ -72,7 +76,7 @@ fn coin_vector_binding_accepts_zero_uid_stored_data() -> Result<()> {
     // balance half carries information.
     let mut zero_uid_data = vec![0u8; 32];
     zero_uid_data.extend_from_slice(&stored_balance.to_le_bytes());
-    runtime.object_storage.store_object(StoredObject {
+    runtime.seed_stored_object(StoredObject {
         id: coin_id.to_string(),
         owner: sender,
         owner_kind: ObjectOwnerKind::address_owner(&sender),
@@ -179,10 +183,16 @@ fn multi_version_view_feeds_predecessor_coin_balance_to_vm() -> Result<()> {
     let mv_state = crate::MultiVersionState::new(None);
     mv_state.install(
         0,
-        std::collections::BTreeMap::from([(
-            crate::common::keys::object_key(&coin_id),
-            Some(Some(bcs::to_bytes(&predecessor_coin)?)),
-        )]),
+        std::collections::BTreeMap::from([
+            (
+                crate::common::keys::object_versioned_key(&coin_id, predecessor_coin.version),
+                Some(Some(bcs::to_bytes(&predecessor_coin)?)),
+            ),
+            (
+                crate::common::keys::object_latest_key(&coin_id),
+                Some(Some(bcs::to_bytes(&predecessor_coin.version)?)),
+            ),
+        ]),
     );
 
     let coin_module_id = move_core_types::language_storage::ModuleId::new(
@@ -339,7 +349,7 @@ fn join_vec_accepts_zero_uid_stored_coin_data_end_to_end() -> Result<()> {
     store_coin(&runtime, first_id, first_balance, sender)?;
     let mut zero_uid_data = vec![0u8; 32];
     zero_uid_data.extend_from_slice(&second_balance.to_le_bytes());
-    runtime.object_storage.store_object(StoredObject {
+    runtime.seed_stored_object(StoredObject {
         id: second_id.to_string(),
         owner: sender,
         owner_kind: ObjectOwnerKind::address_owner(&sender),
@@ -401,7 +411,7 @@ fn zero_owned_coin_is_readable_but_not_mutably_borrowable() -> Result<()> {
     let coin_id = "0x95fd69ee1ac3b3e43b0348b5c59202059404f529a23d4c054d56841193fdb45a";
     let balance = 500u64;
 
-    runtime.object_storage.store_object(StoredObject {
+    runtime.seed_stored_object(StoredObject {
         id: coin_id.to_string(),
         owner: AccountAddress::ZERO,
         owner_kind: ObjectOwnerKind::address_owner(&AccountAddress::ZERO),
@@ -542,7 +552,7 @@ fn system_owned_coin_is_readable_but_not_mutably_borrowable() -> Result<()> {
     let coin_id = "0xa5fd69ee1ac3b3e43b0348b5c59202059404f529a23d4c054d56841193fdb45a";
     let balance = 500u64;
 
-    runtime.object_storage.store_object(StoredObject {
+    runtime.seed_stored_object(StoredObject {
         id: coin_id.to_string(),
         owner: sys_addr,
         owner_kind: ObjectOwnerKind::address_owner(&sys_addr),

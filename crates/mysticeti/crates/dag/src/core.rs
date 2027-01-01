@@ -163,9 +163,16 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
 
         if !unprocessed_blocks.is_empty() {
             tracing::info!(
-                "Replaying {} blocks for transaction aggregator",
+                "Replaying {} blocks for transaction aggregator/threshold clock",
                 unprocessed_blocks.len()
             );
+            // Recovery must restore threshold-clock credit for blocks that were
+            // durably stored but not fully processed before restart; otherwise
+            // propose_block() can stall forever (DAG_WAITING).
+            for block in &unprocessed_blocks {
+                this.threshold_clock
+                    .add_block(*block.reference(), &this.committee);
+            }
             this.run_block_handler();
         }
 

@@ -10,16 +10,16 @@ fn canonical_stored_object_is_visible_to_move_vm() -> Result<()> {
     let state = MoveVMState::new_in_memory()?;
     let owner = AccountAddress::from_hex_literal("0x1234")?;
     let owner_id = kanari_types::object::object_id_for_address(&owner);
-    let key = format!("object:{owner_id}");
     let object = StoredObject {
-        id: owner_id,
+        id: owner_id.clone(),
         owner,
         owner_kind: ObjectOwnerKind::address_owner(&owner),
         type_name: "0x2::coin::Coin<0x2::kanari::KANARI>".to_string(),
         data: vec![1, 2, 3],
         version: 1,
     };
-    state.store.save(key.as_bytes(), &object)?;
+    state.store.save(&crate::keys::object_versioned_key(&owner_id, 1), &object)?;
+    state.store.save(&crate::keys::object_latest_key(&owner_id), &1u64)?;
 
     assert_eq!(state.try_get_object(&owner)?, Some(vec![1, 2, 3]));
     Ok(())
@@ -127,26 +127,29 @@ fn overlay_object_update_and_delete_shadow_persistent_state() -> Result<()> {
     let state = MoveVMState::new_in_memory()?;
     let object_id = AccountAddress::from_hex_literal("0x1234")?;
     let object_id_hex = kanari_types::object::object_id_for_address(&object_id);
-    let key = format!("object:{object_id_hex}").into_bytes();
     let mut object = StoredObject {
-        id: object_id_hex,
+        id: object_id_hex.clone(),
         owner: object_id,
         owner_kind: ObjectOwnerKind::address_owner(&object_id),
         type_name: "0x2::test::Value".to_string(),
         data: vec![1],
         version: 1,
     };
-    state.store.save(&key, &object)?;
+    state.store.save(&crate::keys::object_versioned_key(&object_id_hex, 1), &object)?;
+    state.store.save(&crate::keys::object_latest_key(&object_id_hex), &1u64)?;
 
     object.data = vec![2];
     object.version = 2;
-    let updated = state.with_state_overlay(Some(Arc::new(BTreeMap::from([(
-        key.clone(),
-        Some(bcs::to_bytes(&object)?),
-    )]))));
+    let updated = state.with_state_overlay(Some(Arc::new(BTreeMap::from([
+        (crate::keys::object_versioned_key(&object_id_hex, 2), Some(bcs::to_bytes(&object)?)),
+        (crate::keys::object_latest_key(&object_id_hex), Some(bcs::to_bytes(&2u64)?)),
+    ]))));
     assert_eq!(updated.try_get_object(&object_id)?, Some(vec![2]));
 
-    let deleted = state.with_state_overlay(Some(Arc::new(BTreeMap::from([(key, None)]))));
+    let deleted = state.with_state_overlay(Some(Arc::new(BTreeMap::from([(
+        crate::keys::object_latest_key(&object_id_hex),
+        None,
+    )]))));
     assert_eq!(deleted.try_get_object(&object_id)?, None);
     assert_eq!(state.try_get_object(&object_id)?, Some(vec![1]));
     Ok(())
@@ -172,8 +175,8 @@ fn get_all_module_ids_derives_from_package_objects_without_persisted_index() -> 
         data: bcs::to_bytes(&package)?,
         version: 1,
     };
-    let key = format!("object:{package_id}").into_bytes();
-    state.store.save(&key, &object)?;
+    state.store.save(&crate::keys::object_versioned_key(&package_id, 1), &object)?;
+    state.store.save(&crate::keys::object_latest_key(&package_id), &1u64)?;
 
     let ids = state.get_all_module_ids()?;
     assert_eq!(ids.len(), 2);
@@ -186,7 +189,10 @@ fn get_all_module_ids_derives_from_package_objects_without_persisted_index() -> 
         move_core_types::identifier::Identifier::new("beta")?,
     )));
 
-    let tombstoned = state.with_state_overlay(Some(Arc::new(BTreeMap::from([(key, None)]))));
+    let tombstoned = state.with_state_overlay(Some(Arc::new(BTreeMap::from([(
+        crate::keys::object_latest_key(&package_id),
+        None,
+    )]))));
     assert!(tombstoned.get_all_module_ids()?.is_empty());
     Ok(())
 }

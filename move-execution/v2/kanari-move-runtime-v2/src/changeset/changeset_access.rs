@@ -1,4 +1,4 @@
-// Copyright (c) KanariNetwork, Inc.
+﻿// Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Deterministic access manifests for conflict validation.
@@ -7,10 +7,9 @@ use crate::changeset::{ChangeSet, StateAccessSet};
 use crate::common::ids::canonical_object_id;
 use crate::storage::object_storage::StoredObject;
 use crate::storage::state_view::VersionDelta;
-use kanari_storage::keys::MODULE_KEY_PREFIX;
 use kanari_system_natives::dynamic_field::dynamic_field_object_id;
 use kanari_types::coin::CoinModule;
-use kanari_types::transaction::ObjectOwnerKind;
+use kanari_types::transaction::{ObjectOwnerKind, ObjectRef};
 use move_core_types::account_address::AccountAddress;
 
 impl ChangeSet {
@@ -32,53 +31,90 @@ impl ChangeSet {
             access.read(untraced_dynamic_field_fence());
         }
 
+        // Declared object refs conflict under their versioned identity
+        // (`object:<id>:<version>`, Sui-style). A bare-ID key is never emitted:
+        // when no version is resolvable the manifest falls back only to a
+        // coarse fail-closed fence (unresolved deletions / dynamic fields).
         for input in &self.input_objects {
-            access.read(Self::object_access_key(&input.object_ref.object_id));
+            access.read(Self::object_access_key_versioned(
+                &input.object_ref.object_id,
+                Self::effective_ref_version(&input.object_ref, input.owner.as_ref()),
+            ));
         }
         for input in &self.shared_inputs {
-            access.read(Self::object_access_key(&input.object_id));
+            access.read(Self::object_access_key_versioned(&input.object_id, input.version));
         }
         for input in &self.immutable_inputs {
-            access.read(Self::object_access_key(&input.object_id));
+            access.read(Self::object_access_key_versioned(&input.object_id, input.version));
         }
         for input in &self.gas_object_refs {
-            access.write(Self::object_access_key(&input.object_id));
+            access.write(Self::object_access_key_versioned(&input.object_id, input.version));
         }
         if let Some(payment) = &self.gas_payment {
             for input in &payment.payment_objects {
-                access.write(Self::object_access_key(&input.object_id));
+                access.write(Self::object_access_key_versioned(&input.object_id, input.version));
             }
         }
-        // Publishing a module mutates the publisher's immutable Package
-        // object. Keep the per-publisher write fence so two module
-        // publishes by the same sender still conflict, but derive it from the
-        // canonical `module:` writes instead of per-address metadata.
-        for (key, value) in &self.move_writes {
-            if value.is_some()
-                && let Some(module_id) = key.strip_prefix(MODULE_KEY_PREFIX)
-                && let Ok(module_id) = std::str::from_utf8(module_id)
-                && let Some((publisher, _)) = module_id.split_once(':')
-            {
-                access.write(format!("owner:{publisher}"));
-            }
+        // Module publishes conflict exactly through their canonical
+        // `module:<publisher>:<name>` write keys (emitted with move_writes
+        // below) and their Package objects (versioned created-object keys
+        // below). No per-publisher fence: publishing different modules by
+        // the same sender touches disjoint state and may run in parallel.
+        // TreasuryCap supply fences are emitted in the created-objects pass
+        // below under the versioned identity of the cap object.
+        // Pre-mutation refs by canonical id, for versioned write keys on
+        // mutated objects: captured previous refs win, then declared refs.
+        let mut known_refs: std::collections::BTreeMap<String, ObjectRef> =
+            std::collections::BTreeMap::new();
+        for (id, object_ref) in &self.previous_object_refs {
+            known_refs
+                .entry(Self::canonicalize_object_id(id))
+                .or_insert_with(|| object_ref.clone());
         }
-        for (_, created) in &self.created_objects {
-            if let Some(token_type) = CoinModule::treasury_cap_token_type(&created.type_name) {
-                // Supply authority is the canonical `TreasuryCap<T>` object.
-                // Fence its deterministic object id so concurrent caps for the
-                // same token still conflict, without any scalar supply key.
-                access.write(Self::object_access_key(&CoinModule::treasury_cap_object_id(
-                    &token_type,
-                )));
-            }
+        for object_ref in self
+            .input_objects
+            .iter()
+            .map(|input| &input.object_ref)
+            .chain(self.shared_inputs.iter())
+            .chain(self.immutable_inputs.iter())
+            .chain(self.gas_object_refs.iter())
+            .chain(
+                self.gas_payment
+                    .as_ref()
+                    .map(|payment| payment.payment_objects.iter())
+                    .into_iter()
+                    .flatten(),
+            )
+        {
+            known_refs
+                .entry(Self::canonicalize_object_id(&object_ref.object_id))
+                .or_insert_with(|| object_ref.clone());
         }
+
         for (object_id, created) in &self.created_objects {
-            access.write(Self::object_access_key(object_id));
+            let canonical_id = Self::canonicalize_object_id(object_id);
+            let write_version = known_refs
+                .get(&canonical_id)
+                .map(|previous| Self::effective_ref_version(previous, Some(&created.owner_kind)))
+                .unwrap_or_else(|| {
+                    Self::effective_version(created.initial_version(), Some(&created.owner_kind))
+                });
+            access.write(Self::object_access_key_versioned(object_id, write_version));
+            if let Some(token_type) = CoinModule::treasury_cap_token_type(&created.type_name) {
+                // Supply authority is the canonical `TreasuryCap<T>` object:
+                // fence its deterministic id under the versioned identity so
+                // concurrent caps for the same token conflict.
+                access.write(Self::object_access_key_versioned(
+                    &CoinModule::treasury_cap_object_id(&token_type),
+                    write_version,
+                ));
+            }
             if matches!(
                 created.owner_kind,
                 kanari_types::transaction::ObjectOwnerKind::AddressOwner(_)
             ) {
-                access.write(format!("owner:{}", created.owner.to_hex_literal()).into_bytes());
+                access
+                    .write(crate::common::keys::owner_access_key(&created.owner.to_hex_literal()));
             }
             // Object-owned children are maintained in the `owned_by_object`
             // index, which apply updates in the state overlay rather than the
@@ -92,18 +128,59 @@ impl ChangeSet {
                 access.write(crate::common::keys::object_owned_objects_key(&parent_addr));
             }
         }
-        // The parent of a deleted object is not recorded in the changeset, so
-        // deletions publish a coarse fence that any child enumeration reads.
-        // Address-owned deletions also mutate the owner index.
+        // Deletions mutate their owner/parent index. When execution captured
+        // the exact index key per deleted object, emit only those keys;
+        // otherwise fall back to the coarse fences any child/owner
+        // enumeration reads (fail-closed).
         if !self.deleted_objects.is_empty() {
-            access.write(object_owned_children_fence());
-            access.write(b"owner_index".to_vec());
+            let mut all_covered = true;
+            for object_id in &self.deleted_objects {
+                let canonical = Self::canonicalize_object_id(object_id);
+                match self
+                    .deleted_object_index_keys
+                    .iter()
+                    .find(|(id, _)| Self::canonicalize_object_id(id) == canonical)
+                {
+                    Some((_, Some(key))) => access.write(key.clone()),
+                    Some((_, None)) => {}
+                    None => all_covered = false,
+                }
+            }
+            if !all_covered {
+                access.write(object_owned_children_fence());
+                access.write(crate::common::keys::OWNER_INDEX_KEY.to_vec());
+            }
         }
         for object_id in &self.deleted_objects {
-            access.write(Self::object_access_key(object_id));
+            if let Some(object_ref) = self.deleted_object_ref(object_id) {
+                access.write(Self::object_access_key_versioned(
+                    &object_ref.object_id,
+                    object_ref.version,
+                ));
+            } else {
+                // Fail-closed: a deletion whose version no source resolved keeps
+                // a coarse fence so it still conflicts conservatively.
+                access.write(crate::common::keys::DELETE_MISSING_VERSION_FENCE.to_vec());
+            }
         }
         for change in &self.explicit_object_changes {
-            access.write(Self::object_access_key(&change.object_ref.object_id));
+            // A mutated object's conflict identity is the version it was read
+            // at (its previous ref), not the version it commits as; created
+            // objects conflict at their initial version.
+            let (ref_id, ref_version) = match &change.previous_object_ref {
+                Some(previous) => (
+                    previous.object_id.as_str(),
+                    Self::effective_ref_version(
+                        previous,
+                        change.previous_owner.as_ref().or(change.owner.as_ref()),
+                    ),
+                ),
+                None => (
+                    change.object_ref.object_id.as_str(),
+                    Self::effective_ref_version(&change.object_ref, change.owner.as_ref()),
+                ),
+            };
+            access.write(Self::object_access_key_versioned(ref_id, ref_version));
         }
         // An untraced writer still publishes the coarse write fence,
         // but only when it actually writes a dynamic field. Read-only changesets
@@ -114,28 +191,26 @@ impl ChangeSet {
             access.write(untraced_dynamic_field_fence());
         }
         for field in &self.added_dynamic_fields {
-            access.writes.extend(Self::dynamic_field_access_key(
+            let version = field.field_object_version.or_else(|| {
+                field.field_object_id().and_then(|id| self.resolve_object_version_hint(&id))
+            });
+            Self::add_dynamic_field_access(
+                &mut access,
+                field.field_object_id(),
+                version,
                 &field.parent_id,
-                &field.name_type,
-                &field.name_bytes,
-            ));
-            if let Some(parent) = canonical_object_id(&field.parent_id)
-                && let Ok(parent_addr) = AccountAddress::from_hex_literal(&parent)
-            {
-                access.write(crate::common::keys::object_owned_objects_key(&parent_addr));
-            }
+            );
         }
         for field in &self.removed_dynamic_fields {
-            access.writes.extend(Self::dynamic_field_access_key(
+            let version = field.field_object_version.or_else(|| {
+                field.field_object_id().and_then(|id| self.resolve_object_version_hint(&id))
+            });
+            Self::add_dynamic_field_access(
+                &mut access,
+                field.field_object_id(),
+                version,
                 &field.parent_id,
-                &field.name_type,
-                &field.name_bytes,
-            ));
-            if let Some(parent) = canonical_object_id(&field.parent_id)
-                && let Ok(parent_addr) = AccountAddress::from_hex_literal(&parent)
-            {
-                access.write(crate::common::keys::object_owned_objects_key(&parent_addr));
-            }
+            );
         }
         for key in self.move_writes.keys() {
             access.write(key.clone());
@@ -170,12 +245,23 @@ impl ChangeSet {
             let version = created.initial_version();
             let stored = created.to_stored_object(&canonical, version);
             if let Ok(bytes) = bcs::to_bytes(&stored) {
-                delta.insert(crate::common::keys::object_key(&canonical), Some(Some(bytes)));
+                delta.insert(
+                    crate::common::keys::object_versioned_key(&canonical, version),
+                    Some(Some(bytes)),
+                );
+                if let Ok(pointer) = bcs::to_bytes(&version) {
+                    delta.insert(
+                        crate::common::keys::object_latest_key(&canonical),
+                        Some(Some(pointer)),
+                    );
+                }
             }
         }
         for object_id in &self.deleted_objects {
             if let Some(canonical) = canonical_object_id(object_id) {
-                delta.insert(crate::common::keys::object_key(&canonical), Some(None));
+                // Pointer tombstone: the historical versioned entry stays,
+                // latest-pointer readers observe the object as deleted.
+                delta.insert(crate::common::keys::object_latest_key(&canonical), Some(None));
             }
         }
         for field in &self.added_dynamic_fields {
@@ -183,6 +269,12 @@ impl ChangeSet {
                 && let Ok(bytes) = bcs::to_bytes(&stored)
             {
                 delta.insert(key, Some(Some(bytes)));
+                if let Ok(pointer) = bcs::to_bytes(&stored.version) {
+                    delta.insert(
+                        crate::common::keys::object_latest_key(&stored.id),
+                        Some(Some(pointer)),
+                    );
+                }
             }
         }
         for field in &self.removed_dynamic_fields {
@@ -190,7 +282,7 @@ impl ChangeSet {
                 continue;
             };
             let field_id = dynamic_field_object_id(&parent_id, &field.name_type, &field.name_bytes);
-            delta.insert(crate::common::keys::object_key(&field_id), Some(None));
+            delta.insert(crate::common::keys::object_latest_key(&field_id), Some(None));
 
             // Dynamic object field removal must also tombstone the materialized
             // child object. Runtime captures removal value bytes; if unavailable,
@@ -206,7 +298,7 @@ impl ChangeSet {
                     canonical_object_id(id).map(|canonical| canonical == child_id).unwrap_or(false)
                 });
                 if !transferred {
-                    delta.insert(crate::common::keys::object_key(&child_id), Some(None));
+                    delta.insert(crate::common::keys::object_latest_key(&child_id), Some(None));
                 }
             }
         }
@@ -230,19 +322,103 @@ impl ChangeSet {
         crate::common::ids::canonical_object_id_lenient(object_id)
     }
 
-    /// Deterministic-access key for one object record.
-    pub(crate) fn object_access_key(object_id: &str) -> String {
-        format!("object:{}", Self::canonicalize_object_id(object_id))
+    /// Versioned deterministic-access key (`object:<id>:<version>`), the
+    /// Sui-style conflict identity for a declared object reference. Shared
+    /// objects key on their stable initial shared version (see
+    /// [`Self::effective_version`]); all other objects key on the version
+    /// they were read at.
+    pub(crate) fn object_access_key_versioned(object_id: &str, version: u64) -> String {
+        format!("object:{}:{}", Self::canonicalize_object_id(object_id), version)
     }
 
-    /// Deterministic access key for the canonical live dynamic-field object.
-    pub(crate) fn dynamic_field_access_key(
+    /// Access writes for one dynamic-field add/remove: the field object's
+    /// store keys (traced readers record the latest pointer, then the
+    /// versioned entry), its versioned access identity when the version is
+    /// known, and the parent's owned-children index key. Unknown version
+    /// fails closed to the coarse fence (never a bare-id fallback).
+    fn add_dynamic_field_access(
+        access: &mut StateAccessSet,
+        field_id: Option<String>,
+        version: Option<u64>,
         parent_id: &str,
-        name_type: &str,
-        name: &[u8],
-    ) -> Vec<Vec<u8>> {
-        let field_id = dynamic_field_object_id(parent_id, name_type, name);
-        vec![Self::object_access_key(&field_id).into_bytes()]
+    ) {
+        match (field_id.as_deref(), version) {
+            (Some(field_id), Some(version)) => {
+                access.write(crate::common::keys::object_latest_key(field_id));
+                access.write(Self::object_access_key_versioned(field_id, version));
+                access.write(crate::common::keys::object_versioned_key(field_id, version));
+            }
+            (Some(field_id), None) => {
+                access.write(crate::common::keys::object_latest_key(field_id));
+                access.write(crate::common::keys::DYNAMIC_FIELD_MISSING_VERSION_FENCE.to_vec());
+            }
+            (None, _) => {
+                access.write(crate::common::keys::DYNAMIC_FIELD_MISSING_VERSION_FENCE.to_vec());
+            }
+        }
+        if let Some(parent) = canonical_object_id(parent_id)
+            && let Ok(parent_addr) = AccountAddress::from_hex_literal(&parent)
+        {
+            access.write(crate::common::keys::object_owned_objects_key(&parent_addr));
+        }
+    }
+
+    /// Resolve a best-known version for an object id from this changeset's
+    /// own refs (previous/created/input/gas/shared/immutable). Used to
+    /// tighten dynamic-field access when a field struct omitted its version.
+    fn resolve_object_version_hint(&self, object_id: &str) -> Option<u64> {
+        let canonical = canonical_object_id(object_id)?;
+        if let Some(prev) = self.previous_object_refs.get(&canonical) {
+            let owner_kind = self
+                .explicit_object_changes
+                .iter()
+                .find(|c| {
+                    canonical_object_id(&c.object_ref.object_id).as_deref()
+                        == Some(canonical.as_str())
+                })
+                .and_then(|c| c.previous_owner.as_ref().or(c.owner.as_ref()));
+            return Some(Self::effective_ref_version(prev, owner_kind));
+        }
+        if let Some((_, created)) = self
+            .created_objects
+            .iter()
+            .find(|(id, _)| canonical_object_id(id).as_deref() == Some(canonical.as_str()))
+        {
+            return Some(created.initial_version());
+        }
+        for input in &self.input_objects {
+            if canonical_object_id(&input.object_ref.object_id).as_deref()
+                == Some(canonical.as_str())
+            {
+                return Some(Self::effective_ref_version(&input.object_ref, input.owner.as_ref()));
+            }
+        }
+        for input in &self.shared_inputs {
+            if canonical_object_id(&input.object_id).as_deref() == Some(canonical.as_str()) {
+                return Some(input.version);
+            }
+        }
+        for input in &self.immutable_inputs {
+            if canonical_object_id(&input.object_id).as_deref() == Some(canonical.as_str()) {
+                return Some(input.version);
+            }
+        }
+        None
+    }
+
+    /// The version under which a ref conflicts: a shared object's stable
+    /// initial shared version when its owner kind declares one, otherwise
+    /// the ref's own version.
+    pub(crate) fn effective_version(version: u64, owner_kind: Option<&ObjectOwnerKind>) -> u64 {
+        owner_kind.and_then(ObjectOwnerKind::initial_shared_version).unwrap_or(version)
+    }
+
+    /// [`Self::effective_version`] for a full object reference.
+    pub(crate) fn effective_ref_version(
+        object_ref: &ObjectRef,
+        owner_kind: Option<&ObjectOwnerKind>,
+    ) -> u64 {
+        Self::effective_version(object_ref.version, owner_kind)
     }
 }
 
@@ -250,14 +426,14 @@ impl ChangeSet {
 /// derived from the changeset (deletions). Any child enumeration reads it.
 #[must_use]
 pub fn object_owned_children_fence() -> Vec<u8> {
-    b"object_owned_children:*".to_vec()
+    crate::common::keys::OBJECT_OWNED_CHILDREN_FENCE.to_vec()
 }
 
 /// Coarse read/write fence used only for executions that cannot trace dynamic-field
 /// reads (publish/init sessions, deserialized metadata).
 #[must_use]
 pub fn untraced_dynamic_field_fence() -> Vec<u8> {
-    b"dynamic_field:*".to_vec()
+    crate::common::keys::UNTRACED_DYNAMIC_FIELD_FENCE.to_vec()
 }
 
 /// Derive access manifests for a whole batch and add the writer side of the
@@ -322,91 +498,10 @@ fn speculative_dynamic_field_object(
         data,
         version: 1,
     };
-    Some((crate::common::keys::object_key(&field_id), object))
+    let version = object.version;
+    Some((crate::common::keys::object_versioned_key(&field_id, version), object))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::changeset::{ChangeSet, DynamicFieldRemoval};
-
-    #[test]
-    fn speculative_delta_tombstones_dof_child_on_removal() {
-        let parent_id =
-            "0x0000000000000000000000000000000000000000000000000000000000000002".to_string();
-        let name_type = "0x2::dynamic_object_field::Wrapper<u64>".to_string();
-        let name_bytes = vec![7u8];
-        let mut child_uid = [0u8; 32];
-        child_uid[31] = 0x44;
-        let child_addr = AccountAddress::new(child_uid);
-        let child_id =
-            kanari_types::object::canonical_object_id(&child_addr.to_hex_literal()).unwrap();
-        let mut value_bytes = child_addr.as_ref().to_vec();
-        value_bytes.extend_from_slice(&[1, 2, 3]);
-
-        let mut cs = ChangeSet::default();
-        cs.removed_dynamic_fields.push(DynamicFieldRemoval {
-            parent_id: parent_id.clone(),
-            name_bytes: name_bytes.clone(),
-            name_type: name_type.clone(),
-            value_type: Some("0x2::coin::Coin<u64>".to_string()),
-            value_bytes: Some(value_bytes),
-        });
-
-        let delta = cs.speculative_version_delta();
-        let field_id = dynamic_field_object_id(&parent_id, &name_type, &name_bytes);
-        let field_key = crate::common::keys::object_key(&field_id);
-        let child_key = crate::common::keys::object_key(&child_id);
-        assert_eq!(delta.get(&field_key), Some(&Some(None)));
-        assert_eq!(delta.get(&child_key), Some(&Some(None)));
-    }
-
-    #[test]
-    fn speculative_delta_keeps_dof_child_transferred_out() {
-        use kanari_types::transaction::ObjectOwnerKind;
-
-        let parent_id =
-            "0x0000000000000000000000000000000000000000000000000000000000000002".to_string();
-        let name_type = "0x2::dynamic_object_field::Wrapper<u64>".to_string();
-        let name_bytes = vec![7u8];
-        let child_addr = AccountAddress::new([0x44; 32]);
-        let child_id =
-            kanari_types::object::canonical_object_id(&child_addr.to_hex_literal()).unwrap();
-        let mut value_bytes = child_addr.as_ref().to_vec();
-        value_bytes.extend_from_slice(&[1, 2, 3]);
-
-        let mut cs = ChangeSet::default();
-        cs.removed_dynamic_fields.push(DynamicFieldRemoval {
-            parent_id: parent_id.clone(),
-            name_bytes: name_bytes.clone(),
-            name_type: name_type.clone(),
-            value_type: Some("0x2::coin::Coin<u64>".to_string()),
-            value_bytes: Some(value_bytes.clone()),
-        });
-        // The returned child is transferred out in the same changeset.
-        let recipient = AccountAddress::new([0x55; 32]);
-        cs.created_objects.push((
-            child_id.clone(),
-            crate::changeset::CreatedObject {
-                owner: recipient,
-                owner_kind: ObjectOwnerKind::address_owner(&recipient),
-                uid: None,
-                id: None,
-                type_name: "0x2::coin::Coin<u64>".to_string(),
-                data: value_bytes,
-                version: 2,
-            },
-        ));
-
-        let delta = cs.speculative_version_delta();
-        let field_id = dynamic_field_object_id(&parent_id, &name_type, &name_bytes);
-        let field_key = crate::common::keys::object_key(&field_id);
-        let child_key = crate::common::keys::object_key(&child_id);
-        assert_eq!(delta.get(&field_key), Some(&Some(None)));
-        assert!(
-            matches!(delta.get(&child_key), Some(Some(Some(_)))),
-            "transferred child must stay written, not tombstoned: {:?}",
-            delta.get(&child_key)
-        );
-    }
-}
+#[path = "changeset_access_tests.rs"]
+mod tests;

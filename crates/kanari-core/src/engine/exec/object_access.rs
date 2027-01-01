@@ -37,7 +37,7 @@ impl super::BlockchainEngine {
         let state_arc = Arc::new(RwLock::new(state_snapshot));
 
         if let Some(ts) = timestamp {
-            self.apply_system_prologue_to_state(&state_arc, ts, false)?;
+            self.apply_system_prologue_to_state(&state_arc, ts)?;
         }
 
         let mut effects = Vec::with_capacity(transactions.len());

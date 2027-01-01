@@ -24,6 +24,35 @@ pub fn object_key(id: &str) -> Vec<u8> {
     key
 }
 
+/// Prefix of the additive immutable version-history records
+/// (`objectv:<id>:<version_be>`). These entries are written alongside the
+/// canonical `object:<id>` record in the same commit batch; the canonical
+/// record remains the sole state-root authority, so history entries use a
+/// distinct prefix that root collection and live-object scans never mistake
+/// for a current object.
+pub const OBJECT_VERSIONED_KEY_PREFIX: &[u8] = b"objectv:";
+
+/// Prefix of the latest-version pointer (`object_latest:<id>`, BCS `u64`).
+/// Deleted together with the canonical record on delete; history entries are
+/// retained.
+pub const OBJECT_LATEST_KEY_PREFIX: &[u8] = b"object_latest:";
+
+#[must_use]
+pub fn object_versioned_key(id: &str, version: u64) -> Vec<u8> {
+    let mut key = OBJECT_VERSIONED_KEY_PREFIX.to_vec();
+    key.extend_from_slice(id.as_bytes());
+    key.push(b':');
+    key.extend_from_slice(&version.to_be_bytes());
+    key
+}
+
+#[must_use]
+pub fn object_latest_key(id: &str) -> Vec<u8> {
+    let mut key = OBJECT_LATEST_KEY_PREFIX.to_vec();
+    key.extend_from_slice(id.as_bytes());
+    key
+}
+
 #[must_use]
 pub fn module_key(address: &AccountAddress, module_name: &str) -> String {
     format!("{}{}:{}", MODULE_KEY_PREFIX_STR, address.to_hex_literal(), module_name)
@@ -72,33 +101,39 @@ pub fn owned_index_key(owner: &AccountAddress, owner_kind: &ObjectOwnerKind) -> 
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn address_and_object_indexes_never_share_a_key() {
-        let owner = AccountAddress::new([7; 32]);
-        let address_key =
-            owned_index_key(&owner, &ObjectOwnerKind::AddressOwner(owner.to_hex_literal()))
-                .expect("address owner has an index");
-        let object_key =
-            owned_index_key(&owner, &ObjectOwnerKind::object_owner(owner.to_hex_literal()))
-                .expect("object owner has an index");
-        assert_ne!(address_key, object_key);
-    }
-
-    #[test]
-    fn immutable_objects_are_indexed_under_their_owner_like_the_runtime() {
-        let owner = AccountAddress::new([9; 32]);
-        assert_eq!(
-            owned_index_key(&owner, &ObjectOwnerKind::Immutable),
-            Some(owned_objects_key(&owner)),
-            "must match the runtime's Sui-style immutable ownership indexing"
-        );
-        assert_eq!(
-            owned_index_key(&owner, &ObjectOwnerKind::Shared { initial_shared_version: 1 }),
-            None
-        );
-    }
+/// Parse `object_latest:<id>` -> canonical object id.
+#[must_use]
+pub fn parse_object_latest_key(key: &[u8]) -> Option<String> {
+    let raw = key.strip_prefix(OBJECT_LATEST_KEY_PREFIX)?;
+    let raw = std::str::from_utf8(raw).ok()?;
+    kanari_types::object::canonical_object_id(raw)
 }
+
+/// Parse `objectv:<id>:<version_be>` -> (canonical object id, version).
+#[must_use]
+pub fn parse_object_versioned_key(key: &[u8]) -> Option<(String, u64)> {
+    let rest = key.strip_prefix(OBJECT_VERSIONED_KEY_PREFIX)?;
+    // Fixed suffix layout: ':' + 8-byte BE version are always the last 9
+    // bytes. Searching backwards for ':' would mis-split whenever a version
+    // byte equals b':' (e.g. version 58 == 0x3A), hiding that blob.
+    if rest.len() < 9 {
+        return None;
+    }
+    let (raw_id, ver_bytes) = rest.split_at(rest.len() - 8);
+    if !raw_id.ends_with(b":") {
+        return None;
+    }
+    let raw_id = std::str::from_utf8(&raw_id[..raw_id.len() - 1]).ok()?;
+    let id = kanari_types::object::canonical_object_id(raw_id)?;
+    let ver_arr = <[u8; 8]>::try_from(ver_bytes).ok()?;
+    Some((id, u64::from_be_bytes(ver_arr)))
+}
+
+#[must_use]
+pub fn is_object_key_family(key: &[u8]) -> bool {
+    key.starts_with(OBJECT_VERSIONED_KEY_PREFIX) || key.starts_with(OBJECT_LATEST_KEY_PREFIX)
+}
+
+#[cfg(test)]
+#[path = "keys_tests.rs"]
+mod tests;

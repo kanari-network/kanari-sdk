@@ -112,6 +112,9 @@ pub struct DynamicFieldWrite {
     pub name_type: String,
     pub value_type: String,
     pub value_bytes: Vec<u8>,
+    /// In-memory only: resolved field-object version for versioned conflict refs.
+    #[serde(default, skip)]
+    pub field_object_version: Option<u64>,
 }
 
 impl DynamicFieldWrite {
@@ -186,6 +189,9 @@ pub struct DynamicFieldRemoval {
     /// In-memory only: removal-time serialized value bytes (used for DOF child cleanup).
     #[serde(default, skip)]
     pub value_bytes: Option<Vec<u8>>,
+    /// In-memory only: resolved field-object version for versioned conflict refs.
+    #[serde(default, skip)]
+    pub field_object_version: Option<u64>,
 }
 
 impl DynamicFieldRemoval {
@@ -322,6 +328,23 @@ pub struct ChangeSet {
     /// metadata like `consumed_objects`.
     #[serde(skip)]
     pub settled_gas_objects: BTreeSet<String>,
+    /// Full refs observed for objects deleted by this changeset.
+    /// Execution-only metadata like `previous_object_refs`: `serde(skip)`
+    /// keeps the BCS layout unchanged (a trailing defaulted field still
+    /// fails BCS decoding at EOF), and deserialized changesets fall back to
+    /// `previous_object_refs` / explicit deleted changes for the same refs.
+    /// Empty when no source resolved a deleted object's version.
+    #[serde(skip)]
+    pub deleted_object_refs: Vec<ObjectRef>,
+    /// Per-deletion index write keys captured at execution time:
+    /// `(canonical deleted id, Some(access write key))` for the owner/parent
+    /// index the deletion mutates, or `(id, None)` when the deletion mutates
+    /// no owner/child index (shared objects). When every deletion in a
+    /// changeset has an entry here, the access manifest emits these exact
+    /// keys instead of the coarse global owner/children fences.
+    /// Execution-only metadata like `deleted_object_refs`.
+    #[serde(skip)]
+    pub deleted_object_index_keys: Vec<(String, Option<Vec<u8>>)>,
 }
 
 impl ChangeSet {
@@ -351,6 +374,8 @@ impl ChangeSet {
             return_values: Vec::new(),
             return_value_elements: Vec::new(),
             settled_gas_objects: BTreeSet::new(),
+            deleted_object_refs: Vec::new(),
+            deleted_object_index_keys: Vec::new(),
         }
     }
 
@@ -379,6 +404,8 @@ impl ChangeSet {
             && self.gas_object_refs.is_empty()
             && self.created_objects.is_empty()
             && self.deleted_objects.is_empty()
+            && self.deleted_object_refs.is_empty()
+            && self.deleted_object_index_keys.is_empty()
             && self.explicit_object_changes.is_empty()
             && self.added_dynamic_fields.is_empty()
             && self.removed_dynamic_fields.is_empty()

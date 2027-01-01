@@ -103,7 +103,7 @@ libp2p-tcp = { version = "0.45.0", features = ["tokio"] }
 libp2p-yamux = "0.48.0"
 
 ## HTTP/Web APIs
-reqwest = { version = "0.13.5", features = ["json"] }
+reqwest = { version = "0.13.6", features = ["json"] }
 axum = "0.8.9"
 tower-http = { version = "0.7.1", features = ["cors", "limit", "timeout"] }
 tower = { version = "0.5.3", features = ["limit", "util"] }
@@ -112,7 +112,7 @@ tower = { version = "0.5.3", features = ["limit", "util"] }
 # Serialization & Data Formats
 # ============================================================================
 serde = { version = "1.0.230", default-features = true, features = ["rc"] }
-serde_json = { version = "1.0.157", default-features = true }
+serde_json = { version = "1.0.158", default-features = true }
 serde_yaml = { version = "0.9.34", default-features = true }
 toml = { version = "1.2.3", default-features = true }
 
@@ -165,19 +165,19 @@ vstd = "=0.0.0-2026-12-13-1030"                                                 
 # Database & Persistent Storage
 # ============================================================================
 rocksdb = "0.25.0"                                                                  # High-performance embedded DB
-zstd = "0.14.5"                                                                     # Compression for storage/network
+zstd = "0.14.6"                                                                     # Compression for storage/network
 
 # ============================================================================
 # Caching & Performance Optimization
 # ============================================================================
-lru = "0.19.3"                                                                      # LRU cache
+lru = "0.19.4"                                                                      # LRU cache
 ahash = "0.8.17"                                                                    # Fast non-cryptographic hasher
 
 # ============================================================================
 # Error Handling & Result Types
 # ============================================================================
 anyhow = "1.0.105"
-thiserror = { version = "2.0.27", default-features = true }
+thiserror = { version = "2.0.28", default-features = true }
 better_any = { version = "0.2.1", features = ["derive"] }
 
 # ============================================================================
@@ -251,12 +251,12 @@ rusqlite = { version = "0.44.0", features = ["bundled", "chrono", "serde_json"] 
 # ============================================================================
 proc-macro2 = "1.0.113"
 quote = "1.0.47"
-syn = { version = "3.0.12", features = ["full"] }
+syn = { version = "3.0.14", features = ["full"] }
 
 # ============================================================================
 # Miscellaneous Utilities
 # ============================================================================
-uniffi = { version = "0.33.0" }
+uniffi = { version = "0.32.2" }
 
 # ============================================================================
 # Move LSP (kanari-move-analyzer)

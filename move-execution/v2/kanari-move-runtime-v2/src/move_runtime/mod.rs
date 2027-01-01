@@ -77,6 +77,14 @@ pub struct MoveRuntime {
     pub(crate) all_natives: Arc<NativeFunctionTable>,
     pub(crate) resolver: KanariMoveResolver,
     pub(crate) state: MoveVMState,
+    /// Lazily-created, reused commit handle for the standalone persistence
+    /// boundary (`persist_runtime_state = true` outside the engine). The
+    /// engine path never touches this: it owns its own `StateManager` and
+    /// commits at checkpoint boundaries. Reusing one handle means the
+    /// expensive startup maintenance (genesis evidence, index rebuild,
+    /// retention GC, supply scan) runs at most once per runtime instead of
+    /// on every transaction.
+    pub(crate) standalone_state: Arc<Mutex<Option<StateManager>>>,
     pub(crate) published_modules: Arc<RwLock<HashSet<ModuleId>>>,
     pub(crate) object_storage: Arc<dyn ObjectStore>,
     // Cache parsed type tags to avoid repeated string parsing.
@@ -163,15 +171,96 @@ impl SessionNativeOutputs {
         }
     }
 
+    /// Resolve the full ref for a deleted object from every source already
+    /// in scope at effect time, in authority order: an explicit native
+    /// version, refs captured during loading, declared transaction refs
+    /// recorded on the changeset, the execution state view (the same
+    /// canonical record apply will load), and finally a same-transaction
+    /// creation. Returns `None` only when no source knows the object, in
+    /// which case callers keep the bare-ID deletion (and its coarse fences).
+    fn resolve_deleted_ref(
+        cs: &ChangeSet,
+        object_id: &str,
+        native_version: Option<u64>,
+        state_view: Option<&crate::StateViewRef>,
+    ) -> Option<ObjectRef> {
+        let canonical_id = ChangeSet::canonicalize_object_id(object_id);
+        let from_declared = |object_ref: &ObjectRef| {
+            ChangeSet::canonicalize_object_id(&object_ref.object_id) == canonical_id
+        };
+        let known: Option<ObjectRef> = cs
+            .deleted_object_ref(&canonical_id)
+            .cloned()
+            .or_else(|| {
+                cs.input_objects
+                    .iter()
+                    .map(|input| &input.object_ref)
+                    .chain(cs.shared_inputs.iter())
+                    .chain(cs.immutable_inputs.iter())
+                    .chain(cs.gas_object_refs.iter())
+                    .chain(
+                        cs.gas_payment
+                            .as_ref()
+                            .map(|payment| payment.payment_objects.iter())
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .find(|object_ref| from_declared(object_ref))
+                    .cloned()
+            })
+            .or_else(|| {
+                state_view.and_then(|view| {
+                    // Versioned pointer+entry only.
+                    let version =
+                        match view.get(&crate::common::keys::object_latest_key(&canonical_id)) {
+                            Some(Some(bytes)) => bcs::from_bytes::<u64>(&bytes).ok(),
+                            Some(None) => return None,
+                            None => None,
+                        };
+                    let version = version?;
+                    let bytes = match view
+                        .get(&crate::common::keys::object_versioned_key(&canonical_id, version))
+                    {
+                        Some(Some(bytes)) => bytes,
+                        _ => return None,
+                    };
+                    bcs::from_bytes::<StoredObject>(&bytes).ok().map(|stored| {
+                        ObjectRef::new(canonical_id.clone(), stored.version, stored.digest())
+                    })
+                })
+            })
+            .or_else(|| {
+                cs.created_objects
+                    .iter()
+                    .find(|(created_id, _)| {
+                        ChangeSet::canonicalize_object_id(created_id) == canonical_id
+                    })
+                    .map(|(created_id, created)| created.object_ref(created_id))
+            });
+
+        match (native_version, known) {
+            (Some(version), Some(mut object_ref)) => {
+                object_ref.object_id = canonical_id;
+                object_ref.version = version;
+                Some(object_ref)
+            }
+            (Some(version), None) => Some(ObjectRef::new(canonical_id, version, String::new())),
+            (None, known) => known,
+        }
+    }
+
     /// Record events, deletions and dynamic-field ops into the changeset.
     ///
-    /// These three carry no ownership or version resolution, so they translate
-    /// one-to-one and are safe to apply in any order.
+    /// Deletions are enriched with the full object ref observed before
+    /// deletion whenever a source in scope knows it (see
+    /// [`Self::resolve_deleted_ref`]); unresolved deletions keep the bare-ID
+    /// form and its conservative access fences.
     fn apply_simple_effects(
         cs: &mut ChangeSet,
         events: Vec<CapturedEvent>,
         deleted: Vec<DeletedObject>,
         dynamic_fields: Vec<DynamicFieldOp>,
+        state_view: Option<&crate::StateViewRef>,
     ) {
         for ev in events {
             cs.add_event(Event {
@@ -181,8 +270,19 @@ impl SessionNativeOutputs {
                 event_data: ev.event_data,
             });
         }
-        for deleted in deleted {
-            cs.add_deleted_object(deleted.object_id);
+        // Resolve every deletion before mutating `cs`, so resolution reads
+        // the pre-deletion changeset/view state.
+        let resolved_deleted: Vec<Option<ObjectRef>> = deleted
+            .iter()
+            .map(|deleted| {
+                Self::resolve_deleted_ref(cs, &deleted.object_id, deleted.version, state_view)
+            })
+            .collect();
+        for (deleted, resolved) in deleted.into_iter().zip(resolved_deleted) {
+            match resolved {
+                Some(object_ref) => cs.add_deleted_object_ref(object_ref),
+                None => cs.add_deleted_object(deleted.object_id),
+            }
         }
         for op in dynamic_fields {
             match op {
@@ -206,13 +306,47 @@ impl SessionNativeOutputs {
                         cs.created_objects.retain(|(id, _)| id != &child_id);
                         cs.created_objects.push((child_id.clone(), child));
                         cs.deleted_objects.retain(|d| d != &child_id);
+                        cs.deleted_object_refs
+                            .retain(|object_ref| object_ref.object_id != child_id);
                     }
+                    let field_object_version = crate::common::ids::canonical_object_id(&object_id)
+                        .and_then(|parent| {
+                            let field_id =
+                                kanari_system_natives::dynamic_field::dynamic_field_object_id(
+                                    &parent,
+                                    &name_type,
+                                    &name_bytes,
+                                );
+                            cs.created_objects
+                                .iter()
+                                .find(|(id, _)| {
+                                    crate::common::ids::canonical_object_id(id).as_deref()
+                                        == Some(field_id.as_str())
+                                })
+                                .map(|(_, obj)| obj.initial_version())
+                                .or_else(|| {
+                                    cs.previous_object_refs.get(&field_id).map(|r| r.version)
+                                })
+                                .or_else(|| {
+                                    state_view.as_ref().and_then(|view| {
+                                        match view
+                                            .get(&crate::common::keys::object_latest_key(&field_id))
+                                        {
+                                            Some(Some(bytes)) => {
+                                                bcs::from_bytes::<u64>(&bytes).ok()
+                                            }
+                                            _ => None,
+                                        }
+                                    })
+                                })
+                        });
                     cs.added_dynamic_fields.push(crate::changeset::DynamicFieldWrite {
                         parent_id: object_id,
                         name_bytes,
                         name_type,
                         value_type,
                         value_bytes,
+                        field_object_version,
                     });
                 }
                 DynamicFieldOp::Remove {
@@ -239,16 +373,30 @@ impl SessionNativeOutputs {
                                 .unwrap_or(false)
                         });
                         if !transferred {
-                            cs.deleted_objects.retain(|id| id != &child_id);
-                            cs.deleted_objects.push(child_id);
+                            match Self::resolve_deleted_ref(cs, &child_id, None, state_view) {
+                                Some(object_ref) => cs.add_deleted_object_ref(object_ref),
+                                None => cs.add_deleted_object(child_id),
+                            }
                         }
                     }
+                    let field_object_version = crate::common::ids::canonical_object_id(&object_id)
+                        .and_then(|parent| {
+                            let field_id =
+                                kanari_system_natives::dynamic_field::dynamic_field_object_id(
+                                    &parent,
+                                    &name_type,
+                                    &name_bytes,
+                                );
+                            Self::resolve_deleted_ref(cs, &field_id, None, state_view)
+                                .map(|object_ref| object_ref.version)
+                        });
                     cs.removed_dynamic_fields.push(crate::changeset::DynamicFieldRemoval {
                         parent_id: object_id,
                         name_bytes,
                         name_type,
                         value_type,
                         value_bytes,
+                        field_object_version,
                     });
                 }
             }

@@ -143,7 +143,7 @@ pub fn execute_transaction_to_changeset(
 
     match tx {
         Transaction::PublishModule { sender, module_bytes, .. } => {
-            match runtime.publish_module_with_context_and_persistence(
+            match runtime.publish_module_with_context_and_persistence_and_view(
                 module_bytes.clone(),
                 KanariAddress::parse_to_account_address(sender)?,
                 Some((tx.gas_limit(), unit_price)),
@@ -151,6 +151,7 @@ pub fn execute_transaction_to_changeset(
                 Some(tx.hash()),
                 persist_runtime_state,
                 epoch,
+                execution_view.clone(),
             ) {
                 Ok(move_cs) => changeset.merge(move_cs),
                 Err(e) => {
@@ -167,6 +168,7 @@ pub fn execute_transaction_to_changeset(
                 Some(tx.hash()),
                 persist_runtime_state,
                 epoch,
+                execution_view.clone(),
             ) {
                 Ok(move_cs) => changeset.merge(move_cs),
                 Err(e) => {

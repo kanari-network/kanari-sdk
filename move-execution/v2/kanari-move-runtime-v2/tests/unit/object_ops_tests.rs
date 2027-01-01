@@ -8,7 +8,7 @@ use crate::move_runtime::MoveRuntime;
 use crate::storage::object_storage::StoredObject;
 
 #[test]
-fn speculative_transferred_objects_do_not_mutate_object_storage() {
+fn transferred_objects_only_record_changeset_and_never_mutate_object_storage() {
     let runtime = MoveRuntime::new_with_natives_in_memory(vec![]).invariant("runtime init");
     let owner = AccountAddress::from_hex_literal("0x1234").invariant("valid owner address");
     let object_id = "0xabcd".to_string();
@@ -25,20 +25,24 @@ fn speculative_transferred_objects_do_not_mutate_object_storage() {
 
     let baseline_count = runtime.object_storage.count();
 
+    // The changeset builder never writes objects directly: persistence is the
+    // StateManager overlay + commit path's job, so both speculative and
+    // canonical calls leave object storage untouched.
     let mut speculative = ChangeSet::new();
     runtime
-        .add_transferred_objects_to_changeset(&mut speculative, vec![object.clone()], false, None)
+        .add_transferred_objects_to_changeset(&mut speculative, vec![object.clone()], None)
         .unwrap();
 
     assert_eq!(runtime.object_storage.count(), baseline_count);
     assert_eq!(speculative.created_objects.len(), 1);
 
     let mut canonical = ChangeSet::new();
-    runtime.add_transferred_objects_to_changeset(&mut canonical, vec![object], true, None).unwrap();
+    runtime.add_transferred_objects_to_changeset(&mut canonical, vec![object], None).unwrap();
 
-    assert_eq!(runtime.object_storage.count(), baseline_count + 1);
+    assert_eq!(runtime.object_storage.count(), baseline_count);
+    assert_eq!(canonical.created_objects.len(), 1);
     let canonical_id = canonical_object_id(&object_id).invariant("canonical object id");
-    assert!(runtime.object_storage.get_object(&canonical_id).unwrap().is_some());
+    assert!(runtime.object_storage.get_object(&canonical_id).unwrap().is_none());
 }
 
 #[test]
@@ -57,8 +61,12 @@ fn transferred_object_version_uses_speculative_overlay_and_transfer_updates_owne
     };
     let mut overlay = BTreeMap::new();
     overlay.insert(
-        crate::common::keys::object_key(&object_id),
+        crate::common::keys::object_versioned_key(&object_id, existing.version),
         Some(bcs::to_bytes(&existing).invariant("serialize overlay object")),
+    );
+    overlay.insert(
+        crate::common::keys::object_latest_key(&object_id),
+        Some(bcs::to_bytes(&existing.version).invariant("serialize overlay pointer")),
     );
     let overlay = Arc::new(overlay);
     let view = crate::overlay_view(Some(overlay.clone()));
@@ -74,12 +82,7 @@ fn transferred_object_version_uses_speculative_overlay_and_transfer_updates_owne
 
     let mut changeset = ChangeSet::new();
     runtime
-        .add_transferred_objects_to_changeset(
-            &mut changeset,
-            vec![transferred],
-            false,
-            view.as_ref(),
-        )
+        .add_transferred_objects_to_changeset(&mut changeset, vec![transferred], view.as_ref())
         .unwrap();
 
     let (_, created) = changeset.created_objects.first().invariant("created object");
@@ -110,8 +113,12 @@ fn shared_initial_version_is_assigned_on_share_and_preserved_afterward() {
         };
         let mut overlay = BTreeMap::new();
         overlay.insert(
-            crate::common::keys::object_key(&object_id),
+            crate::common::keys::object_versioned_key(&object_id, existing.version),
             Some(bcs::to_bytes(&existing).invariant("serialize overlay object")),
+        );
+        overlay.insert(
+            crate::common::keys::object_latest_key(&object_id),
+            Some(bcs::to_bytes(&existing.version).invariant("serialize overlay pointer")),
         );
         let overlay = Arc::new(overlay);
         let view = crate::overlay_view(Some(overlay.clone()));
@@ -127,12 +134,7 @@ fn shared_initial_version_is_assigned_on_share_and_preserved_afterward() {
 
         let mut changeset = ChangeSet::new();
         runtime
-            .add_transferred_objects_to_changeset(
-                &mut changeset,
-                vec![transferred],
-                false,
-                view.as_ref(),
-            )
+            .add_transferred_objects_to_changeset(&mut changeset, vec![transferred], view.as_ref())
             .unwrap();
 
         let (_, created) = changeset.created_objects.first().invariant("shared object change");

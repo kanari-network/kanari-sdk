@@ -18,6 +18,7 @@ once_cell = { workspace = true }
 anyhow = { workspace = true }
 bcs = { workspace = true }
 kanari-types = { workspace = true }
+metrics = { workspace = true }
 move-core-types = { workspace = true }
 rayon = { workspace = true }
 rocksdb = { workspace = true, features = ["lz4", "multi-threaded-cf"] }

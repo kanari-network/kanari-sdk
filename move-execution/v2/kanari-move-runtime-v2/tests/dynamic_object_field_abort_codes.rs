@@ -54,6 +54,17 @@ fn object_arg(object_id: &str) -> Result<Vec<u8>> {
     hex::decode(clean).context("decode object id argument")
 }
 
+/// Resolve the authoritative stored key of a committed object in the
+/// versioned-only layout: `object_latest:<id>` (u64) -> `objectv:<id>:<v>`.
+/// The legacy bare `object:<id>` key is no longer persisted.
+fn current_object_store_key(store: &PersistentStore, object_id: &str) -> Result<Vec<u8>> {
+    let canonical =
+        kanari_types::object::canonical_object_id(object_id).context("canonicalize object id")?;
+    let latest_key = kanari_move_runtime_v2::storage::keys::object_latest_key(&canonical);
+    let version = store.load::<u64>(&latest_key)?.context("object latest pointer missing")?;
+    Ok(kanari_move_runtime_v2::storage::keys::object_versioned_key(&canonical, version))
+}
+
 fn host_object_input(
     state: &StateManager,
     host_id: &str,
@@ -673,18 +684,9 @@ fn dynamic_object_field_corrupt_state_matrix() -> Result<()> {
         &key3,
     );
     let field_canonical = kanari_types::object::canonical_object_id(&field_id).unwrap();
-    let field_key = format!("object:{}", field_canonical).into_bytes();
-    let alt_key = format!("object:{}", field_id).into_bytes();
-    let (actual_key, mut obj): (
-        Vec<u8>,
-        kanari_move_runtime_v2::storage::object_storage::StoredObject,
-    ) = if let Some(o) = store.load(&field_key)? {
-        (field_key.clone(), o)
-    } else if let Some(o) = store.load(&alt_key)? {
-        (alt_key.clone(), o)
-    } else {
-        anyhow::bail!("field object must exist (id={field_id} canonical={field_canonical})");
-    };
+    let actual_key = current_object_store_key(&store, &field_canonical)?;
+    let mut obj: kanari_move_runtime_v2::storage::object_storage::StoredObject =
+        store.load(&actual_key)?.context("field object must exist")?;
     let original_field = obj.clone();
     obj.data = vec![0u8; 8]; // malformed
     store.save(&actual_key, &obj)?;

@@ -21,6 +21,24 @@ pub const OWNED_OBJECTS_PREFIX: &[u8] = b"owned_objects:";
 pub const OWNED_BY_OBJECT_PREFIX: &[u8] = b"owned_by_object:";
 pub const COLLECTION_MEMBERS_PREFIX: &[u8] = b"collection_members:";
 
+/// Deterministic-access fence keys (single spellings; access manifests and
+/// their readers must never re-spell these literals).
+pub const DELETE_MISSING_VERSION_FENCE: &[u8] = b"delete_missing_version";
+pub const DYNAMIC_FIELD_MISSING_VERSION_FENCE: &[u8] = b"dynamic_field_missing_version";
+pub const OBJECT_OWNED_CHILDREN_FENCE: &[u8] = b"object_owned_children:*";
+pub const UNTRACED_DYNAMIC_FIELD_FENCE: &[u8] = b"dynamic_field:*";
+
+/// Prefix of the per-owner deterministic-access key (e.g. publish/owner
+/// index mutations by one sender conflict with each other).
+pub const OWNER_ACCESS_PREFIX: &[u8] = b"owner:";
+
+/// Per-owner deterministic-access key from an owner hex literal.
+pub fn owner_access_key(owner_hex: &str) -> Vec<u8> {
+    let mut key = OWNER_ACCESS_PREFIX.to_vec();
+    key.extend_from_slice(owner_hex.as_bytes());
+    key
+}
+
 pub fn collection_members_key(collection_id: &str) -> Vec<u8> {
     let mut key = COLLECTION_MEMBERS_PREFIX.to_vec();
     key.extend_from_slice(collection_id.as_bytes());
@@ -31,6 +49,20 @@ pub fn object_key(id: &str) -> Vec<u8> {
     let mut key = OBJECT_KEY_PREFIX.to_vec();
     key.extend_from_slice(id.as_bytes());
     key
+}
+
+/// Immutable version-history entry key, delegated to the storage layer's
+/// single spelling (`objectv:<id>:<version_be>`).
+#[must_use]
+pub fn object_versioned_key(id: &str, version: u64) -> Vec<u8> {
+    kanari_storage::keys::object_versioned_key(id, version)
+}
+
+/// Latest-version pointer key, delegated to the storage layer's single
+/// spelling (`object_latest:<id>`).
+#[must_use]
+pub fn object_latest_key(id: &str) -> Vec<u8> {
+    kanari_storage::keys::object_latest_key(id)
 }
 
 pub fn module_key(address: &AccountAddress, module_name: &str) -> String {

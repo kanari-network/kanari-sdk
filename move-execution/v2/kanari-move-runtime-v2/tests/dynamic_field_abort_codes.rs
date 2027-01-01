@@ -52,6 +52,17 @@ fn object_arg(object_id: &str) -> Result<Vec<u8>> {
     hex::decode(clean).context("decode object id argument")
 }
 
+/// Resolve the authoritative stored key of a committed object in the
+/// versioned-only layout: `object_latest:<id>` (u64) -> `objectv:<id>:<v>`.
+/// The legacy bare `object:<id>` key is no longer persisted.
+fn current_object_store_key(store: &PersistentStore, object_id: &str) -> Result<Vec<u8>> {
+    let canonical =
+        kanari_types::object::canonical_object_id(object_id).context("canonicalize object id")?;
+    let latest_key = kanari_move_runtime_v2::storage::keys::object_latest_key(&canonical);
+    let version = store.load::<u64>(&latest_key)?.context("object latest pointer missing")?;
+    Ok(kanari_move_runtime_v2::storage::keys::object_versioned_key(&canonical, version))
+}
+
 fn host_object_input(
     state: &StateManager,
     host_id: &str,
@@ -484,16 +495,36 @@ fn first_byte(bytes: &[Vec<u8>]) -> Option<u8> {
     bytes.first().and_then(|v| v.first().copied())
 }
 
-/// State view that serves deliberately undecodable bytes for one key and
-/// falls through to the persistent store for everything else.
+/// State view that serves deliberately undecodable bytes for one object and
+/// falls through to the persistent store for everything else. Matches the
+/// exact versioned key, any versioned key for the same canonical id, and the
+/// `object_latest` pointer (so pointer-first execution actually consults the
+/// corrupted versioned bytes instead of deferring to store).
 struct CorruptOverlay {
     key: Vec<u8>,
+    canonical_id: String,
+    version: u64,
     bytes: Vec<u8>,
 }
 
 impl kanari_move_runtime_v2::StateView for CorruptOverlay {
     fn get(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
-        if key == self.key.as_slice() { Some(Some(self.bytes.clone())) } else { None }
+        if key == self.key.as_slice() {
+            return Some(Some(self.bytes.clone()));
+        }
+        // Intercept latest pointer so pointer-first reads route to this
+        // overlay's versioned entry (otherwise defer would fall back to store).
+        let latest_key =
+            kanari_move_runtime_v2::storage::keys::object_latest_key(&self.canonical_id);
+        if key == latest_key.as_slice() {
+            return Some(Some(bcs::to_bytes(&self.version).unwrap()));
+        }
+        // Also intercept any versioned key for this object.
+        let prefix = format!("objectv:{}:", self.canonical_id).into_bytes();
+        if key.starts_with(&prefix) {
+            return Some(Some(self.bytes.clone()));
+        }
+        None
     }
 
     fn materialize(&self) -> std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>> {
@@ -547,9 +578,8 @@ fn dynamic_field_corruption_shape_matrix() -> Result<()> {
 
     let field_id =
         kanari_system_natives::dynamic_field::dynamic_field_object_id(&host_id, "u64", &key7);
-    let field_key =
-        format!("object:{}", kanari_types::object::canonical_object_id(&field_id).unwrap())
-            .into_bytes();
+    let field_canonical = kanari_types::object::canonical_object_id(&field_id).unwrap();
+    let field_key = current_object_store_key(&store, &field_canonical)?;
     let original: kanari_move_runtime_v2::storage::object_storage::StoredObject =
         store.load(&field_key)?.context("field object must exist")?;
 
@@ -727,7 +757,15 @@ fn dynamic_field_corruption_shape_matrix() -> Result<()> {
     // (4d) Overlay decode failure: the state view returns undecodable bytes for
     // the field object key (persistent store still holds the valid object).
     store.save(&field_key, &original)?;
-    let overlay = Arc::new(CorruptOverlay { key: field_key.clone(), bytes: vec![0xFF; 7] });
+    let field_version = store
+        .load::<u64>(&kanari_move_runtime_v2::storage::keys::object_latest_key(&field_canonical))?
+        .context("field latest version")?;
+    let overlay = Arc::new(CorruptOverlay {
+        key: field_key.clone(),
+        canonical_id: field_canonical.clone(),
+        version: field_version,
+        bytes: vec![0xFF; 7],
+    });
     let runtime_o =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
     let err = runtime_o
@@ -763,7 +801,11 @@ fn dynamic_field_corruption_shape_matrix() -> Result<()> {
     // later incarnation change invalidates that read (Block-STM validation).
     store.save(&field_key, &original)?;
     let mv = kanari_move_runtime_v2::MultiVersionState::new(None);
+    let latest_key = kanari_move_runtime_v2::storage::keys::object_latest_key(&field_canonical);
     let mut delta = kanari_move_runtime_v2::VersionDelta::new();
+    // Pointer-first reads consult object_latest before the versioned entry,
+    // so the speculative pointer must also be present in the MV overlay.
+    delta.insert(latest_key.clone(), Some(Some(bcs::to_bytes(&field_version)?)));
     delta.insert(field_key.clone(), Some(Some(vec![0xFF; 7])));
     mv.install(1, delta);
     let log = kanari_move_runtime_v2::MultiVersionState::new_read_log();
@@ -877,9 +919,8 @@ fn dynamic_field_corrupt_state_matrix() -> Result<()> {
     // Kanari now reports EFieldTypeMismatch (2) instead of collapsing to missing.
     let field_id =
         kanari_system_natives::dynamic_field::dynamic_field_object_id(&host_id, "u64", &key7);
-    let field_key =
-        format!("object:{}", kanari_types::object::canonical_object_id(&field_id).unwrap())
-            .into_bytes();
+    let field_canonical = kanari_types::object::canonical_object_id(&field_id).unwrap();
+    let field_key = current_object_store_key(&store, &field_canonical)?;
     let mut obj: kanari_move_runtime_v2::storage::object_storage::StoredObject =
         store.load(&field_key)?.context("field object must exist")?;
     obj.data = vec![0u8; 8]; // malformed

@@ -364,8 +364,8 @@ fn kanari_transfer_keeps_distinct_sender_gas_coin_objects() -> Result<()> {
         data: coin_data(gas_coin_id, 10_000_000_000)?,
         version: 1,
     };
-    runtime.object_storage.store_object(transfer_coin.clone())?;
-    runtime.object_storage.store_object(gas_coin.clone())?;
+    runtime.seed_stored_object(transfer_coin.clone())?;
+    runtime.seed_stored_object(gas_coin.clone())?;
 
     let transfer_amount = 100_000_000u64;
     let transfer_coin_before = coin_balance(&transfer_coin.data);
@@ -451,7 +451,7 @@ fn entry_binds_mutable_coin_from_declared_object_input() -> Result<()> {
         data: coin_data(coin_id, 1_000_000_000)?,
         version: 1,
     };
-    runtime.object_storage.store_object(coin.clone())?;
+    runtime.seed_stored_object(coin.clone())?;
 
     let changeset = runtime.execute_entry_function_with_object_context_and_persistence(
         &module_id,
@@ -531,7 +531,7 @@ fn entry_requires_declared_object_input_for_mutable_coin() -> Result<()> {
     )?;
     let coin_id = "0x25fd69ee1ac3b3e43b0348b5c59202059404f529a23d4c054d56841193fdb45a";
     let coin_type = format!("0x2::coin::Coin<{}>", kanari_types::gas_coin::GAS_COIN);
-    runtime.object_storage.store_object(StoredObject {
+    runtime.seed_stored_object(StoredObject {
         id: coin_id.to_string(),
         owner: other_owner,
         owner_kind: ObjectOwnerKind::address_owner(&other_owner),
@@ -580,7 +580,7 @@ fn run_gas_transfer(
     recipient: AccountAddress,
 ) -> Result<()> {
     let coin_type = format!("0x2::coin::Coin<{}>", kanari_types::gas_coin::GAS_COIN);
-    runtime.object_storage.store_object(StoredObject {
+    runtime.seed_stored_object(StoredObject {
         id: coin_id.to_string(),
         owner: sender,
         owner_kind: ObjectOwnerKind::address_owner(&sender),
@@ -647,7 +647,7 @@ fn deny_policy_rejects_corrupt_singleton() -> Result<()> {
     let deny_addr = kanari_types::deny_list::DenyListModule::deny_list_object_id()?;
     let coin_type = format!("0x2::coin::Coin<{}>", kanari_types::gas_coin::GAS_COIN);
     let _ = coin_type; // type checked above
-    runtime.object_storage.store_object(StoredObject {
+    runtime.seed_stored_object(StoredObject {
         id: kanari_types::object::object_id_for_address(&deny_addr),
         owner: AccountAddress::ZERO,
         owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
@@ -698,7 +698,7 @@ fn raw_address_arg_cannot_mutably_borrow_non_coin_object_from_other_owner() -> R
         data: AccountAddress::from_hex_literal(marker_id)?.to_vec(),
         version: 1,
     };
-    runtime.object_storage.store_object(marker.clone())?;
+    runtime.seed_stored_object(marker.clone())?;
 
     let err = runtime
         .execute_entry_function_with_object_context_and_persistence(
@@ -753,7 +753,7 @@ fn explicit_object_input_cannot_mutably_borrow_address_owned_defi_object_from_ot
         data: AccountAddress::from_hex_literal(marker_id)?.to_vec(),
         version: 1,
     };
-    runtime.object_storage.store_object(marker.clone())?;
+    runtime.seed_stored_object(marker.clone())?;
 
     let err = runtime
         .execute_entry_function_with_object_context_and_persistence(
@@ -799,7 +799,7 @@ fn seed_deny_singleton(runtime: &MoveRuntime) -> Result<()> {
     let mut data = deny_addr.as_ref().to_vec();
     data.extend_from_slice(&bag_addr_bytes);
     data.extend_from_slice(&0u64.to_le_bytes());
-    runtime.object_storage.store_object(StoredObject {
+    runtime.seed_stored_object(StoredObject {
         id: kanari_types::object::object_id_for_address(&deny_addr),
         owner: AccountAddress::ZERO,
         owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
@@ -951,6 +951,7 @@ fn upgrade_never_reruns_module_init() -> Result<()> {
         None,
         true,
         0,
+        None,
     )?;
 
     // v2's init (which would emit 888) must not run on upgrade.

@@ -18,6 +18,7 @@ pub mod config;
 mod dynamic_object;
 mod genesis;
 mod kanari_gas_meter;
+pub mod metrics;
 pub mod move_runtime;
 pub mod validation;
 

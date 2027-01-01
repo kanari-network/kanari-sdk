@@ -9,16 +9,8 @@
 //! drifting apart while still letting each caller format the source differently.
 
 use super::{ObjectInput, ObjectRef, Transaction};
-use move_core_types::account_address::AccountAddress;
 
 /// Canonical sender form used by owner-namespace conflict keys.
-pub(super) fn normalized_sender(sender: &str) -> String {
-    if let Ok(addr) = AccountAddress::from_hex_literal(sender) {
-        return addr.to_hex_literal();
-    }
-    if sender.starts_with("0x") { sender.to_string() } else { format!("0x{sender}") }
-}
-
 pub(super) enum PreferredAccess<'a> {
     MutObject(&'a ObjectInput),
     Object(&'a ObjectInput),

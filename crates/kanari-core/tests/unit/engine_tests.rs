@@ -1,4 +1,4 @@
-#![allow(clippy::collapsible_if, clippy::print_stdout)]
+﻿#![allow(clippy::collapsible_if, clippy::print_stdout)]
 // Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -2787,16 +2787,11 @@ fn deterministic_parallel_execution_matches_strict_serial_root() {
     let serial_effects = engine.collect_transaction_effects_strict(&txs, Some(123), true).unwrap();
 
     let (strict_executed, strict_failed, _) = engine
-        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(123), false, true, true)
+        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(123), true)
         .unwrap();
     let strict_counts = (strict_executed, strict_failed);
     let (parallel_executed, parallel_failed, parallel_effects) = engine
-        .execute_tx_waves_deterministic_parallel_with_effects(
-            txs,
-            &parallel_state,
-            Some(123),
-            false,
-        )
+        .execute_tx_waves_deterministic_parallel_with_effects(txs, &parallel_state, Some(123))
         .unwrap();
     let parallel_counts = (parallel_executed, parallel_failed);
 
@@ -2808,6 +2803,142 @@ fn deterministic_parallel_execution_matches_strict_serial_root() {
     assert_eq!(parallel_effects, serial_effects);
     assert_eq!(parallel_effects.len(), parallel_executed + parallel_failed);
     assert_eq!(strict_root, parallel_root);
+}
+
+#[test]
+fn randomized_parallel_waves_match_sequential_reference() {
+    // Differential assurance: random conflict/disjoint mixes must produce the
+    // same committed counts, effects, and final state root when executed as a
+    // parallel wave batch vs one-tx-at-a-time through the same deterministic
+    // executor. Deterministic seed => stable CI; bounded iterations => fast.
+    fn next_u64(state: &mut u64) -> u64 {
+        // xorshift64*
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        x.wrapping_mul(0x2545F4914F6CDD1D)
+    }
+
+    let mut seed = 0xD1FF_EA5E_1234_5678u64;
+    for iter in 0..24u32 {
+        let engine = BlockchainEngine::new_in_memory().unwrap();
+        let sender_count = 4usize;
+        let coins_per_sender = 3usize;
+        let mut senders = Vec::new();
+        let mut recipients = Vec::new();
+        for _ in 0..sender_count {
+            senders.push(generate_keypair(CurveType::Ed25519).unwrap());
+            recipients.push(generate_keypair(CurveType::Ed25519).unwrap());
+        }
+
+        // Fund each sender with disjoint coin+gas objects (version 1).
+        let mut coin_ids: Vec<Vec<String>> = vec![Vec::new(); sender_count];
+        let mut gas_ids: Vec<Vec<String>> = vec![Vec::new(); sender_count];
+        for (s, sender) in senders.iter().enumerate() {
+            for c in 0..coins_per_sender {
+                let coin = format!("0x{:0>64x}", iter as usize * 1000 + s * 100 + c * 2 + 1);
+                let gas = format!("0x{:0>64x}", iter as usize * 1000 + s * 100 + c * 2 + 2);
+                fund_sender_with_coin(&engine, &sender.address, &coin, 1_000_000);
+                fund_sender_with_coin(&engine, &sender.address, &gas, 1_000_000);
+                coin_ids[s].push(coin);
+                gas_ids[s].push(gas);
+            }
+        }
+
+        // Random tx mix: disjoint, same-sender, and same-object conflicts.
+        let tx_count = 16usize;
+        let mut txs = Vec::new();
+        for t in 0..tx_count {
+            let r = next_u64(&mut seed);
+            let sender_idx = (r as usize) % sender_count;
+            let slot = if t % 5 == 0 {
+                (next_u64(&mut seed) as usize) % coins_per_sender
+            } else {
+                ((r >> 8) as usize) % coins_per_sender
+            };
+            let recipient_idx = ((r >> 16) as usize) % recipients.len();
+            let sender = &senders[sender_idx];
+            let recipient = &recipients[recipient_idx].address;
+            let forced_conflict = t % 7 == 0;
+            let use_slot = if forced_conflict { 0 } else { slot };
+            let tx = signed_transfer_with_refs(
+                sender,
+                recipient,
+                &coin_ids[sender_idx][use_slot],
+                1_000_000,
+                &gas_ids[sender_idx][use_slot],
+                1_000_000,
+            );
+            txs.push(tx);
+        }
+
+        engine.state.write().unwrap_or_else(|e| e.into_inner()).commit().unwrap();
+        let base_state = engine.state_read().clone();
+        let seq_state = Arc::new(RwLock::new(base_state.clone()));
+        let parallel_state = Arc::new(RwLock::new(base_state));
+        let ts = Some(700 + iter as u64);
+
+        // Reference: apply one tx at a time through the deterministic executor.
+        let mut seq_executed = 0usize;
+        let mut seq_failed = 0usize;
+        let mut seq_effects = Vec::new();
+        for tx in &txs {
+            let (e, f, eff) = engine
+                .execute_tx_waves_deterministic_parallel_with_effects(
+                    vec![tx.clone()],
+                    &seq_state,
+                    ts,
+                )
+                .unwrap_or_else(|err| panic!("iter {iter}: sequential reference errored: {err:#}"));
+            seq_executed += e;
+            seq_failed += f;
+            seq_effects.extend(eff);
+        }
+
+        let (parallel_executed, parallel_failed, parallel_effects) = engine
+            .execute_tx_waves_deterministic_parallel_with_effects(txs, &parallel_state, ts)
+            .unwrap_or_else(|err| panic!("iter {iter}: parallel batch errored: {err:#}"));
+
+        let seq_root = seq_state.read().unwrap_or_else(|e| e.into_inner()).compute_state_root();
+        let parallel_root =
+            parallel_state.read().unwrap_or_else(|e| e.into_inner()).compute_state_root();
+
+        assert_eq!(
+            (seq_executed, seq_failed),
+            (parallel_executed, parallel_failed),
+            "iter {iter}: counts diverged"
+        );
+        let seq_statuses: Vec<_> = seq_effects.iter().map(|e| e.status.clone()).collect();
+        let par_statuses: Vec<_> = parallel_effects.iter().map(|e| e.status.clone()).collect();
+        assert_eq!(seq_statuses, par_statuses, "iter {iter}: status sequence diverged");
+        // Error-message text can differ by detection path (frontier vs direct
+        // version check); both must be fail-closed. Compare semantic effects.
+        let normalize = |effects: &[kanari_types::transaction::TransactionEffects]| {
+            effects
+                .iter()
+                .map(|e| {
+                    let mut n = e.clone();
+                    if n.status == "failed" {
+                        n.error_message = n.error_message.map(|_| "<failed>".to_string());
+                    }
+                    n
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            normalize(&parallel_effects),
+            normalize(&seq_effects),
+            "iter {iter}: semantic effects diverged"
+        );
+        assert_eq!(
+            parallel_effects.len(),
+            parallel_executed + parallel_failed,
+            "iter {iter}: effect count mismatch"
+        );
+        assert_eq!(seq_root, parallel_root, "iter {iter}: state root diverged");
+    }
 }
 
 #[test]
@@ -2850,16 +2981,11 @@ fn conflicting_speculative_wave_replays_to_strict_serial_root() {
         engine.collect_transaction_effects_strict(&txs, Some(456), false).unwrap();
 
     let (strict_executed, strict_failed, _) = engine
-        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(456), false, true, true)
+        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(456), true)
         .unwrap();
     let strict_counts = (strict_executed, strict_failed);
     let (executed, failed, actual_effects) = engine
-        .execute_tx_waves_deterministic_parallel_with_effects(
-            txs,
-            &parallel_state,
-            Some(456),
-            false,
-        )
+        .execute_tx_waves_deterministic_parallel_with_effects(txs, &parallel_state, Some(456))
         .unwrap();
 
     assert_eq!((executed, failed), strict_counts);
@@ -2925,16 +3051,11 @@ fn mixed_success_and_failure_speculative_wave_matches_strict_serial() {
         engine.collect_transaction_effects_strict(&txs, Some(789), false).unwrap();
 
     let (strict_executed, strict_failed, _) = engine
-        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(789), false, true, true)
+        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(789), true)
         .unwrap();
     let strict_counts = (strict_executed, strict_failed);
     let (executed, failed, actual_effects) = engine
-        .execute_tx_waves_deterministic_parallel_with_effects(
-            txs,
-            &parallel_state,
-            Some(789),
-            false,
-        )
+        .execute_tx_waves_deterministic_parallel_with_effects(txs, &parallel_state, Some(789))
         .unwrap();
 
     assert_eq!((executed, failed), strict_counts);
@@ -3061,16 +3182,11 @@ fn mvcc_lite_group_reexec_replays_to_strict_serial_root() {
     // Strict-serial reference (fail_hard=false so the double-spend's stale
     // version becomes a failed effect instead of aborting the whole batch).
     let (strict_executed, strict_failed, strict_effects) = engine
-        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(999), false, true, false)
+        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(999), false)
         .unwrap();
     let strict_counts = (strict_executed, strict_failed);
     let (executed, failed, actual_effects) = engine
-        .execute_tx_waves_deterministic_parallel_with_effects(
-            txs,
-            &parallel_state,
-            Some(999),
-            false,
-        )
+        .execute_tx_waves_deterministic_parallel_with_effects(txs, &parallel_state, Some(999))
         .unwrap();
 
     assert_eq!((executed, failed), strict_counts);
@@ -3177,15 +3293,10 @@ fn mvcc_lite_shared_cap_writers_replay_to_strict_serial_root() {
     let parallel_state = Arc::new(RwLock::new(base_state));
 
     let (strict_executed, strict_failed, strict_effects) = engine
-        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(999), false, true, false)
+        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(999), false)
         .unwrap();
     let (executed, failed, actual_effects) = engine
-        .execute_tx_waves_deterministic_parallel_with_effects(
-            txs,
-            &parallel_state,
-            Some(999),
-            false,
-        )
+        .execute_tx_waves_deterministic_parallel_with_effects(txs, &parallel_state, Some(999))
         .unwrap();
 
     assert_eq!((executed, failed), (strict_executed, strict_failed));
@@ -3327,15 +3438,10 @@ fn mvcc_lite_intra_group_created_object_dependency_replays_to_strict_serial() {
     let parallel_state = Arc::new(RwLock::new(base_state));
 
     let (strict_executed, strict_failed, strict_effects) = engine
-        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(999), false, true, false)
+        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(999), false)
         .unwrap();
     let (executed, failed, actual_effects) = engine
-        .execute_tx_waves_deterministic_parallel_with_effects(
-            txs,
-            &parallel_state,
-            Some(999),
-            false,
-        )
+        .execute_tx_waves_deterministic_parallel_with_effects(txs, &parallel_state, Some(999))
         .unwrap();
 
     assert_eq!((executed, failed), (strict_executed, strict_failed));
@@ -3501,15 +3607,10 @@ fn ptb_run_both(
     let parallel_state = Arc::new(RwLock::new(base_state));
 
     let (strict_executed, strict_failed, strict_effects) = engine
-        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(999), false, true, false)
+        .execute_tx_waves_parallel_inner(txs.clone(), &strict_state, Some(999), false)
         .unwrap();
     let (executed, failed, actual_effects) = engine
-        .execute_tx_waves_deterministic_parallel_with_effects(
-            txs,
-            &parallel_state,
-            Some(999),
-            false,
-        )
+        .execute_tx_waves_deterministic_parallel_with_effects(txs, &parallel_state, Some(999))
         .unwrap();
 
     if failed > 0 {
@@ -3903,9 +4004,8 @@ fn programmable_native_commands_reject_undeclared_pure_object() {
     engine.state.write().unwrap_or_else(|e| e.into_inner()).commit().unwrap();
     let base_state = engine.state_read().clone();
     let strict_state = Arc::new(RwLock::new(base_state.clone()));
-    let (executed, failed, _) = engine
-        .execute_tx_waves_parallel_inner(txs, &strict_state, Some(999), false, true, false)
-        .unwrap();
+    let (executed, failed, _) =
+        engine.execute_tx_waves_parallel_inner(txs, &strict_state, Some(999), false).unwrap();
 
     assert_eq!((executed, failed), (0, 1), "undeclared Pure object must be rejected");
     let strict_read = strict_state.read().unwrap_or_else(|e| e.into_inner());
@@ -5756,8 +5856,6 @@ fn estimation_window_matches_whole_wave_execution() {
                 &state,
                 Some(999),
                 false,
-                false,
-                false,
                 window,
             )
             .unwrap();
@@ -6453,6 +6551,7 @@ fn mempool_admission_caps_primary_access_lane_depth() {
         ));
     }
     let lane_key = accepted[0].transaction.primary_access_key();
+    let congestion_key = accepted[0].transaction.congestion_access_key();
 
     engine.submit_transactions_batch(accepted).unwrap();
     assert_eq!(
@@ -6460,7 +6559,7 @@ fn mempool_admission_caps_primary_access_lane_depth() {
         MAX_PENDING_PER_PRIMARY_ACCESS_LANE
     );
     assert_eq!(
-        engine.pending_tx_count_for_congestion_access("object:0xaaaa"),
+        engine.pending_tx_count_for_congestion_access(&congestion_key),
         MAX_PENDING_PER_PRIMARY_ACCESS_LANE
     );
 

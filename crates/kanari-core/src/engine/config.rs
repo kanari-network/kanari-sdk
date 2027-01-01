@@ -46,7 +46,10 @@ impl EngineConfig {
     pub fn from_env() -> Self {
         use kanari_types::env::env_flag;
         Self {
-            blockstm_estimation: env_flag("KANARI_BLOCKSTM_ESTIMATION"),
+            // Full-form Block-STM estimation is on by default: the whole
+            // checkpoint batch runs as one logical wave, subdivided into
+            // adaptive windows. Opt out with KANARI_BLOCKSTM_ESTIMATION_DISABLED=1.
+            blockstm_estimation: !env_flag("KANARI_BLOCKSTM_ESTIMATION_DISABLED"),
             checkpoint_finalize_profile: env_flag("KANARI_CHECKPOINT_FINALIZE_PROFILE"),
             checkpoint_metadata_profile: env_flag("KANARI_CHECKPOINT_METADATA_PROFILE"),
             checkpoint_prepare_profile: env_flag("KANARI_CHECKPOINT_PREPARE_PROFILE"),

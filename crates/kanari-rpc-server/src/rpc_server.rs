@@ -29,12 +29,12 @@ pub fn create_router(state: RpcServerState) -> Router {
 /// reading `KANARI_RPC_AUTH_TOKEN`.
 ///
 /// Sui-style public RPC: reads and signed-transaction submits/builds are
-/// open and need no credential from CLI/app clients. When a token is
-/// configured it gates only privileged endpoints: the faucet mint,
-/// canonical-state snapshots and SMT status (checked in dispatch, see
-/// `is_privileged_rpc`), plus the `/metrics` and `/zklogin/salt` routes
-/// below. Operators wanting a fully private node get that at the network
-/// layer (bind address / proxy / firewall), not from a client token.
+/// open and need no credential from CLI/app clients. Privileged endpoints
+/// are fail-closed: the faucet mint, canonical-state snapshots and SMT
+/// status (checked in dispatch, see `is_privileged_rpc`), plus the
+/// `/metrics` and `/zklogin/*` routes below, require `KANARI_RPC_AUTH_TOKEN`
+/// and are denied when no token is configured. Operators wanting a fully
+/// private node also get that at the network layer (bind/proxy/firewall).
 pub fn create_router_with_auth_token(
     mut state: RpcServerState,
     auth_token: Option<std::sync::Arc<str>>,

@@ -10,9 +10,7 @@ use std::path::PathBuf;
 use tracing::info;
 
 const ONE_DAY_SECS: u64 = 24 * 60 * 60;
-#[allow(dead_code)]
 const MAX_ADDRESSES_PER_PEER: usize = 32;
-#[allow(dead_code)]
 const MAX_TRACKED_PEERS: usize = 2048;
 
 /// Persistent peer information
@@ -80,7 +78,6 @@ impl PeerStore {
 
     /// Add or update a peer with its addresses
     /// Returns true if this is a new peer or addresses changed
-    #[allow(dead_code)]
     pub fn add_peer(&mut self, peer_id: PeerId, addresses: Vec<Multiaddr>) -> bool {
         let peer_id_str = peer_id.to_string();
         let mut addr_strs: Vec<String> =

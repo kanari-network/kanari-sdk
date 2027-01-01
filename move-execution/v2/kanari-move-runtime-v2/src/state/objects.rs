@@ -7,8 +7,8 @@ use super::{
     AccountAddress, BTreeMap, BalanceModule, CoinModule, Context, CreatedObject, FromStr,
     GENESIS_INITIALIZED_KEY, IDRecord, MODULE_INDEX_KEY, OBJECT_INDEX_KEY, ObjectOwnerKind, Result,
     StateManager, StoredObject, StructTag, UIDRecord, canonical_object_id, ensure,
-    extract_balance_from_object_bytes, is_balance_struct, object_key, object_owned_objects_key,
-    owned_objects_key, token_type_from_struct_tag,
+    extract_balance_from_object_bytes, is_balance_struct, object_latest_key,
+    object_owned_objects_key, object_versioned_key, owned_objects_key, token_type_from_struct_tag,
 };
 use kanari_storage::keys::{MODULE_KEY_PREFIX, OBJECT_KEY_PREFIX, SYSTEM_KEY_PREFIX};
 
@@ -56,10 +56,58 @@ impl StateManager {
         let Some(candidate_id) = crate::common::ids::canonical_object_id(object_id) else {
             return Ok(None);
         };
-        let obj_key = object_key(&candidate_id);
-        if let Some(stored) = self.load_internal::<StoredObject>(&obj_key)? {
+        // A pending pointer in the overlay decides first: a tombstone means
+        // deleted in this view; a version means the pending versioned entry is
+        // current.
+        if let Some(ptr_opt) = self.overlay.get(&object_latest_key(&candidate_id)) {
+            return match ptr_opt {
+                None => Ok(None),
+                Some(bytes) => {
+                    let version: u64 = bcs::from_bytes(bytes).with_context(|| {
+                        format!("Malformed pending latest pointer for {candidate_id}")
+                    })?;
+                    let stored = self
+                        .load_internal::<StoredObject>(&object_versioned_key(
+                            &candidate_id,
+                            version,
+                        ))?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Latest-version pointer for {candidate_id} names missing version {version}"
+                            )
+                        })?;
+                    anyhow::ensure!(
+                        crate::common::ids::canonical_object_id(&stored.id).as_deref()
+                            == Some(candidate_id.as_str())
+                            && stored.version == version,
+                        "Versioned object entry for {candidate_id}@{version} has mismatched payload"
+                    );
+                    Ok(Some((candidate_id, stored)))
+                }
+            };
+        }
+
+        // Versioned authority: when a latest pointer exists, the immutable
+        // entry it names is the current object. A dangling or mismatched
+        // pointer fails closed rather than silently serving a stale legacy
+        // record.
+        if let Some(version) = self.load_internal::<u64>(&object_latest_key(&candidate_id))? {
+            let stored = self
+                .load_internal::<StoredObject>(&object_versioned_key(&candidate_id, version))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Latest-version pointer for {candidate_id} names missing version {version}"
+                    )
+                })?;
+            anyhow::ensure!(
+                crate::common::ids::canonical_object_id(&stored.id).as_deref()
+                    == Some(candidate_id.as_str())
+                    && stored.version == version,
+                "Versioned object entry for {candidate_id}@{version} has mismatched payload"
+            );
             return Ok(Some((candidate_id, stored)));
         }
+
         Ok(None)
     }
 
@@ -77,6 +125,80 @@ impl StateManager {
     /// need the stored type and payload use this to avoid per-object parsing.
     pub fn read_stored_object(&self, object_id: &str) -> Result<Option<StoredObject>> {
         Ok(self.load_stored_object_by_any_id(object_id)?.map(|(_, stored)| stored))
+    }
+
+    /// Read one immutable historical version of an object.
+    ///
+    /// Resolution order: the pending/current canonical record when it is at
+    /// the requested version, then the additive `objectv:<id>:<version>`
+    /// history entry written in the same commit batch as the canonical
+    /// record. Databases written before version history existed only retain
+    /// the latest version, so older versions correctly resolve to `None`.
+    /// A history entry whose payload names a different id/version is a
+    /// corrupt store and fails closed instead of being served.
+    pub fn read_object_at_version(
+        &self,
+        object_id: &str,
+        version: u64,
+    ) -> Result<Option<StoredObject>> {
+        let Some(canonical) = crate::common::ids::canonical_object_id(object_id) else {
+            return Ok(None);
+        };
+        if let Some(stored) =
+            self.load_internal::<StoredObject>(&object_versioned_key(&canonical, version))?
+        {
+            anyhow::ensure!(
+                crate::common::ids::canonical_object_id(&stored.id).as_deref()
+                    == Some(canonical.as_str())
+                    && stored.version == version,
+                "Versioned object history entry for {canonical}@{version} has mismatched payload"
+            );
+            return Ok(Some(stored));
+        }
+        // History pruned (or never written): serve the request only when
+        // current state is exactly that version.
+        match self.read_stored_object(&canonical)? {
+            Some(stored) if stored.version == version => Ok(Some(stored)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Latest committed version of an object, when one exists.
+    ///
+    /// Resolution mirrors [`Self::load_stored_object_by_any_id`]: a pending
+    /// overlay pointer wins, then the persisted `object_latest:<id>` pointer
+    /// (verified against its immutable entry, fail-closed if dangling).
+    pub fn read_latest_object_version(&self, object_id: &str) -> Result<Option<u64>> {
+        let Some(canonical) = crate::common::ids::canonical_object_id(object_id) else {
+            return Ok(None);
+        };
+        if let Some(ptr_opt) = self.overlay.get(&object_latest_key(&canonical)) {
+            return match ptr_opt {
+                None => Ok(None),
+                Some(bytes) => {
+                    let version: u64 = bcs::from_bytes(bytes).with_context(|| {
+                        format!("Malformed pending latest pointer for {canonical}")
+                    })?;
+                    anyhow::ensure!(
+                        self.load_internal::<StoredObject>(&object_versioned_key(
+                            &canonical, version,
+                        ))?
+                        .is_some(),
+                        "Latest-version pointer for {canonical} names missing version {version}"
+                    );
+                    Ok(Some(version))
+                }
+            };
+        }
+        if let Some(version) = self.load_internal::<u64>(&object_latest_key(&canonical))? {
+            anyhow::ensure!(
+                self.load_internal::<StoredObject>(&object_versioned_key(&canonical, version))?
+                    .is_some(),
+                "Latest-version pointer for {canonical} names missing version {version}"
+            );
+            return Ok(Some(version));
+        }
+        Ok(None)
     }
 
     /// Whether this is the first time `key` was seen without Package
@@ -116,7 +238,7 @@ impl StateManager {
         let mut present_module_keys: Vec<&[u8]> = Vec::new();
         for (key, value) in items.iter().copied() {
             if key == MODULE_INDEX_KEY {
-                bcs::from_bytes::<Vec<String>>(value)
+                bcs::from_bytes::<Vec<(String, u64)>>(value)
                     .context("Malformed canonical module index")?;
             } else if key.starts_with(MODULE_KEY_PREFIX) {
                 present_module_keys.push(key);
@@ -232,6 +354,52 @@ impl StateManager {
         clean.sort();
         clean.dedup();
         Ok(clean)
+    }
+
+    /// Versioned object refs for every member of the address-owned index.
+    ///
+    /// The derived owner index stores bare IDs only: it is root-excluded, its
+    /// values are not persisted, and it is rebuilt from canonical objects at
+    /// startup. Conflict keys, effects and cache invalidation nevertheless
+    /// need `(id, version, digest)`, so this resolves each index member against
+    /// the authoritative versioned object store in one place instead of
+    /// forcing every caller to re-implement the lookup. Members whose
+    /// canonical object is momentarily absent (index/object drift inside an
+    /// unflushed batch) are skipped; the next index rebuild reconciles them.
+    pub fn get_owned_object_refs(
+        &self,
+        owner: &AccountAddress,
+    ) -> Result<Vec<kanari_types::transaction::ObjectRef>> {
+        self.refs_for_index_ids(self.get_owned_objects(owner)?)
+    }
+
+    /// Versioned object refs for every member of the object-owned-child index.
+    pub fn get_owned_objects_by_object_refs(
+        &self,
+        parent: &AccountAddress,
+    ) -> Result<Vec<kanari_types::transaction::ObjectRef>> {
+        self.refs_for_index_ids(self.get_owned_objects_by_object(parent)?)
+    }
+
+    /// Resolve index IDs to canonical versioned refs.
+    fn refs_for_index_ids(
+        &self,
+        ids: Vec<String>,
+    ) -> Result<Vec<kanari_types::transaction::ObjectRef>> {
+        let mut refs = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(stored) = self.read_stored_object(&id)? else {
+                continue;
+            };
+            let canonical = canonical_object_id(&id).unwrap_or(id);
+            refs.push(kanari_types::transaction::ObjectRef::new(
+                canonical,
+                stored.version,
+                stored.digest(),
+            ));
+        }
+        refs.sort_by(|a, b| a.object_id.cmp(&b.object_id));
+        Ok(refs)
     }
 
     /// Collect every object transitively owned by `object_id` through
@@ -416,23 +584,5 @@ impl StateManager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::normalize_object_type;
-
-    #[test]
-    fn object_type_matching_is_address_form_insensitive() {
-        let short = normalize_object_type("0x2::authenticator_state::AuthenticatorState");
-        let padded = normalize_object_type(
-            "0x0000000000000000000000000000000000000000000000000000000000000002::authenticator_state::AuthenticatorState",
-        );
-        assert_eq!(short, padded);
-        // Non-address types compare verbatim.
-        assert_eq!(normalize_object_type("weird-type"), "weird-type");
-        assert_eq!(
-            normalize_object_type("0x2::coin::Coin<0x2::kanari::KANARI>"),
-            normalize_object_type(
-                "0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x2::kanari::KANARI>"
-            )
-        );
-    }
-}
+#[path = "objects_tests.rs"]
+mod tests;

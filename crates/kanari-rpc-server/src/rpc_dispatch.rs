@@ -135,43 +135,39 @@ pub(crate) async fn handle_rpc(
             .into_response();
     }
 
-    // Privileged methods require the server-configured bearer token when
-    // one is set; with no token configured allow only loopback/embedded
-    // (unspecified) peers as defense in depth.
+    // Privileged methods require the server-configured bearer token.
+    // Fail-closed by default: with no token configured these methods are
+    // denied (no loopback/unspecified bypass) so a forgotten config does not
+    // expose mint/snapshot/node-internal endpoints.
     if is_privileged_rpc(&request.method) {
-        if let Some(expected) = state.rpc_auth_token.as_deref() {
-            if !bearer_token_is_valid(authorization.as_deref(), Some(expected)) {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    [(header::WWW_AUTHENTICATE, "Bearer")],
-                    Json(jsonrpc_error_body(
-                        request.id,
-                        UNAUTHORIZED_ERROR_CODE,
-                        "Unauthorized: missing or invalid bearer token",
-                    )),
-                )
-                    .into_response();
-            }
-        } else {
-            let peer_ip = client_ip.parse::<std::net::IpAddr>().ok();
-            let loopback_or_unset =
-                peer_ip.is_none_or(|ip| ip.is_loopback() || ip.is_unspecified());
-            if !loopback_or_unset {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    [(header::WWW_AUTHENTICATE, "Bearer")],
-                    Json(jsonrpc_error_body(
-                        request.id,
-                        UNAUTHORIZED_ERROR_CODE,
-                        "Unauthorized: privileged endpoint requires bearer token",
-                    )),
-                )
-                    .into_response();
-            }
+        let Some(expected) = state.rpc_auth_token.as_deref() else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+                Json(jsonrpc_error_body(
+                    request.id,
+                    UNAUTHORIZED_ERROR_CODE,
+                    "Unauthorized: privileged endpoint requires bearer token (set KANARI_RPC_AUTH_TOKEN)",
+                )),
+            )
+                .into_response();
+        };
+        if !bearer_token_is_valid(authorization.as_deref(), Some(expected)) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+                Json(jsonrpc_error_body(
+                    request.id,
+                    UNAUTHORIZED_ERROR_CODE,
+                    "Unauthorized: missing or invalid bearer token",
+                )),
+            )
+                .into_response();
         }
     }
 
     let request_id = request.id;
+    let rpc_started_at = std::time::Instant::now();
     let method_name = request.method.clone();
     let is_vm_heavy = is_vm_heavy_rpc(&request.method);
     let dispatch = async move {
@@ -314,6 +310,14 @@ pub(crate) async fn handle_rpc(
     let response = match run_rpc_dispatch(dispatch).await {
         Ok(response) => response,
         Err(error) => {
+            metrics::histogram_vec(
+                "kanari_rpc_request_seconds",
+                "JSON-RPC request latency in seconds by method",
+                metrics::latency_buckets(),
+                &["method"],
+            )
+            .with_label_values(&["unknown"])
+            .observe(rpc_started_at.elapsed().as_secs_f64());
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(internal_error_response(request_id, error)),
@@ -338,6 +342,14 @@ pub(crate) async fn handle_rpc(
     )
     .with_label_values(&[method_label, status_label])
     .inc();
+    metrics::histogram_vec(
+        "kanari_rpc_request_seconds",
+        "JSON-RPC request latency in seconds by method",
+        metrics::latency_buckets(),
+        &["method"],
+    )
+    .with_label_values(&[method_label])
+    .observe(rpc_started_at.elapsed().as_secs_f64());
 
     (StatusCode::OK, Json(response)).into_response()
 }

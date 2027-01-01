@@ -39,6 +39,12 @@ impl MetricsSnapshot {
         Self { families }
     }
 
+    /// Raw gathered families, for rendering into a Prometheus exposition
+    /// alongside other registries (e.g. a node's `/metrics` endpoint).
+    pub fn families(&self) -> &[MetricFamily] {
+        &self.families
+    }
+
     /// Number of leader timeouts observed by this replica.
     pub fn leader_timeouts(&self) -> u64 {
         self.scalar_value(LEADER_TIMEOUT_TOTAL, &[]) as u64

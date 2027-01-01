@@ -16,15 +16,16 @@ use anyhow::Context;
 use kanari_types::{coin::CoinModule, krc_721::Krc721Module};
 use std::collections::BTreeSet;
 
-/// Gas budget for one framework deny-policy read inside a consensus gate.
-/// The read is protocol-mandated overhead, so it is bounded here instead of
-/// being debited from the transaction meter (whose 100k protocol maximum
-/// cannot cover a populated deny list).
 /// Gas limit for internal executions whose caller supplied none
 /// (publish/init/view paths).
 pub const DEFAULT_EXECUTION_GAS_LIMIT: u64 = 1_000_000;
 /// Gas budget for one framework deny-policy read inside a consensus gate.
 pub const DENY_POLICY_GAS_BUDGET: u64 = DEFAULT_EXECUTION_GAS_LIMIT;
+
+#[inline]
+pub(crate) fn gas_limit_or_default(gas_info: Option<(u64, u64)>) -> u64 {
+    gas_info.map_or(DEFAULT_EXECUTION_GAS_LIMIT, |(limit, _)| limit)
+}
 /// Upper bounds accepted by transaction admission.
 pub const MAX_GAS_LIMIT: u64 = 10_000_000_000;
 pub const MAX_GAS_PRICE: u64 = 10_000_000_000;

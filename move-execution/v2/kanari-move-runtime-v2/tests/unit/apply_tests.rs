@@ -112,8 +112,16 @@ fn pay_split_batch_fast_path_dedupes_many_duplicate_owners() {
         let fee_id = test_object_id(0xD0 + i);
         let source = stored_coin(&source_id, sender, 1_000, 1);
         let gas = stored_coin(&gas_id, sender, 500, 1);
-        sm.store.save(&object_key(&source_id), &source).unwrap();
-        sm.store.save(&object_key(&gas_id), &gas).unwrap();
+        sm.store
+            .save(&crate::common::keys::object_versioned_key(&source_id, source.version), &source)
+            .unwrap();
+        sm.store
+            .save(&crate::common::keys::object_latest_key(&source_id), &source.version)
+            .unwrap();
+        sm.store
+            .save(&crate::common::keys::object_versioned_key(&gas_id, gas.version), &gas)
+            .unwrap();
+        sm.store.save(&crate::common::keys::object_latest_key(&gas_id), &gas.version).unwrap();
         let owner_kind = ObjectOwnerKind::address_owner(&sender);
         sm.add_owned_object_index(sender, &owner_kind, &source_id).unwrap();
         sm.add_owned_object_index(sender, &owner_kind, &gas_id).unwrap();
@@ -167,11 +175,7 @@ fn pay_split_batch_fast_path_dedupes_many_duplicate_owners() {
     assert_eq!(object_set.len(), object_index.len(), "object index must not contain duplicates");
 
     let read_obj = |sm: &StateManager, id: &str| -> StoredObject {
-        let key = object_key(id);
-        if let Some(v) = sm.overlay.get(&key) {
-            return bcs::from_bytes(v.as_ref().unwrap()).unwrap();
-        }
-        bcs::from_bytes(&sm.store.load_raw(&key).unwrap().unwrap()).unwrap()
+        sm.read_stored_object(id).unwrap().expect("sample object must exist")
     };
     let sample_source = read_obj(&sm, &test_object_id(0x10));
     let sample_gas = read_obj(&sm, &test_object_id(0x50));
@@ -199,7 +203,8 @@ fn pay_split_fast_path_rejects_tampered_batch_without_partial_writes() {
 
     let setup_coin = |sm: &mut StateManager, id: &str, balance: u64| {
         let coin = stored_coin(id, sender, balance, 1);
-        sm.store.save(&object_key(id), &coin).unwrap();
+        sm.store.save(&crate::common::keys::object_versioned_key(id, coin.version), &coin).unwrap();
+        sm.store.save(&crate::common::keys::object_latest_key(id), &coin.version).unwrap();
         let owner_kind = ObjectOwnerKind::address_owner(&sender);
         sm.add_owned_object_index(sender, &owner_kind, id).unwrap();
     };
@@ -258,7 +263,7 @@ fn pay_split_fast_path_rejects_tampered_batch_without_partial_writes() {
         test_object_id(0xD2),
     ] {
         assert!(
-            !sm.overlay.contains_key(&object_key(&id)),
+            !sm.overlay.contains_key(&crate::common::keys::object_latest_key(&id)),
             "rejected batch must not write object {id} to the overlay"
         );
     }
@@ -282,7 +287,10 @@ fn native_burn_fast_path_keeps_cached_issued_supply_consistent() {
     let coin_id = test_object_id(0x33);
 
     let coin = stored_coin(&coin_id, sender, 1_000, 1);
-    sm.store.save(&object_key(&coin_id), &coin).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&coin_id, coin.version), &coin)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&coin_id), &coin.version).unwrap();
     sm.add_to_index_list(b"object_index", coin_id.clone()).unwrap();
     let owner_kind = ObjectOwnerKind::address_owner(&sender);
     sm.add_owned_object_index(sender, &owner_kind, &coin_id).unwrap();
@@ -332,7 +340,10 @@ fn settled_gas_coin_is_not_debited_after_native_burn() {
     let gas_id = test_object_id(0x44);
     let fee_id = test_object_id(0x45);
     let coin = stored_coin(&gas_id, sender, 1_000, 1);
-    sm.store.save(&object_key(&gas_id), &coin).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&gas_id, coin.version), &coin)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&gas_id), &coin.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, gas_id.clone()).unwrap();
 
     let mut changeset = ChangeSet {
@@ -362,7 +373,10 @@ fn native_burn_fast_path_validates_cache_before_mutating_state() {
     let coin_id = test_object_id(0x34);
 
     let coin = stored_coin(&coin_id, sender, 1_000, 1);
-    sm.store.save(&object_key(&coin_id), &coin).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&coin_id, coin.version), &coin)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&coin_id), &coin.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, coin_id.clone()).unwrap();
     let owner_kind = ObjectOwnerKind::address_owner(&sender);
     sm.add_owned_object_index(sender, &owner_kind, &coin_id).unwrap();
@@ -401,7 +415,15 @@ fn dof_remove_deletes_materialized_child_object() {
     let parent_addr = test_addr(0xAA);
     let parent_id = crate::common::ids::canonical_object_id(&parent_addr.to_hex_literal()).unwrap();
     let parent_obj = stored_coin(&parent_id, parent_addr, 1_000, 1);
-    sm.store.save(&object_key(&parent_id), &parent_obj).unwrap();
+    sm.store
+        .save(
+            &crate::common::keys::object_versioned_key(&parent_id, parent_obj.version),
+            &parent_obj,
+        )
+        .unwrap();
+    sm.store
+        .save(&crate::common::keys::object_latest_key(&parent_id), &parent_obj.version)
+        .unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
     let name_type = "0x2::dynamic_object_field::Wrapper<u64>".to_string();
@@ -443,8 +465,15 @@ fn dof_remove_deletes_materialized_child_object() {
         version: 1,
     };
 
-    sm.store.save(&object_key(&field_id), &field_obj).unwrap();
-    sm.store.save(&object_key(&child_id), &child_obj).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&field_id, field_obj.version), &field_obj)
+        .unwrap();
+
+    sm.store.save(&crate::common::keys::object_latest_key(&field_id), &field_obj.version).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&child_id, child_obj.version), &child_obj)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&child_id), &child_obj.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, field_id.clone()).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, child_id.clone()).unwrap();
     sm.add_to_index_list(&object_owned_objects_key(&parent_addr), field_id.clone()).unwrap();
@@ -457,6 +486,7 @@ fn dof_remove_deletes_materialized_child_object() {
         name_type,
         value_type: Some("0x2::coin::Coin<u64>".to_string()),
         value_bytes: Some(value_bytes),
+        field_object_version: None,
     });
 
     sm.apply_changeset_without_supply_validation(&changeset).unwrap();
@@ -488,7 +518,10 @@ fn package_upgrade_can_mutate_immutable_package_object() {
     package.owner_kind = ObjectOwnerKind::Immutable;
     package.type_name = package_type.clone();
     package.data = package_data.clone();
-    sm.store.save(&object_key(&obj_id), &package).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&obj_id, package.version), &package)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&obj_id), &package.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, obj_id.clone()).unwrap();
 
     let mut created = created_coin(&obj_id, owner, 0, 2);
@@ -530,7 +563,8 @@ fn shared_update_preserves_initial_shared_version() {
     let obj_id = test_object_id(0xB2);
     let mut obj = stored_coin(&obj_id, owner, 10, 1);
     obj.owner_kind = ObjectOwnerKind::Shared { initial_shared_version: 5 };
-    sm.store.save(&object_key(&obj_id), &obj).unwrap();
+    sm.store.save(&crate::common::keys::object_versioned_key(&obj_id, obj.version), &obj).unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&obj_id), &obj.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, obj_id.clone()).unwrap();
 
     let mut created = created_coin(&obj_id, owner, 11, 2);
@@ -555,7 +589,8 @@ fn owned_object_can_become_shared() {
     let owner = test_addr(0x42);
     let obj_id = test_object_id(0xB3);
     let obj = stored_coin(&obj_id, owner, 10, 1);
-    sm.store.save(&object_key(&obj_id), &obj).unwrap();
+    sm.store.save(&crate::common::keys::object_versioned_key(&obj_id, obj.version), &obj).unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&obj_id), &obj.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, obj_id.clone()).unwrap();
     sm.add_owned_object_index(owner, &ObjectOwnerKind::address_owner(&owner), &obj_id).unwrap();
 
@@ -617,7 +652,8 @@ fn owned_index_entry_is_removed_when_object_becomes_shared() {
     let owner = test_addr(0x43);
     let obj_id = test_object_id(0xB4);
     let obj = stored_coin(&obj_id, owner, 10, 1);
-    sm.store.save(&object_key(&obj_id), &obj).unwrap();
+    sm.store.save(&crate::common::keys::object_versioned_key(&obj_id, obj.version), &obj).unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&obj_id), &obj.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, obj_id.clone()).unwrap();
     sm.add_owned_object_index(owner, &ObjectOwnerKind::address_owner(&owner), &obj_id).unwrap();
 
@@ -638,7 +674,10 @@ fn dynamic_field_cannot_be_added_to_immutable_parent() {
     let parent_id = test_object_id(0xD9);
     let mut parent = stored_coin(&parent_id, owner, 100, 1);
     parent.owner_kind = ObjectOwnerKind::Immutable;
-    sm.store.save(&object_key(&parent_id), &parent).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&parent_id), &parent.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
     let mut changeset = ChangeSet::default();
@@ -648,6 +687,7 @@ fn dynamic_field_cannot_be_added_to_immutable_parent() {
         name_type: "u64".to_string(),
         value_type: "u64".to_string(),
         value_bytes: 2u64.to_le_bytes().to_vec(),
+        field_object_version: None,
     });
 
     let err = sm
@@ -663,7 +703,10 @@ fn dynamic_field_cannot_be_removed_from_immutable_parent() {
     let parent_id = test_object_id(0xDA);
     let mut parent = stored_coin(&parent_id, owner, 100, 1);
     parent.owner_kind = ObjectOwnerKind::Immutable;
-    sm.store.save(&object_key(&parent_id), &parent).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&parent_id), &parent.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
     let mut changeset = ChangeSet::default();
@@ -673,6 +716,7 @@ fn dynamic_field_cannot_be_removed_from_immutable_parent() {
         name_type: "u64".to_string(),
         value_type: None,
         value_bytes: None,
+        field_object_version: None,
     });
 
     let err = sm
@@ -688,7 +732,10 @@ fn child_of_parent_deleted_in_same_changeset_is_rejected() {
     let parent_id = test_object_id(0xD7);
     let child_id = test_object_id(0xD8);
     let parent = stored_coin(&parent_id, owner, 100, 1);
-    sm.store.save(&object_key(&parent_id), &parent).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&parent_id), &parent.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
     let mut child = created_coin(&child_id, owner, 10, 1);
@@ -714,7 +761,10 @@ fn incremental_indexes_match_canonical_objects_after_random_ops() {
     let parent_addr = test_addr(0x92);
     let parent_id = crate::common::ids::canonical_object_id(&parent_addr.to_hex_literal()).unwrap();
     let parent = stored_coin(&parent_id, parent_addr, 1_000_000, 1);
-    sm.store.save(&object_key(&parent_id), &parent).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&parent_id), &parent.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
     let alice = test_addr(0x93);
@@ -756,6 +806,7 @@ fn incremental_indexes_match_canonical_objects_after_random_ops() {
                         name_type: "u64".to_string(),
                         value_type: "u64".to_string(),
                         value_bytes: 1u64.to_le_bytes().to_vec(),
+                        field_object_version: None,
                     });
                 } else {
                     changeset.removed_dynamic_fields.push(crate::changeset::DynamicFieldRemoval {
@@ -764,6 +815,7 @@ fn incremental_indexes_match_canonical_objects_after_random_ops() {
                         name_type: "u64".to_string(),
                         value_type: Some("u64".to_string()),
                         value_bytes: None,
+                        field_object_version: None,
                     });
                 }
             }
@@ -808,7 +860,10 @@ fn dynamic_field_exhaustive_short_sequences() {
     // removing all fields between runs instead.
     let mut sm = StateManager::new_in_memory();
     let parent = stored_coin(&parent_id, parent_addr, 1_000_000, 1);
-    sm.store.save(&object_key(&parent_id), &parent).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&parent_id), &parent.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
     let removal = |key: u64| crate::changeset::DynamicFieldRemoval {
@@ -817,6 +872,7 @@ fn dynamic_field_exhaustive_short_sequences() {
         name_type: "u64".to_string(),
         value_type: Some("u64".to_string()),
         value_bytes: None,
+        field_object_version: None,
     };
 
     let mut sequence = vec![0usize; LEN];
@@ -840,6 +896,7 @@ fn dynamic_field_exhaustive_short_sequences() {
                         name_type: "u64".to_string(),
                         value_type: "u64".to_string(),
                         value_bytes: value.to_le_bytes().to_vec(),
+                        field_object_version: None,
                     });
                     model.insert(key, value);
                 }
@@ -900,7 +957,10 @@ fn dof_exhaustive_short_sequences() {
     // One state for every sequence (StateManager creation dominates otherwise).
     let mut sm = StateManager::new_in_memory();
     let parent = stored_coin(&parent_id, parent_addr, 1_000_000, 1);
-    sm.store.save(&object_key(&parent_id), &parent).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&parent_id), &parent.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
     let field_id = |key: u64| {
@@ -916,6 +976,7 @@ fn dof_exhaustive_short_sequences() {
         name_type: name_type.clone(),
         value_type: Some(child_type.clone()),
         value_bytes: Some(value_bytes),
+        field_object_version: None,
     };
 
     let mut live: BTreeMap<u64, (String, Vec<u8>)> = BTreeMap::new();
@@ -955,6 +1016,7 @@ fn dof_exhaustive_short_sequences() {
                         name_type: name_type.clone(),
                         value_type: child_type.clone(),
                         value_bytes: value_bytes.clone(),
+                        field_object_version: None,
                     });
                     let mut child =
                         created_coin(&child_id, field_addr, 5, NEW_OBJECT_VERSION_PLACEHOLDER);
@@ -1037,7 +1099,10 @@ fn dynamic_field_name_type_exhaustive_sequences() {
     let parent_id = crate::common::ids::canonical_object_id(&parent_addr.to_hex_literal()).unwrap();
     let mut sm = StateManager::new_in_memory();
     let parent = stored_coin(&parent_id, parent_addr, 1_000_000, 1);
-    sm.store.save(&object_key(&parent_id), &parent).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&parent_id), &parent.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
     let u64_field = |key: u64| {
@@ -1073,6 +1138,7 @@ fn dynamic_field_name_type_exhaustive_sequences() {
                 name_type: name_type.to_string(),
                 value_type: Some("u64".to_string()),
                 value_bytes: None,
+                field_object_version: None,
             });
         }
         sm.apply_changeset_without_supply_validation(&reset).unwrap();
@@ -1095,6 +1161,7 @@ fn dynamic_field_name_type_exhaustive_sequences() {
                     name_type: name_type.to_string(),
                     value_type: "u64".to_string(),
                     value_bytes: 1u64.to_le_bytes().to_vec(),
+                    field_object_version: None,
                 });
                 live.insert(identity);
             } else {
@@ -1104,6 +1171,7 @@ fn dynamic_field_name_type_exhaustive_sequences() {
                     name_type: name_type.to_string(),
                     value_type: Some("u64".to_string()),
                     value_bytes: None,
+                    field_object_version: None,
                 });
                 live.remove(&identity);
             }
@@ -1161,7 +1229,10 @@ fn dynamic_field_multi_parent_exhaustive_sequences() {
     let mut sm = StateManager::new_in_memory();
     for (addr, id) in addrs.iter().zip(ids.iter()) {
         let parent = stored_coin(id, *addr, 1_000_000, 1);
-        sm.store.save(&object_key(id), &parent).unwrap();
+        sm.store
+            .save(&crate::common::keys::object_versioned_key(id, parent.version), &parent)
+            .unwrap();
+        sm.store.save(&crate::common::keys::object_latest_key(id), &parent.version).unwrap();
         sm.add_to_index_list(OBJECT_INDEX_KEY, id.clone()).unwrap();
     }
     let field_id = |parent: u8, key: u64| {
@@ -1183,6 +1254,7 @@ fn dynamic_field_multi_parent_exhaustive_sequences() {
                 name_type: "u64".to_string(),
                 value_type: Some("u64".to_string()),
                 value_bytes: None,
+                field_object_version: None,
             });
         }
         sm.apply_changeset_without_supply_validation(&reset).unwrap();
@@ -1202,6 +1274,7 @@ fn dynamic_field_multi_parent_exhaustive_sequences() {
                     name_type: "u64".to_string(),
                     value_type: "u64".to_string(),
                     value_bytes: 1u64.to_le_bytes().to_vec(),
+                    field_object_version: None,
                 });
                 live.insert((parent, 0));
             } else {
@@ -1211,6 +1284,7 @@ fn dynamic_field_multi_parent_exhaustive_sequences() {
                     name_type: "u64".to_string(),
                     value_type: Some("u64".to_string()),
                     value_bytes: None,
+                    field_object_version: None,
                 });
                 live.remove(&(parent, 0));
             }
@@ -1276,7 +1350,12 @@ fn dynamic_field_ownership_transition_exhaustive_sequences() {
         let parent_id =
             crate::common::ids::canonical_object_id(&parent_addr.to_hex_literal()).unwrap();
         let parent = stored_coin(&parent_id, parent_addr, 1_000_000, 1);
-        sm.store.save(&object_key(&parent_id), &parent).unwrap();
+        sm.store
+            .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+            .unwrap();
+        sm.store
+            .save(&crate::common::keys::object_latest_key(&parent_id), &parent.version)
+            .unwrap();
         sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
         let field_id = kanari_system_natives::dynamic_field::dynamic_field_object_id(
@@ -1306,6 +1385,7 @@ fn dynamic_field_ownership_transition_exhaustive_sequences() {
                         name_type: "u64".to_string(),
                         value_type: "u64".to_string(),
                         value_bytes: 1u64.to_le_bytes().to_vec(),
+                        field_object_version: None,
                     })
                 }
                 Op::Remove => {
@@ -1315,6 +1395,7 @@ fn dynamic_field_ownership_transition_exhaustive_sequences() {
                         name_type: "u64".to_string(),
                         value_type: Some("u64".to_string()),
                         value_bytes: None,
+                        field_object_version: None,
                     })
                 }
                 Op::Transfer | Op::Freeze | Op::Share => {
@@ -1406,7 +1487,10 @@ fn dynamic_field_shared_parent_exhaustive_sequences() {
         if position == 1 {
             parent.owner_kind = ObjectOwnerKind::Shared { initial_shared_version: 1 };
         }
-        sm.store.save(&object_key(id), &parent).unwrap();
+        sm.store
+            .save(&crate::common::keys::object_versioned_key(id, parent.version), &parent)
+            .unwrap();
+        sm.store.save(&crate::common::keys::object_latest_key(id), &parent.version).unwrap();
         sm.add_to_index_list(OBJECT_INDEX_KEY, id.clone()).unwrap();
     }
     let field_id = |parent: u8, key: u64| {
@@ -1428,6 +1512,7 @@ fn dynamic_field_shared_parent_exhaustive_sequences() {
                 name_type: "u64".to_string(),
                 value_type: Some("u64".to_string()),
                 value_bytes: None,
+                field_object_version: None,
             });
         }
         sm.apply_changeset_without_supply_validation(&reset).unwrap();
@@ -1447,6 +1532,7 @@ fn dynamic_field_shared_parent_exhaustive_sequences() {
                     name_type: "u64".to_string(),
                     value_type: "u64".to_string(),
                     value_bytes: 1u64.to_le_bytes().to_vec(),
+                    field_object_version: None,
                 });
                 live.insert((parent, 0));
             } else {
@@ -1456,6 +1542,7 @@ fn dynamic_field_shared_parent_exhaustive_sequences() {
                     name_type: "u64".to_string(),
                     value_type: Some("u64".to_string()),
                     value_bytes: None,
+                    field_object_version: None,
                 });
                 live.remove(&(parent, 0));
             }
@@ -1498,7 +1585,10 @@ fn dynamic_field_apply_invariants_hold_under_random_sequences() {
     let parent_addr = test_addr(0x60);
     let parent_id = crate::common::ids::canonical_object_id(&parent_addr.to_hex_literal()).unwrap();
     let parent = stored_coin(&parent_id, parent_addr, 1_000_000, 1);
-    sm.store.save(&object_key(&parent_id), &parent).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&parent_id), &parent.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
     let name_type = "u64".to_string();
@@ -1521,6 +1611,7 @@ fn dynamic_field_apply_invariants_hold_under_random_sequences() {
             name_type: name_type.clone(),
             value_type: "u64".to_string(),
             value_bytes: (rng as u32 as u64).to_le_bytes().to_vec(),
+            field_object_version: None,
         };
         let removal = || crate::changeset::DynamicFieldRemoval {
             parent_id: parent_id.clone(),
@@ -1528,6 +1619,7 @@ fn dynamic_field_apply_invariants_hold_under_random_sequences() {
             name_type: name_type.clone(),
             value_type: None,
             value_bytes: None,
+            field_object_version: None,
         };
 
         let mut changeset = ChangeSet::default();
@@ -1582,7 +1674,10 @@ fn dof_apply_invariants_hold_under_random_sequences() {
     let parent_addr = test_addr(0x61);
     let parent_id = crate::common::ids::canonical_object_id(&parent_addr.to_hex_literal()).unwrap();
     let parent = stored_coin(&parent_id, parent_addr, 1_000_000, 1);
-    sm.store.save(&object_key(&parent_id), &parent).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&parent_id), &parent.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
     let name_type = "0x2::dynamic_object_field::Wrapper<u64>".to_string();
@@ -1620,6 +1715,7 @@ fn dof_apply_invariants_hold_under_random_sequences() {
                 name_type: name_type.clone(),
                 value_type: child_type.clone(),
                 value_bytes: value_bytes.clone(),
+                field_object_version: None,
             });
             let mut child = created_coin(&child_id, field_addr, 5, 1);
             child.owner_kind = ObjectOwnerKind::object_owner(field_id.clone());
@@ -1633,6 +1729,7 @@ fn dof_apply_invariants_hold_under_random_sequences() {
                 name_type: name_type.clone(),
                 value_type: Some(child_type.clone()),
                 value_bytes: Some(value_bytes),
+                field_object_version: None,
             });
             touched_child = Some(child_id);
         }
@@ -1672,7 +1769,10 @@ fn seed_dof_tree(
     let parent_addr = test_addr(0x71);
     let parent_id = crate::common::ids::canonical_object_id(&parent_addr.to_hex_literal()).unwrap();
     let parent = stored_coin(&parent_id, parent_addr, 1_000, 1);
-    sm.store.save(&object_key(&parent_id), &parent).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&parent_id), &parent.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
     let name_bytes = bcs::to_bytes(&1u64).unwrap();
@@ -1695,7 +1795,10 @@ fn seed_dof_tree(
         data: field_data,
         version: 1,
     };
-    sm.store.save(&object_key(&field_id), &field).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&field_id, field.version), &field)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&field_id), &field.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, field_id.clone()).unwrap();
     sm.add_to_index_list(&object_owned_objects_key(&parent_addr), field_id.clone()).unwrap();
 
@@ -1710,7 +1813,10 @@ fn seed_dof_tree(
         data: child_data,
         version: 1,
     };
-    sm.store.save(&object_key(&child_id), &child).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&child_id, child.version), &child)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&child_id), &child.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, child_id.clone()).unwrap();
     sm.add_to_index_list(&object_owned_objects_key(&field_addr), child_id.clone()).unwrap();
     (parent_id, parent_addr, field_id, field_addr, child_id, child_addr)
@@ -1762,7 +1868,15 @@ fn object_owned_child_can_move_between_parents() {
     let other_parent_id =
         crate::common::ids::canonical_object_id(&other_parent_addr.to_hex_literal()).unwrap();
     let other_parent = stored_coin(&other_parent_id, other_parent_addr, 1_000, 1);
-    sm.store.save(&object_key(&other_parent_id), &other_parent).unwrap();
+    sm.store
+        .save(
+            &crate::common::keys::object_versioned_key(&other_parent_id, other_parent.version),
+            &other_parent,
+        )
+        .unwrap();
+    sm.store
+        .save(&crate::common::keys::object_latest_key(&other_parent_id), &other_parent.version)
+        .unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, other_parent_id.clone()).unwrap();
 
     let mut child = sm.load_stored_object_by_any_id(&child_id).unwrap().expect("child exists").1;
@@ -1817,7 +1931,14 @@ fn speculative_delta_matches_real_apply_under_random_changesets() {
         let parent_id =
             crate::common::ids::canonical_object_id(&parent_addr.to_hex_literal()).unwrap();
         let parent = stored_coin(&parent_id, parent_addr, 1_000_000, 1);
-        state.store.save(&object_key(&parent_id), &parent).unwrap();
+        state
+            .store
+            .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+            .unwrap();
+        state
+            .store
+            .save(&crate::common::keys::object_latest_key(&parent_id), &parent.version)
+            .unwrap();
         state.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
         let mut owned: Vec<String> = Vec::new();
@@ -1857,6 +1978,7 @@ fn speculative_delta_matches_real_apply_under_random_changesets() {
                                 name_type: "u64".to_string(),
                                 value_type: Some("u64".to_string()),
                                 value_bytes: Some(value_bytes),
+                                field_object_version: None,
                             },
                         );
                     } else {
@@ -1867,6 +1989,7 @@ fn speculative_delta_matches_real_apply_under_random_changesets() {
                             name_type: "u64".to_string(),
                             value_type: "u64".to_string(),
                             value_bytes: value_bytes.clone(),
+                            field_object_version: None,
                         });
                         live_fields.insert(key, value_bytes);
                     }
@@ -1878,11 +2001,38 @@ fn speculative_delta_matches_real_apply_under_random_changesets() {
                 .apply_changeset_without_supply_validation(&changeset)
                 .unwrap_or_else(|e| panic!("seed {seed} step {step}: {e:#}"));
             for (key, entry) in &delta {
-                let id = String::from_utf8(key.clone())
-                    .unwrap()
-                    .strip_prefix("object:")
-                    .unwrap()
-                    .to_string();
+                let id: String = if let Some(pid) = key.strip_prefix(b"object_latest:".as_slice()) {
+                    let pid = String::from_utf8(pid.to_vec()).unwrap();
+                    let pstored = state.load_stored_object_by_any_id(&pid).unwrap();
+                    match entry {
+                        Some(None) => assert!(
+                            pstored.is_none(),
+                            "delta tombstones pointer {pid} but apply kept it"
+                        ),
+                        Some(Some(bytes)) => {
+                            let version: u64 = bcs::from_bytes(bytes).unwrap();
+                            let actual = pstored
+                                .unwrap_or_else(|| {
+                                    panic!("delta writes pointer {pid} but apply has nothing")
+                                })
+                                .1;
+                            assert!(
+                                actual.version >= version,
+                                "pointer {pid}: applied {} < speculative {version}",
+                                actual.version
+                            );
+                        }
+                        None => unreachable!(),
+                    }
+                    continue;
+                } else if let Some(rest) = key.strip_prefix(b"objectv:".as_slice()) {
+                    let id_bytes = &rest[..rest.len() - 9];
+                    String::from_utf8(id_bytes.to_vec()).unwrap()
+                } else if let Some(rest) = key.strip_prefix(b"object:".as_slice()) {
+                    String::from_utf8(rest.to_vec()).unwrap()
+                } else {
+                    continue;
+                };
                 let stored = state.load_stored_object_by_any_id(&id).unwrap();
                 match entry {
                     Some(None) => assert!(
@@ -1930,7 +2080,14 @@ fn dof_speculative_delta_matches_real_apply_under_random_changesets() {
         let parent_id =
             crate::common::ids::canonical_object_id(&parent_addr.to_hex_literal()).unwrap();
         let parent = stored_coin(&parent_id, parent_addr, 1_000_000, 1);
-        state.store.save(&object_key(&parent_id), &parent).unwrap();
+        state
+            .store
+            .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+            .unwrap();
+        state
+            .store
+            .save(&crate::common::keys::object_latest_key(&parent_id), &parent.version)
+            .unwrap();
         state.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
         let name_type = "0x2::dynamic_object_field::Wrapper<u64>".to_string();
@@ -1991,6 +2148,7 @@ fn dof_speculative_delta_matches_real_apply_under_random_changesets() {
                             name_type: name_type.clone(),
                             value_type: "0x2::coin::Coin<u64>".to_string(),
                             value_bytes: value_bytes.clone(),
+                            field_object_version: None,
                         });
                         let mut child =
                             created_coin(&child_id, field_addr, 5, NEW_OBJECT_VERSION_PLACEHOLDER);
@@ -2009,6 +2167,7 @@ fn dof_speculative_delta_matches_real_apply_under_random_changesets() {
                                 name_type: name_type.clone(),
                                 value_type: Some("0x2::coin::Coin<u64>".to_string()),
                                 value_bytes: Some(value_bytes),
+                                field_object_version: None,
                             },
                         );
                     }
@@ -2020,11 +2179,38 @@ fn dof_speculative_delta_matches_real_apply_under_random_changesets() {
                 .apply_changeset_without_supply_validation(&changeset)
                 .unwrap_or_else(|e| panic!("seed {seed} step {step}: {e:#}"));
             for (key, entry) in &delta {
-                let id = String::from_utf8(key.clone())
-                    .unwrap()
-                    .strip_prefix("object:")
-                    .unwrap()
-                    .to_string();
+                let id: String = if let Some(pid) = key.strip_prefix(b"object_latest:".as_slice()) {
+                    let pid = String::from_utf8(pid.to_vec()).unwrap();
+                    let pstored = state.load_stored_object_by_any_id(&pid).unwrap();
+                    match entry {
+                        Some(None) => assert!(
+                            pstored.is_none(),
+                            "delta tombstones pointer {pid} but apply kept it"
+                        ),
+                        Some(Some(bytes)) => {
+                            let version: u64 = bcs::from_bytes(bytes).unwrap();
+                            let actual = pstored
+                                .unwrap_or_else(|| {
+                                    panic!("delta writes pointer {pid} but apply has nothing")
+                                })
+                                .1;
+                            assert!(
+                                actual.version >= version,
+                                "pointer {pid}: applied {} < speculative {version}",
+                                actual.version
+                            );
+                        }
+                        None => unreachable!(),
+                    }
+                    continue;
+                } else if let Some(rest) = key.strip_prefix(b"objectv:".as_slice()) {
+                    let id_bytes = &rest[..rest.len() - 9];
+                    String::from_utf8(id_bytes.to_vec()).unwrap()
+                } else if let Some(rest) = key.strip_prefix(b"object:".as_slice()) {
+                    String::from_utf8(rest.to_vec()).unwrap()
+                } else {
+                    continue;
+                };
                 let stored = state.load_stored_object_by_any_id(&id).unwrap();
                 match entry {
                     Some(None) => assert!(
@@ -2063,11 +2249,38 @@ fn dof_speculative_delta_matches_real_apply_under_random_changesets() {
 fn speculative_delta_agrees_with_real_apply() {
     fn check(state: &StateManager, delta: &crate::VersionDelta) {
         for (key, entry) in delta {
-            let id = String::from_utf8(key.clone())
-                .unwrap()
-                .strip_prefix("object:")
-                .unwrap()
-                .to_string();
+            let id: String = if let Some(pid) = key.strip_prefix(b"object_latest:".as_slice()) {
+                let pid = String::from_utf8(pid.to_vec()).unwrap();
+                let pstored = state.load_stored_object_by_any_id(&pid).unwrap();
+                match entry {
+                    Some(None) => assert!(
+                        pstored.is_none(),
+                        "delta tombstones pointer {pid} but apply kept it"
+                    ),
+                    Some(Some(bytes)) => {
+                        let version: u64 = bcs::from_bytes(bytes).unwrap();
+                        let actual = pstored
+                            .unwrap_or_else(|| {
+                                panic!("delta writes pointer {pid} but apply has nothing")
+                            })
+                            .1;
+                        assert!(
+                            actual.version >= version,
+                            "pointer {pid}: applied {} < speculative {version}",
+                            actual.version
+                        );
+                    }
+                    None => unreachable!(),
+                }
+                continue;
+            } else if let Some(rest) = key.strip_prefix(b"objectv:".as_slice()) {
+                let id_bytes = &rest[..rest.len() - 9];
+                String::from_utf8(id_bytes.to_vec()).unwrap()
+            } else if let Some(rest) = key.strip_prefix(b"object:".as_slice()) {
+                String::from_utf8(rest.to_vec()).unwrap()
+            } else {
+                continue;
+            };
             let stored = state.load_stored_object_by_any_id(&id).unwrap();
             match entry {
                 Some(None) => assert!(stored.is_none(), "delta tombstones {id} but apply kept it"),
@@ -2091,7 +2304,11 @@ fn speculative_delta_agrees_with_real_apply() {
     let parent_addr = test_addr(0x70);
     let parent_id = crate::common::ids::canonical_object_id(&parent_addr.to_hex_literal()).unwrap();
     let parent = stored_coin(&parent_id, parent_addr, 1_000_000, 1);
-    state.store.save(&object_key(&parent_id), &parent).unwrap();
+    state
+        .store
+        .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+        .unwrap();
+    state.store.save(&crate::common::keys::object_latest_key(&parent_id), &parent.version).unwrap();
     state.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
     let name_type = "0x2::dynamic_object_field::Wrapper<u64>".to_string();
@@ -2115,6 +2332,7 @@ fn speculative_delta_agrees_with_real_apply() {
         name_type: name_type.clone(),
         value_type: "0x2::coin::Coin<u64>".to_string(),
         value_bytes: value_bytes.clone(),
+        field_object_version: None,
     });
     let mut child = created_coin(&child_id, field_addr, 5, 1);
     child.owner_kind = ObjectOwnerKind::object_owner(field_id.clone());
@@ -2131,6 +2349,7 @@ fn speculative_delta_agrees_with_real_apply() {
         name_type,
         value_type: Some("0x2::coin::Coin<u64>".to_string()),
         value_bytes: Some(value_bytes),
+        field_object_version: None,
     });
     let remove_delta = remove.speculative_version_delta();
     state.apply_changeset_without_supply_validation(&remove).unwrap();
@@ -2150,7 +2369,10 @@ fn dynamic_field_readded_with_new_value_type_replaces_object() {
     let owner = test_addr(0x53);
     let parent_id = test_object_id(0xDB);
     let parent = stored_coin(&parent_id, owner, 100, 1);
-    sm.store.save(&object_key(&parent_id), &parent).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&parent_id), &parent.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
     let name_bytes = bcs::to_bytes(&7u64).unwrap();
@@ -2161,6 +2383,7 @@ fn dynamic_field_readded_with_new_value_type_replaces_object() {
         name_type: "u64".to_string(),
         value_type: "u64".to_string(),
         value_bytes: bcs::to_bytes(&2u64).unwrap(),
+        field_object_version: None,
     });
     sm.apply_changeset_without_supply_validation(&first).unwrap();
 
@@ -2177,6 +2400,7 @@ fn dynamic_field_readded_with_new_value_type_replaces_object() {
         name_type: "u64".to_string(),
         value_type: "vector<u8>".to_string(),
         value_bytes: new_value.clone(),
+        field_object_version: None,
     });
     sm.apply_changeset_without_supply_validation(&second)
         .expect("re-adding a field with a new value type must replace it, not abort");
@@ -2210,6 +2434,7 @@ fn dynamic_field_parent_may_be_a_nested_uid() {
         name_type: "u64".to_string(),
         value_type: "u64".to_string(),
         value_bytes: 1u64.to_le_bytes().to_vec(),
+        field_object_version: None,
     });
 
     sm.apply_changeset_without_supply_validation(&changeset)
@@ -2221,7 +2446,10 @@ fn dynamic_field_cannot_be_added_to_parent_deleted_in_same_changeset() {
     let mut sm = StateManager::new_in_memory();
     let parent_id = test_object_id(0xD6);
     let parent = stored_coin(&parent_id, test_addr(0x77), 100, 1);
-    sm.store.save(&object_key(&parent_id), &parent).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&parent_id), &parent.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
     let mut changeset = ChangeSet::default();
@@ -2232,6 +2460,7 @@ fn dynamic_field_cannot_be_added_to_parent_deleted_in_same_changeset() {
         name_type: "u64".to_string(),
         value_type: "u64".to_string(),
         value_bytes: 1u64.to_le_bytes().to_vec(),
+        field_object_version: None,
     });
 
     let err = sm
@@ -2246,7 +2475,15 @@ fn dof_remove_with_missing_child_object_is_tolerated() {
     let parent_addr = test_addr(0xAB);
     let parent_id = crate::common::ids::canonical_object_id(&parent_addr.to_hex_literal()).unwrap();
     let parent_obj = stored_coin(&parent_id, parent_addr, 1_000, 1);
-    sm.store.save(&object_key(&parent_id), &parent_obj).unwrap();
+    sm.store
+        .save(
+            &crate::common::keys::object_versioned_key(&parent_id, parent_obj.version),
+            &parent_obj,
+        )
+        .unwrap();
+    sm.store
+        .save(&crate::common::keys::object_latest_key(&parent_id), &parent_obj.version)
+        .unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
     let name_type = "0x2::dynamic_object_field::Wrapper<u64>".to_string();
@@ -2280,7 +2517,10 @@ fn dof_remove_with_missing_child_object_is_tolerated() {
         version: 1,
     };
     // The child object record is deliberately absent (lost/corrupt state).
-    sm.store.save(&object_key(&field_id), &field_obj).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&field_id, field_obj.version), &field_obj)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&field_id), &field_obj.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, field_id.clone()).unwrap();
     sm.add_to_index_list(&object_owned_objects_key(&parent_addr), field_id.clone()).unwrap();
 
@@ -2291,6 +2531,7 @@ fn dof_remove_with_missing_child_object_is_tolerated() {
         name_type,
         value_type: Some("0x2::coin::Coin<u64>".to_string()),
         value_bytes: Some(value_bytes),
+        field_object_version: None,
     });
 
     sm.apply_changeset_without_supply_validation(&changeset)
@@ -2312,7 +2553,15 @@ fn dof_remove_rejects_child_owned_by_other_parent() {
     let parent_addr = test_addr(0xAC);
     let parent_id = crate::common::ids::canonical_object_id(&parent_addr.to_hex_literal()).unwrap();
     let parent_obj = stored_coin(&parent_id, parent_addr, 1_000, 1);
-    sm.store.save(&object_key(&parent_id), &parent_obj).unwrap();
+    sm.store
+        .save(
+            &crate::common::keys::object_versioned_key(&parent_id, parent_obj.version),
+            &parent_obj,
+        )
+        .unwrap();
+    sm.store
+        .save(&crate::common::keys::object_latest_key(&parent_id), &parent_obj.version)
+        .unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
 
     let name_type = "0x2::dynamic_object_field::Wrapper<u64>".to_string();
@@ -2357,8 +2606,15 @@ fn dof_remove_rejects_child_owned_by_other_parent() {
         version: 1,
     };
 
-    sm.store.save(&object_key(&field_id), &field_obj).unwrap();
-    sm.store.save(&object_key(&child_id), &child_obj).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&field_id, field_obj.version), &field_obj)
+        .unwrap();
+
+    sm.store.save(&crate::common::keys::object_latest_key(&field_id), &field_obj.version).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&child_id, child_obj.version), &child_obj)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&child_id), &child_obj.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, field_id.clone()).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, child_id.clone()).unwrap();
     sm.add_to_index_list(&object_owned_objects_key(&parent_addr), field_id.clone()).unwrap();
@@ -2371,6 +2627,7 @@ fn dof_remove_rejects_child_owned_by_other_parent() {
         name_type,
         value_type: Some("0x2::coin::Coin<u64>".to_string()),
         value_bytes: Some(value_bytes),
+        field_object_version: None,
     });
 
     let err = sm
@@ -2396,8 +2653,14 @@ fn delete_parent_does_not_delete_recreated_descendant_in_same_changeset() {
         data: parent.data.clone(),
         version: 1,
     };
-    sm.store.save(&object_key(&parent_id), &parent).unwrap();
-    sm.store.save(&object_key(&child_id), &child).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&parent_id, parent.version), &parent)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&parent_id), &parent.version).unwrap();
+    sm.store
+        .save(&crate::common::keys::object_versioned_key(&child_id, child.version), &child)
+        .unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&child_id), &child.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, parent_id.clone()).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, child_id.clone()).unwrap();
     sm.add_owned_object_index(owner, &ObjectOwnerKind::address_owner(&owner), &parent_id).unwrap();
@@ -2430,7 +2693,8 @@ fn shared_object_cannot_change_owner_kind() {
     let obj_id = test_object_id(0xB1);
     let mut obj = stored_coin(&obj_id, owner, 10, 1);
     obj.owner_kind = ObjectOwnerKind::Shared { initial_shared_version: 1 };
-    sm.store.save(&object_key(&obj_id), &obj).unwrap();
+    sm.store.save(&crate::common::keys::object_versioned_key(&obj_id, obj.version), &obj).unwrap();
+    sm.store.save(&crate::common::keys::object_latest_key(&obj_id), &obj.version).unwrap();
     sm.add_to_index_list(OBJECT_INDEX_KEY, obj_id.clone()).unwrap();
 
     let mut changeset = ChangeSet::default();

@@ -250,8 +250,8 @@ pub struct BlockchainEngine {
     /// Block-STM incarnation re-executions (validation failures), exported
     /// as a Prometheus counter for estimation/observability.
     blockstm_reexecuted_txs: metrics::IntCounter,
-    /// Block-STM serial retries after the re-execution cap.
-    blockstm_serial_retry_txs: metrics::IntCounter,
+    /// Transactions committed through the Block-STM ordered-commit path.
+    blockstm_ordered_commit_txs: metrics::IntCounter,
     pub persistent_store: Option<Arc<PersistentStore>>,
     /// Deployment genesis addresses fixed at genesis creation (dev supply
     /// recipient + DAO fee collector). Persisted in the chain store for

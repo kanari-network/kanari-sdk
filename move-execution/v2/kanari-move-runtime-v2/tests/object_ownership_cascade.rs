@@ -66,6 +66,83 @@ fn object_owned_objects_are_indexed_under_their_parent() -> Result<()> {
 }
 
 #[test]
+fn owned_index_refs_resolve_to_current_versioned_object_refs() -> Result<()> {
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let bob = AccountAddress::from_hex_literal("0x2222")?;
+    let mut state = StateManager::new_in_memory();
+    seed_tree(&mut state, alice)?;
+
+    // Address-owned index resolves the bare index id to a full versioned ref.
+    let alice_refs = state.get_owned_object_refs(&alice)?;
+    assert_eq!(alice_refs.len(), 1);
+    assert_eq!(alice_refs[0].object_id, PARENT_ID);
+    assert_eq!(alice_refs[0].version, 1);
+    assert!(!alice_refs[0].digest.is_empty());
+
+    // Object-owned-child index likewise resolves to the child's ref.
+    let parent_address = AccountAddress::from_hex_literal(PARENT_ID)?;
+    let child_refs = state.get_owned_objects_by_object_refs(&parent_address)?;
+    assert_eq!(child_refs.len(), 1);
+    assert_eq!(child_refs[0].object_id, CHILD_ID);
+    assert_eq!(child_refs[0].version, 1);
+    assert!(!child_refs[0].digest.is_empty());
+
+    // A transfer mutates the parent (version bump + owner move); the ref
+    // reader must report the new version under the new owner without any
+    // index-schema migration, because the index stays id-only and the version
+    // is sourced from the canonical object store.
+    let mut transfer = ChangeSet::new();
+    transfer.created_objects.push((PARENT_ID.to_string(), address_owned(bob)));
+    state.apply_changeset_without_supply_validation(&transfer)?;
+
+    let bob_refs = state.get_owned_object_refs(&bob)?;
+    assert_eq!(bob_refs.len(), 1);
+    assert_eq!(bob_refs[0].object_id, PARENT_ID);
+    assert_eq!(bob_refs[0].version, 2);
+    assert_ne!(bob_refs[0].digest, alice_refs[0].digest);
+    assert!(state.get_owned_object_refs(&alice)?.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn committed_object_versions_remain_readable_after_mutation_and_delete() -> Result<()> {
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let bob = AccountAddress::from_hex_literal("0x2222")?;
+    let mut state = StateManager::new_in_memory();
+    seed_tree(&mut state, alice)?;
+    state.commit()?;
+
+    assert_eq!(state.read_latest_object_version(PARENT_ID)?, Some(1));
+    assert_eq!(state.read_object_at_version(PARENT_ID, 1)?.expect("v1").owner, alice);
+
+    // Mutate (transfer) the parent: canonical record advances to v2 while the
+    // immutable v1 history entry stays readable.
+    let mut transfer = ChangeSet::new();
+    transfer.created_objects.push((PARENT_ID.to_string(), address_owned(bob)));
+    state.apply_changeset_without_supply_validation(&transfer)?;
+    state.commit()?;
+
+    assert_eq!(state.read_latest_object_version(PARENT_ID)?, Some(2));
+    assert_eq!(state.read_stored_object(PARENT_ID)?.expect("current").version, 2);
+    assert_eq!(state.read_object_at_version(PARENT_ID, 1)?.expect("v1 history").owner, alice);
+    assert_eq!(state.read_object_at_version(PARENT_ID, 2)?.expect("v2 history").owner, bob);
+    assert!(state.read_object_at_version(PARENT_ID, 3)?.is_none());
+
+    // Delete: canonical record and latest pointer disappear, history remains.
+    let mut delete = ChangeSet::new();
+    delete.deleted_objects.push(PARENT_ID.to_string());
+    state.apply_changeset_without_supply_validation_with_audit(&mut delete)?;
+    state.commit()?;
+
+    assert!(state.read_stored_object(PARENT_ID)?.is_none());
+    assert_eq!(state.read_latest_object_version(PARENT_ID)?, None);
+    assert_eq!(state.read_object_at_version(PARENT_ID, 2)?.expect("v2 history").owner, bob);
+
+    Ok(())
+}
+
+#[test]
 fn transferring_parent_object_leaves_owned_subtree_attached() -> Result<()> {
     let alice = AccountAddress::from_hex_literal("0x1111")?;
     let bob = AccountAddress::from_hex_literal("0x2222")?;
@@ -211,6 +288,49 @@ fn incremental_indexes_match_a_rebuild() -> Result<()> {
 }
 
 #[test]
+fn index_ref_lists_match_rebuild_and_carry_versions() -> Result<()> {
+    let alice = AccountAddress::from_hex_literal("0x1111")?;
+    let mut state = StateManager::new_in_memory();
+    seed_tree(&mut state, alice)?;
+    state.verify_indexes()?;
+
+    // Per-address owned-object list: members are object ids with real versions.
+    let owner_key = kanari_storage::keys::owned_objects_key(&alice);
+    let before_owner = state.load_index_ref_list(&owner_key)?;
+    assert!(!before_owner.is_empty(), "seed_tree must create alice-owned objects");
+    let before_object = state.load_index_ref_list(b"object_index")?;
+    assert!(!before_object.is_empty());
+    // Global owner index: members are owner addresses, so versions are 0 by
+    // definition (not object refs).
+    let before_owner_index = state.load_index_ref_list(b"owner_index")?;
+    assert!(!before_owner_index.is_empty());
+
+    state.rebuild_indexes_from_objects()?;
+    state.verify_indexes()?;
+
+    let after_owner = state.load_index_ref_list(&owner_key)?;
+    let after_object = state.load_index_ref_list(b"object_index")?;
+    let after_owner_index = state.load_index_ref_list(b"owner_index")?;
+
+    assert_eq!(before_owner, after_owner);
+    assert_eq!(before_object, after_object);
+    assert_eq!(before_owner_index, after_owner_index);
+    assert!(
+        after_owner.iter().all(|(_, v)| *v > 0),
+        "per-owner object list refs must carry real object versions"
+    );
+    assert!(
+        after_object.iter().all(|(_, v)| *v > 0),
+        "object index refs must carry real object versions"
+    );
+    assert!(
+        after_owner_index.iter().all(|(_, v)| *v == 0),
+        "global owner_index members are addresses; version must be 0"
+    );
+    Ok(())
+}
+
+#[test]
 fn producer_supplied_version_is_ignored_for_new_objects() -> Result<()> {
     let alice = AccountAddress::from_hex_literal("0x1111")?;
     let mut state = StateManager::new_in_memory();
@@ -275,6 +395,7 @@ fn dynamic_field(value: u64) -> DynamicFieldWrite {
         name_type: "u64".to_string(),
         value_type: "u64".to_string(),
         value_bytes: value.to_le_bytes().to_vec(),
+        field_object_version: None,
     }
 }
 
@@ -311,6 +432,7 @@ fn dynamic_field_objects_are_reported_as_object_changes() -> Result<()> {
         name_type: "u64".to_string(),
         value_type: "bool".to_string(),
         value_bytes: vec![1],
+        field_object_version: None,
     });
     state.apply_changeset_without_supply_validation_with_audit(&mut new_type)?;
     let replaced = new_type
@@ -343,6 +465,7 @@ fn dynamic_field_objects_are_reported_as_object_changes() -> Result<()> {
         name_type: "u64".to_string(),
         value_type: None,
         value_bytes: None,
+        field_object_version: None,
     });
     state.apply_changeset_without_supply_validation_with_audit(&mut remove)?;
     let deleted = remove

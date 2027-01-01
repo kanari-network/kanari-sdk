@@ -65,7 +65,7 @@ pub(crate) fn store_coin(
     balance: u64,
     owner: AccountAddress,
 ) -> Result<()> {
-    runtime.object_storage.store_object(StoredObject {
+    runtime.seed_stored_object(StoredObject {
         id: object_id.to_string(),
         owner,
         owner_kind: ObjectOwnerKind::address_owner(&owner),

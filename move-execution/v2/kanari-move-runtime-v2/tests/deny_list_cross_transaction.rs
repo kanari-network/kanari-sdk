@@ -16,18 +16,17 @@ use kanari_move_runtime_v2::changeset::ChangeSet;
 use kanari_move_runtime_v2::move_runtime::EntryFunctionObjectContext;
 use kanari_move_runtime_v2::move_runtime::MoveRuntime;
 use kanari_move_runtime_v2::state::StateManager;
-use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
-use kanari_types::transaction::{ObjectInput, ObjectOwnerKind, ObjectRef};
+use kanari_types::transaction::{ObjectInput, ObjectOwnerKind};
 use move_core_types::account_address::AccountAddress;
 use move_core_types::language_storage::ModuleId;
 use move_package::BuildConfig;
 use serde_json::Value as JsonValue;
 use std::path::Path;
-use std::sync::Arc;
 
 #[path = "support/common.rs"]
 mod common;
 use common::{compile_test_module, create_test_package};
+use common::{object_arg, shared_object_input};
 
 const TESTER_ADDR: &str = "0x43";
 const MODULE_NAME: &str = "deny_list_e2e";
@@ -41,14 +40,7 @@ const SUBJECT: &str = "0xB0B";
 fn deny_list_singleton_persists_across_runtime_instances() -> Result<()> {
     let package_dir = create_test_package("DenyListE2E", MODULE_NAME, MOVE_SOURCE, TESTER_ADDR)?;
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
-    let store = Arc::new(PersistentStore::open_in_memory()?);
-
-    let mut state = StateManager::new(store.clone());
-    // Embedded framework bytecode keeps this persistence test independent of
-    // concurrent Move package builds that may rewrite the on-disk framework
-    // artifacts while the test runs.
-    let runtime =
-        MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
+    let (store, mut state, runtime) = common::fresh_runtime()?;
 
     // Genesis is run by the runtime constructor; the deny-list singleton must
     // exist at the well-known id and be typed as the framework `DenyList`.
@@ -69,8 +61,34 @@ fn deny_list_singleton_persists_across_runtime_instances() -> Result<()> {
     // `deny_list`'s mutators are `public(friend)` — only `kanari_system::coin`
     // may call them — so every write below must present a `DenyCap<DENY_LIST_E2E>`
     // and goes through the `coin` wrappers. Reads stay `public`.
-    let create_cap_changes = call_entry_no_objects(&runtime, &module_id, "create_cap", vec![])
+    let create_cap_changes = runtime
+        .execute_entry_function_with_object_context_and_persistence(
+            &module_id,
+            "create_cap",
+            vec![],
+            vec![],
+            EntryFunctionObjectContext {
+                epoch: 0,
+                object_inputs: vec![],
+                sender: Some(*module_id.address()),
+                gas_info: None,
+                timestamp: None,
+                tx_hash: Some({
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static C: AtomicU64 = AtomicU64::new(100);
+                    let mut digest = vec![0u8; 32];
+                    digest[..8].copy_from_slice(&C.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+                    digest[8] = 0xCC;
+                    digest
+                }),
+                persist_runtime_state: false,
+                state_view: None,
+                ids_created: 0,
+            },
+        )
         .context("create deny cap")?;
+    state.apply_changeset(&create_cap_changes)?;
+    state.commit()?;
     let (cap_id, cap_object) = create_cap_changes
         .created_objects
         .iter()
@@ -82,8 +100,6 @@ fn deny_list_singleton_persists_across_runtime_instances() -> Result<()> {
     let cap_id = cap_id.clone();
     let cap_ref = cap_object.object_ref(&cap_id);
     let cap_owner = cap_object.owner.to_hex_literal();
-    state.apply_changeset(&create_cap_changes)?;
-    state.commit()?;
 
     // The cap is only ever borrowed (`&DenyCap<T>`), so its version/digest stay
     // put across every call below and this input can be reused verbatim.
@@ -321,7 +337,7 @@ fn call_entry(
                 digest[..8].copy_from_slice(&C.fetch_add(1, Ordering::Relaxed).to_le_bytes());
                 digest
             }),
-            persist_runtime_state: true,
+            persist_runtime_state: false,
             state_view: None,
             ids_created: 0,
         },
@@ -352,59 +368,4 @@ fn read_paused(runtime: &MoveRuntime, state: &StateManager) -> Result<JsonValue>
         &[object_arg(DENY_LIST_ID)?],
         &[shared_object_input(state, DENY_LIST_ID, false)?],
     )
-}
-
-/// Call a singleton-borrowing entry function with no declared object inputs.
-fn call_entry_no_objects(
-    runtime: &MoveRuntime,
-    module_id: &ModuleId,
-    function: &str,
-    args: Vec<Vec<u8>>,
-) -> Result<ChangeSet> {
-    runtime.execute_entry_function_with_object_context_and_persistence(
-        module_id,
-        function,
-        vec![],
-        args,
-        EntryFunctionObjectContext {
-            epoch: 0,
-            object_inputs: vec![],
-            sender: Some(*module_id.address()),
-            gas_info: None,
-            timestamp: None,
-            tx_hash: Some({
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static C: AtomicU64 = AtomicU64::new(1);
-                let mut digest = vec![0; 32];
-                digest[..8].copy_from_slice(&C.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-                digest
-            }),
-            persist_runtime_state: true,
-            state_view: None,
-            ids_created: 0,
-        },
-    )
-}
-
-fn object_arg(object_id: &str) -> Result<Vec<u8>> {
-    // Canonicalize to the full 32-byte address; the well-known id `0x403` is a
-    // short literal and would otherwise fail raw hex-decode (odd digit count).
-    Ok(AccountAddress::from_hex_literal(object_id)?.to_vec())
-}
-
-fn shared_object_input(
-    state: &StateManager,
-    object_id: &str,
-    mutable: bool,
-) -> Result<ObjectInput> {
-    let object = state.get_object(object_id)?.context("shared object input must exist")?;
-    // Shared refs carry `initial_shared_version`, not the latest version, paired
-    // with the digest of the current object state (see
-    // `MoveRuntime::load_object_by_ref_checked` and the RPC validation layer).
-    let version = object.owner_kind.initial_shared_version().unwrap_or(object.version);
-    Ok(ObjectInput {
-        object_ref: ObjectRef::new(object_id.to_string(), version, object.digest(object_id)),
-        owner: Some(object.owner_kind),
-        mutable,
-    })
 }

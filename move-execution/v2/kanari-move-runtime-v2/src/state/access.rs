@@ -6,6 +6,51 @@
 use super::{BTreeMap, Context, DeserializeOwned, Result, Serialize, StateAccessSet, StateManager};
 
 impl StateManager {
+    /// Overlay entries for one immutable object version: the versioned
+    /// history entry plus the latest-version pointer, in the storage layer's
+    /// single spellings. This is the only way object records enter the
+    /// overlay; the legacy `object:<id>` key is no longer written.
+    pub(crate) fn object_overlay_entries(
+        stored: &crate::storage::object_storage::StoredObject,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let id = crate::common::ids::canonical_object_id(&stored.id)
+            .unwrap_or_else(|| stored.id.clone());
+        Ok(vec![
+            (
+                crate::common::keys::object_versioned_key(&id, stored.version),
+                bcs::to_bytes(stored)?,
+            ),
+            (crate::common::keys::object_latest_key(&id), bcs::to_bytes(&stored.version)?),
+        ])
+    }
+
+    /// Write one object record (versioned entry + latest pointer) into the
+    /// pending overlay, exactly like [`Self::save_internal`] but under the
+    /// versioned key family.
+    pub(crate) fn save_object_record(
+        &mut self,
+        stored: &crate::storage::object_storage::StoredObject,
+    ) -> Result<()> {
+        let entries = Self::object_overlay_entries(stored)?;
+        let overlay = std::sync::Arc::make_mut(&mut self.overlay);
+        for (key, bytes) in entries {
+            overlay.insert(key, Some(bytes));
+        }
+        self.invalidate_supply_inventory_cache();
+        Ok(())
+    }
+
+    /// Tombstone an object's latest pointer in the pending overlay. The
+    /// immutable versioned entry is retained as history; pointer-first
+    /// readers observe the object as absent.
+    pub(crate) fn delete_object_overlay(&mut self, object_id: &str) {
+        let id = crate::common::ids::canonical_object_id(object_id)
+            .unwrap_or_else(|| object_id.to_string());
+        let overlay = std::sync::Arc::make_mut(&mut self.overlay);
+        overlay.insert(crate::common::keys::object_latest_key(&id), None);
+        self.invalidate_supply_inventory_cache();
+    }
+
     // Helper to write to overlay (pub for genesis module)
     /// Write a serialized value to the overlay buffer.
     pub(crate) fn save_internal<T: Serialize + ?Sized>(
@@ -55,18 +100,6 @@ impl StateManager {
             };
         }
         Ok(self.store.load(key)?)
-    }
-
-    /// Existence check without deserializing the stored value.
-    pub(crate) fn exists_internal(&self, key: &[u8]) -> Result<bool> {
-        if let Some(val_opt) = self.overlay.get(key) {
-            return Ok(val_opt.is_some());
-        }
-        let vm_state = crate::storage::move_vm_state::MoveVMState::new(self.store.clone());
-        if let Some(staged) = vm_state.pending_framework_entry(key)? {
-            return Ok(staged.is_some());
-        }
-        self.store.contains(key).map_err(Into::into)
     }
 
     /// Capture the versions observed by a speculative execution.

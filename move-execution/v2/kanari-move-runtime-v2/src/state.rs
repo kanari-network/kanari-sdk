@@ -17,13 +17,16 @@ pub(crate) use crate::common::keys::{
     PACKAGE_INDEX_KEY,
 };
 use crate::common::keys::{
-    collection_members_key, object_key, object_owned_objects_key, owned_index_key,
-    owned_objects_key,
+    collection_members_key, object_latest_key, object_owned_objects_key, object_versioned_key,
+    owned_index_key, owned_objects_key,
 };
 use crate::storage::object_storage::StoredObject;
 use crate::storage::persistent_store::PersistentStore;
 use anyhow::{Context, Result, ensure};
-use kanari_storage::keys::{MODULE_KEY_PREFIX, OBJECT_KEY_PREFIX, SYSTEM_KEY_PREFIX};
+use kanari_storage::keys::{
+    MODULE_KEY_PREFIX, OBJECT_KEY_PREFIX, OBJECT_LATEST_KEY_PREFIX, OBJECT_VERSIONED_KEY_PREFIX,
+    SYSTEM_KEY_PREFIX,
+};
 use kanari_types::address::GenesisAddresses;
 use kanari_types::balance::BalanceModule;
 use kanari_types::clock::ClockModule;
@@ -61,7 +64,11 @@ mod supply;
 /// binaries, keeping their roots stable.
 const GENESIS_INITIALIZED_KEY: &[u8] = b"system:genesis_initialized";
 const RUNTIME_STATE_SCHEMA_KEY: &[u8] = b"runtime:state_schema_version";
-const RUNTIME_STATE_SCHEMA_VERSION: u32 = 1;
+/// Schema v2: objects live only as immutable version-history entries
+/// (`objectv:<id>:<version>`) named by latest-version pointers
+/// (`object_latest:<id>`). Fresh stores are stamped v2 at startup; any
+/// other stored version refuses to boot (rebuild the DB).
+const RUNTIME_STATE_SCHEMA_VERSION: u32 = kanari_types::protocol::CHAIN_PROTOCOL_VERSION;
 /// Durable delete tombstone prefix.
 const DELETED_OBJECT_KEY_PREFIX: &[u8] = b"system:deleted_object:";
 
@@ -191,16 +198,18 @@ impl StateManager {
     }
 
     fn ensure_runtime_state_schema(&mut self) -> Result<()> {
-        // Legacy persisted schema keys are still honored (a mismatched
-        // version refuses boot), but current code never writes the key:
-        // fresh stores carry no runtime-local schema marker at all.
-        let stored = self.store.load::<u32>(RUNTIME_STATE_SCHEMA_KEY)?;
-        match stored {
+        match self.store.load::<u32>(RUNTIME_STATE_SCHEMA_KEY)? {
             Some(v) if v == RUNTIME_STATE_SCHEMA_VERSION => Ok(()),
+            // Fresh store: stamp the current schema. Any other stored
+            // version is a legacy/unknown layout — refuse to boot so the
+            // operator rebuilds the DB instead of silently mixing layouts.
+            None => {
+                self.store.save(RUNTIME_STATE_SCHEMA_KEY, &RUNTIME_STATE_SCHEMA_VERSION)?;
+                Ok(())
+            }
             Some(v) => anyhow::bail!(
-                "Unsupported runtime state schema version: found {v}, expected {RUNTIME_STATE_SCHEMA_VERSION}"
+                "Unsupported runtime state schema version: found {v}, expected {RUNTIME_STATE_SCHEMA_VERSION} (rebuild the DB)"
             ),
-            None => Ok(()),
         }
     }
 
@@ -281,6 +290,8 @@ impl StateManager {
             .any(|(key, _)| {
                 key.starts_with(MODULE_KEY_PREFIX)
                     || key.starts_with(OBJECT_KEY_PREFIX)
+                    || key.starts_with(OBJECT_VERSIONED_KEY_PREFIX)
+                    || key.starts_with(OBJECT_LATEST_KEY_PREFIX)
                     || key.starts_with(SYSTEM_KEY_PREFIX)
             });
         let genesis_already_initialized = canonical_genesis_evidence;
@@ -317,6 +328,8 @@ impl StateManager {
                 .any(|(key, _)| {
                     key.starts_with(MODULE_KEY_PREFIX)
                         || key.starts_with(OBJECT_KEY_PREFIX)
+                        || key.starts_with(OBJECT_VERSIONED_KEY_PREFIX)
+                        || key.starts_with(OBJECT_LATEST_KEY_PREFIX)
                         || key.starts_with(SYSTEM_KEY_PREFIX)
                 });
             if !initialized_while_waiting {
@@ -367,6 +380,12 @@ impl StateManager {
             state.commit().context("Failed to persist rebuilt derived object indexes")?;
         }
 
+        // Retention GC on startup: drop superseded/orphaned object versions
+        // left behind by earlier commits (latest version always retained).
+        state
+            .prune_object_history_gc()
+            .context("Failed to prune superseded object versions on startup")?;
+
         // Startup must use the strict no-lost check, not the bounds-only
         // variant. An undercount (e.g. a stale wallet index shadowing real
         // `Coin<T>` objects) still satisfies `wallet_visible <= total_supply`,
@@ -377,8 +396,39 @@ impl StateManager {
 
         Ok(state)
     }
+
+    /// Lightweight commit handle for the standalone runtime persistence
+    /// boundary and exact-version fixture/bootstrap seeding.
+    ///
+    /// Unlike [`Self::try_new`] / [`Self::try_new_with_genesis_addresses`],
+    /// this performs no genesis initialization, index rebuild, retention GC
+    /// or supply scan. Standalone/test/tooling callers either manage their own
+    /// genesis or seed pre-state directly, and their changesets already carry
+    /// final object versions. Every write still lands through the same guarded
+    /// `commit` / `commit_with_raw_changes` path (pointer/blob pre-guard,
+    /// atomic batch, post-commit verification, retention), so this is not a
+    /// bypass of the commit invariants — only of startup maintenance.
+    #[must_use]
+    pub(crate) fn new_commit_handle(
+        store: Arc<PersistentStore>,
+        genesis_addresses: GenesisAddresses,
+    ) -> Self {
+        Self {
+            store,
+            overlay: Arc::new(BTreeMap::new()),
+            events: Vec::new(),
+            access_versions: Arc::new(ahash::AHashMap::new()),
+            access_epoch: 0,
+            index_cache: Arc::new(ahash::AHashMap::new()),
+            dirty_indexes: BTreeSet::new(),
+            index_batch_depth: 0,
+            supply_inventory_cache: Arc::new(None),
+            genesis_addresses,
+        }
+    }
 }
 
+#[allow(dead_code)] // used by bootstrap/test preload path.
 pub(crate) fn default_owner_kind_for_type(
     type_name: &str,
     owner: AccountAddress,

@@ -3,8 +3,8 @@
 
 //! Object manipulation operations for the Move runtime.
 
+use crate::changeset::ChangeSet;
 use crate::common::ids::canonical_object_id;
-use crate::{changeset::ChangeSet, storage::object_storage::StoredObject};
 use kanari_system_natives::transfer_natives::TransferredObject;
 use kanari_types::object::INITIAL_OBJECT_VERSION;
 use log::debug;
@@ -16,7 +16,6 @@ impl super::MoveRuntime {
         &self,
         cs: &mut ChangeSet,
         transferred: Vec<TransferredObject>,
-        persist_runtime_state: bool,
         state_view: crate::StateViewView<'_>,
     ) -> anyhow::Result<()> {
         let count = transferred.len();
@@ -70,24 +69,6 @@ impl super::MoveRuntime {
             } else {
                 kanari_types::transaction::ObjectOwnerKind::address_owner(&owner)
             };
-
-            if persist_runtime_state {
-                let stored_obj = StoredObject {
-                    id: canonical_id.clone(),
-                    owner,
-                    owner_kind: owner_kind.clone(),
-                    type_name: obj_type.clone(),
-                    data: data.clone(),
-                    version: next_version,
-                };
-
-                self.object_storage.store_object(stored_obj).map_err(|error| {
-                    anyhow::anyhow!(
-                        "Failed to persist transferred object {canonical_id} to storage: {error}"
-                    )
-                })?;
-                debug!("Object {canonical_id} persisted to ObjectStorage");
-            }
 
             cs.created_objects.retain(|(existing_id, _)| existing_id != &canonical_id);
 

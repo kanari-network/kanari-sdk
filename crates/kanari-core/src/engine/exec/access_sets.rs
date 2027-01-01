@@ -34,7 +34,7 @@ impl super::BlockchainEngine {
 
     /// Narrow shape handled by the native burn/transfer fast apply. Anything
     /// outside this shape still uses the generic owned-object apply below; it
-    /// does not by itself require serial execution.
+    /// does not by itself force a single-lane path.
     pub(super) fn is_native_owned_fast_apply_shape(changesets: &[ChangeSet]) -> bool {
         changesets.iter().all(|changeset| {
             changeset.success
@@ -262,33 +262,5 @@ impl super::BlockchainEngine {
 }
 
 #[cfg(test)]
-mod tests {
-    use kanari_adapter::changeset::StateAccessSet;
-    use std::collections::BTreeSet;
-
-    #[test]
-    fn disjoint_shared_object_access_sets_do_not_conflict() {
-        let a = StateAccessSet {
-            reads: BTreeSet::from([b"object:shared_a".to_vec()]),
-            writes: BTreeSet::from([b"object:shared_a".to_vec(), b"gas:a".to_vec()]),
-        };
-        let b = StateAccessSet {
-            reads: BTreeSet::from([b"object:shared_b".to_vec()]),
-            writes: BTreeSet::from([b"object:shared_b".to_vec(), b"gas:b".to_vec()]),
-        };
-        assert!(!super::super::BlockchainEngine::access_sets_conflict(&[a, b]));
-    }
-
-    #[test]
-    fn overlapping_shared_object_access_sets_conflict() {
-        let a = StateAccessSet {
-            reads: BTreeSet::from([b"object:shared_a".to_vec()]),
-            writes: BTreeSet::from([b"object:shared_a".to_vec()]),
-        };
-        let b = StateAccessSet {
-            reads: BTreeSet::from([b"object:shared_a".to_vec()]),
-            writes: BTreeSet::from([b"object:other".to_vec()]),
-        };
-        assert!(super::super::BlockchainEngine::access_sets_conflict(&[a, b]));
-    }
-}
+#[path = "access_sets_tests.rs"]
+mod tests;

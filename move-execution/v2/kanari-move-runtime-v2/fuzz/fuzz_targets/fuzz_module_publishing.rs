@@ -82,7 +82,9 @@ fuzz_target!(|data: &[u8]| {
             None,
             None,
             None,
-            true, 0,
+            true,
+            0,
+            None,
         );
     }
 });

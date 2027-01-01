@@ -53,6 +53,16 @@ impl PeerHealthTracker {
         self.recompute(peer_id, now_ms);
     }
 
+    /// Timeout is weaker than a hard failure: the peer may be alive but slow.
+    pub fn record_timeout(&mut self, peer_id: &str, now_ms: u64) {
+        let entry = self.peers.entry(peer_id.to_string()).or_default();
+        entry.failures = entry.failures.saturating_add(1);
+        entry.last_failure_ms = now_ms;
+        let penalty = (entry.failures as u64).min(5);
+        entry.backoff_until_ms = now_ms + (penalty * 500).min(5_000);
+        self.recompute(peer_id, now_ms);
+    }
+
     pub fn is_backed_off(&self, peer_id: &str, now_ms: u64) -> bool {
         self.peers.get(peer_id).is_some_and(|p| p.backoff_until_ms > now_ms)
     }

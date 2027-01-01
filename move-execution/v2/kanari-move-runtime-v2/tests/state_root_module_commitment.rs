@@ -8,6 +8,17 @@ use move_core_types::account_address::AccountAddress;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+fn save_versioned_object(state: &StateManager, object: &StoredObject) -> Result<()> {
+    let canonical = kanari_types::object::canonical_object_id(&object.id)
+        .ok_or_else(|| anyhow::anyhow!("invalid object id {}", object.id))?;
+    let latest_key = kanari_move_runtime_v2::storage::keys::object_latest_key(&canonical);
+    let versioned_key =
+        kanari_move_runtime_v2::storage::keys::object_versioned_key(&canonical, object.version);
+    state.store.save(&latest_key, &object.version)?;
+    state.store.save(&versioned_key, object)?;
+    Ok(())
+}
+
 #[test]
 fn package_covered_module_bytecode_changes_canonical_state_root() -> Result<()> {
     // Commitment is driven by Package-object coverage (publisher + module
@@ -27,7 +38,7 @@ fn package_covered_module_bytecode_changes_canonical_state_root() -> Result<()> 
         data: bcs::to_bytes(&package)?,
         version: 1,
     };
-    state.store.save(format!("object:{package_id}").as_bytes(), &stored)?;
+    save_versioned_object(&state, &stored)?;
 
     let module_key = b"module:0x1:AuditModule";
     state.store.save(module_key, &vec![1u8, 2, 3])?;
@@ -87,18 +98,19 @@ fn shared_objects_are_canonical_and_reconstruct_without_indexes() -> Result<()> 
         data: vec![1, 2, 3],
         version: 1,
     };
-    source.store.save(format!("object:{object_id}").as_bytes(), &object)?;
+    save_versioned_object(&source, &object)?;
     source.store.save(b"df:legacy", &vec![4u8, 5])?;
     source.store.save(b"resource:0x2:legacy", &vec![6u8, 7])?;
 
     let snapshot = source.try_canonical_state_snapshot()?;
-    assert!(snapshot.contains_key(format!("object:{object_id}").as_bytes()));
+    let canonical = kanari_types::object::canonical_object_id(&object_id).unwrap();
+    assert!(snapshot.contains_key(format!("object:{canonical}").as_bytes()));
     assert!(!snapshot.contains_key(b"df:legacy".as_slice()));
     assert!(!snapshot.contains_key(b"resource:0x2:legacy".as_slice()));
 
     let reconstructed_store = Arc::new(PersistentStore::open_in_memory()?);
     let reconstructed = StateManager::new(reconstructed_store);
-    reconstructed.store.save(format!("object:{object_id}").as_bytes(), &object)?;
+    save_versioned_object(&reconstructed, &object)?;
     assert_eq!(source.try_compute_state_root()?, reconstructed.try_compute_state_root()?);
     Ok(())
 }

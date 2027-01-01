@@ -262,10 +262,6 @@ impl MoveVMState {
         }
     }
 
-    fn object_key(object_id: &AccountAddress) -> String {
-        format!("object:{}", kanari_types::object::object_id_for_address(object_id))
-    }
-
     fn parse_module_key(key: &str) -> Option<ModuleId> {
         let parts: Vec<&str> = key.splitn(3, ':').collect();
         if parts.len() != 3 {
@@ -394,12 +390,43 @@ impl MoveVMState {
     }
 
     /// Load the full stored object metadata and payload for object-native execution.
+    ///
+    /// The immutable versioned entry named by the latest pointer is the
+    /// only authority (fail-closed if dangling; no pointer means absent).
     pub fn try_get_stored_object(
         &self,
         object_id: &AccountAddress,
     ) -> Result<Option<StoredObject>> {
-        let obj_key = Self::object_key(object_id);
-        self.load_with_overlay::<StoredObject>(obj_key.as_bytes())
+        let id = kanari_types::object::object_id_for_address(object_id);
+        // A pointer tombstone in the attached view (speculative delete in
+        // this wave) is authoritative: the object is absent even though a
+        // committed entry still exists in the store.
+        if let Some(view) = &self.overlay
+            && view.get(&crate::keys::object_latest_key(&id)) == Some(None)
+        {
+            return Ok(None);
+        }
+        if let Some(version) =
+            self.load_with_overlay::<u64>(&crate::keys::object_latest_key(&id))?
+        {
+            let object = self
+                .load_with_overlay::<StoredObject>(&crate::keys::object_versioned_key(
+                    &id, version,
+                ))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Latest-version pointer for {id} names missing version {version}"
+                    )
+                })?;
+            anyhow::ensure!(
+                kanari_types::object::canonical_object_id(&object.id).as_deref()
+                    == Some(id.as_str())
+                    && object.version == version,
+                "Versioned object entry for {id}@{version} has mismatched payload"
+            );
+            return Ok(Some(object));
+        }
+        Ok(None)
     }
 }
 

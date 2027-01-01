@@ -8,7 +8,7 @@
 use super::{
     AccountAddress, BTreeSet, ChangeSet, Context, FromStr, OBJECT_INDEX_KEY, ObjectOwnerKind,
     ObjectRef, PACKAGE_INDEX_KEY, Result, StateManager, StoredObject, StructTag, ensure,
-    object_key, object_owned_objects_key,
+    object_owned_objects_key,
 };
 use crate::common::keys::MODULE_INDEX_KEY;
 use kanari_storage::keys::MODULE_KEY_PREFIX;
@@ -68,7 +68,7 @@ impl StateManager {
         }
 
         for obj_id in &canonical_deleted {
-            let (obj_key, stored_id) =
+            let stored_id =
                 if let Some((stored_id, existing)) = self.load_stored_object_by_any_id(obj_id)? {
                     match existing.owner_kind {
                         ObjectOwnerKind::Immutable => {
@@ -82,7 +82,6 @@ impl StateManager {
                     changeset.previous_object_refs.entry(obj_id.clone()).or_insert_with(|| {
                         ObjectRef::new(stored_id.clone(), existing.version, existing.digest())
                     });
-                    let obj_key = object_key(&stored_id);
                     if existing.owner_kind.is_owned() {
                         self.remove_owned_object_index_variants(
                             existing.owner,
@@ -103,12 +102,12 @@ impl StateManager {
                             digest: existing.digest(),
                         },
                     )?;
-                    (obj_key, Some(stored_id))
+                    Some(stored_id)
                 } else {
-                    (object_key(obj_id), None)
+                    None
                 };
 
-            std::sync::Arc::make_mut(&mut self.overlay).insert(obj_key, None);
+            self.delete_object_overlay(obj_id);
             self.invalidate_supply_inventory_cache();
             if let Some(stored_id) = &stored_id {
                 self.remove_from_index_list(OBJECT_INDEX_KEY, stored_id)?;
@@ -154,7 +153,7 @@ impl StateManager {
         // recording effects; the applied fields themselves are unchanged.
         let added_dynamic_fields = changeset.added_dynamic_fields.clone();
         let removed_dynamic_fields = changeset.removed_dynamic_fields.clone();
-        for field in &added_dynamic_fields {
+        for (field_idx, field) in added_dynamic_fields.iter().enumerate() {
             let parent_id =
                 crate::common::ids::canonical_object_id(&field.parent_id).ok_or_else(|| {
                     anyhow::anyhow!("Invalid dynamic-field parent id {}", field.parent_id)
@@ -235,7 +234,10 @@ impl StateManager {
                 data,
                 version,
             };
-            self.save_internal(&object_key(&field_id), &object)?;
+            if let Some(df) = changeset.added_dynamic_fields.get_mut(field_idx) {
+                df.field_object_version = Some(version);
+            }
+            self.save_object_record(&object)?;
             if existing.is_none() {
                 self.add_to_index_list(OBJECT_INDEX_KEY, field_id.clone())?;
                 self.add_to_index_list(&object_owned_objects_key(&parent), field_id)?;
@@ -243,7 +245,7 @@ impl StateManager {
             self.invalidate_supply_inventory_cache();
         }
 
-        for field in &removed_dynamic_fields {
+        for (field_idx, field) in removed_dynamic_fields.iter().enumerate() {
             let parent_id =
                 crate::common::ids::canonical_object_id(&field.parent_id).ok_or_else(|| {
                     anyhow::anyhow!("Invalid dynamic-field parent id {}", field.parent_id)
@@ -267,6 +269,9 @@ impl StateManager {
                     "Dynamic-field object {field_id} is owned by a different parent"
                 );
                 // Record the previous ref so effects classify this as Deleted.
+                if let Some(df) = changeset.removed_dynamic_fields.get_mut(field_idx) {
+                    df.field_object_version = Some(existing.version);
+                }
                 changeset.previous_object_refs.entry(field_id.clone()).or_insert_with(|| {
                     ObjectRef::new(stored_id.clone(), existing.version, existing.digest())
                 });
@@ -321,8 +326,7 @@ impl StateManager {
                                     )
                                 },
                             );
-                            std::sync::Arc::make_mut(&mut self.overlay)
-                                .insert(object_key(&child_stored_id), None);
+                            self.delete_object_overlay(&child_id);
                             if !changeset.deleted_objects.iter().any(|id| id == &child_id) {
                                 changeset.deleted_objects.push(child_id.clone());
                             }
@@ -354,7 +358,7 @@ impl StateManager {
                 )?;
                 self.remove_from_index_list(OBJECT_INDEX_KEY, &stored_id)?;
                 self.remove_from_index_list(OBJECT_INDEX_KEY, &field_id)?;
-                std::sync::Arc::make_mut(&mut self.overlay).insert(object_key(&stored_id), None);
+                self.delete_object_overlay(&field_id);
             }
             self.invalidate_supply_inventory_cache();
         }

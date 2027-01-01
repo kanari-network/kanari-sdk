@@ -3,8 +3,8 @@
 
 use super::{
     AccountAddress, ChangeSet, Clock, ClockModule, Context, EpochStateModule, EpochStateRecord,
-    GenesisModule, KanariUnwrapExt, MoveRuntime, ObjectOwnerKind, Result, StateManager,
-    StoredObject, UIDRecord, default_owner_kind_for_type, ensure,
+    GenesisModule, MoveRuntime, ObjectOwnerKind, Result, StateManager, StoredObject, UIDRecord,
+    default_owner_kind_for_type, ensure,
 };
 use kanari_types::layout::{MOVE_U64_BYTES, MOVE_UID_BYTES};
 use kanari_types::object::INITIAL_OBJECT_VERSION;
@@ -86,57 +86,91 @@ impl MoveRuntime {
         cs.created_objects.push((object_id.to_string(), updated_obj));
     }
 
-    /// Persist created objects from a changeset to the object store.
-    pub fn persist_created_objects(&self, cs: &ChangeSet) -> Result<()> {
-        for (id, created) in &cs.created_objects {
-            let stored = StoredObject {
-                id: id.clone(),
-                owner: created.owner,
-                owner_kind: created.owner_kind.clone(),
-                type_name: created.type_name.clone(),
-                data: created.data.clone(),
-                version: created.version,
-            };
-            self.object_storage.store_object(stored).map_err(anyhow::Error::new)?;
-        }
-        Ok(())
-    }
-
-    /// Persist deleted objects from a changeset to the object store.
-    pub fn persist_deleted_objects(&self, cs: &ChangeSet) -> Result<()> {
-        for obj_id in &cs.deleted_objects {
-            self.object_storage.delete_object(obj_id).map_err(anyhow::Error::new)?;
-        }
-        Ok(())
-    }
-
-    /// Apply a genesis/bootstrap changeset to `state` and persist the objects
-    /// it recorded.
+    /// Apply a genesis/bootstrap changeset to `state`.
     ///
-    /// Every bootstrap path performs this trio; keeping it in one place means
-    /// a changeset can never be half-committed — either it lands in state and
-    /// the objects reach the store, or neither happens.
+    /// `supply.apply` stages the changeset's created/deleted objects into
+    /// the state overlay (versioned entry + latest pointer); the overlay
+    /// reaches the store only through the StateManager commit, so the
+    /// changeset cannot be half-committed.
     pub(crate) fn commit_genesis_changeset(
         &self,
         state: &mut StateManager,
         cs: &ChangeSet,
         supply: SupplyValidation,
     ) -> Result<()> {
-        supply.apply(state, cs)?;
-        self.persist_created_objects(cs)?;
-        self.persist_deleted_objects(cs)
+        supply.apply(state, cs)
     }
 
-    /// Apply an execution's Move write set to persistent storage and persist
-    /// the objects it recorded, in one step so the two cannot drift apart.
-    pub(crate) fn apply_and_persist_move_changeset(
-        &self,
-        move_cs: move_core_types::effects::ChangeSet,
-        cs: &ChangeSet,
-    ) -> Result<()> {
-        self.apply_move_changeset(move_cs)?;
-        self.persist_created_objects(cs)?;
-        self.persist_deleted_objects(cs)
+    /// Standalone (test/dev/tooling) persistence boundary for an executed
+    /// host changeset.
+    ///
+    /// The consensus/engine path never calls this: it executes with
+    /// `persist_runtime_state = false`, merges the returned changeset into
+    /// its own [`StateManager`] overlay and commits at checkpoint
+    /// boundaries. Direct runtime callers (examples, e2e harnesses,
+    /// standalone tooling) that opt into persistence instead commit through
+    /// a [`StateManager`] over the same store, so object and module writes
+    /// pass the same overlay, pointer/blob guard, atomic batch and
+    /// post-commit verification as the consensus path. There is no parallel
+    /// direct-to-store object write path.
+    pub(crate) fn commit_standalone_changeset(&self, cs: &ChangeSet) -> Result<()> {
+        let store = self.state.store();
+        // Reuse one StateManager per runtime. The mutex also serializes
+        // standalone commits, matching the engine's single-writer commit
+        // boundary. The handle is lightweight (no genesis/index/prune/supply
+        // startup scan); every commit still runs the pointer/blob guard,
+        // atomic batch and post-commit verification.
+        let mut guard =
+            self.standalone_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            // Lightweight handle: no genesis/index/prune/supply startup work
+            // (the standalone runtime never ran StateManager bootstrap). The
+            // commit itself still enforces every pointer/blob invariant.
+            *guard = Some(StateManager::new_commit_handle(
+                store,
+                kanari_types::address::GenesisAddresses::canonical(),
+            ));
+        }
+        let state = guard.as_mut().expect("standalone state initialized above");
+        // The standalone/dev boundary historically persisted objects and
+        // module writes but not the host's durable witness-replay set: that
+        // policy state is owned and committed by the consensus/checkpoint
+        // layer (the production engine applies the full changeset, including
+        // this key). Newly persisting it here would change dev/test semantics
+        // (a module one-time witness could no longer seed multiple test
+        // faucets across calls), so keep the standalone boundary scoped to
+        // canonical state and leave cross-transaction claim policy to the
+        // engine. Same-transaction duplicate claims are still rejected by the
+        // claim extension's pending set.
+        let mut persist_cs = cs.clone();
+        persist_cs.move_writes.remove(kanari_system_natives::types::CLAIMED_WITNESSES_KEY);
+        // The runtime already enforced coin/cap policy during execution; the
+        // standalone boundary mirrors the engine's non-strict apply variant
+        // rather than re-running the full supply scan.
+        state.apply_changeset_without_supply_validation(&persist_cs)?;
+        state.commit()?;
+        drop(guard);
+        // The runtime's object cache fronts the same store. Drop it so later
+        // direct object reads reload the just-committed versions instead of
+        // serving stale cached copies.
+        self.object_storage.clear_cache().map_err(anyhow::Error::new)?;
+        // Keep the module identity set and module read cache coherent for
+        // real module writes. This must NOT rebuild the VM: the entry
+        // execution path can still hold the VM read guard at the commit
+        // point, and taking the VM write lock on the same thread deadlocks.
+        // Publish callers reload the VM explicitly once their session guard
+        // is released.
+        let module_write = cs
+            .move_writes
+            .keys()
+            .any(|key| key.starts_with(kanari_storage::keys::MODULE_KEY_PREFIX));
+        if module_write {
+            let module_ids = self.state.get_all_module_ids()?;
+            *kanari_storage::sync::rw_write_or_recover(&self.published_modules) =
+                module_ids.into_iter().collect();
+            self.state.invalidate_module_read_cache();
+        }
+        Ok(())
     }
 
     /// Preload an object snapshot into the object cache before execution.
@@ -148,6 +182,7 @@ impl MoveRuntime {
     /// downgrades shared objects (owner = zero address) to
     /// address-owned-by-zero, which entry binding then rejects for
     /// mutable borrows.
+    /// Bootstrap/fixture-only exact-version preload (StateManager-guarded commit).
     pub fn preload_object_snapshot(
         &self,
         object_id: &str,
@@ -169,6 +204,7 @@ impl MoveRuntime {
     /// Preload an object snapshot preserving its authoritative owner kind
     /// (e.g. `Shared` for objects created via `transfer::share_object`,
     /// whose stored owner field is the zero address).
+    /// Bootstrap/fixture-only exact-version preload (StateManager-guarded commit).
     pub fn preload_object_snapshot_with_kind(
         &self,
         object_id: &str,
@@ -186,7 +222,38 @@ impl MoveRuntime {
             data,
             version,
         };
-        self.object_storage.store_object(stored).require("Object storage operation failed")
+        self.seed_stored_object(stored)
+    }
+
+    /// Exact-version fixture/bootstrap seed for one object.
+    ///
+    /// This is the ONLY supported way for test/tooling preload to place a
+    /// pre-existing object at an arbitrary version: it deliberately bypasses
+    /// changeset apply (which re-assigns versions and enforces transition
+    /// invariants) but NOT the commit invariants. The versioned blob and its
+    /// latest pointer are written in one atomic batch through the same
+    /// [`StateManager::commit_with_raw_changes`] guard used by canonical
+    /// commits (pointer/blob pre-check, post-write verification). Must never
+    /// be called from consensus/transaction execution.
+    #[allow(dead_code)] // bootstrap/test API; kept crate-private.
+    pub(crate) fn seed_stored_object(&self, mut obj: StoredObject) -> Result<()> {
+        let store = self.state.store();
+        let mut guard =
+            self.standalone_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            *guard = Some(StateManager::new_commit_handle(
+                store.clone(),
+                kanari_types::address::GenesisAddresses::canonical(),
+            ));
+        }
+        let state = guard.as_mut().expect("standalone state initialized above");
+        state.commit_seeded_object(&mut obj)?;
+        drop(guard);
+
+        // The object cache fronts the same store; drop it so the seeded object
+        // is reloaded through the pointer path.
+        self.object_storage.clear_cache().map_err(anyhow::Error::new)?;
+        Ok(())
     }
 
     /// Ensure the canonical system clock object exists.
@@ -280,32 +347,35 @@ impl MoveRuntime {
         Ok(deny_addr)
     }
 
-    /// Seed the deny-list singleton into the object store for runtimes that
-    /// do not run full genesis (e.g. the in-memory test/dev runtime). The
-    /// fail-closed deny-list input/output policies require the singleton at
-    /// `@0x403` to exist before any regulated-coin entry function executes;
-    /// without it every such call is refused with the "singleton is missing"
-    /// policy error.
+    /// Seed the deny-list singleton for runtimes that do not run full genesis
+    /// (e.g. the in-memory test/dev runtime). The fail-closed deny-list
+    /// input/output policies require the singleton at `@0x403` to exist before
+    /// any regulated-coin entry function executes; without it every such call
+    /// is refused with the "singleton is missing" policy error.
     ///
-    /// Mirrors the BCS that `ensure_deny_list` writes at genesis, but writes
-    /// directly through the object store since there is no `StateManager`
-    /// transaction overlay to commit through.
+    /// Mirrors the BCS that `ensure_deny_list` writes at genesis. The seed is
+    /// committed through the same StateManager overlay + guarded commit path
+    /// as every other object write (no direct store write).
     pub fn ensure_deny_list_singleton(&self) -> Result<()> {
-        let (_, deny_id_hex, deny_type, data) = Self::deny_list_singleton()?;
+        let (deny_addr, deny_id_hex, deny_type, data) = Self::deny_list_singleton()?;
         if self.object_storage.get_object(&deny_id_hex)?.is_some() {
             return Ok(());
         }
 
-        let stored = StoredObject {
-            id: deny_id_hex,
-            owner: AccountAddress::ZERO,
-            owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
-            type_name: deny_type,
-            data,
-            version: INITIAL_OBJECT_VERSION,
-        };
-        self.object_storage.store_object(stored).map_err(anyhow::Error::new)?;
-        Ok(())
+        let mut changeset = ChangeSet::new();
+        changeset.created_objects.push((
+            deny_id_hex,
+            crate::changeset::CreatedObject {
+                owner: AccountAddress::ZERO,
+                owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
+                uid: Some(UIDRecord::new(deny_addr)),
+                id: None,
+                type_name: deny_type,
+                data,
+                version: INITIAL_OBJECT_VERSION,
+            },
+        ));
+        self.commit_standalone_changeset(&changeset)
     }
 
     /// Build a consensus commit prologue changeset for the native clock object.

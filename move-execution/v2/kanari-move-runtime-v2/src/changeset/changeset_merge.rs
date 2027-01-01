@@ -43,12 +43,21 @@ impl ChangeSet {
             .iter()
             .map(|(id, _)| Self::canonicalize_object_id(id))
             .chain(other.deleted_objects.iter().map(|id| Self::canonicalize_object_id(id)))
+            .chain(
+                other
+                    .deleted_object_refs
+                    .iter()
+                    .map(|object_ref| Self::canonicalize_object_id(&object_ref.object_id)),
+            )
             .collect();
         if !other_object_ids.is_empty() {
             self.created_objects
                 .retain(|(id, _)| !other_object_ids.contains(&Self::canonicalize_object_id(id)));
             self.deleted_objects
                 .retain(|id| !other_object_ids.contains(&Self::canonicalize_object_id(id)));
+            self.deleted_object_refs.retain(|object_ref| {
+                !other_object_ids.contains(&Self::canonicalize_object_id(&object_ref.object_id))
+            });
         }
         let other_field_keys: std::collections::BTreeSet<(String, String, Vec<u8>)> = other
             .added_dynamic_fields
@@ -80,6 +89,8 @@ impl ChangeSet {
 
         self.created_objects.extend(other.created_objects);
         self.deleted_objects.extend(other.deleted_objects);
+        self.deleted_object_refs.extend(other.deleted_object_refs);
+        self.deleted_object_index_keys.extend(other.deleted_object_index_keys);
         self.previous_object_refs.extend(other.previous_object_refs);
         self.explicit_object_changes.append(&mut other.explicit_object_changes);
         self.added_dynamic_fields.append(&mut other.added_dynamic_fields);

@@ -39,6 +39,7 @@ kanari-system-natives = { workspace = true }
 kanari-storage = { workspace = true }
 kanari-types = { workspace = true }
 kanari-crypto = { workspace = true }
+metrics = { workspace = true }
 rayon = { workspace = true }
 log = { workspace = true }
 tracing = { workspace = true }

@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 #[path = "support/common.rs"]
 mod common;
+use common::object_arg;
 use common::{
     Created, coin_balance, compile_test_module, create_test_package, find_created,
     find_created_by_id, owned_input,
@@ -612,9 +613,4 @@ fn entry_with_sender(
             },
         )
         .with_context(|| format!("entry {function}"))
-}
-
-fn object_arg(object_id: &str) -> Result<Vec<u8>> {
-    let clean = object_id.strip_prefix("0x").unwrap_or(object_id);
-    hex::decode(clean).context("decode object id argument")
 }

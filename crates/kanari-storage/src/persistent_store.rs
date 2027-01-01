@@ -782,133 +782,149 @@ impl PersistentStore {
     fn is_internal_smt_key(key: &[u8]) -> bool {
         key.starts_with(b"n:") || key.starts_with(b"d:")
     }
+
+    #[allow(clippy::type_complexity)]
+    fn collect_versioned_object_index(
+        entries: &[(Vec<u8>, Vec<u8>)],
+    ) -> anyhow::Result<(
+        std::collections::BTreeMap<String, u64>,
+        std::collections::BTreeMap<String, Vec<u64>>,
+    )> {
+        use std::collections::BTreeMap;
+        let mut latest: BTreeMap<String, u64> = BTreeMap::new();
+        let mut versions: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for (key, value) in entries {
+            if let Some(id) = crate::keys::parse_object_latest_key(key) {
+                latest.insert(id, bcs::from_bytes::<u64>(value)?);
+            } else if let Some((id, version)) = crate::keys::parse_object_versioned_key(key) {
+                versions.entry(id).or_default().push(version);
+            }
+        }
+        Ok((latest, versions))
+    }
+
+    /// Retention selection for one object: keep the latest-pointer version
+    /// plus the newest `keep_history` older versions. An object with no
+    /// pointer is deleted: its newest version(s) are kept for audit. The
+    /// pointed-to version is never selected for deletion.
+    ///
+    /// If the latest pointer names a version not present in the scanned set,
+    /// pruning is skipped for that object (fail-safe): deleting anything
+    /// could worsen an already-inconsistent state.
+    fn retention_deletes(
+        canonical_id: &str,
+        latest: Option<u64>,
+        versions: &mut Vec<u64>,
+        keep_history: usize,
+    ) -> Vec<Vec<u8>> {
+        versions.sort_unstable();
+        versions.dedup();
+        let keep: std::collections::BTreeSet<u64> = match latest {
+            Some(latest_version) => {
+                // Fail-safe: pointer targets a version not present in the
+                // scanned entries. Do not delete anything for this object.
+                if versions.binary_search(&latest_version).is_err() {
+                    return Vec::new();
+                }
+                let mut keep: std::collections::BTreeSet<u64> = versions
+                    .iter()
+                    .rev()
+                    .filter(|v| **v != latest_version)
+                    .take(keep_history)
+                    .copied()
+                    .collect();
+                keep.insert(latest_version);
+                keep
+            }
+            // Deleted object: keep its newest `keep_history.max(1)` versions
+            // so the final deleted state stays auditable/readable.
+            None => versions.iter().rev().take(keep_history.max(1)).copied().collect(),
+        };
+        versions
+            .iter()
+            .filter(|v| !keep.contains(v))
+            .map(|v| crate::keys::object_versioned_key(canonical_id, *v))
+            .collect()
+    }
+
+    /// Prune old versioned object entries, keeping latest pointer version and
+    /// `keep_history` older versions. Never deletes latest. Objects without
+    /// a latest pointer (deleted) keep their newest version(s) for audit.
+    pub fn prune_object_versions(
+        &self,
+        object_id: &str,
+        keep_history: usize,
+    ) -> anyhow::Result<usize> {
+        let started = std::time::Instant::now();
+        let Some(canonical_id) = kanari_types::object::canonical_object_id(object_id) else {
+            return Ok(0);
+        };
+        let entries = self.logical_entries_filtered(crate::keys::is_object_key_family)?;
+        let (latest_map, versions_map) = Self::collect_versioned_object_index(&entries)?;
+        let latest = latest_map.get(&canonical_id).copied();
+        let mut versions: Vec<u64> = versions_map.get(&canonical_id).cloned().unwrap_or_default();
+        let deletes = Self::retention_deletes(&canonical_id, latest, &mut versions, keep_history);
+        let count = deletes.len();
+        if !deletes.is_empty() {
+            self.apply_raw_changes(&[], &deletes)?;
+        }
+        if count > 0 {
+            metrics::counter(
+                "kanari_storage_pruned_object_versions_total",
+                "Versioned object blobs deleted by storage retention pruning",
+            )
+            .inc_by(count as u64);
+        }
+        metrics::observe_duration(
+            &metrics::histogram(
+                "kanari_storage_prune_object_versions_seconds",
+                "Storage prune_object_versions latency in seconds",
+                metrics::latency_buckets(),
+            ),
+            started,
+        );
+        Ok(count)
+    }
+
+    /// Single-scan GC over every versioned object: prune each object's
+    /// history to latest + `keep_history`, including history left behind by
+    /// deleted objects (no latest pointer). Returns entries deleted.
+    pub fn prune_all_object_versions(&self, keep_history: usize) -> anyhow::Result<usize> {
+        let started = std::time::Instant::now();
+        let entries = self.logical_entries_filtered(crate::keys::is_object_key_family)?;
+        let (latest, versions) = Self::collect_versioned_object_index(&entries)?;
+        let mut deletes: Vec<Vec<u8>> = Vec::new();
+        for (id, mut object_versions) in versions {
+            deletes.extend(Self::retention_deletes(
+                &id,
+                latest.get(&id).copied(),
+                &mut object_versions,
+                keep_history,
+            ));
+        }
+        let count = deletes.len();
+        for chunk in deletes.chunks(1024) {
+            self.apply_raw_changes(&[], chunk)?;
+        }
+        if count > 0 {
+            metrics::counter(
+                "kanari_storage_pruned_object_versions_total",
+                "Versioned object blobs deleted by storage retention pruning",
+            )
+            .inc_by(count as u64);
+        }
+        metrics::observe_duration(
+            &metrics::histogram(
+                "kanari_storage_prune_all_object_versions_seconds",
+                "Storage prune_all_object_versions (GC scan) latency in seconds",
+                metrics::latency_buckets(),
+            ),
+            started,
+        );
+        Ok(count)
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn memory_meta_keys_are_not_logical_state() {
-        let store = PersistentStore::open_in_memory().unwrap();
-        store.write_raw(b"meta:framework_root_schema", vec![1]).unwrap();
-        assert!(!store.has_any_logical_entry().unwrap());
-        store.write_raw(b"object:real", vec![1]).unwrap();
-        assert!(store.has_any_logical_entry().unwrap());
-    }
-
-    #[test]
-    fn memory_logical_entries_are_sorted_and_exclude_internal_keys() {
-        let store = PersistentStore::open_in_memory().expect("in-memory store");
-        store.save(b"b:key", &b"2".to_vec()).unwrap();
-        store.save(b"a:key", &b"1".to_vec()).unwrap();
-        // internal SMT/db-layout keys should be filtered by logical_entries
-        store.save(b"n:node:00", &b"x".to_vec()).unwrap();
-
-        let entries = store.logical_entries().unwrap();
-        let keys: Vec<Vec<u8>> = entries.iter().map(|(k, _)| k.clone()).collect();
-        assert_eq!(keys, vec![b"a:key".to_vec(), b"b:key".to_vec()]);
-    }
-
-    #[test]
-    fn load_many_preserves_order_and_missing_slots() {
-        let store = PersistentStore::open_in_memory().unwrap();
-        let keys = vec![b"k0".to_vec(), b"k1".to_vec(), b"k2".to_vec()];
-        store.save(&keys[0], &10u64).unwrap();
-        store.save(&keys[2], &30u64).unwrap();
-
-        let loaded = store.load_many::<u64>(&keys);
-        assert_eq!(loaded.len(), keys.len());
-        assert_eq!(loaded[0].as_ref().unwrap(), &Some(10));
-        assert!(loaded[1].as_ref().unwrap().is_none());
-        assert_eq!(loaded[2].as_ref().unwrap(), &Some(30));
-    }
-
-    #[test]
-    fn load_many_keeps_error_on_matching_slot() {
-        let store = PersistentStore::open_in_memory().unwrap();
-        let good = b"good".to_vec();
-        let bad = b"bad".to_vec();
-        store.save(&good, &7u64).unwrap();
-        // A single byte cannot decode as BCS u64 (needs eight bytes).
-        store.write_raw(&bad, vec![0xff]).unwrap();
-
-        let loaded = store.load_many::<u64>(&[good, bad]);
-        assert_eq!(loaded[0].as_ref().unwrap(), &Some(7));
-        assert!(loaded[1].is_err());
-    }
-
-    #[test]
-    fn load_many_empty_input_is_empty() {
-        let store = PersistentStore::open_in_memory().unwrap();
-        assert!(store.load_many::<u64>(&[]).is_empty());
-    }
-
-    #[test]
-    fn rocksdb_state_keys_are_routed_to_column_families() {
-        let nanos =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("kanari-cf-store-{}-{nanos}", std::process::id()));
-        let store = PersistentStore::open_with_path(Some(dir.clone())).unwrap();
-        let key = b"object:cf-routing-test".to_vec();
-        store.save(&key, &123u64).unwrap();
-        store.write_raw(b"n:diagnostic", vec![1, 2, 3]).unwrap();
-        store.write_raw(b"meta:node_index_version", b"1".to_vec()).unwrap();
-
-        let db = store.get_db().unwrap();
-        let index = crate::movedb::shard_index_for_key(&key, store.state_cf_names.len());
-        let cf_name = &store.state_cf_names[index];
-        let cf = db.cf_handle(cf_name).unwrap();
-        assert!(db.get_cf(&cf, &key).unwrap().is_some());
-        assert!(db.get(&key).unwrap().is_none());
-        assert!(db.get(b"n:diagnostic").unwrap().is_some());
-        assert!(db.get(b"meta:node_index_version").unwrap().is_some());
-
-        let entries = store.logical_entries().unwrap();
-        assert_eq!(entries, vec![(key.clone(), bcs::to_bytes(&123u64).unwrap())]);
-        assert!(store.has_any_logical_entry().unwrap());
-
-        drop(cf);
-        drop(db);
-        drop(store);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn default_cf_state_keys_route_to_shards_without_touching_smt_internals() {
-        let nanos =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("kanari-cf-route-{}-{nanos}", std::process::id()));
-
-        // Simulate a database written before state keys were sharded.
-        {
-            let mut opts = rocksdb::Options::default();
-            opts.create_if_missing(true);
-            let db = rocksdb::DB::open(&opts, &dir).unwrap();
-            db.put(b"object:stale", vec![9, 8, 7]).unwrap();
-            db.put(b"n:stale-node", vec![6]).unwrap();
-            db.put(b"meta:node_index_version", b"1").unwrap();
-        }
-
-        let store = PersistentStore::open_with_path(Some(dir.clone())).unwrap();
-        let db = store.get_db().unwrap();
-        assert!(db.get(b"object:stale").unwrap().is_none());
-        assert_eq!(db.get(b"n:stale-node").unwrap(), Some(vec![6]));
-        assert_eq!(db.get(b"meta:node_index_version").unwrap(), Some(b"1".to_vec()));
-        assert!(db.get(crate::movedb::STATE_CF_SHARD_COUNT_KEY).unwrap().is_some());
-
-        let cf = store.cf_for_key(db.as_ref(), b"object:stale").unwrap();
-        assert_eq!(db.get_cf(&cf, b"object:stale").unwrap(), Some(vec![9, 8, 7]));
-        assert_eq!(
-            store.logical_entries().unwrap(),
-            vec![(b"object:stale".to_vec(), vec![9, 8, 7])]
-        );
-
-        drop(cf);
-        drop(db);
-        drop(store);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "persistent_store_tests.rs"]
+mod tests;

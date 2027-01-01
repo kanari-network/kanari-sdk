@@ -153,7 +153,10 @@ fn non_native_execute_function_does_not_infer_conflicts_from_args_only() {
     };
 
     let keys = tx.get_conflict_keys();
-    assert_eq!(keys, vec!["owner:0x1".to_string()]);
+    // Sui-style: no coarse sender fallback; no declared object inputs means
+    // no object-level conflict key. Real conflicts are caught by
+    // Block-STM read/write validation at execution time.
+    assert!(keys.is_empty());
 }
 
 #[test]
@@ -203,11 +206,11 @@ fn upgrade_transactions_have_upgrade_type_labels() {
     assert_eq!(package_tx.gas_payment(), Some(gas_payment));
     assert_eq!(
         module_tx.get_conflict_keys(),
-        vec!["module:demo".to_string(), "object:0xgas".to_string()]
+        vec!["module:demo".to_string(), "object:0xgas:7".to_string()]
     );
     assert_eq!(
         package_tx.get_conflict_keys(),
-        vec!["module:demo".to_string(), "object:0xgas".to_string()]
+        vec!["module:demo".to_string(), "object:0xgas:7".to_string()]
     );
 }
 
@@ -225,10 +228,7 @@ fn upgrade_package_conflict_keys_are_deterministic_and_deduplicated() {
         gas_price: 1,
     };
 
-    assert_eq!(
-        tx.get_conflict_keys(),
-        vec!["module:alpha".to_string(), "module:zeta".to_string(), "owner:0x1".to_string()]
-    );
+    assert_eq!(tx.get_conflict_keys(), vec!["module:alpha".to_string(), "module:zeta".to_string()]);
 }
 
 #[test]
@@ -242,7 +242,9 @@ fn upgrade_transactions_without_gas_fall_back_to_owner_conflict_key() {
         gas_price: 1,
     };
 
-    assert_eq!(tx.get_conflict_keys(), vec!["module:demo".to_string(), "owner:0x1".to_string()]);
+    // Sui-style: no coarse sender fallback. Conflict is the module key only;
+    // real state conflicts are validated by Block-STM.
+    assert_eq!(tx.get_conflict_keys(), vec!["module:demo".to_string()]);
 }
 
 #[test]
@@ -343,9 +345,9 @@ fn object_access_identity_unifies_read_write_and_gas_roles() {
         gas_price: 1,
     };
 
-    assert_eq!(tx.object_access_keys(), vec!["object:0x42".to_string()]);
-    assert_eq!(tx.primary_access_key(), "ro:object:0x42");
-    assert_eq!(tx.congestion_access_key(), "object:0x42");
+    assert_eq!(tx.object_access_keys(), vec!["object:0x42:1".to_string()]);
+    assert_eq!(tx.primary_access_key(), "ro:object:0x42:1");
+    assert_eq!(tx.congestion_access_key(), "object:0x42:1");
 }
 
 #[test]
@@ -375,9 +377,12 @@ fn access_key_helpers_prefer_mutable_object_then_gas() {
         gas_price: 1,
     };
 
-    assert_eq!(tx.primary_access_key(), "mut:object:0x42");
-    assert_eq!(tx.congestion_access_key(), "object:0x42");
-    assert_eq!(tx.object_access_keys(), vec!["object:0x42".to_string(), "object:0x99".to_string()]);
+    assert_eq!(tx.primary_access_key(), "mut:object:0x42:1");
+    assert_eq!(tx.congestion_access_key(), "object:0x42:1");
+    assert_eq!(
+        tx.object_access_keys(),
+        vec!["object:0x42:1".to_string(), "object:0x99:1".to_string()]
+    );
 }
 
 #[test]
@@ -563,7 +568,8 @@ fn ptb_object_inputs_union_includes_native_commands() {
     assert_eq!(ids, vec!["0x1", "0x2", "0x3", "0x4"]);
 
     let keys = tx.object_access_keys();
-    for expected in ["object:0x1", "object:0x2", "object:0x3", "object:0x4", "object:0x9"] {
+    for expected in ["object:0x1:1", "object:0x2:1", "object:0x3:1", "object:0x4:1", "object:0x9:1"]
+    {
         assert!(
             keys.iter().any(|key| key == expected),
             "missing access key {expected} in {keys:?}"

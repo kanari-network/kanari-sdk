@@ -324,7 +324,16 @@ pub fn overlay_with_reserved_gas(
         data: reserved_data.clone(),
         version: stored.version,
     };
-    top.insert(format!("object:{canonical_gas_id}").into_bytes(), Some(bcs::to_bytes(&object)?));
+    // Versioned layout only: the reserved record lives under its immutable
+    // version key plus the latest pointer (same version as the base object).
+    top.insert(
+        crate::storage::keys::object_versioned_key(canonical_gas_id, object.version),
+        Some(bcs::to_bytes(&object)?),
+    );
+    top.insert(
+        crate::storage::keys::object_latest_key(canonical_gas_id),
+        Some(bcs::to_bytes(&object.version)?),
+    );
     // The Move resolver prefers `resource:` over the object record. Keep
     // both views on the same reserved balance for the duration of the VM.
     let address = AccountAddress::from_hex_literal(canonical_gas_id)?;

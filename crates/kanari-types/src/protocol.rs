@@ -13,6 +13,13 @@
 // ---------------------------------------------------------------------------
 
 pub const GENESIS_MANIFEST_FORMAT_VERSION: u32 = 1;
+/// Pinned Kanari chain protocol generation: the versioned object model
+/// (immutable `objectv:<id>:<version>` entries named by
+/// `object_latest:<id>` pointers, versioned conflict refs in execution).
+/// This is the runtime state-schema generation — stores stamped with any
+/// other version refuse to boot and must be rebuilt. It is a Kanari-local
+/// pin, not a Sui wire/protocol compatibility claim.
+pub const CHAIN_PROTOCOL_VERSION: u32 = 2;
 pub const STATE_SCHEMA_VERSION: &str = "canonical-state-root-v7";
 pub const STATE_SNAPSHOT_FORMAT_VERSION: u32 = 2;
 

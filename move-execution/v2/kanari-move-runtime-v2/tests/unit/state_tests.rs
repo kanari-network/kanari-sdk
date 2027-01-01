@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::keys::object_key;
 use crate::test_support::{
     coin_object_data, coin_object_data_with_leading_byte, set_native_supply_for_test,
     test_move_package_dir,
@@ -104,22 +105,28 @@ fn locked_mixed_data(uid: [u8; UID_SIZE], coin_data: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn new_state_does_not_persist_runtime_schema_version() -> Result<()> {
+fn new_state_stamps_schema_version_and_refuses_legacy_stores() -> Result<()> {
     use kanari_types::address::GenesisAddresses;
 
-    // Fresh stores carry no runtime schema marker: the key is legacy-only
-    // bookkeeping that current code reads (to refuse mismatched stores)
-    // but never writes.
+    // A fresh store is stamped with the current (v2) schema version.
     let state = StateManager::new_in_memory();
-    assert_eq!(state.load_internal::<u32>(RUNTIME_STATE_SCHEMA_KEY)?, None);
+    assert_eq!(state.load_internal::<u32>(RUNTIME_STATE_SCHEMA_KEY)?, Some(2));
 
-    // A legacy store carrying a mismatched schema version is still refused.
+    // Unknown schema versions refuse to boot.
     state.store.save(RUNTIME_STATE_SCHEMA_KEY, &999u32)?;
     let refused = StateManager::try_new_with_genesis_addresses(
         state.store.clone(),
         GenesisAddresses::canonical(),
     );
     assert!(refused.is_err());
+
+    // Legacy v1 stores are refused too (no migration/fallback: rebuild DB).
+    state.store.save(RUNTIME_STATE_SCHEMA_KEY, &1u32)?;
+    let refused_v1 = StateManager::try_new_with_genesis_addresses(
+        state.store.clone(),
+        GenesisAddresses::canonical(),
+    );
+    assert!(refused_v1.is_err());
     Ok(())
 }
 
@@ -487,16 +494,18 @@ fn supply_validation_fails_closed_when_native_treasury_is_corrupt() -> Result<()
     let cap_type = CoinModule::treasury_cap_type(GAS_COIN);
     let caps = state.query_objects(None, None, Some(&cap_type), None, None)?;
     let (object_id, cap) = caps.into_iter().next().require("native TreasuryCap object")?;
+    // Corrupt the versioned object entry (versioned-only layout).
+    let corrupt = StoredObject {
+        id: object_id.clone(),
+        owner: cap.owner,
+        owner_kind: cap.owner_kind,
+        type_name: cap.type_name,
+        data: vec![0x80],
+        version: cap.version,
+    };
     state.save_internal(
-        &object_key(&object_id),
-        &StoredObject {
-            id: object_id,
-            owner: cap.owner,
-            owner_kind: cap.owner_kind,
-            type_name: cap.type_name,
-            data: vec![0x80],
-            version: cap.version,
-        },
+        &crate::common::keys::object_versioned_key(&object_id, cap.version),
+        &corrupt,
     )?;
 
     assert!(state.validate_supply_invariants().is_err());
@@ -641,31 +650,25 @@ fn expected_indexes_for_keys_covers_object_owned_and_collection_members() -> Res
 
     // Child object owned by another object.
     let child_id = format!("0x{}", "12".repeat(32));
-    state.save_internal(
-        &object_key(&child_id),
-        &StoredObject {
-            id: child_id.clone(),
-            owner: parent,
-            owner_kind: ObjectOwnerKind::ObjectOwner(parent_id.clone()),
-            type_name: "0x42::test::Child".to_string(),
-            data: vec![9],
-            version: 1,
-        },
-    )?;
+    state.save_object_record(&StoredObject {
+        id: child_id.clone(),
+        owner: parent,
+        owner_kind: ObjectOwnerKind::ObjectOwner(parent_id.clone()),
+        type_name: "0x42::test::Child".to_string(),
+        data: vec![9],
+        version: 1,
+    })?;
 
     // Shared object: must appear in object_index but in no owner list.
     let shared_id = format!("0x{}", "34".repeat(32));
-    state.save_internal(
-        &object_key(&shared_id),
-        &StoredObject {
-            id: shared_id.clone(),
-            owner: parent,
-            owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
-            type_name: "0x42::test::SharedThing".to_string(),
-            data: vec![9],
-            version: 1,
-        },
-    )?;
+    state.save_object_record(&StoredObject {
+        id: shared_id.clone(),
+        owner: parent,
+        owner_kind: ObjectOwnerKind::Shared { initial_shared_version: 1 },
+        type_name: "0x42::test::SharedThing".to_string(),
+        data: vec![9],
+        version: 1,
+    })?;
 
     // KRC-721 Nft in a non-zero collection: contributes a
     // `collection_members:<id>` entry derived from the embedded address.
@@ -678,17 +681,14 @@ fn expected_indexes_for_keys_covers_object_owned_and_collection_members() -> Res
     nft_data.push(0);
     nft_data.push(0);
     nft_data.push(0);
-    state.save_internal(
-        &object_key(&nft_id),
-        &StoredObject {
-            id: nft_id.clone(),
-            owner,
-            owner_kind: address_owner(owner),
-            type_name: "0x2::krc_721::Nft".to_string(),
-            data: nft_data,
-            version: 1,
-        },
-    )?;
+    state.save_object_record(&StoredObject {
+        id: nft_id.clone(),
+        owner,
+        owner_kind: address_owner(owner),
+        type_name: "0x2::krc_721::Nft".to_string(),
+        data: nft_data,
+        version: 1,
+    })?;
 
     let full = state.expected_object_indexes_for_keys(None)?;
     let child_key = crate::common::keys::object_owned_objects_key(&parent);
@@ -737,7 +737,7 @@ fn expected_indexes_for_keys_covers_object_owned_and_collection_members() -> Res
 }
 
 #[test]
-fn collect_live_objects_vec_keeps_last_raw_key_per_canonical_id() -> Result<()> {
+fn collect_live_objects_vec_selects_pointer_version() -> Result<()> {
     let mut state = StateManager::new_in_memory();
     let owner = AccountAddress::from_hex_literal(
         "0x00000000000000000000000000000000000000000000000000000000000000dd",
@@ -758,18 +758,21 @@ fn collect_live_objects_vec_keeps_last_raw_key_per_canonical_id() -> Result<()> 
         data,
         version,
     };
-    // Raw-key order: the padded canonical key sorts before the short key,
-    // so the short-key entry is applied last and must win, exactly like
-    // sequential BTreeMap insertion in the shared storage enumeration.
+    // Versioned layout: two historical versions exist in the overlay and
+    // the latest pointer names v2, which must be the collected live object
+    // (the short spelling only proves both ids canonicalize identically).
+    let _ = short_id;
     let overlay = std::sync::Arc::make_mut(&mut state.overlay);
     overlay.insert(
-        format!("object:{canonical_id}").into_bytes(),
+        crate::common::keys::object_versioned_key(&canonical_id, 1),
         Some(bcs::to_bytes(&object(1, vec![1]))?),
     );
     overlay.insert(
-        format!("object:{short_id}").into_bytes(),
+        crate::common::keys::object_versioned_key(&canonical_id, 2),
         Some(bcs::to_bytes(&object(2, vec![2]))?),
     );
+    overlay
+        .insert(crate::common::keys::object_latest_key(&canonical_id), Some(bcs::to_bytes(&2u64)?));
 
     let collected = state.collect_live_objects_vec()?;
     assert_eq!(collected.iter().filter(|(id, _)| id == &canonical_id).count(), 1);
@@ -1227,8 +1230,10 @@ fn unindexed_coin_objects_still_count_in_supply_inventory() -> Result<()> {
         data: coin_object_data([0xdd; UID_SIZE], 500),
         version: 1,
     };
-    // Save directly to the store WITHOUT indexing it.
-    state.store.save(&object_key(&coin.id), &coin)?;
+    // Save directly to the store WITHOUT indexing it (versioned entry +
+    // latest pointer, the only canonical layout).
+    state.store.save(&crate::common::keys::object_versioned_key(&coin.id, coin.version), &coin)?;
+    state.store.save(&crate::common::keys::object_latest_key(&coin.id), &coin.version)?;
 
     let summary = state.token_supply_summary(GAS_COIN)?;
     assert_eq!(summary.wallet_visible_supply, base.wallet_visible_supply + 500);
@@ -1336,15 +1341,9 @@ fn apply_rejects_malformed_object_id_without_panicking() -> Result<()> {
 #[test]
 fn malformed_store_object_key_fails_inventory_without_panicking() -> Result<()> {
     let state = StateManager::new_in_memory();
-    let stored = StoredObject {
-        id: "zz".to_string(),
-        owner: AccountAddress::from_hex_literal("0x1111")?,
-        owner_kind: ObjectOwnerKind::address_owner(&AccountAddress::from_hex_literal("0x1111")?),
-        type_name: CoinModule::coin_type(GAS_COIN),
-        data: coin_object_data([0xdd; UID_SIZE], 100),
-        version: 1,
-    };
-    state.store.save(b"object:zz", &stored)?;
+    // A malformed (non-canonical) latest-pointer id reaches supply
+    // enumeration and fails at canonicalization.
+    state.store.save(b"object_latest:zz", &1u64)?;
 
     let error = state.validate_no_lost_tokens().unwrap_err();
     assert!(
@@ -2051,11 +2050,11 @@ fn compute_state_root_no_overlay_path_matches_canonical_entries() -> Result<()> 
     assert!(state.overlay.is_empty());
 
     let root = state.try_compute_state_root()?;
-    let entries = state.store.logical_entries()?;
-    let mut refs: Vec<(&[u8], &[u8])> =
-        entries.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
-    StateManager::retain_canonical_state_root_entries_refs(&mut refs)?;
-    let expected = smt::compute_sparse_root_refs(&refs).to_vec();
+    // The canonical snapshot materializes store+overlay and selects the
+    // latest version per object; hashing it must match the no-overlay
+    // compute path exactly.
+    let entries = state.try_canonical_state_snapshot()?;
+    let expected = smt::compute_sparse_root(&entries.into_iter().collect::<Vec<_>>()).to_vec();
     assert_eq!(root, expected);
     Ok(())
 }
@@ -2284,16 +2283,11 @@ fn compute_state_root_is_stable_across_rocksdb_commit() -> Result<()> {
 }
 
 fn materialized_sparse_root_for_test(state: &StateManager) -> Result<Vec<u8>> {
-    let mut entries: BTreeMap<Vec<u8>, Vec<u8>> =
-        state.store.logical_entries()?.into_iter().collect();
-    for (key, value_opt) in state.overlay.iter() {
-        if let Some(value) = value_opt {
-            entries.insert(key.clone(), value.clone());
-        } else {
-            entries.remove(key);
-        }
-    }
-    StateManager::retain_canonical_state_root_entries(&mut entries)?;
+    // The canonical snapshot already materializes store+overlay and selects
+    // the latest version per object through its pointer; hashing it with
+    // the plain sparse-root function cross-checks the incremental
+    // merge/retain path inside `try_compute_state_root`.
+    let entries = state.try_canonical_state_snapshot()?;
     Ok(smt::compute_sparse_root(&entries.into_iter().collect::<Vec<_>>()).to_vec())
 }
 
@@ -3672,7 +3666,14 @@ fn incremental_smt_root_matches_full_recompute() -> Result<()> {
             data: coin_object_data(addr.into_bytes(), i),
             version: 1,
         };
-        state.store.save(&object_key(i), &object).invariant("save object");
+        state
+            .store
+            .save(&crate::common::keys::object_versioned_key(&id, object.version), &object)
+            .invariant("save object versioned entry");
+        state
+            .store
+            .save(&crate::common::keys::object_latest_key(&id), &object.version)
+            .invariant("save object pointer");
         state
             .add_to_index_list(crate::common::keys::OBJECT_INDEX_KEY, id)
             .invariant("index object");
@@ -3698,13 +3699,25 @@ fn incremental_smt_root_matches_full_recompute() -> Result<()> {
             data: coin_object_data(addr.into_bytes(), 1_000_000 + i),
             version: 2,
         };
-        state.store.save(&object_key(i), &object).invariant("save object");
+        state
+            .store
+            .save(&crate::common::keys::object_versioned_key(&id, object.version), &object)
+            .invariant("save object versioned entry");
+        state
+            .store
+            .save(&crate::common::keys::object_latest_key(&id), &object.version)
+            .invariant("save object pointer");
         updates.push((object_key(i), bcs::to_bytes(&object).invariant("bcs object")));
     }
     let mut deletes = Vec::new();
     for i in 1_501..=1_600u64 {
         let id = format!("0x{i:064x}");
-        state.store.delete(&object_key(i)).invariant("delete object");
+        // Deleting the latest pointer removes the object from the live set
+        // (its versioned history entry remains, unreachable).
+        state
+            .store
+            .delete(&crate::common::keys::object_latest_key(&id))
+            .invariant("delete object pointer");
         state
             .remove_from_index_list(crate::common::keys::OBJECT_INDEX_KEY, &id)
             .invariant("unindex object");

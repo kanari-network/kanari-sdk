@@ -18,7 +18,7 @@ use super::peer_health::PeerHealthTracker;
 const MAX_PLAUSIBLE_PEER_LEAD: u64 = 1_000_000;
 const MAX_PULL_CHECKPOINTS_PER_TICK: usize = 256;
 const PULL_TICK_INTERVAL: Duration = Duration::from_millis(500);
-const SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_INFLIGHT_SYNC_REQUESTS: usize = 32;
 const MAX_SYNC_RETRIES: usize = 3;
 
@@ -287,7 +287,8 @@ impl SyncManager {
                     let mut rej = 0usize;
                     for v in vertices {
                         match engine.add_network_dag_vertex(v) {
-                            Ok(_) => n += 1,
+                            Ok(true) => n += 1,
+                            Ok(false) => {}
                             Err(_) => rej += 1,
                         }
                     }
@@ -297,6 +298,20 @@ impl SyncManager {
                 .unwrap_or((0, 0));
             any_accepted += accepted;
             any_rejected += rejected;
+        }
+        if any_accepted > 0 {
+            metrics::counter(
+                "kanari_node_sync_dag_vertices_accepted_total",
+                "DAG vertices accepted via pull sync",
+            )
+            .inc_by(any_accepted as u64);
+        }
+        if any_rejected > 0 {
+            metrics::counter(
+                "kanari_node_sync_dag_vertices_rejected_total",
+                "DAG vertices rejected during pull sync import",
+            )
+            .inc_by(any_rejected as u64);
         }
         if any_accepted > 0 || any_rejected > 0 {
             info!("[PULL] Imported DAG vertices accepted={any_accepted} rejected={any_rejected}");
@@ -358,6 +373,7 @@ impl SyncManager {
         let peers: Vec<_> = self.ranked_sync_peers().into_iter().take(16).collect();
         let mut merged = 0usize;
         for peer in peers {
+            let peer_for_log = peer.to_string();
             let resp = match self
                 .request_sync_from_peer(
                     peer,
@@ -375,15 +391,36 @@ impl SyncManager {
                 .run_engine_blocking(move |engine| {
                     let mut count = 0usize;
                     for b in resp {
-                        if engine.merge_checkpoint_signatures(
+                        match engine.merge_or_buffer_checkpoint_signatures(
                             b.height,
                             &b.checkpoint_hash,
                             &b.signatures,
-                        )? {
-                            count += 1;
+                        ) {
+                            Ok("merged") => count += 1,
+                            Ok("duplicate") | Ok("buffered") => {}
+                            Ok(reason) => {
+                                tracing::warn!(
+                                    security_event = "checkpoint_signature_merge_reject",
+                                    peer = %peer_for_log,
+                                    height = b.height,
+                                    checkpoint_hash = %b.checkpoint_hash,
+                                    reason,
+                                    "checkpoint signature bundle not merged"
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    security_event = "checkpoint_signature_merge_error",
+                                    peer = %peer_for_log,
+                                    height = b.height,
+                                    checkpoint_hash = %b.checkpoint_hash,
+                                    error = %e,
+                                    "checkpoint signature bundle merge failed"
+                                );
+                            }
                         }
                     }
-                    Ok(count)
+                    Ok::<usize, anyhow::Error>(count)
                 })
                 .await
                 .unwrap_or(0);
@@ -811,9 +848,14 @@ impl SyncManager {
         &self,
         kind: SyncRequestKind,
     ) -> anyhow::Result<SyncResponseKind> {
+        let peers = self.ranked_sync_peers();
+        if peers.is_empty() {
+            return Err(anyhow!("no eligible sync peer discovered"));
+        }
         let mut last_err = None;
-        for _ in 0..MAX_SYNC_RETRIES {
-            match self.request_sync(kind.clone()).await {
+        let attempts = peers.len().min(MAX_SYNC_RETRIES.max(1));
+        for peer in peers.into_iter().take(attempts) {
+            match self.request_sync_from_peer(peer, kind.clone()).await {
                 Ok(r) => return Ok(r),
                 Err(e) => last_err = Some(e),
             }
@@ -864,10 +906,23 @@ impl SyncManager {
                 },
             )?;
         let started = std::time::Instant::now();
-        if cmd_tx.send(crate::p2p::SyncCommand::SendRequest { peer, request }).await.is_err() {
-            self.pending_sync_guard().remove(&request_id);
-            self.peer_health_guard().record_failure(&peer.to_string(), Self::now_ms());
-            return Err(anyhow!("sync command channel closed"));
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            cmd_tx.send(crate::p2p::SyncCommand::SendRequest { peer, request }),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                self.pending_sync_guard().remove(&request_id);
+                self.peer_health_guard().record_failure(&peer.to_string(), Self::now_ms());
+                return Err(anyhow!("sync command channel closed"));
+            }
+            Err(_) => {
+                self.pending_sync_guard().remove(&request_id);
+                self.peer_health_guard().record_timeout(&peer.to_string(), Self::now_ms());
+                return Err(anyhow!("sync command send timed out"));
+            }
         }
         match tokio::time::timeout(SYNC_REQUEST_TIMEOUT, rx).await {
             Ok(Ok(resp)) => {
@@ -885,7 +940,7 @@ impl SyncManager {
             }
             Err(_) => {
                 self.pending_sync_guard().remove(&request_id);
-                self.peer_health_guard().record_failure(&peer.to_string(), Self::now_ms());
+                self.peer_health_guard().record_timeout(&peer.to_string(), Self::now_ms());
                 Err(anyhow!("sync request timed out"))
             }
         }

@@ -3,11 +3,9 @@
 
 //! Supply reads and writes backed only by canonical `TreasuryCap<T>` objects.
 
-use super::{
-    CoinModule, GAS_COIN, KanariUnwrapExt, Result, StateManager, StoredObject, ensure, object_key,
-};
+use super::{CoinModule, GAS_COIN, KanariUnwrapExt, Result, StateManager, StoredObject, ensure};
 use crate::common::keys::OBJECT_INDEX_KEY;
-use kanari_storage::keys::OBJECT_KEY_PREFIX;
+use kanari_storage::keys::OBJECT_LATEST_KEY_PREFIX;
 use kanari_types::layout::{MOVE_U64_BYTES, MOVE_UID_BYTES};
 
 impl StateManager {
@@ -22,11 +20,22 @@ impl StateManager {
     ) -> Result<std::collections::BTreeSet<String>> {
         let mut ids: std::collections::BTreeSet<String> =
             self.load_index_list(OBJECT_INDEX_KEY)?.into_iter().collect();
-        for key in self.store.list_keys_with_prefix(OBJECT_KEY_PREFIX)? {
+        // Live objects are named by their latest-version pointers: store
+        // pointers plus pending overlay pointers, minus overlay tombstones.
+        // (Historical versioned entries without a pointer are not live.)
+        for key in self.store.list_keys_with_prefix(OBJECT_LATEST_KEY_PREFIX)? {
             if matches!(self.overlay.get(&key), Some(None)) {
                 continue;
             }
-            if let Some(id) = key.strip_prefix(OBJECT_KEY_PREFIX)
+            if let Some(id) = key.strip_prefix(OBJECT_LATEST_KEY_PREFIX)
+                && let Ok(id) = std::str::from_utf8(id)
+            {
+                ids.insert(id.to_string());
+            }
+        }
+        for (key, val_opt) in self.overlay.iter() {
+            if val_opt.is_some()
+                && let Some(id) = key.strip_prefix(OBJECT_LATEST_KEY_PREFIX)
                 && let Ok(id) = std::str::from_utf8(id)
             {
                 ids.insert(id.to_string());
@@ -39,7 +48,7 @@ impl StateManager {
     pub(super) fn load_supply_object(&self, id: &str) -> Result<Option<StoredObject>> {
         let canonical = crate::common::ids::canonical_object_id(id)
             .ok_or_else(|| anyhow::anyhow!("Object index references invalid object {id}"))?;
-        self.load_internal::<StoredObject>(&object_key(&canonical))
+        self.read_stored_object(&canonical)
     }
 
     /// Update the native `TreasuryCap<KANARI>` object itself.
@@ -83,7 +92,7 @@ impl StateManager {
             data,
             version: cap_object.version.saturating_add(1),
         };
-        self.save_internal(&object_key(&object_id), &stored)
+        self.save_object_record(&stored)
     }
 
     /// Issued supply for a token is the `u64` stored in its canonical

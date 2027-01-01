@@ -45,6 +45,33 @@ impl RuntimeDynamicFieldResolver {
     fn record_read(&self, key: Vec<u8>) {
         record_trace_read(&self.read_trace, key);
     }
+
+    /// Committed field object via the persistent latest pointer
+    /// (fail-closed on a dangling pointer; no pointer means absent).
+    fn load_committed_field_object(
+        &self,
+        field_id: &str,
+    ) -> Result<Option<crate::storage::object_storage::StoredObject>, String> {
+        let Some(version) = self
+            .store
+            .load::<u64>(&crate::common::keys::object_latest_key(field_id))
+            .map_err(|error| format!("persistent dynamic-field pointer read failed: {error}"))?
+        else {
+            return Ok(None);
+        };
+        let versioned_key = crate::common::keys::object_versioned_key(field_id, version);
+        self.record_read(versioned_key.clone());
+        match self
+            .store
+            .load::<crate::storage::object_storage::StoredObject>(&versioned_key)
+            .map_err(|error| format!("persistent dynamic-field object read failed: {error}"))?
+        {
+            Some(object) => Ok(Some(object)),
+            None => Err(format!(
+                "latest-version pointer for dynamic-field object {field_id} names missing version {version}"
+            )),
+        }
+    }
 }
 
 impl DynamicFieldResolver for RuntimeDynamicFieldResolver {
@@ -57,22 +84,43 @@ impl DynamicFieldResolver for RuntimeDynamicFieldResolver {
         let parent_id = crate::common::ids::canonical_object_id(object_id)
             .ok_or_else(|| format!("invalid dynamic-field parent id {object_id}"))?;
         let field_id = dynamic_field_object_id(&parent_id, name_type, name_bytes);
-        let key = crate::common::keys::object_key(&field_id);
-        self.record_read(key.clone());
-        let object = if let Some(value) = self.state_view.as_ref().and_then(|view| view.get(&key)) {
-            match value {
-                Some(bytes) => Some(
-                    bcs::from_bytes::<crate::storage::object_storage::StoredObject>(&bytes)
-                        .map_err(|error| {
-                            format!("overlay dynamic-field object decode failed: {error}")
-                        })?,
-                ),
-                None => None,
+        let pointer_key = crate::common::keys::object_latest_key(&field_id);
+        self.record_read(pointer_key.clone());
+        let object = if let Some(view) = self.state_view.as_ref() {
+            match view.get(&pointer_key) {
+                // Speculative pointer tombstone: the field is deleted in this
+                // view even if a committed entry still exists in the store.
+                Some(None) => None,
+                Some(Some(ptr_bytes)) => {
+                    self.record_read(pointer_key.clone());
+                    let version: u64 = bcs::from_bytes(&ptr_bytes).map_err(|error| {
+                        format!("overlay dynamic-field pointer decode failed: {error}")
+                    })?;
+                    let versioned_key =
+                        crate::common::keys::object_versioned_key(&field_id, version);
+                    self.record_read(versioned_key.clone());
+                    match view.get(&versioned_key) {
+                        Some(Some(bytes)) => Some(
+                            bcs::from_bytes::<crate::storage::object_storage::StoredObject>(&bytes)
+                                .map_err(|error| {
+                                    format!("overlay dynamic-field object decode failed: {error}")
+                                })?,
+                        ),
+                        Some(None) => None,
+                        None => self
+                            .store
+                            .load::<crate::storage::object_storage::StoredObject>(&versioned_key)
+                            .map_err(|error| {
+                                format!("persistent dynamic-field object read failed: {error}")
+                            })?,
+                    }
+                }
+                // No speculative pointer: the committed pointer (if any)
+                // names the current field object.
+                None => self.load_committed_field_object(&field_id)?,
             }
         } else {
-            self.store
-                .load::<crate::storage::object_storage::StoredObject>(&key)
-                .map_err(|error| format!("persistent dynamic-field object read failed: {error}"))?
+            self.load_committed_field_object(&field_id)?
         };
         let Some(object) = object else {
             return Ok(None);
@@ -273,31 +321,80 @@ impl super::MoveRuntime {
         let Some(canonical_id) = crate::common::ids::canonical_object_id(object_id) else {
             return Ok(None);
         };
-        let key = crate::common::keys::object_key(&canonical_id);
-
-        if let Some(value) = state_view.and_then(|view| view.get(&key)) {
-            return match value {
-                Some(bytes) => {
-                    let mut object: crate::storage::object_storage::StoredObject =
-                        bcs::from_bytes(&bytes)?;
-                    object.normalize_owner();
-                    Ok(Some(object))
-                }
+        // Pointer-first through the execution view: a speculative pointer
+        // tombstone (delete in this wave) wins over any committed entry,
+        // and a speculative pointer names the speculative versioned entry.
+        if let Some(view) = state_view
+            && let Some(ptr_value) =
+                view.get(&crate::common::keys::object_latest_key(&canonical_id))
+        {
+            return match ptr_value {
                 None => Ok(None),
+                Some(bytes) => {
+                    let version: u64 = bcs::from_bytes(&bytes)?;
+                    let versioned_key =
+                        crate::common::keys::object_versioned_key(&canonical_id, version);
+                    match view.get(&versioned_key) {
+                        Some(Some(obj_bytes)) => {
+                            let mut object: crate::storage::object_storage::StoredObject =
+                                bcs::from_bytes(&obj_bytes)?;
+                            anyhow::ensure!(
+                                crate::common::ids::canonical_object_id(&object.id).as_deref()
+                                    == Some(canonical_id.as_str())
+                                    && object.version == version,
+                                "Speculative object entry for {canonical_id}@{version} has mismatched payload"
+                            );
+                            object.normalize_owner();
+                            Ok(Some(object))
+                        }
+                        Some(None) => Ok(None),
+                        None => {
+                            let store = self.state.store();
+                            let mut object = store
+                                .load::<crate::storage::object_storage::StoredObject>(
+                                    &versioned_key,
+                                )?
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "Latest-version pointer for {canonical_id} names missing version {version}"
+                                    )
+                                })?;
+                            object.normalize_owner();
+                            Ok(Some(object))
+                        }
+                    }
+                }
             };
         }
 
-        if let Some(mut object) = self.object_storage.get_object(&canonical_id)? {
+        let store = self.state.store();
+
+        // Versioned authority: a persisted latest pointer names the current
+        // immutable entry; serve it (fail-closed if dangling).
+        if let Some(version) =
+            store.load::<u64>(&crate::common::keys::object_latest_key(&canonical_id))?
+        {
+            let mut object = store
+                .load::<crate::storage::object_storage::StoredObject>(
+                    &crate::common::keys::object_versioned_key(&canonical_id, version),
+                )?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Latest-version pointer for {canonical_id} names missing version {version}"
+                    )
+                })?;
+            anyhow::ensure!(
+                crate::common::ids::canonical_object_id(&object.id).as_deref()
+                    == Some(canonical_id.as_str())
+                    && object.version == version,
+                "Versioned object entry for {canonical_id}@{version} has mismatched payload"
+            );
             object.normalize_owner();
             return Ok(Some(object));
         }
 
-        let store = self.state.store();
-        if let Some(mut object) =
-            store.load::<crate::storage::object_storage::StoredObject>(&key)?
-        {
+        if let Some(mut object) = self.object_storage.get_object(&canonical_id)? {
             object.normalize_owner();
-            let _ = self.object_storage.store_object(object.clone());
             return Ok(Some(object));
         }
 
@@ -306,7 +403,6 @@ impl super::MoveRuntime {
             && let Some(mut object) = self.state.try_get_stored_object(&object_addr)?
         {
             object.normalize_owner();
-            let _ = self.object_storage.store_object(object.clone());
             return Ok(Some(object));
         }
 

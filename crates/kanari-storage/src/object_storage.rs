@@ -45,10 +45,11 @@ impl From<PersistentStoreError> for ObjectStorageError {
 }
 
 /// Trait abstraction for object storage backends.
+///
+/// Mutation goes through `StateManager` commit paths; this trait intentionally
+/// exposes reads/cache maintenance only (no raw store/delete bypass).
 pub trait ObjectStore: Send + Sync {
-    fn store_object(&self, obj: StoredObject) -> Result<(), ObjectStorageError>;
     fn get_object(&self, id: &str) -> Result<Option<StoredObject>, ObjectStorageError>;
-    fn delete_object(&self, id: &str) -> Result<(), ObjectStorageError>;
     /// Replaces the cached copy of `obj` after its persistent record was
     /// rewritten out-of-band.
     /// Backends without a local cache can no-op.
@@ -121,22 +122,6 @@ pub struct ObjectStorage {
 }
 
 impl ObjectStorage {
-    // Persisted object-derived indexes (object_index, owned_objects:, ...)
-    // were removed from this backend: canonical `object:` records are the
-    // single authority (the v2 runtime treats them the same way). Keeping a
-    // second persisted owner of the same keys allowed cross-writer
-    // inconsistency ("object index references missing object"). The cache
-    // and owner views below are rebuilt from object records instead.
-
-    fn encode_update<T: Serialize + ?Sized>(
-        key: Vec<u8>,
-        value: &T,
-    ) -> Result<(Vec<u8>, Vec<u8>), ObjectStorageError> {
-        let bytes = bcs::to_bytes(value)
-            .map_err(|error| ObjectStorageError::PersistenceError(error.into()))?;
-        Ok((key, bytes))
-    }
-
     fn new() -> Self {
         Self {
             state: Arc::new(RwLock::new(InnerState { objects: BTreeMap::new(), generation: 0 })),
@@ -165,28 +150,47 @@ impl ObjectStorage {
     /// written. Malformed object payloads abort startup (fail-closed) so the
     /// cache never silently diverges from what can be loaded.
     pub fn new_with_store(store: Arc<PersistentStore>) -> Result<Self> {
-        let mut objects_map: BTreeMap<String, StoredObject> = BTreeMap::new();
+        // Rebuild selects each live object's latest version through its
+        // pointer (versioned layout only; legacy records are not read).
+        // Malformed records abort startup (fail-closed) and a dangling
+        // pointer is corruption, not a miss.
+        let mut pointers: BTreeMap<String, u64> = BTreeMap::new();
+        let mut versioned: BTreeMap<String, BTreeMap<u64, StoredObject>> = BTreeMap::new();
+        let entries = store.logical_entries_filtered(crate::keys::is_object_key_family)?;
+        for (key, bytes) in entries {
+            if let Some(raw_id) = key.strip_prefix(crate::keys::OBJECT_LATEST_KEY_PREFIX) {
+                let raw_id = std::str::from_utf8(raw_id)
+                    .map_err(|_| anyhow::anyhow!("object latest pointer key is not valid UTF-8"))?;
+                let id = crate::ids::canonical_object_id(raw_id).ok_or_else(|| {
+                    anyhow::anyhow!("object latest pointer has an invalid key: {raw_id}")
+                })?;
+                let version: u64 = bcs::from_bytes(&bytes).map_err(|e| {
+                    anyhow::anyhow!("failed to decode latest pointer for {id}: {e}")
+                })?;
+                pointers.insert(id, version);
+            } else if let Some((id, version)) = crate::keys::parse_object_versioned_key(&key) {
+                let mut object: StoredObject = bcs::from_bytes(&bytes)
+                    .map_err(|e| anyhow::anyhow!("failed to decode object {id}@{version}: {e}"))?;
+                if object.id != id {
+                    object.id = id.clone();
+                }
+                object.normalize_owner();
+                versioned.entry(id).or_default().insert(version, object);
+            }
+        }
 
-        let object_prefix = crate::keys::OBJECT_KEY_PREFIX;
-        for (key, bytes) in store.logical_entries_filtered(|k| k.starts_with(object_prefix))? {
-            let raw_id = std::str::from_utf8(&key[object_prefix.len()..])
-                .map_err(|_| anyhow::anyhow!("object key is not valid UTF-8"))?;
-            // The cache is queried by canonical id only: normalize legacy
-            // spellings so every record is reachable (a non-canonical key
-            // would otherwise be counted but never served).
-            let id = crate::ids::canonical_object_id(raw_id)
-                .ok_or_else(|| anyhow::anyhow!("object record has an invalid key: {raw_id}"))?;
-            let mut object: StoredObject = bcs::from_bytes(&bytes)
-                .map_err(|e| anyhow::anyhow!("failed to decode object {id}: {e}"))?;
-            if object.id != id {
-                // The payload id must agree with its key; a raw/short spelling
-                // is normalized to the canonical one.
-                object.id = id.clone();
-            }
-            object.normalize_owner();
-            if objects_map.insert(id.clone(), object).is_some() {
-                anyhow::bail!("duplicate object record for {id} (raw key {raw_id})");
-            }
+        let mut objects_map: BTreeMap<String, StoredObject> = BTreeMap::new();
+        for (id, version) in pointers {
+            let object = versioned
+                .get(&id)
+                .and_then(|by_version| by_version.get(&version))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Latest-version pointer for {id} names missing version {version}"
+                    )
+                })?
+                .clone();
+            objects_map.insert(id, object);
         }
 
         Ok(Self {
@@ -203,35 +207,6 @@ impl ObjectStorage {
         Ok(Box::new(Self::new_with_store(store)?))
     }
 
-    fn store_object(&self, mut obj: StoredObject) -> Result<(), ObjectStorageError> {
-        obj.normalize_owner();
-        // Single spelling: an id that does not canonicalize never names an object.
-        let Some(id) = crate::ids::canonical_object_id(&obj.id) else {
-            return Err(ObjectStorageError::PersistenceError(anyhow::anyhow!(
-                "invalid object id: {}",
-                obj.id
-            )));
-        };
-        obj.id = id.clone();
-        let transaction_guard = self.persistent.as_ref().map(|store| store.transaction_guard());
-
-        if let Some(store) = &self.persistent {
-            // Object record is the single authority; no derived index is persisted.
-            let updates = vec![Self::encode_update(crate::keys::object_key(&id), &obj)?];
-            store.apply_raw_changes(&updates, &[])?;
-        }
-
-        // Publish to the live cache only after the persistent write succeeded.
-        {
-            let mut state = crate::sync::rw_write_or_recover(&self.state);
-            state.objects.insert(id, obj);
-            state.generation = state.generation.wrapping_add(1);
-        }
-
-        drop(transaction_guard);
-        Ok(())
-    }
-
     /// Replaces the cached copy of `obj`. Persistent state and the owner /
     /// object indexes are left alone: the id and owner are unchanged when a
     /// resource is mutated in place.
@@ -243,6 +218,33 @@ impl ObjectStorage {
             state.objects.insert(id, obj);
             state.generation = state.generation.wrapping_add(1);
         }
+    }
+
+    /// Load the current object from the store through its latest-version
+    /// pointer (fail-closed on a dangling/mismatched pointer; no pointer
+    /// means the object is absent).
+    fn load_current_object(
+        store: &PersistentStore,
+        canonical_id: &str,
+    ) -> Result<Option<StoredObject>, ObjectStorageError> {
+        if let Some(version) = store.load::<u64>(&crate::keys::object_latest_key(canonical_id))? {
+            let object = store
+                .load::<StoredObject>(&crate::keys::object_versioned_key(canonical_id, version))?
+                .ok_or_else(|| {
+                    ObjectStorageError::PersistenceError(anyhow::anyhow!(
+                        "Latest-version pointer for {canonical_id} names missing version {version}"
+                    ))
+                })?;
+            if crate::ids::canonical_object_id(&object.id).as_deref() != Some(canonical_id)
+                || object.version != version
+            {
+                return Err(ObjectStorageError::PersistenceError(anyhow::anyhow!(
+                    "Versioned object entry for {canonical_id}@{version} has mismatched payload"
+                )));
+            }
+            return Ok(Some(object));
+        }
+        Ok(None)
     }
 
     fn get_object(&self, id: &str) -> Result<Option<StoredObject>, ObjectStorageError> {
@@ -262,8 +264,7 @@ impl ObjectStorage {
         };
 
         if let Some(store) = &self.persistent
-            && let Some(mut obj) =
-                store.load::<StoredObject>(&crate::keys::object_key(&canonical_id))?
+            && let Some(mut obj) = Self::load_current_object(store, &canonical_id)?
         {
             obj.normalize_owner();
             let mut write_state = crate::sync::rw_write_or_recover(&self.state);
@@ -278,12 +279,10 @@ impl ObjectStorage {
             // is stale. Re-read under the lock instead of returning it (which
             // could resurrect a deleted object).
             if write_state.generation != observed_generation {
-                return Ok(store
-                    .load::<StoredObject>(&crate::keys::object_key(&canonical_id))?
-                    .map(|mut fresh| {
-                        fresh.normalize_owner();
-                        fresh
-                    }));
+                return Ok(Self::load_current_object(store, &canonical_id)?.map(|mut fresh| {
+                    fresh.normalize_owner();
+                    fresh
+                }));
             }
             write_state.objects.insert(canonical_id, obj.clone());
             return Ok(Some(obj));
@@ -307,29 +306,6 @@ impl ObjectStorage {
         results
     }
 
-    fn delete_object(&self, id: &str) -> Result<(), ObjectStorageError> {
-        // Single spelling: an id that does not canonicalize never names an object.
-        let Some(id) = crate::ids::canonical_object_id(id) else {
-            return Ok(());
-        };
-        let transaction_guard = self.persistent.as_ref().map(|store| store.transaction_guard());
-
-        if let Some(store) = &self.persistent {
-            // Object record is the single authority; no derived index is persisted.
-            store.apply_raw_changes(&[], &[crate::keys::object_key(&id)])?;
-        }
-
-        // Keep the old cache entry available if persistence failed above.
-        {
-            let mut state = crate::sync::rw_write_or_recover(&self.state);
-            state.objects.remove(&id);
-            state.generation = state.generation.wrapping_add(1);
-        }
-
-        drop(transaction_guard);
-        Ok(())
-    }
-
     fn count(&self) -> usize {
         crate::sync::rw_read_or_recover(&self.state).objects.len()
     }
@@ -343,17 +319,48 @@ impl ObjectStorage {
     }
 }
 
-impl ObjectStore for ObjectStorage {
-    fn store_object(&self, obj: StoredObject) -> Result<(), ObjectStorageError> {
-        Self::store_object(self, obj)
+impl ObjectStorage {
+    /// Run a store retention prune and invalidate the cache generation when
+    /// anything was deleted. No persistent store means nothing to prune.
+    fn prune_with(
+        &self,
+        prune: impl FnOnce(&PersistentStore) -> anyhow::Result<usize>,
+    ) -> Result<usize, ObjectStorageError> {
+        let Some(store) = &self.persistent else {
+            return Ok(0);
+        };
+        let count = prune(store).map_err(ObjectStorageError::PersistenceError)?;
+        if count > 0 {
+            let mut state = crate::sync::rw_write_or_recover(&self.state);
+            state.generation = state.generation.wrapping_add(1);
+        }
+        Ok(count)
     }
 
+    /// Prune old versioned entries for one object, keeping the latest pointer
+    /// version and up to `keep_history` older versions. Never deletes the
+    /// latest pointer or its version. Returns number of pruned entries.
+    pub fn prune_object_versions(
+        &self,
+        object_id: &str,
+        keep_history: usize,
+    ) -> Result<usize, ObjectStorageError> {
+        self.prune_with(|store| store.prune_object_versions(object_id, keep_history))
+    }
+
+    /// Store-wide retention GC (single scan): prune every object's history
+    /// to latest + `keep_history`, including deleted objects' orphans.
+    pub fn prune_all_object_versions(
+        &self,
+        keep_history: usize,
+    ) -> Result<usize, ObjectStorageError> {
+        self.prune_with(|store| store.prune_all_object_versions(keep_history))
+    }
+}
+
+impl ObjectStore for ObjectStorage {
     fn get_object(&self, id: &str) -> Result<Option<StoredObject>, ObjectStorageError> {
         Self::get_object(self, id)
-    }
-
-    fn delete_object(&self, id: &str) -> Result<(), ObjectStorageError> {
-        Self::delete_object(self, id)
     }
 
     fn refresh_cached_object(&self, obj: StoredObject) {

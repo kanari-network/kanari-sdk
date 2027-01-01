@@ -3,6 +3,7 @@ module
 public import KanariMoveRuntime.Model.Balance
 public import KanariMoveRuntime.Model.Treasury
 public import KanariMoveRuntime.Model.State
+public import KanariMoveRuntime.Model.VersionedObjectStore
 public import KanariMoveRuntime.Supply.Statement
 public import KanariMoveRuntime.Supply.Proof
 public import KanariMoveRuntime.Supply.Trace
@@ -18,6 +19,11 @@ public import KanariMoveRuntime.Runtime.RustApplyCorrespondence
 public import KanariMoveRuntime.Runtime.SchedulerProof
 public import KanariMoveRuntime.Runtime.EngineLoop
 public import KanariMoveRuntime.Runtime.ObjectRefValidation
+public import KanariMoveRuntime.Runtime.VersionedObjectCommitProof
+public import KanariMoveRuntime.Runtime.ApplyObjectSafety
+public import KanariMoveRuntime.Runtime.BlockStmFrontierProof
+public import KanariMoveRuntime.Runtime.MissingVersionFenceProof
+public import KanariMoveRuntime.Runtime.VersionedAccessKeyProof
 
 /-!
 # Kanari Move Runtime v2
@@ -111,6 +117,18 @@ in `crates/kanari-core/tests/unit/engine_tests.rs`.
   `scripts/CheckRustAnchors.lean` detecting shifted anchors. The terminal
   theorem reduces the mirrored pipeline to `applyFull_safe`; it is not a proof
   about Rust execution.
+* `Runtime.VersionedObjectCommitProof.commit_guard_rejects_missing_blob`,
+  `Runtime.VersionedObjectCommitProof.commit_guard_rejects_blob_deleted_in_batch`,
+  `Runtime.VersionedObjectCommitProof.prune_fail_safe_missing_latest_pointer_version` —
+  small model-level proofs for the v2 object store (`object_latest` +
+  `objectv` blobs). They cover the cases we rely on in Rust: saving an object
+  writes the blob and latest pointer together, delete clears only the latest pointer,
+  and apply-delete records a tombstone (so recreate is blocked),
+  commit rejects a pointer that targets a missing blob or a blob deleted in the
+  same batch, and prune does nothing when the latest pointer version is not in
+  the scanned set. This matches the Rust guards in `state/access.rs`,
+  `state/commit.rs`, and `kanari-storage/src/persistent_store.rs`; it is not a
+  proof of the full Rust storage/runtime or crash behavior.
 * `Runtime.EngineLoop.engineFold_eq_seqFold` — under `EngineOK` (read/write
   manifest completeness) and `Nodup` waves, the modelled wave engine equals
   the strict serial fold. This is conditional model equivalence, not a proof

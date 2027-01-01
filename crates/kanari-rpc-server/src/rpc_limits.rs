@@ -333,15 +333,15 @@ pub(crate) fn bearer_token_is_valid(presented: Option<&str>, expected: Option<&s
         && tokens_equal(expected.as_bytes(), token.trim().as_bytes())
 }
 
-/// JSON-RPC methods that require the bearer token when one is configured.
+/// JSON-RPC methods that require the bearer token.
 ///
 /// Everything else is public, following Sui's public-fullnode model: reads
 /// and signed-transaction submits/builds need no credential, so CLI and app
-/// clients work with zero token configuration. The token gates only the
-/// methods that mint (faucet), dump full state (canonical snapshots), or
-/// expose node internals (SMT status). With no token configured these fall
-/// back to the bind gate: non-loopback binds refuse to start without a
-/// token or the explicit insecure-public opt-in.
+/// clients work with zero token configuration. The token gates the methods
+/// that mint (faucet), dump full state (canonical snapshots), or expose
+/// node internals (SMT status). Fail-closed by default: these methods are
+/// denied unless `KANARI_RPC_AUTH_TOKEN` is configured and a valid bearer
+/// token is presented (no loopback/no-token bypass).
 pub(crate) fn is_privileged_rpc(method: &str) -> bool {
     matches!(
         method,
@@ -400,28 +400,23 @@ fn tokens_equal(expected: &[u8], presented: &[u8]) -> bool {
 /// Applied only to privileged routes (`/metrics`, `/zklogin/salt`, `/zklogin/pk`);
 /// privileged JSON-RPC methods are checked in dispatch via
 /// [`is_privileged_rpc`]. Public methods/routes stay open like Sui's
-/// public RPC. With no token configured, privileged routes are limited to
-/// loopback peers (defense in depth; non-loopback binds are also gated).
+/// public RPC. Fail-closed by default: privileged routes require an
+/// explicit `KANARI_RPC_AUTH_TOKEN`; when no token is configured they are
+/// denied (not merely loopback-limited) so a forgotten/miswired config does
+/// not expose sensitive endpoints.
 pub(crate) async fn require_bearer_token(
     State(expected): State<Option<std::sync::Arc<str>>>,
     request: Request,
     next: Next,
 ) -> Response {
     let Some(expected) = expected else {
-        let loopback_peer = request
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .is_none_or(|connect_info| connect_info.0.ip().is_loopback());
-        if loopback_peer {
-            return next.run(request).await;
-        }
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
             Json(jsonrpc_error_body(
                 DEFAULT_RPC_ID,
                 UNAUTHORIZED_ERROR_CODE,
-                "Unauthorized: privileged endpoint requires bearer token",
+                "Unauthorized: privileged endpoint requires bearer token (set KANARI_RPC_AUTH_TOKEN)",
             )),
         )
             .into_response();

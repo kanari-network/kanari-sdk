@@ -2,12 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    Arc, CompiledModule, Context, HashMap, HashSet, Identifier, KanariAddress, KanariMoveResolver,
+    Arc, CompiledModule, Context, HashMap, HashSet, KanariAddress, KanariMoveResolver,
     KanariUnwrapExt, ModuleId, MoveRuntime, MoveVM, MoveVMState, Mutex, NativeFunctionTable,
     ObjectStorage, ObjectStore, PersistentStore, Result, RwLock, RwLockReadGuard, RwLockWriteGuard,
     TxContextModule,
 };
-use crate::common::keys::MODULE_INDEX_KEY;
 
 impl MoveRuntime {
     pub(super) fn read_vm(&self) -> RwLockReadGuard<'_, MoveVM> {
@@ -106,6 +105,7 @@ impl MoveRuntime {
             all_natives: Arc::new(all_natives),
             resolver,
             state,
+            standalone_state: Arc::new(Mutex::new(None)),
             published_modules: Arc::new(RwLock::new(published_modules)),
             object_storage,
             type_tag_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -362,6 +362,7 @@ impl MoveRuntime {
             all_natives: self.all_natives.clone(),
             resolver: self.resolver.clone(),
             state: self.state.clone(),
+            standalone_state: self.standalone_state.clone(),
             published_modules: self.published_modules.clone(),
             object_storage: self.object_storage.clone(),
             type_tag_cache: self.type_tag_cache.clone(),
@@ -395,6 +396,9 @@ impl MoveRuntime {
             all_natives: self.all_natives.clone(),
             resolver,
             state: self.state.clone(),
+            // Isolated caches: give this worker its own commit handle over
+            // the same store rather than sharing the base's StateManager.
+            standalone_state: Arc::new(Mutex::new(None)),
             // Identity metadata, not an execution cache: share the base
             // runtime's set so publishes committed through the pool are
             // visible here without a stale snapshot. VM/object caches and
@@ -475,66 +479,6 @@ impl MoveRuntime {
         Ok(())
     }
 
-    /// Apply a Move changeset to persistent storage and update the
-    /// in-memory published-module set. Module membership itself derives
-    /// from Package objects (see `MoveVMState::get_all_module_ids`); no
-    /// persisted module index list is maintained here anymore.
-    pub(crate) fn apply_move_changeset(
-        &self,
-        move_cs: move_core_types::effects::ChangeSet,
-    ) -> Result<()> {
-        let store = self.state.store();
-        let transaction_guard = store.transaction_guard();
-        let mut updates = Vec::<(Vec<u8>, Vec<u8>)>::new();
-        let mut deletes = Vec::<Vec<u8>>::new();
-        let mut published_module_updates = Vec::new();
-        let mut published_module_deletes = Vec::new();
-        let mut cache_invalidate_keys: Vec<Vec<u8>> = Vec::new();
-
-        for (addr, account_changes) in move_cs.accounts() {
-            // Object-only state: address-account global storage has no place in
-            // the ledger, so refuse to persist a resource write here as well as
-            // in the effects parser. This is the last line of defence before
-            // bytes reach the persistent store.
-            if let Some((struct_tag, _)) = account_changes.resources().iter().next() {
-                anyhow::bail!(
-                    "Move global storage is not supported: refusing to persist {struct_tag}"
-                );
-            }
-            for (module_name, op) in account_changes.modules() {
-                let module_id = ModuleId::new(*addr, Identifier::new(module_name.as_str())?);
-                let key =
-                    crate::common::keys::module_key(module_id.address(), module_id.name().as_str());
-                match op {
-                    move_core_types::effects::Op::New(bytes)
-                    | move_core_types::effects::Op::Modify(bytes) => {
-                        updates.push((key.as_bytes().to_vec(), bcs::to_bytes(bytes)?));
-                        cache_invalidate_keys.push(key.as_bytes().to_vec());
-                        published_module_updates.push(module_id);
-                    }
-                    move_core_types::effects::Op::Delete => {
-                        deletes.push(key.as_bytes().to_vec());
-                        cache_invalidate_keys.push(key.as_bytes().to_vec());
-                        published_module_deletes.push(module_id);
-                    }
-                }
-            }
-        }
-
-        store.apply_raw_changes(&updates, &deletes)?;
-        cache_invalidate_keys.push(MODULE_INDEX_KEY.to_vec());
-        self.state.invalidate_read_cache_keys(cache_invalidate_keys);
-
-        let mut modules = kanari_storage::sync::rw_write_or_recover(&self.published_modules);
-        modules.extend(published_module_updates);
-        for module_id in published_module_deletes {
-            modules.remove(&module_id);
-        }
-        drop(transaction_guard);
-
-        Ok(())
-    }
-
     pub(super) fn load_system_modules(&self) -> Result<()> {
         self.load_system_modules_with_source(false)
     }
@@ -552,41 +496,5 @@ impl MoveRuntime {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use move_core_types::account_address::AccountAddress;
-
-    #[test]
-    fn timestamp_less_syntheses_stamp_the_construction_epoch() -> Result<()> {
-        // A runtime constructed at a later checkpoint timestamp (engine
-        // startup after a restart) stamps that epoch when no explicit
-        // checkpoint timestamp is supplied, instead of genesis 0.
-        let day = TxContextModule::EPOCH_DURATION_MS;
-        let runtime =
-            MoveRuntime::new_internal(vec![], MoveVMState::new_in_memory()?, None, 41 * day, 41)?;
-
-        let bytes = runtime.build_tx_context_bytes(
-            None,
-            None,
-            Some(&[7u8; 32]),
-            0,
-            runtime.construction_epoch,
-        )?;
-        let (_sender, _hash, epoch, epoch_timestamp_ms, _ids): (
-            AccountAddress,
-            Vec<u8>,
-            u64,
-            u64,
-            u64,
-        ) = bcs::from_bytes(&bytes)?;
-        assert_eq!(epoch_timestamp_ms, 41 * day);
-        assert_eq!(epoch, 41);
-
-        // Workers inherit the same construction stamp.
-        let worker = runtime.spawn_worker()?;
-        assert_eq!(worker.construction_timestamp_ms, 41 * day);
-        assert_eq!(worker.construction_epoch, 41);
-
-        Ok(())
-    }
-}
+#[path = "constructors_tests.rs"]
+mod tests;

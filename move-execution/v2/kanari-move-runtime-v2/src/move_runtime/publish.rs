@@ -1,4 +1,4 @@
-// Copyright (c) KanariNetwork, Inc.
+﻿// Copyright (c) KanariNetwork, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
@@ -32,6 +32,7 @@ impl MoveRuntime {
             None,
             true,
             self.construction_epoch,
+            None,
         )
     }
 
@@ -74,10 +75,12 @@ impl MoveRuntime {
             persist_runtime_state,
             ModulePublishIntent::Bootstrap,
             epoch,
+            None,
         )
     }
 
     /// Upgrade an existing Move module with explicit context and persistence control.
+    #[allow(clippy::too_many_arguments)]
     pub fn upgrade_module_with_context_and_persistence(
         &self,
         module_bytes: Vec<u8>,
@@ -87,6 +90,7 @@ impl MoveRuntime {
         tx_hash: Option<Vec<u8>>,
         persist_runtime_state: bool,
         epoch: u64,
+        state_view: Option<crate::StateViewRef>,
     ) -> Result<ChangeSet> {
         self.publish_module_with_intent_and_persistence(
             module_bytes,
@@ -97,6 +101,7 @@ impl MoveRuntime {
             persist_runtime_state,
             ModulePublishIntent::Upgrade,
             epoch,
+            state_view,
         )
     }
 
@@ -120,6 +125,35 @@ impl MoveRuntime {
             persist_runtime_state,
             ModulePublishIntent::Publish,
             epoch,
+            None,
+        )
+    }
+
+    /// Publish variant that resolves intent checks and `init`-session
+    /// effects against an execution overlay (the wave's MV view), matching
+    /// the package path's `_and_view` contract.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_module_with_context_and_persistence_and_view(
+        &self,
+        module_bytes: Vec<u8>,
+        sender: AccountAddress,
+        gas_info: Option<(u64, u64)>,
+        timestamp: Option<u64>,
+        tx_hash: Option<Vec<u8>>,
+        persist_runtime_state: bool,
+        epoch: u64,
+        state_view: Option<crate::StateViewRef>,
+    ) -> Result<ChangeSet> {
+        self.publish_module_with_intent_and_persistence(
+            module_bytes,
+            sender,
+            gas_info,
+            timestamp,
+            tx_hash,
+            persist_runtime_state,
+            ModulePublishIntent::Publish,
+            epoch,
+            state_view,
         )
     }
 
@@ -133,6 +167,7 @@ impl MoveRuntime {
         persist_runtime_state: bool,
         intent: ModulePublishIntent,
         epoch: u64,
+        state_view: Option<crate::StateViewRef>,
     ) -> Result<ChangeSet> {
         // The caller provides these context fields for API compatibility. The
         // bytecode publish path has no TxContext and must not fabricate them;
@@ -143,8 +178,7 @@ impl MoveRuntime {
         // Verification is CPU work that a publisher fully controls, so it is
         // metered against the same gas limit as execution instead of running
         // unmetered before the meter exists.
-        let provided_gas_limit =
-            gas_info.map_or(super::protocol::DEFAULT_EXECUTION_GAS_LIMIT, |(limit, _)| limit);
+        let provided_gas_limit = super::protocol::gas_limit_or_default(gas_info);
         let mut metered_gas = KanariGasMeter::new(provided_gas_limit);
         self.verify_module_publish_safety(
             sender,
@@ -154,7 +188,7 @@ impl MoveRuntime {
             intent,
             &HashSet::new(),
             &mut metered_gas,
-            None,
+            state_view.as_ref(),
         )?;
 
         let mut cs = ChangeSet::new();
@@ -180,6 +214,7 @@ impl MoveRuntime {
                     &mut metered_gas,
                     &mut cs,
                     epoch,
+                    state_view.as_ref(),
                 )?;
             }
 
@@ -329,15 +364,7 @@ impl MoveRuntime {
         let mut package_module_ids: HashSet<ModuleId> = HashSet::with_capacity(modules.len());
         let mut total_module_size = 0usize;
         for (module_name, module_bytes) in &modules {
-            let compiled = CompiledModule::deserialize_with_defaults(module_bytes)?;
-            let module_id = compiled.self_id();
-            if module_id.name().as_str() != module_name {
-                anyhow::bail!(
-                    "Module publish rejected: declared module name {} does not match bytecode self id {}",
-                    module_name,
-                    module_id.name()
-                );
-            }
+            let (module_id, compiled) = Self::checked_compiled_module(module_name, module_bytes)?;
             if !package_module_ids.insert(module_id.clone()) {
                 anyhow::bail!(
                     "Module publish rejected: package contains module {module_id} more than once"
@@ -349,8 +376,7 @@ impl MoveRuntime {
 
         // One meter spans package verification and the publish session, so
         // verification cost is charged against the transaction's gas limit.
-        let provided_gas_limit =
-            gas_info.map_or(super::protocol::DEFAULT_EXECUTION_GAS_LIMIT, |(limit, _)| limit);
+        let provided_gas_limit = super::protocol::gas_limit_or_default(gas_info);
         let mut metered_gas = KanariGasMeter::new(provided_gas_limit);
         for (module_id, compiled, module_bytes) in &package_modules {
             self.verify_module_publish_safety(
@@ -406,6 +432,7 @@ impl MoveRuntime {
                         &mut metered_gas,
                         &mut cs,
                         epoch,
+                        state_view.as_ref(),
                     )?;
                 }
             }
@@ -504,7 +531,12 @@ impl MoveRuntime {
         cs.set_gas_used(cs.gas_used.max(vm_gas_used));
 
         if persist_runtime_state {
-            self.apply_and_persist_move_changeset(move_changeset, &cs)?;
+            // Commit objects + module writes through the StateManager path,
+            // then rebuild the VM cache here (the publish session's VM guard
+            // has been released by this point). The commit helper only
+            // refreshes the module identity set so it never takes the VM
+            // write lock while an entry guard may still be held.
+            self.commit_standalone_changeset(&cs)?;
             self.reload_vm_cache()?;
         }
 
@@ -554,6 +586,7 @@ impl MoveRuntime {
         metered_gas: &mut crate::kanari_gas_meter::KanariGasMeter,
         cs: &mut ChangeSet,
         epoch: u64,
+        state_view: Option<&crate::StateViewRef>,
     ) -> Result<()> {
         use move_core_types::language_storage::TypeTag;
 
@@ -629,10 +662,10 @@ impl MoveRuntime {
             claimed_witnesses,
         } = SessionNativeOutputs::drain(session.get_native_extensions());
 
-        self.record_session_metadata_writes(cs, claimed_witnesses, None)?;
+        self.record_session_metadata_writes(cs, claimed_witnesses, state_view)?;
 
-        self.add_transferred_objects_to_changeset(cs, transferred, false, None)?;
-        SessionNativeOutputs::apply_simple_effects(cs, events, deleted, dynamic_fields);
+        self.add_transferred_objects_to_changeset(cs, transferred, state_view)?;
+        SessionNativeOutputs::apply_simple_effects(cs, events, deleted, dynamic_fields, state_view);
 
         Ok(())
     }
@@ -757,6 +790,22 @@ impl MoveRuntime {
             }
             (ModulePublishIntent::Upgrade, Some(old_bytes)) => Ok(Some(old_bytes)),
         }
+    }
+
+    fn checked_compiled_module(
+        module_name: &str,
+        module_bytes: &[u8],
+    ) -> Result<(ModuleId, CompiledModule)> {
+        let compiled = CompiledModule::deserialize_with_defaults(module_bytes)?;
+        let module_id = compiled.self_id();
+        if module_id.name().as_str() != module_name {
+            anyhow::bail!(
+                "Module publish rejected: declared module name {} does not match bytecode self id {}",
+                module_name,
+                module_id.name()
+            );
+        }
+        Ok((module_id, compiled))
     }
 
     fn verify_module_upgrade_compatibility(

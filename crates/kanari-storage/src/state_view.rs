@@ -26,9 +26,11 @@
 //! the reserved-gas coin balance) over any base view.
 
 use anyhow::{Context, Result};
-use rayon::prelude::*;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
+
+use rayon::prelude::*;
 
 use crate::object_storage::StoredObject;
 use crate::persistent_store::PersistentStore;
@@ -65,75 +67,87 @@ pub fn overlay_view(overlay: Option<StateOverlay>) -> Option<StateViewRef> {
     overlay.map(|overlay| Arc::new(OverlayStateView::new(overlay)) as StateViewRef)
 }
 
-/// Enumerate live canonical objects: `object:` records from the store with
-/// the optional view's delta (inserts/tombstones) applied on top.
+/// Enumerate live canonical objects from versioned storage (`objectv:` +
+/// `object_latest:` pointer) with the optional view's delta applied.
 ///
 /// This is the single live-object enumeration shared by derived-index
 /// rebuild, VM module listing, and child enumeration. Objects are the
-/// authority; no persisted index list is consulted. Malformed records
-/// fail closed; non-canonical keys are skipped.
+/// authority; no persisted index list is consulted. Malformed records or a
+/// dangling pointer fail closed. Legacy `object:` records are not used.
 pub fn live_objects(
     store: &PersistentStore,
     view: Option<&StateViewRef>,
 ) -> Result<BTreeMap<String, StoredObject>> {
-    // Record decoding is independent per entry and sits on the apply/root
-    // critical path at large states, so decode in parallel; error
-    // semantics are unchanged (any malformed record fails closed,
-    // non-canonical ids are skipped).
-    let store_entries = store.logical_entries_filtered(|k| k.starts_with(b"object:"))?;
-    let decoded: Vec<Option<(String, StoredObject)>> = store_entries
-        .par_iter()
-        .map(|(key, value)| -> Result<Option<(String, StoredObject)>> {
-            let raw_id = std::str::from_utf8(&key[b"object:".len()..])
-                .context("Canonical object key contains a non-UTF-8 id")?;
-            let Some(id) = kanari_types::object::canonical_object_id(raw_id) else {
-                return Ok(None);
-            };
-            let object: StoredObject =
-                bcs::from_bytes(value).with_context(|| format!("Malformed object record {id}"))?;
-            Ok(Some((id, object)))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut objects: BTreeMap<String, StoredObject> = BTreeMap::new();
-    for (id, object) in decoded.into_iter().flatten() {
-        objects.insert(id, object);
-    }
+    // Merge store + view raw entries for the versioned object key families,
+    // then select the latest version per object through its pointer.
+    // Historical versioned entries without a pointer are not live.
+    let object_key_family = crate::keys::is_object_key_family;
+    let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = store
+        .logical_entries_filtered(object_key_family)?
+        .into_iter()
+        .map(|(key, value)| (key, Some(value)))
+        .collect();
     if let Some(view) = view {
-        let materialized = view.materialize();
-        let decoded: Vec<Option<(String, Option<StoredObject>)>> = materialized
-            .par_iter()
-            .map(|(key, value)| -> Result<Option<(String, Option<StoredObject>)>> {
-                let Some(raw_id) = key.strip_prefix(b"object:") else {
-                    return Ok(None);
-                };
-                let Ok(raw_id) = std::str::from_utf8(raw_id) else {
-                    return Ok(None);
-                };
-                let Some(id) = kanari_types::object::canonical_object_id(raw_id) else {
-                    return Ok(None);
-                };
-                Ok(Some((
-                    id.clone(),
-                    match value {
-                        Some(bytes) => Some(
-                            bcs::from_bytes(bytes)
-                                .with_context(|| format!("Malformed object record {id}"))?,
-                        ),
-                        None => None,
-                    },
-                )))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for (id, object) in decoded.into_iter().flatten() {
-            match object {
-                Some(object) => {
-                    objects.insert(id, object);
-                }
-                None => {
-                    objects.remove(&id);
-                }
+        for (key, value) in view.materialize() {
+            if object_key_family(&key) {
+                merged.insert(key, value);
             }
         }
+    }
+
+    // Decoding is independent per entry and sits on rebuild/module-listing
+    // paths at large states, so decode in parallel (error semantics
+    // unchanged: malformed records fail closed, unparseable keys skip).
+    enum Decoded {
+        Pointer(String, u64),
+        PointerDeleted(String),
+        Versioned(String, u64, StoredObject),
+    }
+
+    let decoded: Vec<Option<Decoded>> = merged
+        .par_iter()
+        .map(|(key, val_opt)| -> Result<Option<Decoded>> {
+            if let Some(id) = crate::keys::parse_object_latest_key(key) {
+                let Some(bytes) = val_opt else {
+                    return Ok(Some(Decoded::PointerDeleted(id)));
+                };
+                let version: u64 = bcs::from_bytes(bytes)
+                    .with_context(|| format!("Malformed latest pointer for {id}"))?;
+                Ok(Some(Decoded::Pointer(id, version)))
+            } else if let Some((id, version)) = crate::keys::parse_object_versioned_key(key) {
+                let Some(bytes) = val_opt else { return Ok(None) };
+                let object: StoredObject = bcs::from_bytes(bytes)
+                    .with_context(|| format!("Malformed object record {id}@{version}"))?;
+                Ok(Some(Decoded::Versioned(id, version, object)))
+            } else {
+                Ok(None)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut pointers: BTreeMap<String, u64> = BTreeMap::new();
+    let mut versioned: BTreeMap<String, BTreeMap<u64, StoredObject>> = BTreeMap::new();
+    for entry in decoded.into_iter().flatten() {
+        match entry {
+            Decoded::Pointer(id, version) => {
+                pointers.insert(id, version);
+            }
+            Decoded::PointerDeleted(id) => {
+                pointers.remove(&id);
+            }
+            Decoded::Versioned(id, version, object) => {
+                versioned.entry(id).or_default().insert(version, object);
+            }
+        }
+    }
+
+    let mut objects: BTreeMap<String, StoredObject> = BTreeMap::new();
+    for (id, version) in &pointers {
+        let object =
+            versioned.get(id).and_then(|by_version| by_version.get(version)).ok_or_else(|| {
+                anyhow::anyhow!("Latest-version pointer for {id} names missing version {version}")
+            })?;
+        objects.insert(id.clone(), object.clone());
     }
     Ok(objects)
 }

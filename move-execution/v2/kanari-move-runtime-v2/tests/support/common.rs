@@ -10,7 +10,9 @@
 
 use anyhow::{Context, Result};
 use kanari_move_runtime_v2::changeset::ChangeSet;
+use kanari_move_runtime_v2::move_runtime::MoveRuntime;
 use kanari_move_runtime_v2::state::StateManager;
+use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use kanari_types::transaction::{ObjectInput, ObjectOwnerKind, ObjectRef};
 use move_core_types::account_address::AccountAddress;
 use move_core_types::identifier::Identifier;
@@ -18,6 +20,7 @@ use move_core_types::language_storage::ModuleId;
 use move_package::BuildConfig;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tempfile::tempdir;
 
 #[path = "move_manifest.rs"]
@@ -96,6 +99,14 @@ pub fn compile_test_package(package_dir: &Path) -> Result<Vec<(ModuleId, Vec<u8>
     Ok(modules)
 }
 
+pub fn fresh_runtime() -> Result<(Arc<PersistentStore>, StateManager, MoveRuntime)> {
+    let store = Arc::new(PersistentStore::open_in_memory()?);
+    let state = StateManager::new(store.clone());
+    let runtime =
+        MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
+    Ok((store, state, runtime))
+}
+
 /// A created object flattened out of a changeset for assertions.
 pub struct Created {
     pub id: String,
@@ -166,6 +177,18 @@ pub fn object_input(state: &StateManager, object_id: &str, mutable: bool) -> Res
         owner: Some(object.owner_kind),
         mutable,
     })
+}
+
+pub fn shared_object_input(
+    state: &StateManager,
+    object_id: &str,
+    mutable: bool,
+) -> Result<ObjectInput> {
+    let input = object_input(state, object_id, mutable)?;
+    match input.owner {
+        Some(ObjectOwnerKind::Shared { .. }) => Ok(input),
+        other => anyhow::bail!("expected shared object {object_id}, got owner {other:?}"),
+    }
 }
 
 pub fn object_of_type(changes: &ChangeSet, type_marker: &str) -> Option<String> {

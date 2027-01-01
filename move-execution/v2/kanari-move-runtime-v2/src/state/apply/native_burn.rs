@@ -25,8 +25,10 @@ impl StateManager {
 
         struct OwnedBurnUpdate {
             burn_amount: u64,
-            object_key: Vec<u8>,
-            object_bytes: Vec<u8>,
+            // Versioned entry + latest-pointer pair for the burned coin. The
+            // pointer key (`entries[1].0`) is the per-object identity used
+            // for duplicate detection.
+            entries: Vec<(Vec<u8>, Vec<u8>)>,
         }
 
         // Derive each burn from the `Coin<KANARI>` object's before/after bytes.
@@ -149,16 +151,15 @@ impl StateManager {
                     return Ok(None);
                 }
 
-                let object_key = crate::common::keys::object_key(&canonical_object_id);
                 // `created.version` is already the post-state version
                 // (existing + 1, validated above): storing it at +1 more would
                 // skip a version and diverge from the generic apply path and
                 // from the effects this changeset reports.
                 let mut object = created.to_stored_object(&canonical_object_id, created.version);
                 object.data = next_data;
-                let object_bytes = bcs::to_bytes(&object)
+                let entries = Self::object_overlay_entries(&object)
                     .context("Native owned batch object serialization failed")?;
-                Ok(Some(OwnedBurnUpdate { burn_amount, object_key, object_bytes }))
+                Ok(Some(OwnedBurnUpdate { burn_amount, entries }))
             })
             .collect::<Vec<_>>();
 
@@ -179,14 +180,22 @@ impl StateManager {
             // into the cap while the coin write is last-write-wins; reject
             // the batch before any state write (the cap lowering below
             // must not happen on the fallback path either).
-            if !seen_object_keys.insert(update.object_key.clone()) {
+            // Per-object identity is the latest-pointer key (entries[1]).
+            let pointer_key = update
+                .entries
+                .get(1)
+                .map(|(key, _)| key.clone())
+                .context("Native owned batch update is missing its pointer entry")?;
+            if !seen_object_keys.insert(pointer_key) {
                 return Ok(false);
             }
             burn_total = burn_total
                 .checked_add(update.burn_amount)
                 .context("Native owned batch burn overflow")?;
-            object_writes.push((update.object_key.clone(), update.object_bytes));
-            written_keys.push(update.object_key);
+            for (key, bytes) in update.entries {
+                written_keys.push(key.clone());
+                object_writes.push((key, bytes));
+            }
         }
 
         // Validate the cached inventory adjustment BEFORE mutating any state.

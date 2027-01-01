@@ -13,7 +13,7 @@
 use super::{
     AccountAddress, BTreeMap, BTreeSet, ChangeSet, Context, FromStr, GAS_COIN, MOVE_U64_BYTES,
     OBJECT_INDEX_KEY, OWNER_INDEX_KEY, PACKAGE_INDEX_KEY, Result, StateManager, StoredObject,
-    StructTag, ensure, extract_balance_from_object_bytes, is_balance_struct, object_key,
+    StructTag, ensure, extract_balance_from_object_bytes, is_balance_struct,
     object_owned_objects_key, owned_index_key,
 };
 #[cfg(test)]
@@ -200,6 +200,7 @@ impl StateManager {
         changeset: &mut ChangeSet,
         validate_supply: bool,
     ) -> Result<()> {
+        let started = std::time::Instant::now();
         let profile_apply = crate::config::RuntimeConfig::get().state_apply_profile;
         let apply_started_at = std::time::Instant::now();
         if validate_supply {
@@ -221,6 +222,9 @@ impl StateManager {
                     })?;
                     *self = retry_candidate;
                     *changeset = retry_changeset;
+                    crate::metrics::apply_changesets_total().inc();
+                    crate::metrics::apply_changeset_seconds()
+                        .observe(started.elapsed().as_secs_f64());
                     return Ok(());
                 }
                 Self::report_supply_invariant_violation("after apply_changeset", &error)?;
@@ -228,10 +232,17 @@ impl StateManager {
             }
             *self = candidate;
             *changeset = candidate_changeset;
+            crate::metrics::apply_changesets_total().inc();
+            crate::metrics::apply_changeset_seconds().observe(started.elapsed().as_secs_f64());
             return Ok(());
         }
 
-        self.apply_changeset_core(changeset, profile_apply, apply_started_at)
+        let res = self.apply_changeset_core(changeset, profile_apply, apply_started_at);
+        if res.is_ok() {
+            crate::metrics::apply_changesets_total().inc();
+        }
+        crate::metrics::apply_changeset_seconds().observe(started.elapsed().as_secs_f64());
+        res
     }
 }
 

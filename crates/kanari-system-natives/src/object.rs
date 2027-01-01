@@ -54,6 +54,7 @@ pub(crate) fn uid_address_bytes(uid_val: &move_vm_types::values::Value) -> Optio
 #[derive(Clone, Debug)]
 pub struct DeletedObject {
     pub object_id: String,
+    pub version: Option<u64>,
 }
 
 #[derive(Tid, Default)]
@@ -110,7 +111,7 @@ fn native_delete_object(
 
     // Record the deleted object
     crate::native_ext::with_ext_mut_or_default::<DeletedObjectsExt, _>(context, |ext| {
-        ext.record(DeletedObject { object_id })
+        ext.record(DeletedObject { object_id, version: None })
     });
 
     Ok(NR::ok(context.gas_used(), SmallVec::new()))
@@ -187,6 +188,7 @@ mod tests {
         let obj = DeletedObject {
             object_id: "0x1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a"
                 .to_string(),
+            version: None,
         };
 
         ext.record(obj.clone());

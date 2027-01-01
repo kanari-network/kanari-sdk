@@ -148,19 +148,15 @@ impl Transaction {
     /// caller already computed for access-lane accounting. Ordering and spelling
     /// of every key are unchanged.
     pub fn get_conflict_keys_with_object_keys(&self, object_access_keys: &[String]) -> Vec<String> {
-        let sender_norm = super::access_keys::normalized_sender(self.sender());
-
         let mut keys = Vec::new();
 
         if !object_access_keys.is_empty() {
             keys.extend(object_access_keys.iter().cloned());
-        } else {
-            keys.push(format!("owner:{}", sender_norm));
         }
 
         match self {
             Transaction::ExecuteFunction { args, .. }
-                if keys.len() == 1 && self.native_call().is_some() =>
+                if keys.is_empty() && self.native_call().is_some() =>
             {
                 for arg in args {
                     if arg.len() == 32
@@ -281,18 +277,23 @@ impl Transaction {
     }
 
     pub fn object_access_keys(&self) -> Vec<String> {
-        // Conflict identity is the object itself. Access role must not create a
-        // separate namespace, otherwise read/write and gas/input aliases look disjoint.
+        // Sui-style conflict identity: object reference = id + version.
+        // Access role must not create a separate namespace, otherwise
+        // read/write and gas/input aliases look disjoint.
         let mut keys = match self {
             Transaction::Programmable { commands, .. } => commands
                 .iter()
                 .flat_map(|command| command.object_inputs().iter())
-                .map(|input| format!("object:{}", input.object_ref.object_id))
+                .map(|input| {
+                    format!("object:{}:{}", input.object_ref.object_id, input.object_ref.version)
+                })
                 .collect::<Vec<_>>(),
             _ => self
                 .object_inputs_ref()
                 .iter()
-                .map(|input| format!("object:{}", input.object_ref.object_id))
+                .map(|input| {
+                    format!("object:{}:{}", input.object_ref.object_id, input.object_ref.version)
+                })
                 .collect::<Vec<_>>(),
         };
 
@@ -301,7 +302,7 @@ impl Transaction {
                 gas_payment
                     .payment_objects
                     .iter()
-                    .map(|payment| format!("object:{}", payment.object_id)),
+                    .map(|payment| format!("object:{}:{}", payment.object_id, payment.version)),
             );
         }
 
@@ -314,12 +315,14 @@ impl Transaction {
         use super::access_keys::PreferredAccess;
         match super::access_keys::preferred_access(self) {
             PreferredAccess::MutObject(input) => {
-                format!("mut:object:{}", input.object_ref.object_id)
+                format!("mut:object:{}:{}", input.object_ref.object_id, input.object_ref.version)
             }
             PreferredAccess::Object(input) => {
-                format!("ro:object:{}", input.object_ref.object_id)
+                format!("ro:object:{}:{}", input.object_ref.object_id, input.object_ref.version)
             }
-            PreferredAccess::GasPayment(payment) => format!("mut:gas:{}", payment.object_id),
+            PreferredAccess::GasPayment(payment) => {
+                format!("mut:gas:{}:{}", payment.object_id, payment.version)
+            }
             PreferredAccess::Owner(sender) => format!("owner:{sender}"),
         }
     }
@@ -329,9 +332,11 @@ impl Transaction {
         use super::access_keys::PreferredAccess;
         match super::access_keys::preferred_access(self) {
             PreferredAccess::MutObject(input) | PreferredAccess::Object(input) => {
-                format!("object:{}", input.object_ref.object_id)
+                format!("object:{}:{}", input.object_ref.object_id, input.object_ref.version)
             }
-            PreferredAccess::GasPayment(payment) => format!("object:{}", payment.object_id),
+            PreferredAccess::GasPayment(payment) => {
+                format!("object:{}:{}", payment.object_id, payment.version)
+            }
             PreferredAccess::Owner(sender) => format!("owner:{sender}"),
         }
     }

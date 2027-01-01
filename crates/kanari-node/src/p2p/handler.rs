@@ -129,8 +129,13 @@ impl P2PEventHandler {
                 info,
                 ..
             })) => {
-                for addr in info.listen_addrs {
-                    self.network.swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
+                let listen_addrs = info.listen_addrs.clone();
+                for addr in &listen_addrs {
+                    self.network.swarm.behaviour_mut().kademlia.add_address(&peer_id, addr.clone());
+                }
+                if let Some(ref store) = self.peer_store {
+                    let mut store = store.lock().await;
+                    let _ = store.add_peer(peer_id, listen_addrs);
                 }
             }
             SwarmEvent::Behaviour(KanariBehaviourEvent::Sync(ev)) => {

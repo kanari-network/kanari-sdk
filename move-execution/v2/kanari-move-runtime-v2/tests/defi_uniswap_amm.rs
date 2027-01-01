@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 #[path = "support/common.rs"]
 mod common;
+use common::object_arg;
 use common::{
     Created, coin_balance, compile_test_package, create_test_package, find_created,
     find_created_by_id, owned_input,
@@ -399,12 +400,6 @@ fn type_tags(tokens: &[&str]) -> Result<Vec<TypeTag>> {
         .iter()
         .map(|token| Ok::<_, anyhow::Error>(TypeTag::Struct(Box::new(StructTag::from_str(token)?))))
         .collect()
-}
-
-fn object_arg(object_id: &str) -> Result<Vec<u8>> {
-    // Canonical full 32-byte address; leading-zero ids like `0x01...` can be
-    // 63 hex digits, so bare `hex::decode` would reject them.
-    Ok(AccountAddress::from_hex_literal(object_id)?.to_vec())
 }
 
 fn immutable_pool_input(pool: &Created) -> Result<ObjectInput> {

@@ -494,7 +494,6 @@ fn main() -> Result<()> {
     if let Err(error) = otel::init_otel("kanari-node") {
         eprintln!("OpenTelemetry initialization failed: {error:#}");
     }
-
     let cli = Cli::parse();
 
     match cli.command {
@@ -524,6 +523,26 @@ fn main() -> Result<()> {
             genesis,
             config,
         } => {
+            // Initialize the global metrics registry WITH const labels before
+            // anything registers into it, then add process/build-info series
+            // (rendered by the RPC /metrics endpoint; uptime refreshes on render).
+            let standard_labels = metrics::StandardLabels::new(
+                std::env::var("KANARI_WORKSPACE").unwrap_or_else(|_| "kanari".to_string()),
+                network.as_str().to_string(),
+                authority_id.clone().unwrap_or_default(),
+                env!("CARGO_PKG_VERSION").to_string(),
+            );
+            if let Err(error) = metrics::init_global_with_const_labels(standard_labels.to_map()) {
+                tracing::warn!(error = %error, "global metrics already initialized; keeping existing labels");
+            }
+            let _process_metrics = metrics::register_process_metrics();
+            if let Err(error) = metrics::register_build_info(
+                env!("CARGO_PKG_VERSION"),
+                option_env!("KANARI_GIT_SHA").unwrap_or("unknown"),
+            ) {
+                tracing::warn!(error = %error, "failed to register build info metric");
+            }
+
             if let Some(path) = &config {
                 let node_config = config::NodeConfigFile::load(path)?;
                 node_config.apply();

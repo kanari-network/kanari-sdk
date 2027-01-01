@@ -266,7 +266,11 @@ fn call_with_host(
                 digest[..8].copy_from_slice(&C.fetch_add(1, Ordering::Relaxed).to_le_bytes());
                 digest
             }),
-            persist_runtime_state: true,
+            // The test owns the StateManager and applies + commits the
+            // returned changeset itself. Letting the runtime also persist
+            // would apply the same changeset twice and bump versions/identity
+            // an extra time.
+            persist_runtime_state: false,
             state_view: None,
             ids_created: 0,
         },

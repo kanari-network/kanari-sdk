@@ -75,8 +75,8 @@ fn nft_cap_is_a_canonical_owned_object_not_a_scalar_record() {
 
     let access = cs.deterministic_access_set();
     assert!(
-        access.writes.contains(&format!("object:{expected_id}").into_bytes()),
-        "the cap is fenced and stored through the object key"
+        access.writes.contains(&format!("object:{expected_id}:1").into_bytes()),
+        "the cap is fenced under its versioned object key"
     );
 }
 
@@ -96,9 +96,9 @@ fn test_changeset_module_publish_uses_canonical_writes() {
 
     let access = cs.deterministic_access_set();
     assert!(access.writes.contains(b"module:0x2:kanari".as_slice()));
-    // Two publishes by the same publisher still conflict, but the fence is
-    // derived from the canonical module write, not an account metadata row.
-    assert!(access.writes.contains(b"owner:0x2".as_slice()));
+    // No per-publisher fence: disjoint module writes by one publisher may
+    // run in parallel; the canonical module key above is the exact conflict.
+    assert!(!access.writes.contains(&crate::common::keys::owner_access_key("0x2")));
 }
 
 #[test]
@@ -278,6 +278,7 @@ fn merge_keeps_last_dynamic_field_op_per_identity() {
         name_type: "u64".to_string(),
         value_type: Some("u64".to_string()),
         value_bytes: Some(vec![1]),
+        field_object_version: None,
     };
     let write = || crate::changeset::DynamicFieldWrite {
         parent_id: "0x1".to_string(),
@@ -285,6 +286,7 @@ fn merge_keeps_last_dynamic_field_op_per_identity() {
         name_type: "u64".to_string(),
         value_type: "u64".to_string(),
         value_bytes: vec![2],
+        field_object_version: None,
     };
 
     // remove then add: the add is the final effect.
@@ -364,6 +366,7 @@ fn dynamic_field_write_conflicts_with_conservative_read_fence() {
         name_type: "u8".to_string(),
         value_type: "u8".to_string(),
         value_bytes: vec![9],
+        field_object_version: None,
     });
 
     assert!(reader.conflicts_with(&writer.deterministic_access_set()));
@@ -378,7 +381,8 @@ fn traced_dynamic_field_reads_conflict_only_with_the_same_field() {
         "vector<u8>",
         b"alpha",
     );
-    let read_key = format!("object:{field_id}").into_bytes();
+    // Traced dynamic-field readers record the store keys they probe.
+    let read_key = crate::common::keys::object_latest_key(&field_id);
     reader.record_resolver_reads([read_key]);
 
     let mut unrelated_writer = ChangeSet::new();
@@ -389,6 +393,7 @@ fn traced_dynamic_field_reads_conflict_only_with_the_same_field() {
         name_type: "vector<u8>".to_string(),
         value_type: "u8".to_string(),
         value_bytes: vec![9],
+        field_object_version: None,
     });
 
     let mut same_field_writer = ChangeSet::new();
@@ -399,6 +404,7 @@ fn traced_dynamic_field_reads_conflict_only_with_the_same_field() {
         name_type: "vector<u8>".to_string(),
         value_type: "u8".to_string(),
         value_bytes: vec![9],
+        field_object_version: None,
     });
 
     let disjoint = deterministic_access_sets([&reader, &unrelated_writer]);
@@ -406,6 +412,41 @@ fn traced_dynamic_field_reads_conflict_only_with_the_same_field() {
 
     let overlapping = deterministic_access_sets([&reader, &same_field_writer]);
     assert!(overlapping[0].conflicts_with(&overlapping[1]));
+}
+
+#[test]
+fn covered_deletion_skips_coarse_owner_fences() {
+    let parent = AccountAddress::from_hex_literal("0x99").unwrap();
+    let other_parent = AccountAddress::from_hex_literal("0x88").unwrap();
+    let child_id = kanari_types::object::canonical_object_id("0xabcd").unwrap();
+    let parent_key = crate::common::keys::object_owned_objects_key(&parent);
+
+    let mut deleter = ChangeSet::new();
+    deleter.add_deleted_object_ref(ObjectRef::new(child_id.clone(), 3, "digest".to_string()));
+    deleter.record_deleted_object_index_key(&child_id, Some(parent_key.clone()));
+    let deleter_set = deleter.deterministic_access_set();
+    assert!(deleter_set.writes.contains(&parent_key));
+    assert!(!deleter_set.writes.contains(&crate::changeset::object_owned_children_fence()));
+    assert!(!deleter_set.writes.contains(&b"owner_index".to_vec()));
+
+    // A reader enumerating this parent's children conflicts with the delete;
+    // a reader of an unrelated parent does not.
+    let mut same_parent_reader = ChangeSet::new();
+    same_parent_reader.record_resolver_reads([parent_key.clone()]);
+    assert!(same_parent_reader.deterministic_access_set().conflicts_with(&deleter_set));
+
+    let other_key = crate::common::keys::object_owned_objects_key(&other_parent);
+    let mut other_reader = ChangeSet::new();
+    other_reader.dynamic_field_reads_traced = true;
+    other_reader.record_resolver_reads([other_key]);
+    assert!(!other_reader.deterministic_access_set().conflicts_with(&deleter_set));
+
+    // Without capture, the coarse fences are still emitted (fail-closed).
+    let mut uncovered = ChangeSet::new();
+    uncovered.add_deleted_object(child_id.clone());
+    let uncovered_set = uncovered.deterministic_access_set();
+    assert!(uncovered_set.writes.contains(&crate::changeset::object_owned_children_fence()));
+    assert!(uncovered_set.writes.contains(&b"owner_index".to_vec()));
 }
 
 #[test]
@@ -419,6 +460,7 @@ fn untraced_reader_still_conflicts_with_traced_writer_in_a_batch() {
         name_type: "vector<u8>".to_string(),
         value_type: "u8".to_string(),
         value_bytes: vec![9],
+        field_object_version: None,
     });
 
     let sets = deterministic_access_sets([&reader, &writer]);
@@ -475,19 +517,30 @@ fn object_backed_native_gas_debits_do_not_lock_entire_owner() {
     let left_access = left.deterministic_access_set();
     let right_access = right.deterministic_access_set();
     assert!(
-        !left_access.writes.contains(&format!("owner:{}", owner.to_hex_literal()).into_bytes())
+        !left_access
+            .writes
+            .contains(&crate::common::keys::owner_access_key(&owner.to_hex_literal()))
     );
     assert!(!left_access.conflicts_with(&right_access));
 }
 
 #[test]
-fn same_publisher_module_writes_conflict() {
+fn same_publisher_different_module_writes_do_not_conflict() {
     let mut left = ChangeSet::new();
     left.record_move_write(b"module:0x42:m1".to_vec(), Some(vec![1]));
     let mut right = ChangeSet::new();
     right.record_move_write(b"module:0x42:m2".to_vec(), Some(vec![2]));
 
-    assert!(left.deterministic_access_set().conflicts_with(&right.deterministic_access_set()));
+    // Disjoint module keys (and disjoint Package objects in real publishes):
+    // no per-publisher fence serializes them.
+    assert!(!left.deterministic_access_set().conflicts_with(&right.deterministic_access_set()));
+
+    // The same module from the same publisher still conflicts on its key.
+    let mut same_module = ChangeSet::new();
+    same_module.record_move_write(b"module:0x42:m1".to_vec(), Some(vec![3]));
+    assert!(
+        left.deterministic_access_set().conflicts_with(&same_module.deterministic_access_set())
+    );
 }
 
 #[test]
@@ -523,6 +576,51 @@ fn access_conflict_detection_matches_reference_model_for_generated_sets() {
                 || right.writes.iter().any(|key| left.reads.contains(key));
         assert_eq!(left.conflicts_with(&right), expected);
         assert_eq!(left.conflicts_with(&right), right.conflicts_with(&left));
+    }
+}
+
+#[test]
+fn generated_conflict_harness_covers_fence_keys_and_is_symmetric() {
+    let mut seed = 0xD1FF_u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        seed
+    };
+    let fence = crate::changeset::untraced_dynamic_field_fence();
+    for _ in 0..1024 {
+        let mut left = StateAccessSet::default();
+        let mut right = StateAccessSet::default();
+        for key_index in 0..24u8 {
+            let key = if key_index == 23 {
+                fence.clone()
+            } else {
+                format!("object:0x{:02x}:{}", key_index, (next() % 3) + 1).into_bytes()
+            };
+            let mask = next();
+            if mask & 1 != 0 {
+                left.reads.insert(key.clone());
+            }
+            if mask & 2 != 0 {
+                left.writes.insert(key.clone());
+            }
+            if mask & 4 != 0 {
+                right.reads.insert(key.clone());
+            }
+            if mask & 8 != 0 {
+                right.writes.insert(key.clone());
+            }
+        }
+        let expected =
+            left.writes.iter().any(|k| right.reads.contains(k) || right.writes.contains(k))
+                || right.writes.iter().any(|k| left.reads.contains(k));
+        assert_eq!(left.conflicts_with(&right), expected);
+        assert_eq!(right.conflicts_with(&left), expected);
+        // Differential safety property: no conflict means disjoint write/read overlap.
+        if !left.conflicts_with(&right) {
+            assert!(left.writes.is_disjoint(&right.reads));
+            assert!(left.writes.is_disjoint(&right.writes));
+            assert!(right.writes.is_disjoint(&left.reads));
+        }
     }
 }
 
@@ -648,4 +746,177 @@ fn effects_causal_edges_have_no_duplicates_for_shared_mutations() {
         assert!(seen.insert(key.clone()), "duplicate causal edge: {key}");
     }
     assert!(!effects.causal_edges.is_empty());
+}
+
+#[test]
+fn dynamic_field_access_uses_versioned_keys_when_version_known() {
+    let parent_id =
+        "0x0000000000000000000000000000000000000000000000000000000000000002".to_string();
+    let name_type = "0x2::dynamic_field::Field<u64,u64>".to_string();
+    let name_bytes = vec![7u8];
+    let mut cs = ChangeSet::default();
+    cs.dynamic_field_reads_traced = true;
+    cs.removed_dynamic_fields.push(crate::changeset::DynamicFieldRemoval {
+        parent_id: parent_id.clone(),
+        name_bytes: name_bytes.clone(),
+        name_type: name_type.clone(),
+        value_type: Some("u64".to_string()),
+        value_bytes: Some(vec![1]),
+        field_object_version: Some(9),
+    });
+
+    let access = cs.deterministic_access_set();
+    let field_id = kanari_system_natives::dynamic_field::dynamic_field_object_id(
+        &parent_id,
+        &name_type,
+        &name_bytes,
+    );
+    assert!(access.writes.contains(&crate::common::keys::object_latest_key(&field_id)));
+    assert!(
+        access.writes.contains(ChangeSet::object_access_key_versioned(&field_id, 9).as_bytes())
+    );
+    assert!(access.writes.contains(&crate::common::keys::object_versioned_key(&field_id, 9)));
+    assert!(!access.writes.contains(crate::common::keys::DYNAMIC_FIELD_MISSING_VERSION_FENCE));
+}
+
+#[test]
+fn object_access_keys_are_versioned_never_bare_id() {
+    let mut cs = ChangeSet::default();
+    cs.input_objects.push(kanari_types::transaction::ObjectInput {
+        object_ref: ObjectRef::new(
+            "0x0000000000000000000000000000000000000000000000000000000000000002".to_string(),
+            7,
+            "d".to_string(),
+        ),
+        owner: None,
+        mutable: true,
+    });
+    cs.shared_inputs.push(ObjectRef::new(
+        "0x0000000000000000000000000000000000000000000000000000000000000003".to_string(),
+        1,
+        "s".to_string(),
+    ));
+    cs.immutable_inputs.push(ObjectRef::new(
+        "0x0000000000000000000000000000000000000000000000000000000000000006".to_string(),
+        3,
+        "i".to_string(),
+    ));
+    cs.gas_object_refs.push(ObjectRef::new(
+        "0x0000000000000000000000000000000000000000000000000000000000000004".to_string(),
+        2,
+        "g".to_string(),
+    ));
+    cs.gas_payment = Some(kanari_types::transaction::GasPayment {
+        payment_objects: vec![ObjectRef::new(
+            "0x0000000000000000000000000000000000000000000000000000000000000005".to_string(),
+            4,
+            "p".to_string(),
+        )],
+        owner: "0x1".to_string(),
+        budget: 1,
+        price: 1,
+        coin_type: None,
+        price_version: None,
+    });
+
+    let access = cs.deterministic_access_set();
+    for key in access.reads.iter().chain(access.writes.iter()) {
+        let Ok(text) = std::str::from_utf8(key) else { continue };
+        if let Some(rest) = text.strip_prefix("object:") {
+            let parts: Vec<&str> = rest.rsplitn(2, ':').collect();
+            assert_eq!(parts.len(), 2, "object access key must be versioned: {text}");
+            assert!(!parts[0].is_empty(), "version missing in {text}");
+            assert!(parts[0].chars().all(|c| c.is_ascii_digit()), "non-numeric version in {text}");
+            assert!(!parts[1].is_empty(), "object id missing in {text}");
+        }
+    }
+}
+
+#[test]
+fn dynamic_field_access_falls_back_to_coarse_fence_when_version_unresolvable() {
+    let parent_id =
+        "0x0000000000000000000000000000000000000000000000000000000000000002".to_string();
+    let mut cs = ChangeSet::default();
+    cs.dynamic_field_reads_traced = true;
+    cs.removed_dynamic_fields.push(crate::changeset::DynamicFieldRemoval {
+        parent_id: parent_id.clone(),
+        name_bytes: vec![7u8],
+        name_type: "0x2::dynamic_field::Field<u64,u64>".to_string(),
+        value_type: Some("u64".to_string()),
+        value_bytes: Some(vec![1]),
+        field_object_version: None,
+    });
+
+    let access = cs.deterministic_access_set();
+    assert!(access.writes.contains(crate::common::keys::DYNAMIC_FIELD_MISSING_VERSION_FENCE));
+}
+
+#[test]
+fn generated_access_manifests_never_emit_bare_object_keys() {
+    let mut seed = 0xA11CE_u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        seed
+    };
+    for _ in 0..128 {
+        let mut cs = ChangeSet::default();
+        let id = format!("0x{:064x}", next() & 0xfff);
+        let version = (next() % 8) + 1;
+        match next() % 4 {
+            0 => cs.input_objects.push(kanari_types::transaction::ObjectInput {
+                object_ref: ObjectRef::new(id, version, "d".to_string()),
+                owner: None,
+                mutable: true,
+            }),
+            1 => cs.shared_inputs.push(ObjectRef::new(id, version, "d".to_string())),
+            2 => cs.immutable_inputs.push(ObjectRef::new(id, version, "d".to_string())),
+            _ => cs.gas_object_refs.push(ObjectRef::new(id, version, "d".to_string())),
+        }
+        let field_parent =
+            "0x0000000000000000000000000000000000000000000000000000000000000002".to_string();
+        let name_bytes = vec![(next() & 0xff) as u8];
+        let name_type = "0x2::dynamic_field::Field<u64,u64>".to_string();
+        let field_version = if next() % 2 == 0 { Some((next() % 4) + 1) } else { None };
+        cs.dynamic_field_reads_traced = true;
+        cs.removed_dynamic_fields.push(crate::changeset::DynamicFieldRemoval {
+            parent_id: field_parent.clone(),
+            name_bytes: name_bytes.clone(),
+            name_type: name_type.clone(),
+            value_type: Some("u64".to_string()),
+            value_bytes: Some(vec![1]),
+            field_object_version: field_version,
+        });
+
+        let access = cs.deterministic_access_set();
+        let field_id = kanari_system_natives::dynamic_field::dynamic_field_object_id(
+            &field_parent,
+            &name_type,
+            &name_bytes,
+        );
+        let has_fence =
+            access.writes.contains(crate::common::keys::DYNAMIC_FIELD_MISSING_VERSION_FENCE);
+        match field_version {
+            Some(v) => {
+                assert!(
+                    access
+                        .writes
+                        .contains(ChangeSet::object_access_key_versioned(&field_id, v).as_bytes())
+                );
+                assert!(!has_fence);
+            }
+            None => assert!(has_fence),
+        }
+        for key in access.reads.iter().chain(access.writes.iter()) {
+            let Ok(text) = std::str::from_utf8(key) else { continue };
+            if let Some(rest) = text.strip_prefix("object:") {
+                let mut parts = rest.rsplitn(2, ':');
+                let ver = parts.next().unwrap_or("");
+                let oid = parts.next().unwrap_or("");
+                assert!(
+                    !oid.is_empty() && ver.chars().all(|c| c.is_ascii_digit()) && !ver.is_empty(),
+                    "bare/malformed object key: {text}"
+                );
+            }
+        }
+    }
 }

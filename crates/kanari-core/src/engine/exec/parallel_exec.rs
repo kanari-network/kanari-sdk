@@ -4,7 +4,7 @@
 //! Transaction execution wave scheduling and parallel execution helpers for the blockchain engine.
 //! This module provides functionality for executing transactions in parallel using a wave-based scheduling approach.
 //! It includes functions for scheduling transactions into waves based on their access patterns, executing each wave in parallel, and applying the resulting changesets to the blockchain state.
-//! The module also handles error recovery, including retrying failed transactions serially and ensuring that the final state is consistent and valid.
+//! The module also handles error recovery and ensures that the final state is consistent and valid.
 //! The wave-based execution model allows for efficient parallel processing of transactions while maintaining the correctness and integrity of the blockchain state.
 use super::{
     Arc, Context, IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
@@ -13,7 +13,7 @@ use super::{
 use kanari_types::error::KanariUnwrapExt;
 
 /// Turns the runtime deny-policy memo back off when the conflict-free batch
-/// scope exits (including fallbacks, which run the wave executor where
+/// scope exits (including fallback paths, which run the wave executor where
 /// snapshots evolve mid-batch and cached reads would be unsafe).
 struct DenyPolicyCacheGuard<'a>(&'a super::BlockchainEngine);
 
@@ -29,14 +29,12 @@ impl super::BlockchainEngine {
         transactions: &[SignedTransaction],
         state_arc: &Arc<RwLock<StateManager>>,
         timestamp: Option<u64>,
-        persist_objects: bool,
     ) -> Result<(usize, usize, Vec<TransactionEffects>)> {
         self.runtime_pool[0].set_deny_policy_cache_enabled(false);
         self.execute_tx_waves_deterministic_parallel_with_effects(
             transactions.to_vec(),
             state_arc,
             timestamp,
-            persist_objects,
         )
     }
 
@@ -46,16 +44,8 @@ impl super::BlockchainEngine {
         transactions: Vec<SignedTransaction>,
         state_arc: &Arc<RwLock<StateManager>>,
         timestamp: Option<u64>,
-        persist_objects: bool,
     ) -> Result<(usize, usize, Vec<TransactionEffects>)> {
-        self.execute_tx_waves_parallel_inner(
-            transactions,
-            state_arc,
-            timestamp,
-            persist_objects,
-            false,
-            false,
-        )
+        self.execute_tx_waves_parallel_inner(transactions, state_arc, timestamp, false)
     }
 
     /// Transaction-level owned-conflict validation. Owned-fastpath snapshots
@@ -106,12 +96,7 @@ impl super::BlockchainEngine {
         let executed_at = std::time::Instant::now();
 
         if results.iter().any(Result::is_err) {
-            return self.fallback_to_deterministic_waves(
-                transactions,
-                state_arc,
-                timestamp,
-                persist_objects,
-            );
+            return self.fallback_to_deterministic_waves(transactions, state_arc, timestamp);
         }
 
         let mut changesets = results
@@ -140,21 +125,11 @@ impl super::BlockchainEngine {
             None
         } else {
             if !conflict_keys_ok {
-                return self.fallback_to_deterministic_waves(
-                    transactions,
-                    state_arc,
-                    timestamp,
-                    persist_objects,
-                );
+                return self.fallback_to_deterministic_waves(transactions, state_arc, timestamp);
             }
             let sets = kanari_adapter::changeset::deterministic_access_sets(changesets.iter());
             if Self::access_sets_conflict(&sets) {
-                return self.fallback_to_deterministic_waves(
-                    transactions,
-                    state_arc,
-                    timestamp,
-                    persist_objects,
-                );
+                return self.fallback_to_deterministic_waves(transactions, state_arc, timestamp);
             }
             Some(sets)
         };
@@ -164,12 +139,7 @@ impl super::BlockchainEngine {
         let mut candidate = {
             let state_read = state_arc.read().invariant("lock poisoned");
             if state_read.access_epoch() != access_epoch {
-                return self.fallback_to_deterministic_waves(
-                    transactions,
-                    state_arc,
-                    timestamp,
-                    persist_objects,
-                );
+                return self.fallback_to_deterministic_waves(transactions, state_arc, timestamp);
             }
             state_read.clone()
         };
@@ -222,22 +192,12 @@ impl super::BlockchainEngine {
         let validate_result = apply_result.map(|_| ());
         let validated_at = std::time::Instant::now();
         if validate_result.is_err() {
-            return self.fallback_to_deterministic_waves(
-                transactions,
-                state_arc,
-                timestamp,
-                persist_objects,
-            );
+            return self.fallback_to_deterministic_waves(transactions, state_arc, timestamp);
         }
         let mut state_write = state_arc.write().invariant("lock poisoned");
         if state_write.access_epoch() != access_epoch {
             drop(state_write);
-            return self.fallback_to_deterministic_waves(
-                transactions,
-                state_arc,
-                timestamp,
-                persist_objects,
-            );
+            return self.fallback_to_deterministic_waves(transactions, state_arc, timestamp);
         }
         *state_write = candidate;
         drop(state_write);

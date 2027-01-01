@@ -12,17 +12,39 @@ fn stored_objects_by_type(
     state: &StateManager,
     type_name: &str,
 ) -> Vec<crate::storage::object_storage::StoredObject> {
-    state
-        .store()
-        .logical_entries()
-        .expect("store entries")
-        .into_iter()
-        .filter(|(key, _)| key.starts_with(b"object:"))
-        .filter_map(|(_, value)| {
-            bcs::from_bytes::<crate::storage::object_storage::StoredObject>(&value).ok()
-        })
-        .filter(|obj| obj.type_name == type_name)
-        .collect()
+    let entries = state.store().logical_entries().expect("store entries");
+    let mut pointers: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    let mut versioned: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<u64, crate::storage::object_storage::StoredObject>,
+    > = std::collections::BTreeMap::new();
+    for (key, value) in &entries {
+        if let Some(raw_id) = key.strip_prefix(crate::storage::keys::OBJECT_LATEST_KEY_PREFIX) {
+            let Ok(raw_id) = std::str::from_utf8(raw_id) else { continue };
+            let Some(id) = kanari_types::object::canonical_object_id(raw_id) else {
+                continue;
+            };
+            if let Ok(version) = bcs::from_bytes::<u64>(value) {
+                pointers.insert(id, version);
+            }
+        } else if let Some((id, version)) = crate::storage::keys::parse_object_versioned_key(key) {
+            if let Ok(object) =
+                bcs::from_bytes::<crate::storage::object_storage::StoredObject>(value)
+            {
+                versioned.entry(id).or_default().insert(version, object);
+            }
+        }
+    }
+    let mut objects = Vec::new();
+    for (id, by_version) in &versioned {
+        let Some(version) = pointers.get(id) else { continue };
+        if let Some(object) = by_version.get(version)
+            && object.type_name == type_name
+        {
+            objects.push(object.clone());
+        }
+    }
+    objects
 }
 
 fn assert_gas_market_seeded_by_rust(

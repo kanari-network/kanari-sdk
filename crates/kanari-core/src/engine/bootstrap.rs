@@ -601,9 +601,9 @@ impl BlockchainEngine {
                 "blockstm_reexecuted_txs_total",
                 "Block-STM incarnations re-executed after failed validation",
             ),
-            blockstm_serial_retry_txs: metrics.counter(
-                "blockstm_serial_retry_txs_total",
-                "Block-STM transactions retried serially after the re-execution cap",
+            blockstm_ordered_commit_txs: metrics.counter(
+                "blockstm_ordered_commit_txs_total",
+                "Transactions committed through the Block-STM ordered-commit path",
             ),
             metrics,
             persistent_store,

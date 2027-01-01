@@ -282,7 +282,8 @@ impl super::BlockchainEngine {
     }
 
     /// Adds a vertex received from the network to the DAG engine.
-    pub fn add_network_dag_vertex(&self, vertex: DagVertex) -> Result<()> {
+    /// Returns `true` when the vertex was newly accepted/injected.
+    pub fn add_network_dag_vertex(&self, vertex: DagVertex) -> Result<bool> {
         self.dag_engine_instance()?.add_network_vertex(vertex)
     }
 
@@ -294,7 +295,7 @@ impl super::BlockchainEngine {
             invalid_pending_drop_count: self.invalid_pending_drop_count.clone(),
             pending_checkpoint_signatures: self.pending_checkpoint_signatures.clone(),
             blockstm_reexecuted_txs: self.blockstm_reexecuted_txs.clone(),
-            blockstm_serial_retry_txs: self.blockstm_serial_retry_txs.clone(),
+            blockstm_ordered_commit_txs: self.blockstm_ordered_commit_txs.clone(),
             metrics: self.metrics.clone(),
             persistent_store: self.persistent_store.clone(),
             genesis_addresses: self.genesis_addresses,

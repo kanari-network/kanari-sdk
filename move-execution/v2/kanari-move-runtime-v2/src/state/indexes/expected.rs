@@ -28,8 +28,20 @@ impl StateManager {
         &self,
         wanted: Option<&ahash::AHashSet<Vec<u8>>>,
     ) -> Result<BTreeMap<Vec<u8>, BTreeSet<String>>> {
+        let refs = self.expected_object_ref_indexes_for_keys(wanted)?;
+        Ok(refs.into_iter().map(|(key, members)| (key, members.into_keys().collect())).collect())
+    }
+
+    /// Versioned-ref form of [`Self::expected_object_indexes_for_keys`]:
+    /// each member carries the version of the object it derives from
+    /// (object id → that object's version; `module:...` → its Package
+    /// object's version; owner address → max version among its objects).
+    pub(crate) fn expected_object_ref_indexes_for_keys(
+        &self,
+        wanted: Option<&ahash::AHashSet<Vec<u8>>>,
+    ) -> Result<BTreeMap<Vec<u8>, BTreeMap<String, u64>>> {
         let wanted_key = |key: &[u8]| wanted.is_none_or(|set| set.contains(key));
-        let mut indexes: BTreeMap<Vec<u8>, BTreeSet<String>> = BTreeMap::new();
+        let mut indexes: BTreeMap<Vec<u8>, BTreeMap<String, u64>> = BTreeMap::new();
         for global_key in [
             OBJECT_INDEX_KEY,
             OWNER_INDEX_KEY,
@@ -38,7 +50,7 @@ impl StateManager {
             MODULE_INDEX_KEY,
         ] {
             if wanted_key(global_key) {
-                indexes.insert(global_key.to_vec(), BTreeSet::new());
+                indexes.insert(global_key.to_vec(), BTreeMap::new());
             }
         }
 
@@ -58,12 +70,12 @@ impl StateManager {
         let objects = self
             .collect_live_objects_vec()
             .context("Failed to read state entries while rebuilding object indexes")?;
-        let contributions: Vec<Vec<(Vec<u8>, String)>> = objects
+        let contributions: Vec<Vec<(Vec<u8>, String, u64)>> = objects
             .par_iter()
-            .map(|(id, object)| -> Result<Vec<(Vec<u8>, String)>> {
+            .map(|(id, object)| -> Result<Vec<(Vec<u8>, String, u64)>> {
                 let mut out = Vec::with_capacity(4);
                 if wanted_key(OBJECT_INDEX_KEY) {
-                    out.push((OBJECT_INDEX_KEY.to_vec(), id.clone()));
+                    out.push((OBJECT_INDEX_KEY.to_vec(), id.clone(), object.version));
                 }
                 match object.owner_kind {
                     ObjectOwnerKind::AddressOwner(_) | ObjectOwnerKind::Immutable => {
@@ -71,7 +83,11 @@ impl StateManager {
                             .as_ref()
                             .is_none_or(|owners| owners.contains(&object.owner))
                         {
-                            out.push((owned_objects_key(&object.owner), id.clone()));
+                            out.push((
+                                owned_objects_key(&object.owner),
+                                id.clone(),
+                                object.version,
+                            ));
                         }
                     }
                     ObjectOwnerKind::ObjectOwner(_) => {
@@ -79,7 +95,11 @@ impl StateManager {
                             .as_ref()
                             .is_none_or(|owners| owners.contains(&object.owner))
                         {
-                            out.push((object_owned_objects_key(&object.owner), id.clone()));
+                            out.push((
+                                object_owned_objects_key(&object.owner),
+                                id.clone(),
+                                object.version,
+                            ));
                         }
                     }
                     ObjectOwnerKind::Shared { .. } => {}
@@ -87,11 +107,14 @@ impl StateManager {
                 if matches!(object.owner_kind, ObjectOwnerKind::AddressOwner(_))
                     && wanted_key(OWNER_INDEX_KEY)
                 {
-                    out.push((OWNER_INDEX_KEY.to_vec(), object.owner.to_hex_literal()));
+                    // Members are owner *addresses*, not object ids, so the
+                    // ref version is 0 by definition (matches the incremental
+                    // flush path). Per-object owner lists carry real versions.
+                    out.push((OWNER_INDEX_KEY.to_vec(), object.owner.to_hex_literal(), 0));
                 }
                 if kanari_types::package::PackageModule::is_package_type(&object.type_name) {
                     if wanted_key(PACKAGE_INDEX_KEY) {
-                        out.push((PACKAGE_INDEX_KEY.to_vec(), id.clone()));
+                        out.push((PACKAGE_INDEX_KEY.to_vec(), id.clone(), object.version));
                     }
                     let package = bcs::from_bytes::<kanari_types::package::Package>(&object.data)
                         .with_context(|| format!("Malformed Package object {id}"))?;
@@ -100,6 +123,7 @@ impl StateManager {
                             out.push((
                                 MODULE_INDEX_KEY.to_vec(),
                                 crate::common::keys::module_key(&package.publisher, name),
+                                object.version,
                             ));
                         }
                     }
@@ -107,7 +131,7 @@ impl StateManager {
                 if CollectionModule::is_collection_type(&object.type_name)
                     && wanted_key(NFT_COLLECTION_INDEX_KEY)
                 {
-                    out.push((NFT_COLLECTION_INDEX_KEY.to_vec(), id.clone()));
+                    out.push((NFT_COLLECTION_INDEX_KEY.to_vec(), id.clone(), object.version));
                 }
                 if Krc721Module::is_nft_object_type(&object.type_name) {
                     // `Nft` BCS layout: UID (32 bytes) followed by the embedded
@@ -138,7 +162,7 @@ impl StateManager {
                             &crate::common::ids::object_id_for_address(&coll_addr),
                         );
                         if wanted_key(&coll_key) {
-                            out.push((coll_key, id.clone()));
+                            out.push((coll_key, id.clone(), object.version));
                         }
                     }
                 }
@@ -146,8 +170,12 @@ impl StateManager {
             })
             .collect::<Result<Vec<_>>>()?;
         for contribution in contributions {
-            for (key, member) in contribution {
-                indexes.entry(key).or_default().insert(member);
+            for (key, member, version) in contribution {
+                let members = indexes.entry(key).or_default();
+                let entry = members.entry(member).or_insert(version);
+                if version > *entry {
+                    *entry = version;
+                }
             }
         }
         Ok(indexes)

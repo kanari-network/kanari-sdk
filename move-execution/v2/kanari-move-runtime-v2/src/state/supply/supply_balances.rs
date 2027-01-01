@@ -8,7 +8,7 @@
 use super::{
     AccountAddress, BTreeMap, BTreeSet, BalanceModule, CoinModule, Context, FromStr, GAS_COIN,
     KanariUnwrapExt, OWNER_INDEX_KEY, ObjectOwnerKind, ObjectSupplyInventory, Result, StateManager,
-    StoredObject, StructTag, canonical_object_id, ensure, object_key, owned_objects_key,
+    StoredObject, StructTag, canonical_object_id, ensure, owned_objects_key,
 };
 use crate::common::keys::OBJECT_INDEX_KEY;
 use kanari_types::genesis::GenesisModule;
@@ -150,7 +150,7 @@ impl StateManager {
             data,
             version: INITIAL_OBJECT_VERSION,
         };
-        self.save_internal(&object_key(&object_id), &stored)?;
+        self.save_object_record(&stored)?;
         self.add_to_index_list(OBJECT_INDEX_KEY, object_id.clone())?;
         self.add_to_index_list(&owned_objects_key(&owner), object_id.clone())?;
         self.add_to_index_list(OWNER_INDEX_KEY, owner.to_hex_literal())?;
@@ -187,10 +187,9 @@ impl StateManager {
                 let canonical_id = canonical_object_id(&object_id).ok_or_else(|| {
                     anyhow::anyhow!("Object index references invalid object {object_id}")
                 })?;
-                let stored =
-                    self.load_internal::<StoredObject>(&object_key(&canonical_id))?.ok_or_else(
-                        || anyhow::anyhow!("Object index references missing object {object_id}"),
-                    )?;
+                let stored = self.read_stored_object(&canonical_id)?.ok_or_else(|| {
+                    anyhow::anyhow!("Object index references missing object {object_id}")
+                })?;
                 Ok((canonical_id, stored))
             })
             .collect::<Result<Vec<_>>>()?;

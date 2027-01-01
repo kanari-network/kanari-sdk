@@ -6,7 +6,11 @@ use super::{
     RUNTIME_STATE_SCHEMA_KEY, RUNTIME_STATE_SCHEMA_VERSION, Result, SmtDiagnostics, StateManager,
     smt,
 };
-use kanari_storage::keys::{MODULE_KEY_PREFIX, OBJECT_KEY_PREFIX, SYSTEM_KEY_PREFIX};
+use crate::common::keys::object_key;
+use kanari_storage::keys::{
+    MODULE_KEY_PREFIX, OBJECT_KEY_PREFIX, OBJECT_LATEST_KEY_PREFIX, OBJECT_VERSIONED_KEY_PREFIX,
+    SYSTEM_KEY_PREFIX,
+};
 use std::collections::BTreeMap;
 
 /// Keys that can survive canonical root retention: `object:`/`system:`
@@ -16,9 +20,91 @@ use std::collections::BTreeMap;
 /// the retained result is unchanged.
 fn root_collect_key(key: &[u8]) -> bool {
     key.starts_with(OBJECT_KEY_PREFIX)
+        || key.starts_with(OBJECT_VERSIONED_KEY_PREFIX)
+        || key.starts_with(OBJECT_LATEST_KEY_PREFIX)
         || key.starts_with(SYSTEM_KEY_PREFIX)
         || key.starts_with(MODULE_KEY_PREFIX)
         || key == MODULE_INDEX_KEY
+}
+
+/// Select the latest committed version of every live object from merged
+/// canonical entries (store + overlay).
+///
+/// Live objects are named by latest-version pointers; the selected entry is
+/// emitted under the normalized `object:<id>` SMT key so the root commits
+/// the same logical state (and bytes) as the legacy layout. Historical
+/// versioned entries without a pointer are excluded. Legacy `object:<id>`
+/// records are ignored (legacy fallback removed; DB must be rebuilt/migrated).
+/// A dangling pointer is corruption and fails closed.
+#[allow(clippy::too_many_lines)]
+fn select_latest_canonical_refs<'a>(
+    entries: &[(&'a [u8], &'a [u8])],
+    normalized_keys: &'a mut Vec<Vec<u8>>,
+) -> Result<Vec<(&'a [u8], &'a [u8])>> {
+    let mut pointers: BTreeMap<String, u64> = BTreeMap::new();
+    let mut versioned: BTreeMap<String, BTreeMap<u64, &'a [u8]>> = BTreeMap::new();
+    let mut selected: Vec<(&'a [u8], &'a [u8])> = Vec::new();
+    // Malformed-key passthroughs must survive selection so canonical
+    // retention fails closed on them instead of silently dropping them.
+    let mut passthrough: Vec<(&'a [u8], &'a [u8])> = Vec::new();
+
+    for (key, value) in entries.iter().copied() {
+        if let Some(id) = kanari_storage::keys::parse_object_latest_key(key) {
+            let version: u64 = bcs::from_bytes(value)
+                .with_context(|| format!("Malformed latest pointer for {id}"))?;
+            pointers.insert(id, version);
+        } else if let Some((id, version)) = kanari_storage::keys::parse_object_versioned_key(key) {
+            versioned.entry(id).or_default().insert(version, value);
+        } else if key.starts_with(OBJECT_KEY_PREFIX) {
+            // Legacy object records are ignored (no fallback).
+            continue;
+        } else {
+            passthrough.push((key, value));
+        }
+    }
+
+    // Two-pass over the normalized-key storage: push every key first, then
+    // borrow them immutably while building the selected refs.
+    let key_base = normalized_keys.len();
+    let mut pointer_order: Vec<&String> = Vec::with_capacity(pointers.len());
+    for (id, version) in &pointers {
+        let Some(by_version) = versioned.get(id) else {
+            anyhow::bail!(
+                "Latest-version pointer for {id} names missing version {version} (no versioned entries for object)"
+            );
+        };
+        if !by_version.contains_key(version) {
+            let mut avail: Vec<u64> = by_version.keys().copied().collect();
+            avail.sort_unstable();
+            anyhow::bail!(
+                "Latest-version pointer for {id} names missing version {version} (available versions: {avail:?})"
+            );
+        }
+        pointer_order.push(id);
+    }
+    for id in &pointer_order {
+        normalized_keys.push(object_key(id));
+    }
+    for (offset, (id, version)) in pointer_order.iter().zip(pointers.values()).enumerate() {
+        let bytes = versioned
+            .get(*id)
+            .and_then(|by_version| by_version.get(version))
+            .expect("validated above");
+        let key_ref: &'a [u8] = &normalized_keys[key_base + offset];
+        selected.push((key_ref, bytes));
+    }
+    selected.extend(passthrough);
+    Ok(selected)
+}
+
+fn select_latest_canonical_entries(
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+    let refs: Vec<(&[u8], &[u8])> =
+        entries.iter().map(|(key, value)| (key.as_slice(), value.as_slice())).collect();
+    let mut normalized_keys: Vec<Vec<u8>> = Vec::new();
+    let selected = select_latest_canonical_refs(&refs, &mut normalized_keys)?;
+    Ok(selected.into_iter().map(|(key, value)| (key.to_vec(), value.to_vec())).collect())
 }
 
 impl StateManager {
@@ -72,8 +158,10 @@ impl StateManager {
                 .logical_entries_filtered(root_collect_key)
                 .context("Failed to read canonical state entries")?;
             let collected_at = std::time::Instant::now();
-            let mut refs: Vec<(&[u8], &[u8])> =
+            let entry_refs: Vec<(&[u8], &[u8])> =
                 entries.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+            let mut normalized_keys: Vec<Vec<u8>> = Vec::new();
+            let mut refs = select_latest_canonical_refs(&entry_refs, &mut normalized_keys)?;
             Self::retain_canonical_state_root_entries_refs(&mut refs)?;
             let retained_at = std::time::Instant::now();
             let root = smt::compute_sparse_root_refs(&refs).to_vec();
@@ -130,6 +218,8 @@ impl StateManager {
         }
         refs.extend(base_iter.map(|(k, v)| (k.as_slice(), v.as_slice())));
         let merged_at = std::time::Instant::now();
+        let mut normalized_keys: Vec<Vec<u8>> = Vec::new();
+        let mut refs = select_latest_canonical_refs(&refs, &mut normalized_keys)?;
         Self::retain_canonical_state_root_entries_refs(&mut refs)?;
         let retained_at = std::time::Instant::now();
         let root = smt::compute_sparse_root_refs(&refs).to_vec();
@@ -152,12 +242,8 @@ impl StateManager {
         self.try_compute_state_root().invariant("state root must be computable")
     }
 
-    /// Bounded, ordered page of canonical state-root entries.
-    ///
-    /// Reads at most a bounded number of entries per storage column family and
-    /// stops as soon as `limit` retained entries are found. With a non-empty
-    /// execution overlay it falls back to the full snapshot (the overlay is
-    /// execution-local and absent on RPC read paths).
+    /// Ordered page of canonical state-root entries. Latest-version
+    /// selection requires the full snapshot, so this filters and truncates it.
     pub fn try_canonical_state_entries_limit(
         &self,
         limit: usize,
@@ -166,57 +252,12 @@ impl StateManager {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        if !self.overlay.is_empty() {
-            return Ok(self
-                .try_canonical_state_snapshot()?
-                .into_iter()
-                .filter(|(key, _)| prefix.is_none_or(|p| key.starts_with(p)))
-                .take(limit)
-                .collect());
-        }
-
-        let module_keep = self.canonical_module_keep_keys_from_packages()?;
-        let prefix = prefix.unwrap_or(b"");
-        let page_size = limit.saturating_mul(2).max(64);
-        let mut out = Vec::with_capacity(limit);
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let page = self.store.logical_entries_page_filtered(
-                prefix,
-                after.as_deref(),
-                page_size,
-                root_collect_key,
-            )?;
-            if page.is_empty() {
-                break;
-            }
-            for (key, value) in page {
-                after = Some(key.clone());
-                if !Self::is_canonical_state_root_key(&key) && !module_keep.contains(&key) {
-                    continue;
-                }
-                out.push((key, value));
-                if out.len() == limit {
-                    return Ok(out);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Module keys covered by canonical `Package` objects. Derived from the
-    /// package index instead of a full state scan, so paging stays bounded.
-    fn canonical_module_keep_keys_from_packages(&self) -> Result<ahash::AHashSet<Vec<u8>>> {
-        use kanari_types::package::{Package, PackageModule};
-        let mut keep = ahash::AHashSet::new();
-        for (id, object) in self.get_objects_by_type(&PackageModule::type_tag())? {
-            let package = bcs::from_bytes::<Package>(&object.data)
-                .with_context(|| format!("Malformed Package object {id}"))?;
-            for name in &package.modules {
-                keep.insert(crate::common::keys::module_key(&package.publisher, name).into_bytes());
-            }
-        }
-        Ok(keep)
+        Ok(self
+            .try_canonical_state_snapshot()?
+            .into_iter()
+            .filter(|(key, _)| prefix.is_none_or(|p| key.starts_with(p)))
+            .take(limit)
+            .collect())
     }
 
     /// Return a stable snapshot of canonical state-root entries.
@@ -240,6 +281,8 @@ impl StateManager {
                 }
             }
         }
+        let entries_vec: Vec<(Vec<u8>, Vec<u8>)> = entries.into_iter().collect();
+        let mut entries = select_latest_canonical_entries(entries_vec)?;
         Self::retain_canonical_state_root_entries(&mut entries)?;
         Ok(entries)
     }

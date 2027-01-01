@@ -9,7 +9,7 @@ use kanari_types::transaction::ObjectOwnerKind;
 
 use super::{
     AccountAddress, BTreeSet, ChangeSet, GAS_COIN, MOVE_U64_BYTES, OBJECT_INDEX_KEY,
-    OWNER_INDEX_KEY, Result, StateManager, StoredObject, object_key,
+    OWNER_INDEX_KEY, Result, StateManager, StoredObject,
 };
 
 impl StateManager {
@@ -58,8 +58,8 @@ impl StateManager {
         use rayon::prelude::*;
 
         struct PaySplitUpdate {
-            object_keys: [Vec<u8>; 4],
-            object_bytes: [Vec<u8>; 4],
+            // Versioned entry + latest-pointer pairs for the four objects.
+            entries: Vec<(Vec<u8>, Vec<u8>)>,
             new_owned: [(AccountAddress, String); 2],
             // Net change to visible `GAS_COIN` supply from this transaction:
             // recipient + fee created, minus source and gas coins' decreases.
@@ -107,7 +107,7 @@ impl StateManager {
                         // Source is expected to exist and is validated separately.
                         continue;
                     }
-                    if self.exists_internal(&crate::common::keys::object_key(&canonical_id))?
+                    if self.read_stored_object(&canonical_id)?.is_some()
                         || self.deleted_object_record(&canonical_id)?.is_some()
                     {
                         // Live-object collision or durable tombstone: the
@@ -306,27 +306,19 @@ impl StateManager {
                 gas_object.id = gas_id.clone();
                 gas_object.data = gas_data;
                 gas_object.version = gas_existing.version.saturating_add(1);
-                let object_bytes = [
-                    bcs::to_bytes(&source_created.to_stored_object(
-                        &source_id,
-                        source_created.version,
-                    ))?,
-                    bcs::to_bytes(&recipient_created.to_stored_object(
+                let mut entries = Self::object_overlay_entries(
+                    &source_created.to_stored_object(&source_id, source_created.version),
+                )?;
+                entries.extend(Self::object_overlay_entries(
+                    &recipient_created.to_stored_object(
                         &recipient_id,
                         recipient_created.initial_version(),
-                    ))?,
-                    bcs::to_bytes(&fee_created.to_stored_object(
-                        &fee_id,
-                        fee_created.initial_version(),
-                    ))?,
-                    bcs::to_bytes(&gas_object)?,
-                ];
-                let object_keys = [
-                    object_key(&source_id),
-                    object_key(&recipient_id),
-                    object_key(&fee_id),
-                    object_key(&gas_id),
-                ];
+                    ),
+                )?);
+                entries.extend(Self::object_overlay_entries(
+                    &fee_created.to_stored_object(&fee_id, fee_created.initial_version()),
+                )?);
+                entries.extend(Self::object_overlay_entries(&gas_object)?);
                 // source/gas owners are already proven equal to `payment_owner`
                 // above, and fee owner is the DAO. Re-serializing the same
                 // address four times per transaction only fed the derived owner
@@ -336,8 +328,7 @@ impl StateManager {
                     - i128::from(source_existing_balance - source_balance)
                     - i128::from(fee_balance);
                 Ok(Some(PaySplitUpdate {
-                    object_keys,
-                    object_bytes,
+                    entries,
                     visible_delta,
                     new_owned: [
                         (recipient_created.owner, recipient_id),
@@ -373,7 +364,7 @@ impl StateManager {
                     Some(Err(error)) => return Err(anyhow::anyhow!("{error}")),
                     None => return Ok(false),
                 };
-                if !update.object_keys.iter().all(|key| seen_keys.insert(key)) {
+                if !update.entries.iter().all(|(key, _)| seen_keys.insert(key)) {
                     return Ok(false);
                 }
                 let Some(next) = total_visible_delta.checked_add(update.visible_delta) else {
@@ -391,7 +382,7 @@ impl StateManager {
             let Some(update) = entry? else {
                 return Ok(false);
             };
-            for (key, bytes) in update.object_keys.into_iter().zip(update.object_bytes) {
+            for (key, bytes) in update.entries {
                 written_keys.push(key.clone());
                 std::sync::Arc::make_mut(&mut self.overlay).insert(key, Some(bytes));
             }

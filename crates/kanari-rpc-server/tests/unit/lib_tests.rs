@@ -122,10 +122,6 @@ fn build_test_router() -> Router {
     create_router_with_auth_token(RpcServerState::new(build_test_engine()), None)
 }
 
-fn build_anti_spam_test_router() -> Router {
-    create_router_with_anti_spam_and_auth_token(RpcServerState::new(build_test_engine()), None)
-}
-
 fn krc1155_balance_data(token_type: &str, amount: u64) -> Vec<u8> {
     let token = AccountAddress::from_hex_literal(token_type).invariant("valid token type address");
     let mut data = vec![0u8; 72];
@@ -314,6 +310,50 @@ async fn rpc_call_response(
     serde_json::from_slice(&body).invariant("rpc json body")
 }
 
+async fn rpc_call_authed(
+    app: Router,
+    method: &str,
+    params: serde_json::Value,
+    id: u64,
+    token: &str,
+) -> serde_json::Value {
+    let json = rpc_call_response_authed(app, method, params, id, token).await;
+    assert!(
+        json.get("error").is_none() || json.get("error").invariant("rpc error field").is_null(),
+        "unexpected rpc error: {json}"
+    );
+    json["result"].clone()
+}
+
+async fn rpc_call_response_authed(
+    app: Router,
+    method: &str,
+    params: serde_json::Value,
+    id: u64,
+    token: &str,
+) -> serde_json::Value {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/rpc")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": params,
+                "id": id
+            })
+            .to_string(),
+        ))
+        .invariant("build rpc request");
+
+    let response: Response = app.oneshot(request).await.invariant("rpc response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.invariant("rpc body bytes");
+    serde_json::from_slice(&body).invariant("rpc json body")
+}
+
 async fn raw_rpc_request(app: Router, body: impl Into<Body>) -> Response {
     let request = Request::builder()
         .method("POST")
@@ -328,7 +368,11 @@ async fn raw_rpc_request(app: Router, body: impl Into<Body>) -> Response {
 #[tokio::test]
 async fn rpc_runtime_backed_endpoints_smoke() {
     let guard = test_guard().await;
-    let app = build_test_router();
+    let token = "test-smoke-token";
+    let app = create_router_with_auth_token(
+        RpcServerState::new(build_test_engine()),
+        Some(std::sync::Arc::from(token)),
+    );
 
     let health = rpc_call(app.clone(), methods::HEALTH, serde_json::json!([]), 1).await;
     assert!(health["status"].as_str().is_some());
@@ -355,22 +399,26 @@ async fn rpc_runtime_backed_endpoints_smoke() {
     assert!(stats["epoch"].as_u64().is_some());
 
     let smt_status =
-        rpc_call(app.clone(), methods::GET_SMT_STATUS, serde_json::json!([]), 20).await;
+        rpc_call_authed(app.clone(), methods::GET_SMT_STATUS, serde_json::json!([]), 20, token)
+            .await;
     assert_eq!(smt_status["enabled"], false);
     assert_eq!(smt_status["audit_requested"], false);
     assert_eq!(smt_status["audit_performed"], false);
     assert!(smt_status["effective_root"].as_str().is_some());
-    // Fresh stores carry no runtime schema marker (legacy-only key that
-    // current code reads to refuse mismatched stores but never writes),
-    // so diagnostics report null while the expected version is present.
-    assert!(smt_status["runtime_schema_version"].is_null());
+    // Fresh stores are stamped with the runtime schema version at startup,
+    // so diagnostics report the current (expected) version.
+    assert_eq!(
+        smt_status["runtime_schema_version"].as_u64(),
+        smt_status["expected_runtime_schema_version"].as_u64()
+    );
     assert!(smt_status["expected_runtime_schema_version"].as_u64().is_some());
 
-    let smt_audit = rpc_call_response(
+    let smt_audit = rpc_call_response_authed(
         app.clone(),
         methods::GET_SMT_STATUS,
         serde_json::json!({ "audit": true }),
         21,
+        token,
     )
     .await;
     assert!(smt_audit["error"].is_null());
@@ -410,23 +458,25 @@ async fn rpc_runtime_backed_endpoints_smoke() {
     assert!(hex_ends_with(&object["id"], "aaa1"));
     assert_eq!(object["version"], 1);
 
-    let snapshot = rpc_call_response(
+    let snapshot = rpc_call_response_authed(
         app.clone(),
         methods::GET_CANONICAL_STATE_SNAPSHOT,
         serde_json::json!({}),
         70,
+        token,
     )
     .await;
     assert!(snapshot["error"].is_null());
     assert!(snapshot["result"]["entries"].is_array());
 
-    let diff = rpc_call_response(
+    let diff = rpc_call_response_authed(
         app.clone(),
         methods::COMPARE_CANONICAL_STATE_SNAPSHOT,
         serde_json::json!({
             "entries": []
         }),
         71,
+        token,
     )
     .await;
     assert!(diff["error"].is_null());
@@ -511,13 +561,113 @@ async fn rpc_adversarial_inputs_are_rejected_without_server_error() {
 }
 
 #[tokio::test]
+async fn privileged_rpc_methods_fail_closed_without_token() {
+    let _guard = test_guard().await;
+    let app = build_test_router(); // no token configured
+    for (id, method, params) in [
+        (1u64, methods::REQUEST_USD_FAUCET, serde_json::json!({"address":"0x1"})),
+        (2, methods::GET_SMT_STATUS, serde_json::json!([])),
+        (3, methods::GET_CANONICAL_STATE_SNAPSHOT, serde_json::json!({})),
+        (4, methods::COMPARE_CANONICAL_STATE_SNAPSHOT, serde_json::json!({"entries": []})),
+    ] {
+        let response = post_json_request(
+            app.clone(),
+            "/rpc",
+            serde_json::json!({"jsonrpc":"2.0","method":method,"params":params,"id":id}),
+            None,
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "method {method} must fail closed without token"
+        );
+    }
+
+    // Public method remains open without token.
+    let ok = post_json_request(
+        app,
+        "/rpc",
+        serde_json::json!({"jsonrpc":"2.0","method":methods::HEALTH,"params":[],"id":99}),
+        None,
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn privileged_rpc_methods_reject_wrong_token_but_public_still_open() {
+    let _guard = test_guard().await;
+    let token = "correct-token";
+    let app = create_router_with_auth_token(
+        RpcServerState::new(build_test_engine()),
+        Some(std::sync::Arc::from(token)),
+    );
+
+    for (id, method, params) in [
+        (1u64, methods::REQUEST_USD_FAUCET, serde_json::json!({"address":"0x1"})),
+        (2, methods::GET_SMT_STATUS, serde_json::json!([])),
+        (3, methods::GET_CANONICAL_STATE_SNAPSHOT, serde_json::json!({})),
+        (4, methods::COMPARE_CANONICAL_STATE_SNAPSHOT, serde_json::json!({"entries": []})),
+    ] {
+        let wrong = post_json_request(
+            app.clone(),
+            "/rpc",
+            serde_json::json!({"jsonrpc":"2.0","method":method,"params":params,"id":id}),
+            Some("wrong-token"),
+        )
+        .await;
+        assert_eq!(
+            wrong.status(),
+            StatusCode::UNAUTHORIZED,
+            "method {method} must reject wrong token"
+        );
+
+        let ok = post_json_request(
+            app.clone(),
+            "/rpc",
+            serde_json::json!({"jsonrpc":"2.0","method":method,"params":params,"id":id}),
+            Some(token),
+        )
+        .await;
+        // Auth passed (200); body may be app-level error for some methods, but not 401.
+        assert_eq!(ok.status(), StatusCode::OK, "method {method} must accept correct token");
+    }
+
+    // Public method stays open even when server is token-configured and caller sends no auth.
+    let public = post_json_request(
+        app,
+        "/rpc",
+        serde_json::json!({"jsonrpc":"2.0","method":methods::HEALTH,"params":[],"id":99}),
+        None,
+    )
+    .await;
+    assert_eq!(public.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn metrics_endpoint_exports_prometheus_text() {
     let guard = test_guard().await;
-    let app = build_test_router();
+    let token = "test-metrics-token";
+    let app = create_router_with_auth_token(
+        RpcServerState::new(build_test_engine()),
+        Some(std::sync::Arc::from(token)),
+    );
+
+    // Fail-closed: no token configured/ presented => denied.
+    let denied_app = build_test_router();
+    let denied = Request::builder()
+        .method(Method::GET)
+        .uri("/metrics")
+        .body(Body::empty())
+        .invariant("build metrics request");
+    let denied_resp: Response = denied_app.oneshot(denied).await.invariant("rpc response");
+    assert_eq!(denied_resp.status(), StatusCode::UNAUTHORIZED);
 
     let request = Request::builder()
         .method(Method::GET)
         .uri("/metrics")
+        .header("authorization", format!("Bearer {token}"))
         .body(Body::empty())
         .invariant("build metrics request");
 
@@ -1018,12 +1168,17 @@ async fn rate_limiter_hard_bounds_ip_map_under_distributed_flood() {
 #[tokio::test]
 async fn anti_spam_router_rejects_over_budget_requests_with_429() {
     let guard = test_guard().await;
-    let app = build_anti_spam_test_router();
+    let token = "test-anti-spam-token";
+    let app = create_router_with_anti_spam_and_auth_token(
+        RpcServerState::new(build_test_engine()),
+        Some(std::sync::Arc::from(token)),
+    );
 
     let build_request = || {
         Request::builder()
             .method(Method::GET)
             .uri("/metrics")
+            .header("authorization", format!("Bearer {token}"))
             .body(Body::empty())
             .invariant("build rpc request")
     };
@@ -1096,12 +1251,12 @@ async fn lightweight_rpc_remains_responsive_during_blocking_dispatch_load() {
     }
 }
 
-async fn get_request(app: Router, uri: &str) -> Response {
-    let request = Request::builder()
-        .method(Method::GET)
-        .uri(uri)
-        .body(Body::empty())
-        .invariant("build get request");
+async fn get_request(app: Router, uri: &str, auth: Option<&str>) -> Response {
+    let mut builder = Request::builder().method(Method::GET).uri(uri);
+    if let Some(token) = auth {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let request = builder.body(Body::empty()).invariant("build get request");
     app.oneshot(request).await.invariant("get response")
 }
 
@@ -1109,16 +1264,25 @@ async fn get_request(app: Router, uri: &str) -> Response {
 async fn zklogin_pk_endpoint_serves_configured_file_and_fails_closed() {
     let _guard = test_guard().await;
     let route = crate::constants::RPC_ROUTE_ZKLOGIN_PK;
+    let token = "test-zklogin-token";
 
     // Missing configured file: 404 (clients fall back to JWT bundles).
     let missing = std::env::temp_dir().join("kanari-pk-endpoint-missing.pk");
     let _ = std::fs::remove_file(&missing);
     let app = create_router_with_auth_token(
+        RpcServerState::new(build_test_engine()).with_zklogin_pk_path(missing.clone()),
+        Some(std::sync::Arc::from(token)),
+    );
+    let response = get_request(app, route, Some(token)).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Fail-closed: no token configured => privileged route denied.
+    let app = create_router_with_auth_token(
         RpcServerState::new(build_test_engine()).with_zklogin_pk_path(missing),
         None,
     );
-    let response = get_request(app, route).await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = get_request(app, route, None).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
     // Configured file at/below the cap: served verbatim as octet-stream.
     let pk_bytes = b"fake-proving-key-bytes-for-endpoint-test";
@@ -1127,9 +1291,9 @@ async fn zklogin_pk_endpoint_serves_configured_file_and_fails_closed() {
     std::fs::write(&pk_path, pk_bytes).invariant("write pk fixture");
     let app = create_router_with_auth_token(
         RpcServerState::new(build_test_engine()).with_zklogin_pk_path(&pk_path),
-        None,
+        Some(std::sync::Arc::from(token)),
     );
-    let response = get_request(app, route).await;
+    let response = get_request(app, route, Some(token)).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers().get("content-type").invariant("content-type header"),
@@ -1148,20 +1312,25 @@ async fn zklogin_pk_endpoint_serves_configured_file_and_fails_closed() {
     drop(file);
     let app = create_router_with_auth_token(
         RpcServerState::new(build_test_engine()).with_zklogin_pk_path(&big_path),
-        None,
+        Some(std::sync::Arc::from(token)),
     );
-    let response = get_request(app, route).await;
+    let response = get_request(app, route, Some(token)).await;
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let _ = std::fs::remove_file(&big_path);
 }
 
-async fn post_json_request(app: Router, uri: &str, body: serde_json::Value) -> Response {
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))
-        .invariant("build post json request");
+async fn post_json_request(
+    app: Router,
+    uri: &str,
+    body: serde_json::Value,
+    auth: Option<&str>,
+) -> Response {
+    let mut builder =
+        Request::builder().method(Method::POST).uri(uri).header("content-type", "application/json");
+    if let Some(token) = auth {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let request = builder.body(Body::from(body.to_string())).invariant("build post json request");
     app.oneshot(request).await.invariant("post json response")
 }
 
@@ -1187,10 +1356,19 @@ async fn zklogin_salt_endpoint_fails_closed_when_unconfigured() {
         "ephemeral_sig": "00".repeat(3375),
     });
 
+    let token = "test-zklogin-salt-token";
     // No salt service configured on the node: 404, never a salt.
-    let app = build_test_router();
-    let response = post_json_request(app, route, well_formed.clone()).await;
+    let app = create_router_with_auth_token(
+        RpcServerState::new(build_test_engine()),
+        Some(std::sync::Arc::from(token)),
+    );
+    let response = post_json_request(app, route, well_formed.clone(), Some(token)).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Fail-closed: no token configured => privileged route denied.
+    let app = build_test_router();
+    let response = post_json_request(app, route, well_formed.clone(), None).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
     // Service configured but no admission policy (no pinned JWKS):
     // 503 fail-closed instead of verifying against operator-supplied keys.
@@ -1198,14 +1376,14 @@ async fn zklogin_salt_endpoint_fails_closed_when_unconfigured() {
     let svc = shared_crypto::salt_service::SaltService::new([9u8; 32]);
     let app = create_router_with_auth_token(
         RpcServerState::new(build_test_engine()).with_zklogin_salt_service(svc),
-        None,
+        Some(std::sync::Arc::from(token)),
     );
-    let response = post_json_request(app.clone(), route, well_formed).await;
+    let response = post_json_request(app.clone(), route, well_formed, Some(token)).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     // Malformed body never reaches the service: axum's Json extractor
     // rejects incomplete bodies with 422 before the handler runs.
-    let response = post_json_request(app, route, serde_json::json!({})).await;
+    let response = post_json_request(app, route, serde_json::json!({}), Some(token)).await;
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     unsafe {

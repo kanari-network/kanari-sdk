@@ -6,7 +6,7 @@ use kanari_types::transaction::ObjectOwnerKind;
 
 use super::{
     AccountAddress, BTreeSet, ChangeSet, GAS_COIN, MOVE_U64_BYTES, OBJECT_INDEX_KEY,
-    OWNER_INDEX_KEY, Result, StateManager, StoredObject, object_key,
+    OWNER_INDEX_KEY, Result, StateManager, StoredObject,
 };
 
 impl StateManager {
@@ -38,8 +38,8 @@ impl StateManager {
         use rayon::prelude::*;
 
         struct Update {
-            keys: [Vec<u8>; 3],
-            bytes: [Vec<u8>; 3],
+            // Versioned entry + latest-pointer pairs for the three objects.
+            entries: Vec<(Vec<u8>, Vec<u8>)>,
             old_owner: AccountAddress,
             new_owner: AccountAddress,
         }
@@ -225,17 +225,15 @@ impl StateManager {
                 gas_object.version = gas_next_version;
                 gas_object.data[MOVE_UID_BYTES..]
                     .copy_from_slice(&(gas_balance - fee_balance).to_le_bytes());
+                let mut entries = Self::object_overlay_entries(
+                    &source_created.to_stored_object(&source_id, source_created.version),
+                )?;
+                entries.extend(Self::object_overlay_entries(
+                    &fee_created.to_stored_object(&fee_id, fee_created.initial_version()),
+                )?);
+                entries.extend(Self::object_overlay_entries(&gas_object)?);
                 Ok(Some(Update {
-                    keys: [object_key(&source_id), object_key(&fee_id), object_key(&gas_id)],
-                    bytes: [
-                        bcs::to_bytes(
-                            &source_created.to_stored_object(&source_id, source_created.version),
-                        )?,
-                        bcs::to_bytes(
-                            &fee_created.to_stored_object(&fee_id, fee_created.initial_version()),
-                        )?,
-                        bcs::to_bytes(&gas_object)?,
-                    ],
+                    entries,
                     old_owner: source_existing.owner,
                     new_owner: source_created.owner,
                 }))
@@ -248,7 +246,7 @@ impl StateManager {
             let Some(update) = entry? else {
                 return Ok(false);
             };
-            if !update.keys.iter().all(|key| seen.insert(key.clone())) {
+            if !update.entries.iter().all(|(key, _)| seen.insert(key.clone())) {
                 return Ok(false);
             }
             updates.push(update);
@@ -259,7 +257,7 @@ impl StateManager {
         for update in updates {
             owners.insert(update.old_owner);
             owners.insert(update.new_owner);
-            for (key, bytes) in update.keys.into_iter().zip(update.bytes) {
+            for (key, bytes) in update.entries {
                 std::sync::Arc::make_mut(&mut self.overlay).insert(key, Some(bytes));
             }
         }

@@ -177,6 +177,9 @@ impl DagProductionPolicy {
 // ---------------------------------------------------------------------------
 
 struct MysticetiBackend {
+    /// Retained so DAG-internal series can be rendered into the node's
+    /// Prometheus export alongside the facade metrics.
+    metrics: Arc<MysticetiMetrics>,
     core: MysticetiCore<MysticetiTokioCtx, MysticetiCommitter>,
     transaction_sender: mpsc::Sender<Vec<MysticetiTransaction>>,
     protocol: MysticetiRuntimeProtocol,
@@ -294,6 +297,7 @@ impl MysticetiBackend {
             storage.block_reader().clone(),
             committer_protocol,
         );
+        let metrics_for_export = metrics.clone();
         let mut core = MysticetiCore::open(
             block_handler,
             local_authority,
@@ -314,6 +318,7 @@ impl MysticetiBackend {
         linearizer.committed = core.take_recovered_committed_blocks();
 
         Ok(Self {
+            metrics: metrics_for_export,
             core,
             transaction_sender,
             protocol,
@@ -416,7 +421,7 @@ impl MysticetiBackend {
     /// into `Core::add_blocks()`. This is critical for the threshold clock to
     /// advance — without blocks from other authorities the clock stays stuck
     /// and the node cannot produce rounds beyond its own first vertex.
-    fn add_network_block(&mut self, vertex: &DagVertex) -> Result<()> {
+    fn add_network_block(&mut self, vertex: &DagVertex) -> Result<bool> {
         anyhow::ensure!(!vertex.native_block.is_empty(), "Missing canonical Mysticeti block");
         let block = MysticetiBlockData::<Block>::from_bytes(minibytes::Bytes::copy_from_slice(
             &vertex.native_block,
@@ -436,8 +441,8 @@ impl MysticetiBackend {
         // Validation above still rejects malformed or unauthenticated blocks;
         // from this point onward the core owns deduplication and ancestry
         // resolution.
-        let _processed = self.core.add_blocks(vec![block]);
-        Ok(())
+        let processed = self.core.add_blocks(vec![block]);
+        Ok(!processed.is_empty())
     }
 
     fn try_committed_batches(&mut self) -> Result<Vec<MysticetiCommittedBatch>> {
@@ -569,6 +574,10 @@ pub fn mysticeti_reference_to_vertex_id(reference: &MysticetiBlockReference) -> 
 /// Mutable state behind `DagEngine`'s read-write lock.
 struct DagEngineState {
     mysticeti: MysticetiBackend,
+    /// Network vertex ids already accepted into Mysticeti (including those
+    /// still pending missing parents). Prevents re-inject/log spam when sync
+    /// pulls the same window repeatedly.
+    seen_network_vertex_ids: std::collections::BTreeSet<[u8; 32]>,
 }
 
 #[derive(Clone)]
@@ -652,7 +661,10 @@ impl DagEngine {
         )?;
         let dag_engine = Self {
             engine,
-            state: Arc::new(RwLock::new(DagEngineState { mysticeti })),
+            state: Arc::new(RwLock::new(DagEngineState {
+                mysticeti,
+                seen_network_vertex_ids: std::collections::BTreeSet::new(),
+            })),
             finalization_lock: Arc::new(Mutex::new(())),
             authority_id,
             authorities,
@@ -725,7 +737,21 @@ impl DagEngine {
         self.metrics
             .gauge("dag_checkpoints_created_total", "Total DAG checkpoints created")
             .set(checkpoint_count as i64);
-        self.metrics.render()
+        let facade = self.metrics.render();
+        // Append DAG-internal series (leader timeouts, commit latency, ...)
+        // from the Mysticeti registry so one scrape covers both layers.
+        let snapshot = state.mysticeti.metrics.collect();
+        use metrics::Encoder as _;
+        let mut dag_text = Vec::new();
+        if metrics::TextEncoder::new().encode(snapshot.families(), &mut dag_text).is_err() {
+            return facade;
+        }
+        let mut out = facade;
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&String::from_utf8_lossy(&dag_text));
+        out
     }
 
     /// Produces a new DAG vertex containing pending transactions.
@@ -864,6 +890,23 @@ impl DagEngine {
             }
         }
         lock_write(&self.state).mysticeti.ack_committed_batches(ack_count);
+        if first_error.is_some() {
+            metrics::counter(
+                "kanari_core_checkpoint_finalize_failures_total",
+                "Checkpoint batch finalizations that failed (batch stays pending for retry)",
+            )
+            .inc();
+        } else if ack_count > 0 {
+            metrics::counter(
+                "kanari_core_checkpoint_finalized_batches_total",
+                "Committed batches finalized into checkpoints",
+            )
+            .inc_by(ack_count as u64);
+            if let Some(info) = &checkpoint_info {
+                metrics::gauge("kanari_checkpoint_height", "Latest finalized checkpoint sequence")
+                    .set(info.sequence as i64);
+            }
+        }
         if let Some(error) = first_error {
             return Err(error);
         }
@@ -1128,7 +1171,7 @@ impl DagEngine {
     }
 
     /// Validates and injects a vertex received from the network into mysticeti storage.
-    pub fn add_network_vertex(&self, vertex: DagVertex) -> Result<()> {
+    pub fn add_network_vertex(&self, vertex: DagVertex) -> Result<bool> {
         {
             let mut state = lock_write(&self.state);
             let already_in_mysticeti = state
@@ -1138,13 +1181,26 @@ impl DagEngine {
                 .get_blocks_by_round(vertex.round)
                 .iter()
                 .any(|block| mysticeti_reference_to_vertex_id(block.reference()) == vertex.id);
-            if already_in_mysticeti {
-                return Ok(());
+            if already_in_mysticeti || state.seen_network_vertex_ids.contains(&vertex.id) {
+                return Ok(false);
             }
             self.validate_network_vertex(&state, &vertex)?;
-            state.mysticeti.add_network_block(&vertex).context(
+            let processed = state.mysticeti.add_network_block(&vertex).context(
                 "Failed to inject network vertex into Mysticeti (missing parents or duplicate)",
             )?;
+            if !processed {
+                tracing::warn!(
+                    "[DAG v2 SYNC] Injected vertex {} round {} is pending in BlockManager (missing parents / not processed yet)",
+                    hex::encode(vertex.id),
+                    vertex.round
+                );
+            }
+            if state.seen_network_vertex_ids.len() > 100_000 {
+                // Coarse bound: block_reader catches committed vertices; a few
+                // pending vertices may be re-checked/logged once after clear.
+                state.seen_network_vertex_ids.clear();
+            }
+            state.seen_network_vertex_ids.insert(vertex.id);
         }
         info!(
             "[DAG v2 SYNC] Accepted + injected network vertex {} round {} txs {}",
@@ -1153,7 +1209,7 @@ impl DagEngine {
             vertex.transactions.len()
         );
         self.finalize_ready_commits()?;
-        Ok(())
+        Ok(true)
     }
 }
 

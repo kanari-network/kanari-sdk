@@ -69,9 +69,76 @@ impl ChangeSet {
         let canonical_id = Self::canonicalize_object_id(&object_id);
         self.created_objects
             .retain(|(created_id, _)| Self::canonicalize_object_id(created_id) != canonical_id);
+        self.deleted_object_refs.retain(|object_ref| {
+            Self::canonicalize_object_id(&object_ref.object_id) != canonical_id
+        });
         if !self.deleted_objects.iter().any(|deleted_id| deleted_id == &canonical_id) {
             self.deleted_objects.push(canonical_id);
         }
+    }
+
+    /// Records an object deletion together with the full ref observed for it
+    /// before deletion. The bare ID is recorded as well (apply and supply
+    /// accounting key on it); the ref carries the versioned identity used by
+    /// access sets and effects. A deletion overrides any earlier writeback.
+    pub fn add_deleted_object_ref(&mut self, mut object_ref: kanari_types::transaction::ObjectRef) {
+        let canonical_id = Self::canonicalize_object_id(&object_ref.object_id);
+        object_ref.object_id = canonical_id.clone();
+        self.created_objects
+            .retain(|(created_id, _)| Self::canonicalize_object_id(created_id) != canonical_id);
+        if !self.deleted_objects.iter().any(|deleted_id| deleted_id == &canonical_id) {
+            self.deleted_objects.push(canonical_id.clone());
+        }
+        if let Some(existing) = self
+            .deleted_object_refs
+            .iter_mut()
+            .find(|existing| Self::canonicalize_object_id(&existing.object_id) == canonical_id)
+        {
+            *existing = object_ref;
+        } else {
+            self.deleted_object_refs.push(object_ref);
+        }
+    }
+
+    /// Record the exact owner/parent index write key for one deletion
+    /// (`None` = deletion mutates no owner/child index, e.g. shared objects).
+    /// Re-recording replaces the previous entry for the same object.
+    pub fn record_deleted_object_index_key(&mut self, object_id: &str, key: Option<Vec<u8>>) {
+        let canonical_id = Self::canonicalize_object_id(object_id);
+        if let Some(existing) = self
+            .deleted_object_index_keys
+            .iter_mut()
+            .find(|(id, _)| Self::canonicalize_object_id(id) == canonical_id)
+        {
+            existing.1 = key;
+        } else {
+            self.deleted_object_index_keys.push((canonical_id, key));
+        }
+    }
+
+    /// The full ref known for a deleted object, if any: an explicitly
+    /// recorded deleted ref first, then the pre-mutation ref captured during
+    /// loading/application.
+    #[must_use]
+    pub fn deleted_object_ref(
+        &self,
+        object_id: &str,
+    ) -> Option<&kanari_types::transaction::ObjectRef> {
+        let canonical_id = Self::canonicalize_object_id(object_id);
+        self.deleted_object_refs
+            .iter()
+            .find(|object_ref| Self::canonicalize_object_id(&object_ref.object_id) == canonical_id)
+            .or_else(|| self.previous_object_refs.get(&canonical_id))
+            .or_else(|| {
+                self.explicit_object_changes
+                    .iter()
+                    .find(|change| {
+                        change.change_type == ObjectChangeKind::Deleted
+                            && Self::canonicalize_object_id(&change.object_ref.object_id)
+                                == canonical_id
+                    })
+                    .map(|change| &change.object_ref)
+            })
     }
 
     /// Creates or updates the canonical `TreasuryCap<T>` object for a token.
@@ -230,10 +297,10 @@ impl ChangeSet {
         }
 
         for object_id in &self.deleted_objects {
-            let Some(previous_object_ref) = self.previous_object_refs.get(object_id).cloned()
-            else {
+            let Some(previous_object_ref) = self.deleted_object_ref(object_id).cloned() else {
                 continue;
             };
+            let previous_version = Some(previous_object_ref.version);
             changes.push(ObjectChange {
                 change_type: ObjectChangeKind::Deleted,
                 object_ref: previous_object_ref.clone(),
@@ -241,7 +308,7 @@ impl ChangeSet {
                 type_name: None,
                 owner: None,
                 previous_owner: None,
-                previous_version: None,
+                previous_version,
                 amount: None,
             });
         }
