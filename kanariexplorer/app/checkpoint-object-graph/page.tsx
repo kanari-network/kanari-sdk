@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import Link from "next/link";
 import ObjectGraphView from "../components/ObjectGraphView";
 import {
   asArray,
@@ -15,7 +14,6 @@ import {
   SearchForm,
   StatusPill,
 } from "../components/ExplorerUI";
-import { ArrowIcon } from "../components/SiteChrome";
 import { getBlockHeight, getFullBlock } from "../lib/rpc";
 
 function readArrayLength(source: unknown, key: string) {
@@ -304,28 +302,16 @@ export default function CheckpointObjectGraphPage() {
             </div>
           ) : null}
         </Panel>
-
-        <Panel
-          title="Graph Focus"
-          subtitle="Use this page when you want the full checkpoint graph without the live node dashboard competing for space."
-          action={
-            <Link
-              className="button button--ghost checkpoint-graph-page__back"
-              href="/"
-            >
-              Overview <ArrowIcon />
-            </Link>
-          }
-        >
-          <div className="checkpoint-graph-callout">
-            <p>
-              Each transaction effect below is grouped with its lifecycle
-              signal, then rolled into one aggregated object graph for the
-              selected checkpoint.
-            </p>
-          </div>
-        </Panel>
       </section>
+
+      {!loading && !error ? (
+        <ObjectGraphView
+          title="Checkpoint Object Graph"
+          subtitle="Aggregated object graph for the selected checkpoint across all executed transaction effects."
+          objectChanges={objectChanges}
+          graphEdges={graphEdges}
+        />
+      ) : null}
 
       {!loading && !error && effects.length > 0 ? (
         <section className="panel checkpoint-graph-page__effects">
@@ -428,15 +414,6 @@ export default function CheckpointObjectGraphPage() {
             })}
           </div>
         </section>
-      ) : null}
-
-      {!loading && !error ? (
-        <ObjectGraphView
-          title="Checkpoint Object Graph"
-          subtitle="Aggregated object graph for the selected checkpoint across all executed transaction effects."
-          objectChanges={objectChanges}
-          graphEdges={graphEdges}
-        />
       ) : null}
     </div>
   );

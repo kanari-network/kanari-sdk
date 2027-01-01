@@ -218,6 +218,9 @@ export default function TransactionDetailsModal({
     if (!raw) return "";
     return formatBalance(raw, firstTransferDecimals);
   })();
+  const firstTransferRecipient = firstTransferString("recipient");
+  const firstTransferToken = firstTransferString("transfer_token_type");
+  const transferCount = readArray(transaction, "transfers").length;
   const hash = stripHexPrefix(
     readFirstString(transaction, ["hash", "tx_hash"]),
   );
@@ -306,6 +309,35 @@ export default function TransactionDetailsModal({
             <EmptyState loading label="Syncing transaction data..." />
           ) : transaction ? (
             <>
+              {transferCount > 0 ? (
+                <section className="tx-transfer-flow" aria-label="Token transfer summary">
+                  <div className="tx-transfer-party">
+                    <p className="tiny-label">Sender</p>
+                    <strong className="mono break-anywhere">{senderAddress}</strong>
+                  </div>
+                  <div className="tx-transfer-center">
+                    <span className="tx-transfer-center__amount">
+                      {firstTransferAmountFormatted || firstTransferString("transfer_amount") || "-"}
+                    </span>
+                    {firstTransferToken ? (
+                      <span className="tx-transfer-center__token mono break-anywhere">
+                        {firstTransferToken}
+                      </span>
+                    ) : null}
+                    <span className="tx-transfer-center__line" />
+                    <span className="tx-transfer-center__count">
+                      {transferCount} transfer{transferCount === 1 ? "" : "s"}
+                    </span>
+                  </div>
+                  <div className="tx-transfer-party tx-transfer-party--recipient">
+                    <p className="tiny-label">Recipient</p>
+                    <strong className="mono break-anywhere">
+                      {firstTransferRecipient || "unknown recipient"}
+                    </strong>
+                  </div>
+                </section>
+              ) : null}
+
               <div className="tx-summary-grid">
                 <article className="tx-summary-card">
                   <span className="tx-summary-label">Hash</span>
