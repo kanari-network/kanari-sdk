@@ -8,7 +8,7 @@ fn default_sync_protocol_version() -> u16 {
     SYNC_PROTOCOL_VERSION
 }
 
-pub const SYNC_PROTOCOL_VERSION: u16 = 3;
+pub const SYNC_PROTOCOL_VERSION: u16 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncRequestMsg {
@@ -61,6 +61,10 @@ pub enum SyncRequestKind {
     /// Push-like cert exchange: send local checkpoint signatures to peer.
     SubmitCheckpointSignatures {
         bundle: CheckpointSignatureBundle,
+    },
+    /// Push a locally produced DAG vertex to another authority.
+    SubmitDagVertex {
+        vertex: DagVertex,
     },
     /// Exchange the active security-policy fingerprint with authority peers.
     SecurityPolicy,
@@ -143,6 +147,7 @@ pub enum SyncResponseKind {
     ObjectSnapshot(ObjectSnapshotData),
     SubmitTransactionAck { accepted: bool, error: Option<String> },
     SubmitCheckpointSignaturesAck { accepted: bool, error: Option<String> },
+    SubmitDagVertexAck { accepted: bool, error: Option<String> },
     SecurityPolicy { digest: String },
     Error(String),
 }

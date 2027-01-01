@@ -38,7 +38,12 @@ import {
 import { useTxPager, type TxPager } from "../lib/useTxPager";
 
 type AccountTab =
-  "coins" | "nfts" | "krc1155" | "objects" | "packages" | "activity";
+  | "coins"
+  | "nfts"
+  | "krc1155"
+  | "objects"
+  | "packages"
+  | "activity";
 
 /**
  * No fallback: returns decimals string only when API/registry has it,
@@ -870,7 +875,7 @@ function AccountContent() {
               );
               const objectType = readString(
                 object,
-                "type_",
+                "type_name",
                 readString(
                   object,
                   "type",

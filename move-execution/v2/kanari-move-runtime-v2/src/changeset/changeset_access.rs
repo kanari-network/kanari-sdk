@@ -503,5 +503,5 @@ fn speculative_dynamic_field_object(
 }
 
 #[cfg(test)]
-#[path = "changeset_access_tests.rs"]
+#[path = "../../tests/unit/changeset_access_tests.rs"]
 mod tests;

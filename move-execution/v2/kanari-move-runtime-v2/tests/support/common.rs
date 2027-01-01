@@ -9,7 +9,7 @@
 //! here instead of copying them into individual test files.
 
 use anyhow::{Context, Result};
-use kanari_move_runtime_v2::changeset::ChangeSet;
+use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
 use kanari_move_runtime_v2::move_runtime::MoveRuntime;
 use kanari_move_runtime_v2::state::StateManager;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
@@ -116,17 +116,21 @@ pub struct Created {
     pub digest: String,
 }
 
+fn flatten_created(id: &str, created: &CreatedObject) -> Created {
+    Created {
+        id: id.to_string(),
+        owner: created.owner,
+        data: created.data.clone(),
+        version: created.version,
+        digest: created.digest(id),
+    }
+}
+
 pub fn find_created(cs: &ChangeSet, pred: impl Fn(&str) -> bool) -> Result<Created> {
     cs.created_objects
         .iter()
         .find(|(_, created)| pred(&created.type_name))
-        .map(|(id, created)| Created {
-            id: id.clone(),
-            owner: created.owner,
-            data: created.data.clone(),
-            version: created.version,
-            digest: created.digest(id),
-        })
+        .map(|(id, created)| flatten_created(id, created))
         .context("expected created object not found")
 }
 
@@ -134,13 +138,7 @@ pub fn find_created_by_id(cs: &ChangeSet, id: &str) -> Result<Created> {
     cs.created_objects
         .iter()
         .find(|(created_id, _)| created_id == id)
-        .map(|(created_id, created)| Created {
-            id: created_id.clone(),
-            owner: created.owner,
-            data: created.data.clone(),
-            version: created.version,
-            digest: created.digest(created_id),
-        })
+        .map(|(created_id, created)| flatten_created(created_id, created))
         .with_context(|| format!("expected object {id} in transaction effects"))
 }
 

@@ -176,15 +176,6 @@ impl StateManager {
 
         Ok(())
     }
-
-    /// Exposes the canonical supply bound check for property tests.
-    pub fn validate_token_supply_bound_for_test(
-        total: u64,
-        wallet: u64,
-        locked: u64,
-    ) -> Result<()> {
-        Self::validate_token_supply_bound("test", total, wallet, locked)
-    }
 }
 
 #[cfg(test)]

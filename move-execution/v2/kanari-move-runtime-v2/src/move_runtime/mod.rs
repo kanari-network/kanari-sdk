@@ -675,14 +675,6 @@ impl MoveRuntime {
         Ok(stored_obj)
     }
 
-    #[cfg(test)]
-    fn validate_declared_object_input_bindings(
-        object_inputs: &[ObjectInput],
-        requirements: &[ObjectParamBindingRequirement],
-    ) -> Result<()> {
-        Self::validate_object_input_bindings(object_inputs, requirements, false)
-    }
-
     fn validate_object_input_bindings(
         object_inputs: &[ObjectInput],
         requirements: &[ObjectParamBindingRequirement],

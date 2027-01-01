@@ -33,7 +33,7 @@ fn non_struct_references_are_not_object_input_candidates() {
 
 #[test]
 fn declared_object_inputs_must_match_reference_param_count() {
-    let err = MoveRuntime::validate_declared_object_input_bindings(
+    let err = MoveRuntime::validate_object_input_bindings(
         &[ObjectInput {
             object_ref: kanari_types::transaction::ObjectRef::new("0x1", 1, "d".to_string()),
             owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner(
@@ -42,6 +42,7 @@ fn declared_object_inputs_must_match_reference_param_count() {
             mutable: true,
         }],
         &[],
+        false,
     )
     .expect_err("count mismatch should fail");
 
@@ -50,7 +51,7 @@ fn declared_object_inputs_must_match_reference_param_count() {
 
 #[test]
 fn declared_object_inputs_must_match_reference_param_mutability() {
-    let err = MoveRuntime::validate_declared_object_input_bindings(
+    let err = MoveRuntime::validate_object_input_bindings(
         &[ObjectInput {
             object_ref: kanari_types::transaction::ObjectRef::new("0x1", 1, "d".to_string()),
             owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner(
@@ -59,6 +60,7 @@ fn declared_object_inputs_must_match_reference_param_mutability() {
             mutable: false,
         }],
         &[ObjectParamBindingRequirement { param_index: 0, mutable: true }],
+        false,
     )
     .expect_err("mutability mismatch should fail");
 
@@ -67,7 +69,7 @@ fn declared_object_inputs_must_match_reference_param_mutability() {
 
 #[test]
 fn mutable_object_input_can_bind_immutable_reference_param() {
-    MoveRuntime::validate_declared_object_input_bindings(
+    MoveRuntime::validate_object_input_bindings(
         &[ObjectInput {
             object_ref: kanari_types::transaction::ObjectRef::new("0x1", 1, "d".to_string()),
             owner: Some(kanari_types::transaction::ObjectOwnerKind::AddressOwner(
@@ -76,19 +78,21 @@ fn mutable_object_input_can_bind_immutable_reference_param() {
             mutable: true,
         }],
         &[ObjectParamBindingRequirement { param_index: 0, mutable: false }],
+        false,
     )
     .expect("mutable input should satisfy immutable reference binding");
 }
 
 #[test]
 fn immutable_object_cannot_bind_mutable_reference_param() {
-    let err = MoveRuntime::validate_declared_object_input_bindings(
+    let err = MoveRuntime::validate_object_input_bindings(
         &[ObjectInput {
             object_ref: kanari_types::transaction::ObjectRef::new("0x1", 1, "d".to_string()),
             owner: Some(kanari_types::transaction::ObjectOwnerKind::Immutable),
             mutable: true,
         }],
         &[ObjectParamBindingRequirement { param_index: 0, mutable: true }],
+        false,
     )
     .expect_err("immutable mutable-ref binding should fail");
 
@@ -134,19 +138,20 @@ fn multiple_object_inputs_validate_in_parameter_order() {
         ObjectParamBindingRequirement { param_index: 1, mutable: false },
     ];
 
-    MoveRuntime::validate_declared_object_input_bindings(&inputs, &requirements)
+    MoveRuntime::validate_object_input_bindings(&inputs, &requirements, false)
         .expect("multiple object inputs should validate in order");
 }
 
 #[test]
 fn object_input_requires_owner_semantics() {
-    let err = MoveRuntime::validate_declared_object_input_bindings(
+    let err = MoveRuntime::validate_object_input_bindings(
         &[ObjectInput {
             object_ref: kanari_types::transaction::ObjectRef::new("0x1", 1, "d".to_string()),
             owner: None,
             mutable: true,
         }],
         &[ObjectParamBindingRequirement { param_index: 0, mutable: true }],
+        false,
     )
     .expect_err("object input without owner semantics should fail");
 

@@ -341,7 +341,10 @@ h1, h2, h3, p { margin-top: 0; }
 
 /* Dark mode */
 .dark { color-scheme: dark; }
-.dark body { --ink: #f7f4eb; --cream: #0d1512; --paper: #17211e; --line: rgba(255,255,255,.18); --muted: rgba(247,244,235,.82); --on-accent: #111b18; --chrome-surface: color-mix(in srgb, var(--paper) 84%, transparent); --noise-dot: color-mix(in srgb, var(--ink) 16%, transparent); }
+.dark body { --ink: #f7f4eb; --cream: #000000; --paper: #090909; --deep-green: #000000; --inverted-text: #f7f4eb; --line: rgba(255,255,255,.16); --muted: rgba(247,244,235,.78); --on-accent: #111b18; --chrome-surface: rgba(9,9,9,.92); --noise-dot: rgba(255,255,255,.12); }
+.dark html,
+.dark body,
+.dark .site-shell { background: #000000; }
 .dark .site-noise { opacity: .11; mix-blend-mode: screen; }
 .dark .site-header { border-color: var(--line); background: var(--chrome-surface); }
 .dark .brand, .dark .site-nav a, .dark .site-footer a { color: var(--ink); }
@@ -915,7 +918,14 @@ html.dark .graph-change-card--mutated > .graph-change-card__top > .graph-change-
 .graph-edge-row__node { min-width: 0; display: grid; gap: 6px; }
 .graph-edge-row__relation { display: flex; align-items: center; justify-content: center; text-align: center; }
 .graph-edge-row__relation span { width: fit-content; padding: 8px 12px; border-radius: 999px; color: var(--on-accent); background: color-mix(in srgb, var(--lime) 24%, transparent); font-size: 11px; font-weight: 950; letter-spacing: .11em; text-transform: uppercase; }
-.checkpoint-effect-strip { margin-top: 18px; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.checkpoint-effect-strip { margin-top: 18px; display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+.checkpoint-effect-card { min-width: 0; }
+.checkpoint-effect-card__head { align-items: flex-start; flex-wrap: wrap; }
+.checkpoint-effect-card__title { min-width: 0; overflow-wrap: anywhere; }
+.checkpoint-effect-card__section strong,
+.checkpoint-effect-card__section .muted-text,
+.checkpoint-effect-card__summary strong,
+.checkpoint-effect-card__summary .muted-text { overflow-wrap: anywhere; word-break: normal; white-space: normal; }
 .checkpoint-effect-card__summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 18px; margin-bottom: 14px; }
 .checkpoint-effect-card__grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 18px; }
 .checkpoint-effect-card__changes { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 14px; }
@@ -1010,7 +1020,12 @@ html.dark .graph-change-card--mutated > .graph-change-card__top > .graph-change-
 .custom-scrollbar::-webkit-scrollbar { width: 10px; height: 10px; }
 .custom-scrollbar::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 999px; background: color-mix(in srgb, var(--lime) 55%, transparent); background-clip: content-box; }
 
-.dark .panel, .dark .nft-card, .dark .route-card, .dark .tx-detail-item, .dark .tx-summary-card, .dark .page-toolbar-panel { background: color-mix(in srgb, var(--ink) 4.5%, transparent); }
+.dark .panel, .dark .nft-card, .dark .route-card, .dark .tx-detail-item, .dark .tx-summary-card, .dark .page-toolbar-panel { background: #090909; }
+.dark .data-row, .dark .module-row, .dark .status-pill, .dark .tag, .dark .search-box, .dark .raw-box,
+.dark .object-json-details summary, .dark .object-graph-details summary,
+.dark .graph-lane, .dark .graph-change-group, .dark .graph-edge-list,
+.dark .checkpoint-effect-card, .dark .graph-ref-card, .dark .graph-change-card,
+.dark .graph-edge-row { background: #0d0d0d; }
 .dark .centauri-map, .dark .centauri-work-card, .dark .centauri-work-lanes, .dark .stability-card, .dark .state-audit-card, .dark .state-root-table { background: color-mix(in srgb, var(--ink) 4.5%, transparent); }
 .dark .stability-card--ok { background: linear-gradient(135deg, color-mix(in srgb, var(--lime) 11%, transparent), color-mix(in srgb, var(--ink) 4.5%, transparent)); }
 .dark .stability-card--warn { background: linear-gradient(135deg, color-mix(in srgb, #fbbf24 11%, transparent), color-mix(in srgb, var(--ink) 4.5%, transparent)); }
@@ -1328,4 +1343,43 @@ html, body { overflow-x: clip; }
   .stat-grid { grid-template-columns: 1fr; }
   .nft-grid { grid-template-columns: 1fr; }
   .explorer-wrap { width: calc(100% - 24px); }
+}
+
+/* Keep dark mode fully black instead of dark green. */
+.dark body,
+.dark .site-shell,
+.dark html { background: #000000; }
+.dark .site-header { background: rgba(9, 9, 9, .94); }
+.dark .panel,
+.dark .nft-card,
+.dark .route-card,
+.dark .tx-detail-item,
+.dark .tx-summary-card,
+.dark .page-toolbar-panel,
+.dark .search-suggestions,
+.dark .explorer-search-panel,
+.dark .modal-card { background: #090909; }
+.dark .data-row,
+.dark .module-row,
+.dark .status-pill,
+.dark .tag,
+.dark .search-box,
+.dark .raw-box,
+.dark .object-json-details summary,
+.dark .object-graph-details summary,
+.dark .graph-lane,
+.dark .graph-change-group,
+.dark .graph-edge-list,
+.dark .checkpoint-effect-card,
+.dark .graph-ref-card,
+.dark .graph-change-card,
+.dark .graph-edge-row,
+.dark .copy-button,
+.dark .pagination-page,
+.dark .pagination-arrow,
+.dark .pagination-size select { background: #0d0d0d; }
+.dark .pagination-page--active {
+  border-color: var(--lime);
+  color: var(--lime);
+  background: #111111;
 }

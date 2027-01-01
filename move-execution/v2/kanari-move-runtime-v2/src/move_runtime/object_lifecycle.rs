@@ -235,7 +235,6 @@ impl MoveRuntime {
     /// [`StateManager::commit_with_raw_changes`] guard used by canonical
     /// commits (pointer/blob pre-check, post-write verification). Must never
     /// be called from consensus/transaction execution.
-    #[allow(dead_code)] // bootstrap/test API; kept crate-private.
     pub(crate) fn seed_stored_object(&self, mut obj: StoredObject) -> Result<()> {
         let store = self.state.store();
         let mut guard =
@@ -247,7 +246,25 @@ impl MoveRuntime {
             ));
         }
         let state = guard.as_mut().expect("standalone state initialized above");
-        state.commit_seeded_object(&mut obj)?;
+        obj.normalize_owner();
+        let id = crate::common::ids::canonical_object_id(&obj.id)
+            .ok_or_else(|| anyhow::anyhow!("invalid object id: {}", obj.id))?;
+        obj.id = id.clone();
+        if let Some(current) =
+            state.store.load::<u64>(&crate::common::keys::object_latest_key(&id))?
+            && obj.version < current
+        {
+            anyhow::bail!(
+                "Refusing to seed older object version for {id}: current={current}, seed={}",
+                obj.version
+            );
+        }
+        let versioned_key = crate::common::keys::object_versioned_key(&id, obj.version);
+        let updates = vec![
+            (versioned_key, bcs::to_bytes(&obj)?),
+            (crate::common::keys::object_latest_key(&id), bcs::to_bytes(&obj.version)?),
+        ];
+        state.commit_with_raw_changes(updates, Vec::new())?;
         drop(guard);
 
         // The object cache fronts the same store; drop it so the seeded object

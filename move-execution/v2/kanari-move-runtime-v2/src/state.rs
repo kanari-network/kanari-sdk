@@ -428,7 +428,6 @@ impl StateManager {
     }
 }
 
-#[allow(dead_code)] // used by bootstrap/test preload path.
 pub(crate) fn default_owner_kind_for_type(
     type_name: &str,
     owner: AccountAddress,

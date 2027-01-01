@@ -34,38 +34,6 @@ impl StateManager {
         self.commit_with_raw_updates(vec![(key, value)])
     }
 
-    /// Commit raw changes (state overlay + caller-owned metadata records).
-    ///
-    /// Seed one exact-version object record through the guarded commit path.
-    /// Used only for fixture/bootstrap preload (not consensus execution).
-    #[allow(dead_code)] // used by bootstrap/test API; kept crate-private.
-    pub(crate) fn commit_seeded_object(
-        &mut self,
-        obj: &mut kanari_storage::object_storage::StoredObject,
-    ) -> Result<()> {
-        obj.normalize_owner();
-        let id = crate::common::ids::canonical_object_id(&obj.id)
-            .ok_or_else(|| anyhow::anyhow!("invalid object id: {}", obj.id))?;
-        obj.id = id.clone();
-        // Never move a latest pointer backwards.
-        if let Some(current) =
-            self.store.load::<u64>(&crate::common::keys::object_latest_key(&id))?
-            && obj.version < current
-        {
-            anyhow::bail!(
-                "Refusing to seed older object version for {id}: current={current}, seed={}",
-                obj.version
-            );
-        }
-        let versioned_key = crate::common::keys::object_versioned_key(&id, obj.version);
-        let blob = bcs::to_bytes(obj)?;
-        let pointer = bcs::to_bytes(&obj.version)?;
-        self.commit_with_raw_changes(
-            vec![(versioned_key, blob), (crate::common::keys::object_latest_key(&id), pointer)],
-            Vec::new(),
-        )
-    }
-
     /// Commit state overlay together with caller-owned metadata/raw records.
     /// StateManager-owned guarded commit (single atomic+synced batch). Callers
     /// must not use this to bypass object changeset validation for runtime

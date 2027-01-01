@@ -584,5 +584,5 @@ impl StateManager {
 }
 
 #[cfg(test)]
-#[path = "objects_tests.rs"]
+#[path = "../../tests/unit/objects_tests.rs"]
 mod tests;

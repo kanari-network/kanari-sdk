@@ -1,20 +1,15 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use kanari_move_runtime_v2::move_runtime::MoveRuntime;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use move_core_types::account_address::AccountAddress;
-use move_package::BuildConfig;
-use std::path::Path;
 use std::sync::Arc;
 
 #[path = "support/move_manifest.rs"]
 mod move_manifest;
 
-fn compile_test_module(package_dir: &Path) -> Result<Vec<u8>> {
-    let package = BuildConfig::default().compile_package(package_dir, &mut Vec::new())?;
-    let unit =
-        package.root_modules().next().context("compiled package should contain a root module")?;
-    Ok(unit.unit.serialize(None))
-}
+#[path = "support/common.rs"]
+mod common;
+use common::compile_test_module;
 
 fn create_test_package() -> Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
@@ -38,7 +33,7 @@ fn create_test_package() -> Result<tempfile::TempDir> {
 #[test]
 fn mutated_module_bytes_never_panic_the_verifier() -> Result<()> {
     let package_dir = create_test_package()?;
-    let baseline = compile_test_module(package_dir.path())?;
+    let (_, baseline) = compile_test_module(package_dir.path())?;
     let sender = AccountAddress::from_hex_literal("0x42")?;
 
     let mut rng: u64 = 0xDEAD_BEEF_1234_5678;

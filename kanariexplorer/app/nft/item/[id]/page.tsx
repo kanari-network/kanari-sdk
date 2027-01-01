@@ -135,7 +135,7 @@ export default function NftItemPage({
                   <span className="mono break-anywhere">
                     {readString(
                       object,
-                      "type_",
+                      "type_name",
                       readString(object, "type", "Unknown"),
                     )}
                   </span>

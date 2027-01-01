@@ -983,9 +983,15 @@ pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> R
                         );
                     }
 
-                    // Produced vertices/checkpoints are not gossiped: peers
-                    // pull them from this node's RPC when they need them.
-                    if block_info.vertex.is_none() {
+                    // Push the produced vertex immediately; pull sync remains a
+                    // recovery path for missed or delayed vertices.
+                    if let Some(vertex) = block_info.vertex.clone() {
+                        if let Err(error) = sync_manager.broadcast_dag_vertex(vertex).await {
+                            tracing::warn!(
+                                "[SYNC] Failed to broadcast local DAG vertex: {error:#}"
+                            );
+                        }
+                    } else {
                         tracing::warn!("No vertex in block_info");
                     }
 

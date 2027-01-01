@@ -291,7 +291,9 @@ export async function callRpc(
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        ...(RPC_AUTH_TOKEN ? { Authorization: `Bearer ${RPC_AUTH_TOKEN}` } : {}),
+        ...(RPC_AUTH_TOKEN
+          ? { Authorization: `Bearer ${RPC_AUTH_TOKEN}` }
+          : {}),
       },
       body: JSON.stringify(body),
     });
@@ -621,7 +623,7 @@ function normalizeObjectInfo(value: unknown) {
   const record = asRecord(value);
   const id = String(record.id ?? record.object_id ?? record.objectId ?? "");
   const type = String(
-    record.type_ ??
+    record.type_name ??
       record.type ??
       record.object_type ??
       record.objectType ??
@@ -631,7 +633,7 @@ function normalizeObjectInfo(value: unknown) {
     ...record,
     id: id || record.id,
     object_id: id || record.object_id,
-    type_: type || record.type_,
+    type_name: type || record.type_name,
     object_type: type || record.object_type,
     data: Array.isArray(record.data) ? record.data : [],
   };

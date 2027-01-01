@@ -16,13 +16,10 @@ use anyhow::{Context, Result};
 use kanari_move_runtime_v2::move_runtime::MoveRuntime;
 use kanari_types::error::KanariUnwrapExt;
 use move_core_types::account_address::AccountAddress;
-use move_core_types::language_storage::ModuleId;
-use move_package::BuildConfig;
-use std::path::Path;
 
 #[path = "support/common.rs"]
 mod common;
-use common::create_test_package_with_deps;
+use common::{compile_test_package, create_test_package_with_deps};
 const TESTER_ADDR: &str = "0x4c";
 const HELPER_MODULE: &str = "helper";
 const DEPENDENT_MODULE: &str = "dependent";
@@ -49,7 +46,7 @@ fn package_publish_accepts_sibling_dependency_in_any_order() -> Result<()> {
         &[],
         &[("helper.move", HELPER_SOURCE), ("dependent.move", DEPENDENT_SOURCE)],
     )?;
-    let modules = compile_test_modules(&package_dir)?;
+    let modules = compile_test_package(&package_dir)?;
 
     for order in [vec![DEPENDENT_MODULE, HELPER_MODULE], vec![HELPER_MODULE, DEPENDENT_MODULE]] {
         let runtime = MoveRuntime::new_with_kanari_natives_in_memory().invariant("init runtime");
@@ -91,7 +88,7 @@ fn package_publish_rejects_dependency_outside_the_package() -> Result<()> {
         &[],
         &[("helper.move", HELPER_SOURCE), ("dependent.move", DEPENDENT_SOURCE)],
     )?;
-    let modules = compile_test_modules(&package_dir)?;
+    let modules = compile_test_package(&package_dir)?;
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory().invariant("init runtime");
     let sender = AccountAddress::from_hex_literal(TESTER_ADDR)?;
 
@@ -124,20 +121,4 @@ fn package_publish_rejects_dependency_outside_the_package() -> Result<()> {
     );
 
     Ok(())
-}
-
-/// Create a Move package with two modules, one depending on the other.
-/// Compile the fixture package and return its root modules.
-fn compile_test_modules(package_dir: &Path) -> Result<Vec<(ModuleId, Vec<u8>)>> {
-    let package = BuildConfig::default().compile_package(package_dir, &mut Vec::new())?;
-    let mut modules = Vec::new();
-    for unit in package.root_modules() {
-        let module = &unit.unit.module;
-        let module_id = module.self_id();
-        let mut bytes = Vec::new();
-        module.serialize(&mut bytes)?;
-        modules.push((module_id, bytes));
-    }
-    anyhow::ensure!(modules.len() == 2, "fixture must compile two modules");
-    Ok(modules)
 }

@@ -26,7 +26,7 @@ use kanari_move_runtime_v2::move_runtime::{EntryFunctionObjectContext, MoveRunti
 use kanari_move_runtime_v2::state::StateManager;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use kanari_types::address::Address as KanariAddress;
-use kanari_types::transaction::{ObjectInput, ObjectOwnerKind};
+use kanari_types::transaction::ObjectInput;
 use move_core_types::account_address::AccountAddress;
 use move_core_types::language_storage::ModuleId;
 use serde_json::Value as JsonValue;
@@ -34,7 +34,10 @@ use std::sync::Arc;
 
 #[path = "support/common.rs"]
 mod common;
-use common::{compile_test_module, create_test_package_with_deps};
+use common::{
+    compile_test_module, create_test_package_with_deps, object_arg,
+    object_input as owned_object_input, shared_object_input,
+};
 
 const TESTER_ADDR: &str = "0x43";
 const TREASURY_CAP_OWNER: &str = KanariAddress::DEV_ADDRESS;
@@ -691,38 +694,4 @@ fn find_created(
             object.type_name.contains(marker) && object.type_name.contains(coin_type_marker)
         })
         .map(|(id, object)| (id.clone(), object.clone()))
-}
-
-/// Owned-object input carrying the current version/digest from `state`.
-fn owned_object_input(state: &StateManager, object_id: &str, mutable: bool) -> Result<ObjectInput> {
-    let object = state
-        .get_object(object_id)?
-        .with_context(|| format!("object {object_id} missing from state"))?;
-    let owner_hex = object.owner.to_hex_literal();
-    Ok(ObjectInput {
-        object_ref: object.object_ref(object_id),
-        owner: Some(ObjectOwnerKind::AddressOwner(owner_hex)),
-        mutable,
-    })
-}
-
-fn shared_object_input(
-    state: &StateManager,
-    object_id: &str,
-    mutable: bool,
-) -> Result<ObjectInput> {
-    let object = state
-        .get_object(object_id)?
-        .with_context(|| format!("shared object {object_id} missing from state"))?;
-    // Shared refs carry `initial_shared_version`, not the latest version, paired
-    // with the digest of the current object state.
-    let mut object_ref = object.object_ref(object_id);
-    if let Some(initial_shared_version) = object.owner_kind.initial_shared_version() {
-        object_ref.version = initial_shared_version;
-    }
-    Ok(ObjectInput { object_ref, owner: Some(object.owner_kind), mutable })
-}
-
-fn object_arg(object_id: &str) -> Result<Vec<u8>> {
-    Ok(AccountAddress::from_hex_literal(object_id)?.to_vec())
 }

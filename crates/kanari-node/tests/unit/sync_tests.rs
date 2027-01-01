@@ -34,6 +34,16 @@ fn sync_request_kinds_bcs_roundtrip() {
             page_limit: 10,
         },
         crate::p2p::SyncRequestKind::DagVerticesThroughRound { round: 4, limit: 5 },
+        crate::p2p::SyncRequestKind::SubmitDagVertex {
+            vertex: kanari_core::DagVertex::new(
+                4,
+                "0x1".to_string(),
+                "kanari-v2-mysticeti".to_string(),
+                vec![],
+                vec![],
+                123,
+            ),
+        },
         crate::p2p::SyncRequestKind::StateSnapshot { height: Some(6) },
         crate::p2p::SyncRequestKind::ObjectSnapshot {
             owner: None,
@@ -52,6 +62,26 @@ fn sync_request_kinds_bcs_roundtrip() {
         let b = bcs::to_bytes(&req).unwrap();
         let _: crate::p2p::SyncRequestMsg = bcs::from_bytes(&b).unwrap();
     }
+}
+
+#[test]
+fn dag_vertex_submission_requires_authority_role() {
+    use crate::sync::security::{SyncSecurityConfig, SyncSecurityState};
+
+    let security = SyncSecurityState::new(SyncSecurityConfig::default());
+    let kind = crate::p2p::SyncRequestKind::SubmitDagVertex {
+        vertex: kanari_core::DagVertex::new(
+            1,
+            "0x1".to_string(),
+            "kanari-v2-mysticeti".to_string(),
+            vec![],
+            vec![],
+            123,
+        ),
+    };
+
+    assert!(!security.is_kind_allowed_for_role("peer", &kind));
+    assert!(security.is_kind_allowed_for_role("authority", &kind));
 }
 
 #[test]

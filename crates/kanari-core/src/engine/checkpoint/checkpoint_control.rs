@@ -5,9 +5,8 @@
 //! This module contains the logic for producing checkpoints, verifying state roots, and managing DAG consensus.
 //! It is used by the blockchain engine to coordinate checkpoint production and validation across authorities in the network.
 use super::{
-    Arc, BTreeMap, Checkpoint, CheckpointInfo, CheckpointProductionInfo, Context,
-    DagProductionPolicy, DagVertex, Result, RwLock, SignedTransaction, ensure,
-    normalize_consensus_authority_id,
+    Arc, BTreeMap, Checkpoint, CheckpointInfo, CheckpointProductionInfo, Context, DagVertex,
+    Result, RwLock, SignedTransaction, ensure, normalize_consensus_authority_id,
 };
 use kanari_types::epoch_state::{EpochCommittee, committee_for_epoch};
 use kanari_types::error::KanariUnwrapExt;
@@ -256,20 +255,6 @@ impl super::BlockchainEngine {
             );
         }
         Ok(())
-    }
-
-    /// Returns the current DAG production policy for this authority.
-    ///
-    /// Kept as a compatibility API for integrations that inspect consensus
-    /// readiness without producing a checkpoint.
-    pub fn dag_production_policy(&self) -> Result<DagProductionPolicy> {
-        let dag_engine = self.dag_engine_instance()?;
-        Ok(dag_engine.production_policy())
-    }
-
-    /// Returns the latest DAG vertices produced by this authority.
-    pub fn latest_own_dag_vertices(&self, limit: usize) -> Result<Vec<DagVertex>> {
-        self.dag_engine_instance()?.latest_own_vertices(limit)
     }
 
     /// Returns DAG vertices up to a target round for synchronization.

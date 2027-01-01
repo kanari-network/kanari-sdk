@@ -13,17 +13,19 @@ use kanari_move_runtime_v2::state::StateManager;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use kanari_types::transaction::{ObjectInput, ObjectOwnerKind, ObjectRef};
 use move_core_types::account_address::AccountAddress;
-use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::ModuleId;
-use move_package::BuildConfig;
 use serde_json::Value as JsonValue;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::tempdir;
 
 #[path = "move_manifest.rs"]
 mod move_manifest;
+
+#[path = "common.rs"]
+mod common;
+use common::{compile_test_module, object_arg};
 
 /// Entry point shared by both Move modules under test.
 const CREATE_HOST_FN: &str = "create_host";
@@ -336,23 +338,6 @@ fn create_test_package(scenario: &DynamicFieldScenario) -> Result<PathBuf> {
     )?;
 
     Ok(package_dir)
-}
-
-fn compile_test_module(package_dir: &Path) -> Result<(ModuleId, Vec<u8>)> {
-    let package = BuildConfig::default().compile_package(package_dir, &mut Vec::new())?;
-    let unit =
-        package.root_modules().next().context("compiled package should contain a root module")?;
-    let module = &unit.unit;
-    let module_id = ModuleId::new(
-        AccountAddress::new(module.address.into_bytes()),
-        Identifier::new(module.name.to_string())?,
-    );
-    Ok((module_id, module.serialize(None)))
-}
-
-fn object_arg(object_id: &str) -> Result<Vec<u8>> {
-    let clean = object_id.strip_prefix("0x").unwrap_or(object_id);
-    hex::decode(clean).context("decode object id argument")
 }
 
 fn host_object_input(

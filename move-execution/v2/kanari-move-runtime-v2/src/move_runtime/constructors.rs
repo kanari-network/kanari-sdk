@@ -496,5 +496,5 @@ impl MoveRuntime {
 }
 
 #[cfg(test)]
-#[path = "constructors_tests.rs"]
+#[path = "../../tests/unit/constructors_tests.rs"]
 mod tests;

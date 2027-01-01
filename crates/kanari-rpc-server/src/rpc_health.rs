@@ -180,18 +180,19 @@ pub(crate) fn merge_prometheus_texts(parts: &[&str]) -> String {
                     continue;
                 }
                 if let Some((cur, type_emitted)) = current.as_mut()
-                    && cur == &name {
-                        if *type_emitted {
-                            // Duplicate TYPE for current family.
-                            dropping = true;
-                            current = None;
-                        } else {
-                            *type_emitted = true;
-                            out.push_str(line);
-                            out.push('\n');
-                        }
-                        continue;
+                    && cur == &name
+                {
+                    if *type_emitted {
+                        // Duplicate TYPE for current family.
+                        dropping = true;
+                        current = None;
+                    } else {
+                        *type_emitted = true;
+                        out.push_str(line);
+                        out.push('\n');
                     }
+                    continue;
+                }
                 if seen.contains(&name) {
                     // Duplicate family (already emitted earlier): drop.
                     dropping = true;

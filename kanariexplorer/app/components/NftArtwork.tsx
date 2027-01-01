@@ -120,7 +120,7 @@ function readBcsOptionString(
 
 function isKanariPet(value: unknown): boolean {
   const record = asRecord(value);
-  const type = readString(record, "type", readString(record, "type_", ""));
+  const type = readString(record, "type_name", readString(record, "type", ""));
   return type.endsWith("::pet::KanariPet");
 }
 
@@ -170,7 +170,7 @@ function parseKanariPetBcs(value: unknown): NftMetadata | null {
 /** Parses the current `kanari_system::krc_721::Nft` object layout. */
 function parseKrc721Bcs(value: unknown): NftMetadata | null {
   const record = asRecord(value);
-  const type = readString(record, "type", readString(record, "type_", ""));
+  const type = readString(record, "type_name", readString(record, "type", ""));
   if (!type.endsWith("::krc_721::Nft") || !isByteArray(record.data))
     return null;
 

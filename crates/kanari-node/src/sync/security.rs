@@ -100,6 +100,7 @@ impl SyncSecurityState {
                 !self.cfg.submit_requires_authority || role == "authority"
             }
             SyncRequestKind::SubmitCheckpointSignatures { .. } => role == "authority",
+            SyncRequestKind::SubmitDagVertex { .. } => role == "authority",
             SyncRequestKind::SecurityPolicy => role == "authority",
             SyncRequestKind::BlockHeight
             | SyncRequestKind::FullBlock { .. }
@@ -119,6 +120,7 @@ impl SyncSecurityState {
         match kind {
             SyncRequestKind::SubmitTransaction { .. } => "submit_tx",
             SyncRequestKind::SubmitCheckpointSignatures { .. } => "heavy",
+            SyncRequestKind::SubmitDagVertex { .. } => "heavy",
             SyncRequestKind::SecurityPolicy => "normal",
             SyncRequestKind::ObjectSnapshot { .. }
             | SyncRequestKind::ObjectSnapshotArtifactManifest { .. }

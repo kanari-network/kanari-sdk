@@ -123,7 +123,7 @@ function summarizeObjectChange(change: unknown) {
     objectType: readString(
       record,
       "object_type",
-      readString(record, "type_", "-"),
+      readString(record, "type_name", "-"),
     ),
   };
 }

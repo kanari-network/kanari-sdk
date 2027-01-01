@@ -217,7 +217,11 @@ function GraphChangeCard({ value }: { value: unknown }) {
     : null;
   const owner = readOwnerLabel(record);
   const previousOwner = readOwnerLabel({ owner: record.previous_owner });
-  const typeName = readString(record, "type_", readString(record, "type", ""));
+  const typeName = readString(
+    record,
+    "type_name",
+    readString(record, "type", ""),
+  );
   const previousVersion = readString(record, "previous_version", "");
   const changeType = readChangeType(record);
   const shortType = shortMoveType(typeName);

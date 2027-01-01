@@ -88,6 +88,18 @@ impl SyncManager {
     fn peer_caps_guard(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, PeerCaps>> {
         self.peer_caps.lock().unwrap_or_else(|e| e.into_inner())
     }
+    async fn broadcast_sync_request(
+        &self,
+        kind: SyncRequestKind,
+        limit: usize,
+    ) -> Vec<(libp2p_identity::PeerId, anyhow::Result<SyncResponseKind>)> {
+        let mut responses = Vec::new();
+        for peer in self.ranked_sync_peers().into_iter().take(limit) {
+            let response = self.request_sync_from_peer(peer, kind.clone()).await;
+            responses.push((peer, response));
+        }
+        responses
+    }
     fn now_ms() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -331,14 +343,14 @@ impl SyncManager {
             checkpoint_hash: block.hash.clone(),
             signatures: block.signatures.clone(),
         };
-        for peer in self.ranked_sync_peers().into_iter().take(16) {
-            match self
-                .request_sync_from_peer(
-                    peer,
-                    SyncRequestKind::SubmitCheckpointSignatures { bundle: bundle.clone() },
-                )
-                .await
-            {
+        for (peer, response) in self
+            .broadcast_sync_request(
+                SyncRequestKind::SubmitCheckpointSignatures { bundle: bundle.clone() },
+                16,
+            )
+            .await
+        {
+            match response {
                 Ok(SyncResponseKind::SubmitCheckpointSignaturesAck { accepted: true, .. }) => {}
                 Ok(SyncResponseKind::SubmitCheckpointSignaturesAck { accepted: false, error }) => {
                     warn!(
@@ -876,6 +888,61 @@ impl SyncManager {
         }
     }
 
+    pub async fn broadcast_dag_vertex(&self, vertex: kanari_core::DagVertex) -> anyhow::Result<()> {
+        let mut accepted = 0usize;
+        let mut rejected = 0usize;
+        for (peer, response) in self
+            .broadcast_sync_request(SyncRequestKind::SubmitDagVertex { vertex: vertex.clone() }, 16)
+            .await
+        {
+            match response {
+                Ok(SyncResponseKind::SubmitDagVertexAck { accepted: true, .. }) => {
+                    accepted = accepted.saturating_add(1);
+                }
+                Ok(SyncResponseKind::SubmitDagVertexAck { accepted: false, error }) => {
+                    rejected = rejected.saturating_add(1);
+                    warn!(
+                        "[SYNC] DAG vertex push rejected by {} round={} err={}",
+                        peer,
+                        vertex.round,
+                        error.unwrap_or_else(|| "unknown".to_string())
+                    );
+                }
+                Ok(other) => {
+                    rejected = rejected.saturating_add(1);
+                    warn!(
+                        "[SYNC] unexpected DAG vertex ack from {} round={} {:?}",
+                        peer,
+                        vertex.round,
+                        std::mem::discriminant(&other)
+                    );
+                }
+                Err(error) => {
+                    rejected = rejected.saturating_add(1);
+                    warn!(
+                        "[SYNC] DAG vertex push failed to {} round={} err={error:#}",
+                        peer, vertex.round
+                    );
+                }
+            }
+        }
+        if accepted > 0 {
+            metrics::counter(
+                "kanari_node_sync_dag_vertex_push_accepted_total",
+                "DAG vertices accepted by remote authorities",
+            )
+            .inc_by(accepted as u64);
+        }
+        if rejected > 0 {
+            metrics::counter(
+                "kanari_node_sync_dag_vertex_push_rejected_total",
+                "DAG vertices rejected or failed by remote authorities",
+            )
+            .inc_by(rejected as u64);
+        }
+        Ok(())
+    }
+
     async fn request_sync(&self, kind: SyncRequestKind) -> anyhow::Result<SyncResponseKind> {
         let peer = self.select_sync_peer()?;
         self.request_sync_from_peer(peer, kind).await
@@ -1240,6 +1307,38 @@ impl SyncManager {
                                 Err(e) => SyncResponseKind::SubmitCheckpointSignaturesAck {
                                     accepted: false,
                                     error: Some(e.to_string()),
+                                },
+                            }
+                        }
+                    }
+                    SyncRequestKind::SubmitDagVertex { vertex } => {
+                        let peer_s = peer.to_string();
+                        if !self.peer_authorities.contains_key(&peer_s) {
+                            self.sec_metric("unauthorized_submit");
+                            warn!(security_event = "dag_vertex_submit_unauthorized_peer", peer = %peer_s, "Rejected SubmitDagVertex from unmapped peer");
+                            SyncResponseKind::SubmitDagVertexAck {
+                                accepted: false,
+                                error: Some("unauthorized peer".to_string()),
+                            }
+                        } else if vertex.transactions.len() > 4096 {
+                            SyncResponseKind::SubmitDagVertexAck {
+                                accepted: false,
+                                error: Some("invalid DAG vertex payload".to_string()),
+                            }
+                        } else {
+                            match self
+                                .run_engine_blocking(move |engine| {
+                                    engine.add_network_dag_vertex(vertex)
+                                })
+                                .await
+                            {
+                                Ok(_) => SyncResponseKind::SubmitDagVertexAck {
+                                    accepted: true,
+                                    error: None,
+                                },
+                                Err(error) => SyncResponseKind::SubmitDagVertexAck {
+                                    accepted: false,
+                                    error: Some(error.to_string()),
                                 },
                             }
                         }
