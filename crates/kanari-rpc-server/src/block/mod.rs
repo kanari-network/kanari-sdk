@@ -99,42 +99,6 @@ pub async fn handle_get_full_block(state: &RpcServerState, request: &RpcRequest)
     }
 }
 
-/// Request for `kanari_getDagVerticesThroughRound`.
-#[derive(serde::Deserialize)]
-struct GetDagVerticesRequest {
-    round: u64,
-    #[serde(default)]
-    limit: Option<usize>,
-}
-
-/// Handle DAG vertex pull request (authority pull-sync).
-pub async fn handle_get_dag_vertices_through_round(
-    state: &RpcServerState,
-    request: &RpcRequest,
-) -> RpcResponse {
-    let params: GetDagVerticesRequest = match serde_json::from_value(request.params.clone()) {
-        Ok(params) => params,
-        Err(error) => return invalid_params_response(request.id, error.to_string()),
-    };
-    // Server-side bound regardless of the caller's ask.
-    let limit = params.limit.unwrap_or(64).clamp(1, 256);
-    let engine = state.engine.clone();
-    let round = params.round;
-    let result = tokio::task::spawn_blocking(move || {
-        engine.dag_vertices_through_round_for_sync(round, limit)
-    })
-    .await;
-    match result {
-        Ok(Ok(vertices)) => respond_with_serialize(request.id, vertices),
-        Ok(Err(error)) => {
-            internal_error_response(request.id, format!("Failed to read DAG vertices: {error:#}"))
-        }
-        Err(error) => {
-            internal_error_response(request.id, format!("DAG vertex read failed: {error}"))
-        }
-    }
-}
-
 /// Handle get block height request
 pub async fn handle_get_block_height(state: &RpcServerState, request: &RpcRequest) -> RpcResponse {
     let stats = match state.engine.try_get_stats() {

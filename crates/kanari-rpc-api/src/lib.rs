@@ -170,15 +170,6 @@ pub mod methods {
     )]
     pub const GET_FULL_BLOCK: &str = "kanari_getFullBlock";
     #[open_rpc_method(
-        summary = "Get DAG vertices through round",
-        description = "Returns this node's DAG vertices up to and including the given round, for pull-based sync between authority nodes.",
-        params = [("request", "Round and limit.", true, schema_object())],
-        result = ("vertices", "DAG vertices payload.", schema_array(schema_object())),
-        errors = [self::err_invalid_params(), self::err_internal_error()],
-        tags = ["block"]
-    )]
-    pub const GET_DAG_VERTICES_THROUGH_ROUND: &str = "kanari_getDagVerticesThroughRound";
-    #[open_rpc_method(
         summary = "Get current block height",
         description = "Returns the latest committed block height.",
         params = [],
@@ -324,7 +315,7 @@ pub mod methods {
     pub const HEALTH: &str = "kanari_health";
     #[open_rpc_method(
         summary = "Get active gas model",
-        description = "Returns the active gas policy and both requested and effective default gas prices.",
+        description = "Returns the active gas policy, requested and effective default gas prices, and the raw-gas fee divisor.",
         params = [],
         result = ("gas", "Active gas policy metadata.", schema_object()),
         errors = [self::err_invalid_params(), self::err_internal_error()],

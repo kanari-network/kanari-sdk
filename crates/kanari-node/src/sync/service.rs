@@ -1,11 +1,14 @@
+use crate::p2p::protocol::MAX_DAG_SYNC_RESPONSE_BYTES;
 use crate::p2p::{
     CheckpointArtifactItem, CheckpointArtifactManifest, ObjectSnapshotArtifactManifest,
     ObjectSnapshotData, StateSnapshotData, SyncRequestKind, SyncRequestMsg, SyncResponseKind,
     SyncResponseMsg,
 };
 use anyhow::anyhow;
-use kanari_core::{BlockchainEngine, Checkpoint, decode_hex_exact};
+use futures::future::join_all;
+use kanari_core::{BlockchainEngine, Checkpoint, DagVertex, DagVertexReference, decode_hex_exact};
 use kanari_rpc_api::FullBlockData;
+use kanari_types::protocol::MAX_DAG_VERTEX_TRANSACTIONS;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,6 +24,10 @@ const PULL_TICK_INTERVAL: Duration = Duration::from_millis(500);
 const SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_INFLIGHT_SYNC_REQUESTS: usize = 32;
 const MAX_SYNC_RETRIES: usize = 3;
+const MAX_DAG_PARENT_REFERENCES: usize = 16;
+const MAX_DAG_PARENT_ROUNDS_PER_TICK: usize = 4;
+const MAX_DAG_PARENT_SYNC_PEERS: usize = 4;
+const MAX_DAG_PARENT_ROUND_WINDOW: usize = 16;
 
 #[derive(Debug, Clone, Default)]
 struct PeerCaps {
@@ -265,6 +272,65 @@ impl SyncManager {
         }
         let mut any_accepted = 0usize;
         let mut any_rejected = 0usize;
+
+        let missing_references = self
+            .run_engine_blocking(move |engine| {
+                engine.dag_missing_parent_references_for_sync(MAX_DAG_PARENT_REFERENCES)
+            })
+            .await;
+        match missing_references {
+            Ok(references) if !references.is_empty() => {
+                let requests = peers
+                    .iter()
+                    .take(MAX_DAG_PARENT_SYNC_PEERS)
+                    .map(|peer| {
+                        let peer = *peer;
+                        let references = references.clone();
+                        async move {
+                            let response = self
+                                .pull_missing_dag_vertices_from_peer(peer, references)
+                                .await;
+                            (peer, response)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let mut vertices = Vec::new();
+                for (peer, response) in join_all(requests).await {
+                    match response {
+                        Ok(mut found) => {
+                            vertices.append(&mut found);
+                        }
+                        Err(error) => {
+                            debug!(
+                                "[PULL] Missing DAG parent lookup failed from {peer}: {error:#}"
+                            );
+                        }
+                    }
+                }
+                if !vertices.is_empty() {
+                    vertices.sort_by(|left, right| {
+                        left.round
+                            .cmp(&right.round)
+                            .then_with(|| left.author.cmp(&right.author))
+                            .then_with(|| left.id.cmp(&right.id))
+                    });
+                    match self.import_pulled_dag_vertices(vertices, "targeted").await {
+                        Ok((accepted, rejected)) => {
+                            any_accepted += accepted;
+                            any_rejected += rejected;
+                        }
+                        Err(error) => {
+                            warn!("[PULL] Failed to import requested DAG parents: {error:#}");
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!("[PULL] Failed to inspect missing DAG parents: {error:#}");
+            }
+        }
+
         for peer in peers.into_iter().take(2) {
             let vertices = match self
                 .request_sync_from_peer(
@@ -293,23 +359,15 @@ impl SyncManager {
             if vertices.is_empty() {
                 continue;
             }
-            let (accepted, rejected) = self
-                .run_engine_blocking(move |engine| {
-                    let mut n = 0usize;
-                    let mut rej = 0usize;
-                    for v in vertices {
-                        match engine.add_network_dag_vertex(v) {
-                            Ok(true) => n += 1,
-                            Ok(false) => {}
-                            Err(_) => rej += 1,
-                        }
-                    }
-                    Ok((n, rej))
-                })
-                .await
-                .unwrap_or((0, 0));
-            any_accepted += accepted;
-            any_rejected += rejected;
+            match self.import_pulled_dag_vertices(vertices, "range").await {
+                Ok((accepted, rejected)) => {
+                    any_accepted += accepted;
+                    any_rejected += rejected;
+                }
+                Err(error) => {
+                    warn!("[PULL] Failed to import DAG vertices from {peer}: {error:#}");
+                }
+            }
         }
         if any_accepted > 0 {
             metrics::counter(
@@ -328,6 +386,101 @@ impl SyncManager {
         if any_accepted > 0 || any_rejected > 0 {
             info!("[PULL] Imported DAG vertices accepted={any_accepted} rejected={any_rejected}");
         }
+    }
+
+    async fn pull_missing_dag_vertices_from_peer(
+        &self,
+        peer: libp2p_identity::PeerId,
+        references: Vec<DagVertexReference>,
+    ) -> anyhow::Result<Vec<DagVertex>> {
+        let primary_result = self
+            .request_sync_from_peer(
+                peer,
+                SyncRequestKind::DagVerticesByReferences { references: references.clone() },
+            )
+            .await;
+        match primary_result {
+            Ok(SyncResponseKind::DagVerticesByReferences(vertices)) => return Ok(vertices),
+            Ok(SyncResponseKind::Error(error)) => {
+                debug!("[PULL] Peer {peer} rejected optional DAG parent lookup: {error}");
+            }
+            Ok(other) => {
+                debug!(
+                    "[PULL] Peer {peer} returned an unexpected optional DAG parent response: {:?}",
+                    std::mem::discriminant(&other)
+                );
+            }
+            Err(error) => {
+                debug!("[PULL] Optional DAG parent lookup failed from {peer}: {error:#}");
+            }
+        }
+
+        let rounds = references
+            .iter()
+            .map(|(_, round, _)| *round)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .take(MAX_DAG_PARENT_ROUNDS_PER_TICK);
+        let mut fallback_vertices = Vec::new();
+        for round in rounds {
+            match self
+                .request_sync_from_peer(
+                    peer,
+                    SyncRequestKind::DagVerticesThroughRound {
+                        round,
+                        limit: MAX_DAG_PARENT_ROUND_WINDOW,
+                    },
+                )
+                .await
+            {
+                Ok(SyncResponseKind::DagVerticesThroughRound(mut vertices)) => {
+                    fallback_vertices.append(&mut vertices);
+                }
+                Ok(SyncResponseKind::Error(error)) => {
+                    debug!("[PULL] DAG parent round fallback {round} rejected by {peer}: {error}");
+                }
+                Ok(other) => {
+                    debug!(
+                        "[PULL] Unexpected DAG parent round fallback response from {peer}: {:?}",
+                        std::mem::discriminant(&other)
+                    );
+                }
+                Err(error) => {
+                    debug!(
+                        "[PULL] DAG parent round fallback {round} failed from {peer}: {error:#}"
+                    );
+                }
+            }
+        }
+        if fallback_vertices.is_empty() {
+            anyhow::bail!("peer does not provide requested DAG parents")
+        }
+        Ok(fallback_vertices)
+    }
+
+    async fn import_pulled_dag_vertices(
+        &self,
+        vertices: Vec<DagVertex>,
+        source: &'static str,
+    ) -> anyhow::Result<(usize, usize)> {
+        self.run_engine_blocking(move |engine| {
+            let mut accepted = 0usize;
+            let mut rejected = 0usize;
+            for vertex in vertices {
+                let id = hex::encode(vertex.id);
+                let round = vertex.round;
+                match engine.add_network_dag_vertex(vertex) {
+                    Ok(true) => accepted += 1,
+                    Ok(false) => {}
+                    Err(error) => {
+                        warn!("[PULL] Rejected {source} DAG vertex {id} round {round}: {error:#}");
+                        rejected += 1;
+                    }
+                }
+            }
+            Ok((accepted, rejected))
+        })
+        .await
     }
 
     async fn broadcast_local_checkpoint_signatures(&self) {
@@ -837,8 +990,12 @@ impl SyncManager {
             })
             .collect();
         candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let authorities_only = self.security.sync_requires_authority();
         let mut out = Vec::new();
         for (peer_id, _score) in candidates {
+            if authorities_only && !self.peer_authorities.contains_key(&peer_id) {
+                continue;
+            }
             if health.is_backed_off(&peer_id, now) {
                 continue;
             }
@@ -1105,7 +1262,32 @@ impl SyncManager {
                             // into a single response.
                             let limit = limit.clamp(1, 1024);
                             Ok(SyncResponseKind::DagVerticesThroughRound(
-                                engine.dag_vertices_through_round_for_sync(round, limit)?,
+                                engine.dag_vertices_through_round_for_sync_bounded(
+                                    round,
+                                    limit,
+                                    MAX_DAG_SYNC_RESPONSE_BYTES,
+                                )?,
+                            ))
+                        })
+                        .await
+                        .unwrap_or_else(|e| SyncResponseKind::Error(e.to_string())),
+                    SyncRequestKind::DagVerticesByReferences { references } => self
+                        .run_engine_blocking(move |engine| {
+                            if references.len() > MAX_DAG_PARENT_REFERENCES
+                                || references.iter().any(|(authority, round, _)| {
+                                    authority.len() > 128 || *round == 0
+                                })
+                            {
+                                return Ok(SyncResponseKind::Error(
+                                    "invalid DAG parent reference request".to_string(),
+                                ));
+                            }
+                            Ok(SyncResponseKind::DagVerticesByReferences(
+                                engine.dag_vertices_for_references_for_sync_bounded(
+                                    &references,
+                                    MAX_DAG_PARENT_REFERENCES,
+                                    MAX_DAG_SYNC_RESPONSE_BYTES,
+                                )?,
                             ))
                         })
                         .await
@@ -1320,7 +1502,7 @@ impl SyncManager {
                                 accepted: false,
                                 error: Some("unauthorized peer".to_string()),
                             }
-                        } else if vertex.transactions.len() > 4096 {
+                        } else if vertex.transactions.len() > MAX_DAG_VERTEX_TRANSACTIONS {
                             SyncResponseKind::SubmitDagVertexAck {
                                 accepted: false,
                                 error: Some("invalid DAG vertex payload".to_string()),

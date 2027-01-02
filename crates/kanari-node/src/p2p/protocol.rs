@@ -1,8 +1,12 @@
 use futures::prelude::*;
-use kanari_core::DagVertex;
+use kanari_core::{DagVertex, DagVertexReference};
 use kanari_rpc_api::FullBlockData;
 use libp2p_identity::PeerId;
 use serde::{Deserialize, Serialize};
+
+pub const MAX_SYNC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Leave headroom for the sync response envelope and BCS collection metadata.
+pub const MAX_DAG_SYNC_RESPONSE_BYTES: usize = 15 * 1024 * 1024;
 
 fn default_sync_protocol_version() -> u16 {
     SYNC_PROTOCOL_VERSION
@@ -68,6 +72,10 @@ pub enum SyncRequestKind {
     },
     /// Exchange the active security-policy fingerprint with authority peers.
     SecurityPolicy,
+    /// Optional extension, appended so existing BCS enum discriminants stay stable.
+    DagVerticesByReferences {
+        references: Vec<DagVertexReference>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,11 +153,24 @@ pub enum SyncResponseKind {
     DagVerticesThroughRound(Vec<DagVertex>),
     StateSnapshot(Option<StateSnapshotData>),
     ObjectSnapshot(ObjectSnapshotData),
-    SubmitTransactionAck { accepted: bool, error: Option<String> },
-    SubmitCheckpointSignaturesAck { accepted: bool, error: Option<String> },
-    SubmitDagVertexAck { accepted: bool, error: Option<String> },
-    SecurityPolicy { digest: String },
+    SubmitTransactionAck {
+        accepted: bool,
+        error: Option<String>,
+    },
+    SubmitCheckpointSignaturesAck {
+        accepted: bool,
+        error: Option<String>,
+    },
+    SubmitDagVertexAck {
+        accepted: bool,
+        error: Option<String>,
+    },
+    SecurityPolicy {
+        digest: String,
+    },
     Error(String),
+    /// Optional extension, appended so existing BCS enum discriminants stay stable.
+    DagVerticesByReferences(Vec<DagVertex>),
 }
 
 /// Dedicated request-response codec for node state sync (BCS framed by EOF).
@@ -161,7 +182,10 @@ pub struct SyncCodec {
 
 impl Default for SyncCodec {
     fn default() -> Self {
-        Self { request_size_maximum: 2 * 1024 * 1024, response_size_maximum: 16 * 1024 * 1024 }
+        Self {
+            request_size_maximum: 2 * 1024 * 1024,
+            response_size_maximum: MAX_SYNC_RESPONSE_BYTES as u64,
+        }
     }
 }
 
@@ -221,11 +245,53 @@ impl libp2p_request_response::Codec for SyncCodec {
     where
         T: futures::AsyncWrite + Unpin + Send,
     {
+        let response_size = bcs::serialized_size(&resp)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let response_size = u64::try_from(response_size)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        if response_size > self.response_size_maximum {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "sync response is {response_size} bytes, exceeds limit {}",
+                    self.response_size_maximum
+                ),
+            ));
+        }
         let data = bcs::to_bytes(&resp)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         io.write_all(&data).await?;
         io.close().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sync_codec_rejects_oversized_response_before_writing() {
+        let mut codec = SyncCodec { request_size_maximum: 1, response_size_maximum: 1 };
+        let mut output = futures::io::Cursor::new(Vec::new());
+        let response = SyncResponseMsg {
+            protocol_version: SYNC_PROTOCOL_VERSION,
+            request_id: 1,
+            requester_peer_id: "peer".to_string(),
+            kind: SyncResponseKind::SecurityPolicy { digest: "0".repeat(64) },
+        };
+
+        let error = libp2p_request_response::Codec::write_response(
+            &mut codec,
+            &sync_protocol(),
+            &mut output,
+            response,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(output.into_inner().is_empty());
     }
 }
 

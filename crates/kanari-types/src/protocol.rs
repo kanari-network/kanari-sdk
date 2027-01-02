@@ -27,10 +27,10 @@ pub const STATE_SNAPSHOT_FORMAT_VERSION: u32 = 2;
 // Transaction and DAG bounds
 // ---------------------------------------------------------------------------
 
-/// Keeps a DAG vertex comfortably below the node's bounded gossip frame limit.
-pub const MAX_DAG_VERTEX_TRANSACTIONS: usize = 512;
-/// Vertex JSON/hex encoding can approach 2x the BCS transaction bytes.
-pub const MAX_DAG_VERTEX_TRANSACTION_BYTES: usize = 350 * 1024;
+/// Bounds the count independently of the aggregate byte limit.
+pub const MAX_DAG_VERTEX_TRANSACTIONS: usize = 1024;
+/// Keeps DAG vertices below the bounded request-response payload size.
+pub const MAX_DAG_VERTEX_TRANSACTION_BYTES: usize = 768 * 1024;
 pub const DEFAULT_MAX_DAG_VERTEX_TXS_PER_HOT_OBJECT: usize = 64;
 pub const DEFAULT_MAX_OWNED_FAST_CHECKPOINT_TRANSACTIONS: usize = 100_000;
 

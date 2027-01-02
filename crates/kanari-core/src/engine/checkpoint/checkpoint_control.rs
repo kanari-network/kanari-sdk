@@ -6,7 +6,8 @@
 //! It is used by the blockchain engine to coordinate checkpoint production and validation across authorities in the network.
 use super::{
     Arc, BTreeMap, Checkpoint, CheckpointInfo, CheckpointProductionInfo, Context, DagVertex,
-    Result, RwLock, SignedTransaction, ensure, normalize_consensus_authority_id,
+    DagVertexReference, Result, RwLock, SignedTransaction, ensure,
+    normalize_consensus_authority_id,
 };
 use kanari_types::epoch_state::{EpochCommittee, committee_for_epoch};
 use kanari_types::error::KanariUnwrapExt;
@@ -264,6 +265,48 @@ impl super::BlockchainEngine {
         limit: usize,
     ) -> Result<Vec<DagVertex>> {
         self.dag_engine_instance()?.vertices_through_round_for_sync(target_round, limit)
+    }
+
+    /// Returns a byte-bounded DAG vertex slice for network synchronization.
+    pub fn dag_vertices_through_round_for_sync_bounded(
+        &self,
+        target_round: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<DagVertex>> {
+        self.dag_engine_instance()?.vertices_through_round_for_sync_bounded(
+            target_round,
+            limit,
+            max_bytes,
+        )
+    }
+
+    /// Returns parent references currently blocking pending DAG vertices.
+    pub fn dag_missing_parent_references_for_sync(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<DagVertexReference>> {
+        self.dag_engine_instance()?.missing_parent_references_for_sync(limit)
+    }
+
+    /// Returns locally stored DAG vertices matching exact references.
+    pub fn dag_vertices_for_references_for_sync(
+        &self,
+        references: &[DagVertexReference],
+        limit: usize,
+    ) -> Result<Vec<DagVertex>> {
+        self.dag_engine_instance()?.vertices_for_references_for_sync(references, limit)
+    }
+
+    /// Returns exact DAG references within a network response byte budget.
+    pub fn dag_vertices_for_references_for_sync_bounded(
+        &self,
+        references: &[DagVertexReference],
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<DagVertex>> {
+        self.dag_engine_instance()?
+            .vertices_for_references_for_sync_bounded(references, limit, max_bytes)
     }
 
     /// Adds a vertex received from the network to the DAG engine.

@@ -332,6 +332,96 @@ fn test_add_network_vertex_accepts_valid_remote_vertex() {
 }
 
 #[test]
+fn dag_proposals_respect_transaction_count_and_byte_limits() {
+    let (_engine, dag_engine, _) = build_test_dag_engine(vec!["auth1".to_string()], "auth1");
+    let transaction = signed_transfer_with_dummy_digest();
+    let transactions = vec![transaction; MAX_DAG_VERTEX_TRANSACTIONS + 1];
+
+    let mut state = lock_write(&dag_engine.state);
+    let block = state.mysticeti.propose_block(&transactions, 123).unwrap().unwrap();
+
+    assert_eq!(block.transactions.len(), MAX_DAG_VERTEX_TRANSACTIONS);
+    let transaction_bytes = block
+        .transactions
+        .iter()
+        .map(|transaction| bcs::serialized_size(transaction).unwrap())
+        .sum::<usize>();
+    assert!(transaction_bytes <= MAX_DAG_VERTEX_TRANSACTION_BYTES);
+}
+
+#[test]
+fn dag_sync_finds_missing_parent_references() {
+    let (_engine, dag_engine, remote_key) =
+        build_test_dag_engine(vec!["auth1".to_string(), "auth2".to_string()], "auth1");
+    let vertex = signed_network_vertex(
+        "auth2",
+        &remote_key,
+        2,
+        vec![("auth1".to_string(), 1, [1; 32]), ("auth2".to_string(), 1, [2; 32])],
+    );
+    let mut expected = vertex.parents.clone();
+    expected.sort();
+    expected.dedup();
+
+    dag_engine.add_network_vertex(vertex).unwrap();
+
+    assert_eq!(dag_engine.missing_parent_references_for_sync(8).unwrap(), expected);
+    assert_eq!(dag_engine.missing_parent_references_for_sync(1).unwrap(), expected[..1]);
+}
+
+#[test]
+fn dag_sync_serves_only_exact_stored_parent_references() {
+    let (_engine, dag_engine, remote_key) =
+        build_test_dag_engine(vec!["auth1".to_string(), "auth2".to_string()], "auth1");
+    let vertex = signed_network_vertex("auth2", &remote_key, 1, vec![]);
+    let reference = (vertex.author.clone(), vertex.round, vertex.id);
+    let wrong_reference = (vertex.author.clone(), vertex.round, [0; 32]);
+    dag_engine.add_network_vertex(vertex.clone()).unwrap();
+    let pending_vertex = signed_network_vertex(
+        "auth2",
+        &remote_key,
+        2,
+        vec![("auth1".to_string(), 1, [1; 32]), ("auth2".to_string(), 1, [2; 32])],
+    );
+    let pending_reference =
+        (pending_vertex.author.clone(), pending_vertex.round, pending_vertex.id);
+    let pending_id = pending_reference.2;
+    dag_engine.add_network_vertex(pending_vertex).unwrap();
+
+    let references = vec![reference, wrong_reference, pending_reference];
+    let found = dag_engine.vertices_for_references_for_sync(&references, 3).unwrap();
+
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().any(|found| found.id == vertex.id));
+    assert!(found.iter().any(|found| found.id == pending_id));
+
+    let byte_budget = bcs::serialized_size(&found[0]).unwrap();
+    let bounded =
+        dag_engine.vertices_for_references_for_sync_bounded(&references, 3, byte_budget).unwrap();
+    let bounded_bytes =
+        bounded.iter().map(|vertex| bcs::serialized_size(vertex).unwrap()).sum::<usize>();
+    assert!(bounded_bytes <= byte_budget);
+}
+
+#[test]
+fn dag_sync_range_respects_serialized_byte_budget() {
+    let (_engine, dag_engine, _) = build_test_dag_engine(vec!["auth1".to_string()], "auth1");
+    for _ in 0..4 {
+        dag_engine.produce_vertex().unwrap();
+    }
+
+    let vertices = dag_engine.vertices_through_round_for_sync(u64::MAX, 4).unwrap();
+    let byte_budget = bcs::serialized_size(vertices.last().unwrap()).unwrap();
+    let bounded =
+        dag_engine.vertices_through_round_for_sync_bounded(u64::MAX, 4, byte_budget).unwrap();
+    let bounded_bytes =
+        bounded.iter().map(|vertex| bcs::serialized_size(vertex).unwrap()).sum::<usize>();
+
+    assert!(bounded_bytes <= byte_budget);
+    assert!(bounded.len() < vertices.len());
+}
+
+#[test]
 fn test_add_network_vertex_rejects_invalid_signature() {
     let (engine, dag_engine, _remote_key) =
         build_test_dag_engine(vec!["auth1".to_string(), "auth2".to_string()], "auth1");

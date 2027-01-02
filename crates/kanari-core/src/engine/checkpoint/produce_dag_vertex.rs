@@ -64,13 +64,16 @@ use super::{BlockchainEngine, DAG_CHAIN_ID, DAG_CLEANUP_INTERVAL_SECS, NANOS_PER
 /// parent vertex author and its 32-byte digest. This allows the receiving node
 /// to reconstruct full mysticeti `BlockReference`s when feeding the vertex
 /// into mysticeti's DAG storage.
+pub type DagVertexReference = (String, u64, [u8; 32]);
+const MAX_SYNC_MISSING_PARENT_REFERENCES: usize = 256;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DagVertex {
     pub id: [u8; 32],
     pub round: u64,
     pub author: String,
     pub chain_id: String,
-    pub parents: Vec<(String, u64, [u8; 32])>,
+    pub parents: Vec<DagVertexReference>,
     pub transactions: Arc<[SignedTransaction]>,
     pub timestamp: u64,
     pub signature: Vec<u8>,
@@ -117,6 +120,10 @@ impl DagVertex {
         }
         Ok(())
     }
+}
+
+fn serialized_dag_vertex_bcs_size(vertex: &DagVertex) -> Result<usize> {
+    bcs::serialized_size(vertex).context("Failed to size DAG vertex BCS")
 }
 
 // ---------------------------------------------------------------------------
@@ -353,15 +360,35 @@ impl MysticetiBackend {
         _timestamp_ms: u64,
     ) -> Result<Option<MysticetiBlockSummary>> {
         self.cleanup_if_due();
-        let candidates = transactions
-            .iter()
-            .map(|tx| (tx, tx.transaction_hash().to_vec()))
-            .filter(|(_, hash)| !self.submitted_tx_hashes.contains(hash))
-            .collect::<Vec<_>>();
-        let new_transactions = candidates
-            .iter()
-            .map(|(tx, _)| signed_tx_to_mysticeti_transaction(tx))
-            .collect::<Result<Vec<_>>>()?;
+        let mut candidates = Vec::new();
+        let mut new_transactions = Vec::new();
+        let mut transaction_bytes = 0usize;
+        for tx in transactions {
+            let hash = tx.transaction_hash().to_vec();
+            if self.submitted_tx_hashes.contains(&hash) {
+                continue;
+            }
+            if candidates.len() == MAX_DAG_VERTEX_TRANSACTIONS {
+                break;
+            }
+
+            let native_transaction = signed_tx_to_mysticeti_transaction(tx)?;
+            let transaction_size = native_transaction.as_bytes().len();
+            anyhow::ensure!(
+                transaction_size <= MAX_DAG_VERTEX_TRANSACTION_BYTES,
+                "DAG transaction payload is {transaction_size} bytes, exceeds per-vertex limit {MAX_DAG_VERTEX_TRANSACTION_BYTES}"
+            );
+            let next_transaction_bytes = transaction_bytes
+                .checked_add(transaction_size)
+                .context("DAG vertex transaction byte count overflow")?;
+            if next_transaction_bytes > MAX_DAG_VERTEX_TRANSACTION_BYTES {
+                break;
+            }
+
+            transaction_bytes = next_transaction_bytes;
+            candidates.push((tx, hash));
+            new_transactions.push(native_transaction);
+        }
         if !new_transactions.is_empty() {
             for (_, hash) in &candidates {
                 self.submitted_tx_hashes.insert(hash.clone());
@@ -1039,7 +1066,37 @@ impl DagEngine {
         target_round: u64,
         limit: usize,
     ) -> Result<Vec<DagVertex>> {
-        if target_round == 0 || limit == 0 {
+        self.vertices_through_round_for_sync_with_byte_limit(
+            target_round,
+            limit,
+            None,
+            serialized_dag_vertex_bcs_size,
+        )
+    }
+
+    /// Return a parent-first DAG slice whose serialized vertices fit a byte budget.
+    pub fn vertices_through_round_for_sync_bounded(
+        &self,
+        target_round: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<DagVertex>> {
+        self.vertices_through_round_for_sync_with_byte_limit(
+            target_round,
+            limit,
+            Some(max_bytes),
+            serialized_dag_vertex_bcs_size,
+        )
+    }
+
+    fn vertices_through_round_for_sync_with_byte_limit(
+        &self,
+        target_round: u64,
+        limit: usize,
+        max_bytes: Option<usize>,
+        size_of: fn(&DagVertex) -> Result<usize>,
+    ) -> Result<Vec<DagVertex>> {
+        if target_round == 0 || limit == 0 || max_bytes == Some(0) {
             return Ok(Vec::new());
         }
 
@@ -1054,13 +1111,30 @@ impl DagEngine {
             .saturating_mul(self.authorities.len())
             .min(limit);
         let mut vertices = Vec::with_capacity(capacity_hint);
-        for round in (1..=target_round).rev() {
+        let mut serialized_bytes = 0usize;
+        'rounds: for round in (1..=target_round).rev() {
             let mut blocks = reader.get_blocks_by_round(round);
             blocks.sort_by_key(|block| block.author().index());
             for block in blocks {
-                vertices.push(state.mysticeti.block_to_vertex(&block).with_context(|| {
+                let vertex = state.mysticeti.block_to_vertex(&block).with_context(|| {
                     format!("Failed to convert Mysticeti block from round {round} for DAG rejoin")
-                })?);
+                })?;
+                if let Some(max_bytes) = max_bytes {
+                    let vertex_size = size_of(&vertex)?;
+                    let next_size = serialized_bytes
+                        .checked_add(vertex_size)
+                        .context("DAG sync response byte count overflow")?;
+                    if next_size > max_bytes {
+                        if vertices.is_empty() {
+                            anyhow::bail!(
+                                "DAG vertex at round {round} is {vertex_size} bytes, exceeds sync response budget {max_bytes}"
+                            );
+                        }
+                        break 'rounds;
+                    }
+                    serialized_bytes = next_size;
+                }
+                vertices.push(vertex);
                 if vertices.len() == limit {
                     break;
                 }
@@ -1069,6 +1143,138 @@ impl DagEngine {
                 break;
             }
         }
+        Self::sort_vertices_for_sync(&mut vertices);
+        Ok(vertices)
+    }
+
+    /// Return parent references currently blocking pending Mysticeti vertices.
+    pub fn missing_parent_references_for_sync(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<DagVertexReference>> {
+        let limit = limit.min(MAX_SYNC_MISSING_PARENT_REFERENCES);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let state = lock_read(&self.state);
+        let mut references = BTreeSet::new();
+        for (authority_index, missing) in
+            state.mysticeti.core.block_manager().missing_blocks().iter().enumerate()
+        {
+            let authority = self
+                .authorities
+                .get(authority_index)
+                .ok_or_else(|| anyhow::anyhow!("Unknown Mysticeti missing-parent authority"))?;
+            for reference in missing.iter().filter(|reference| reference.round > 0) {
+                references.insert((
+                    reference.round,
+                    authority.clone(),
+                    mysticeti_reference_to_vertex_id(reference),
+                ));
+                if references.len() > limit
+                    && let Some(last) = references.iter().next_back().cloned()
+                {
+                    references.remove(&last);
+                }
+            }
+        }
+        Ok(references
+            .into_iter()
+            .map(|(round, authority, digest)| (authority, round, digest))
+            .collect())
+    }
+
+    /// Return locally stored vertices matching exact parent references.
+    pub fn vertices_for_references_for_sync(
+        &self,
+        references: &[DagVertexReference],
+        limit: usize,
+    ) -> Result<Vec<DagVertex>> {
+        self.vertices_for_references_for_sync_with_byte_limit(
+            references,
+            limit,
+            None,
+            serialized_dag_vertex_bcs_size,
+        )
+    }
+
+    /// Return exact DAG references whose serialized vertices fit a byte budget.
+    pub fn vertices_for_references_for_sync_bounded(
+        &self,
+        references: &[DagVertexReference],
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<DagVertex>> {
+        self.vertices_for_references_for_sync_with_byte_limit(
+            references,
+            limit,
+            Some(max_bytes),
+            serialized_dag_vertex_bcs_size,
+        )
+    }
+
+    fn vertices_for_references_for_sync_with_byte_limit(
+        &self,
+        references: &[DagVertexReference],
+        limit: usize,
+        max_bytes: Option<usize>,
+        size_of: fn(&DagVertex) -> Result<usize>,
+    ) -> Result<Vec<DagVertex>> {
+        if limit == 0 || references.is_empty() || max_bytes == Some(0) {
+            return Ok(Vec::new());
+        }
+
+        let references = references.iter().take(limit).cloned().collect::<BTreeSet<_>>();
+        let state = lock_read(&self.state);
+        let reader = state.mysticeti.core.block_reader();
+        let mut vertices = Vec::with_capacity(references.len());
+        let mut serialized_bytes = 0usize;
+
+        for (author, round, id) in references {
+            let Some(authority_index) =
+                self.authorities.iter().position(|authority| authority == &author)
+            else {
+                continue;
+            };
+            let authority_index = u64::try_from(authority_index)
+                .context("Mysticeti authority index does not fit in u64")?;
+            let authority = MysticetiAuthority::new(authority_index);
+            let committed_blocks = reader.get_blocks_at_authority_round(authority, round);
+            let block = committed_blocks
+                .iter()
+                .find(|block| mysticeti_reference_to_vertex_id(block.reference()) == id)
+                .or_else(|| {
+                    state
+                        .mysticeti
+                        .core
+                        .block_manager()
+                        .pending_blocks_at_authority_round(authority, round)
+                        .find(|block| mysticeti_reference_to_vertex_id(block.reference()) == id)
+                });
+            if let Some(block) = block {
+                let vertex = state.mysticeti.block_to_vertex(block).with_context(|| {
+                    format!("Failed to convert requested Mysticeti parent at round {round}")
+                })?;
+                if let Some(max_bytes) = max_bytes {
+                    let vertex_size = size_of(&vertex)?;
+                    let next_size = serialized_bytes
+                        .checked_add(vertex_size)
+                        .context("DAG sync response byte count overflow")?;
+                    if next_size > max_bytes {
+                        if vertices.is_empty() {
+                            anyhow::bail!(
+                                "requested DAG vertex at round {round} is {vertex_size} bytes, exceeds sync response budget {max_bytes}"
+                            );
+                        }
+                        break;
+                    }
+                    serialized_bytes = next_size;
+                }
+                vertices.push(vertex);
+            }
+        }
+
         Self::sort_vertices_for_sync(&mut vertices);
         Ok(vertices)
     }

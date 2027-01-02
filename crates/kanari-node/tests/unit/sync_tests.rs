@@ -23,6 +23,40 @@ async fn pull_tick_without_peers_is_noop() {
 }
 
 #[test]
+fn ranked_sync_peers_authorities_only_filters_unmapped_peers() {
+    const MAPPED: &str = "12D3KooWGT4anepQWvLiVAxBKpFugMqxjwmfcoM1AGvgfYVYZMDL";
+    const UNMAPPED: &str = "12D3KooWAg11aRhvVAApzAbjv89ymtuK1HgitEXYikEpa2XpLvNw";
+    let mut engine = BlockchainEngine::new_in_memory().unwrap();
+    engine.set_authorities(
+        "0x1".to_string(),
+        vec!["0x1".to_string(), "0x2".to_string(), "0x3".to_string()],
+    );
+    let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+    let mut peer_authorities = BTreeMap::new();
+    peer_authorities.insert(MAPPED.to_string(), "0x1".to_string());
+    let mut sync =
+        SyncManager::new(Arc::new(engine), "local-peer".to_string(), peer_authorities, false);
+    sync.set_sync_command_sender(cmd_tx);
+    sync.peer_heights_guard().insert(MAPPED.to_string(), 10);
+    sync.peer_heights_guard().insert(UNMAPPED.to_string(), 10);
+
+    // Default policy: any ranked peer is eligible.
+    let ranked = sync.ranked_sync_peers();
+    assert!(ranked.iter().any(|p| p.to_string() == MAPPED));
+    assert!(ranked.iter().any(|p| p.to_string() == UNMAPPED));
+
+    // Strict allowlist: only authority-mapped peers are eligible for pull.
+    let cfg = crate::sync::security::SyncSecurityConfig {
+        sync_requires_authority: true,
+        ..Default::default()
+    };
+    sync.security = crate::sync::security::SyncSecurityState::new(cfg);
+    let ranked = sync.ranked_sync_peers();
+    assert_eq!(ranked.len(), 1);
+    assert_eq!(ranked[0].to_string(), MAPPED);
+}
+
+#[test]
 fn sync_request_kinds_bcs_roundtrip() {
     let kinds = vec![
         crate::p2p::SyncRequestKind::BlockHeight,
@@ -34,6 +68,9 @@ fn sync_request_kinds_bcs_roundtrip() {
             page_limit: 10,
         },
         crate::p2p::SyncRequestKind::DagVerticesThroughRound { round: 4, limit: 5 },
+        crate::p2p::SyncRequestKind::DagVerticesByReferences {
+            references: vec![("0x1".to_string(), 3, [9; 32])],
+        },
         crate::p2p::SyncRequestKind::SubmitDagVertex {
             vertex: kanari_core::DagVertex::new(
                 4,
@@ -62,6 +99,24 @@ fn sync_request_kinds_bcs_roundtrip() {
         let b = bcs::to_bytes(&req).unwrap();
         let _: crate::p2p::SyncRequestMsg = bcs::from_bytes(&b).unwrap();
     }
+
+    let response = crate::p2p::SyncResponseMsg {
+        protocol_version: crate::p2p::protocol::SYNC_PROTOCOL_VERSION,
+        request_id: 1,
+        requester_peer_id: "p".to_string(),
+        kind: crate::p2p::SyncResponseKind::DagVerticesByReferences(vec![
+            kanari_core::DagVertex::new(
+                3,
+                "0x1".to_string(),
+                "kanari-v2-mysticeti".to_string(),
+                vec![],
+                vec![],
+                123,
+            ),
+        ]),
+    };
+    let bytes = bcs::to_bytes(&response).unwrap();
+    let _: crate::p2p::SyncResponseMsg = bcs::from_bytes(&bytes).unwrap();
 }
 
 #[test]
@@ -78,6 +133,21 @@ fn dag_vertex_submission_requires_authority_role() {
             vec![],
             123,
         ),
+    };
+
+    assert!(!security.is_kind_allowed_for_role("peer", &kind));
+    assert!(security.is_kind_allowed_for_role("authority", &kind));
+}
+
+#[test]
+fn dag_parent_reference_reads_follow_peer_read_policy() {
+    let security =
+        crate::sync::security::SyncSecurityState::new(crate::sync::security::SyncSecurityConfig {
+            allow_peer_reads: false,
+            ..Default::default()
+        });
+    let kind = crate::p2p::SyncRequestKind::DagVerticesByReferences {
+        references: vec![("0x1".to_string(), 1, [1; 32])],
     };
 
     assert!(!security.is_kind_allowed_for_role("peer", &kind));

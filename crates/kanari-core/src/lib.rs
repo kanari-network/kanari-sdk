@@ -17,7 +17,7 @@ pub mod file_io;
 pub use consensus::{Checkpoint, canonical_genesis_root, genesis_root_for_addresses};
 pub use engine::{
     BlockchainEngine, CheckpointInfo, CheckpointProductionInfo, DagProductionPolicy, DagVertex,
-    decode_hex_exact, normalize_consensus_authority_id,
+    DagVertexReference, decode_hex_exact, normalize_consensus_authority_id,
 };
 pub use file_io::{read_bcs_file, write_bcs_atomically, write_file_atomically};
 pub use kanari_rpc_api::{BlockData, BlockchainStats, FullBlockData};

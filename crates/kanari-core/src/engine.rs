@@ -183,6 +183,7 @@ mod snapshot;
 mod state_access;
 pub use produce_dag_vertex::{
     CheckpointInfo, CheckpointProductionInfo, DagEngine, DagProductionPolicy, DagVertex,
+    DagVertexReference,
 };
 pub use runtime_guards::{RuntimeGuardConfig, RuntimeHealthReport};
 

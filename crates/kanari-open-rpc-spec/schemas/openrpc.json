@@ -531,53 +531,6 @@
       ]
     },
     {
-      "name": "kanari_getDagVerticesThroughRound",
-      "summary": "Get DAG vertices through round",
-      "description": "Returns this node's DAG vertices up to and including the given round, for pull-based sync between authority nodes.",
-      "params": [
-        {
-          "name": "request",
-          "description": "Round and limit.",
-          "required": true,
-          "schema": {
-            "type": "object"
-          }
-        }
-      ],
-      "result": {
-        "name": "vertices",
-        "description": "DAG vertices payload.",
-        "required": true,
-        "schema": {
-          "items": {
-            "type": "object"
-          },
-          "type": "array"
-        }
-      },
-      "errors": [
-        {
-          "code": -32602,
-          "message": "Invalid params",
-          "data": {
-            "type": "object"
-          }
-        },
-        {
-          "code": -32603,
-          "message": "Internal error",
-          "data": {
-            "type": "object"
-          }
-        }
-      ],
-      "tags": [
-        {
-          "name": "block"
-        }
-      ]
-    },
-    {
       "name": "kanari_getBlockHeight",
       "summary": "Get current block height",
       "description": "Returns the latest committed block height.",
@@ -1168,7 +1121,7 @@
     {
       "name": "kanari_getGasInfo",
       "summary": "Get active gas model",
-      "description": "Returns the active gas policy and both requested and effective default gas prices.",
+      "description": "Returns the active gas policy, requested and effective default gas prices, and the raw-gas fee divisor.",
       "params": [],
       "result": {
         "name": "gas",

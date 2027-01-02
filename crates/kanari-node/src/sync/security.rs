@@ -17,6 +17,12 @@ pub struct SyncSecurityConfig {
     pub submit_requires_authority: bool,
     /// If true, read/sync requests are allowed from any connected peer (still rate-limited).
     pub allow_peer_reads: bool,
+    /// Strict outbound allowlist: when true, this node only pulls sync data
+    /// from authority-mapped peers (`--peer-authority`). Default false keeps
+    /// the ranked any-peer pull behavior; imported data is still verified
+    /// against committee signatures either way.
+    #[serde(default)]
+    pub sync_requires_authority: bool,
 }
 
 impl Default for SyncSecurityConfig {
@@ -29,39 +35,50 @@ impl Default for SyncSecurityConfig {
             ban_max_secs: 300,
             submit_requires_authority: true,
             allow_peer_reads: true,
+            sync_requires_authority: false,
         }
     }
 }
 
+fn sync_artifacts_dir() -> std::path::PathBuf {
+    std::env::var_os("KANARI_STATE_DB")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_else(|_| ".".to_string());
+            std::path::PathBuf::from(home).join(".kanari").join("db").join("kanari-db")
+        })
+        .join("sync_artifacts")
+}
+
 impl SyncSecurityConfig {
     fn config_path() -> std::path::PathBuf {
-        std::env::var_os("KANARI_STATE_DB")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                let home = std::env::var("HOME")
-                    .or_else(|_| std::env::var("USERPROFILE"))
-                    .unwrap_or_else(|_| ".".to_string());
-                std::path::PathBuf::from(home).join(".kanari").join("db").join("kanari-db")
-            })
-            .join("sync_artifacts")
-            .join("sync_security_policy.json")
+        sync_artifacts_dir().join("sync_security_policy.json")
     }
 
     pub fn load_or_default() -> Self {
         let path = Self::config_path();
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(cfg) = serde_json::from_slice::<Self>(&bytes)
-        {
-            return cfg;
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                // No fallback: a corrupt policy file is a startup error, not
+                // a reason to silently reset (and overwrite) the policy.
+                serde_json::from_slice::<Self>(&bytes).unwrap_or_else(|e| {
+                    panic!("invalid sync security policy {}: {e}", path.display())
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let cfg = Self::default();
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
+                    let _ = std::fs::write(path, bytes);
+                }
+                cfg
+            }
+            Err(e) => panic!("cannot read sync security policy {}: {e}", path.display()),
         }
-        let cfg = Self::default();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
-            let _ = std::fs::write(path, bytes);
-        }
-        cfg
     }
 }
 
@@ -108,6 +125,7 @@ impl SyncSecurityState {
             | SyncRequestKind::CheckpointArtifactManifest { .. }
             | SyncRequestKind::CheckpointSignatures { .. }
             | SyncRequestKind::DagVerticesThroughRound { .. }
+            | SyncRequestKind::DagVerticesByReferences { .. }
             | SyncRequestKind::StateSnapshot { .. }
             | SyncRequestKind::ObjectSnapshot { .. }
             | SyncRequestKind::ObjectSnapshotArtifactManifest { .. } => {
@@ -127,6 +145,7 @@ impl SyncSecurityState {
             | SyncRequestKind::CheckpointSignatures { .. }
             | SyncRequestKind::StateSnapshot { .. }
             | SyncRequestKind::DagVerticesThroughRound { .. }
+            | SyncRequestKind::DagVerticesByReferences { .. }
             | SyncRequestKind::FullBlockRange { .. }
             | SyncRequestKind::CheckpointArtifactManifest { .. } => "heavy",
             _ => "normal",
@@ -187,6 +206,10 @@ impl SyncSecurityState {
         ok
     }
 
+    pub fn sync_requires_authority(&self) -> bool {
+        self.cfg.sync_requires_authority
+    }
+
     pub fn metric(&self, name: &'static str) {
         self.metrics.inc(name);
     }
@@ -209,16 +232,7 @@ impl SyncSecurityState {
     }
 
     fn persist_path() -> std::path::PathBuf {
-        std::env::var_os("KANARI_STATE_DB")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                let home = std::env::var("HOME")
-                    .or_else(|_| std::env::var("USERPROFILE"))
-                    .unwrap_or_else(|_| ".".to_string());
-                std::path::PathBuf::from(home).join(".kanari").join("db").join("kanari-db")
-            })
-            .join("sync_artifacts")
-            .join("inbound_violations.json")
+        sync_artifacts_dir().join("inbound_violations.json")
     }
 
     fn persist(&self) {
