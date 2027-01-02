@@ -1162,7 +1162,7 @@ export default function Home() {
           value={gasInfo?.model ?? "-"}
           detail={
             gasInfo
-              ? `${formatNumber(gasInfo.effective_gas_price)} Mist effective / unit`
+              ? `${formatNumber(gasInfo.effective_gas_price)} Mist / unit; raw gas ÷${formatNumber(gasInfo.gas_fee_unit_divisor ?? 1)} for fees`
               : "Unavailable"
           }
         />

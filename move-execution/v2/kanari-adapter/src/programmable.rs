@@ -11,6 +11,7 @@ use crate::state::StateManager;
 use crate::{ChangeSet, StateViewRef};
 use anyhow::{Context, Result, ensure};
 use kanari_types::address::Address as KanariAddress;
+use kanari_types::gas::gas_fee_for_units;
 use kanari_types::transaction::{ObjectInput, PtbArg, Transaction};
 use move_core_types::account_address::AccountAddress;
 use std::sync::{Arc, RwLock};
@@ -1137,8 +1138,7 @@ pub fn execute_programmable_commands(
     // failing the whole checkpoint deterministically at apply time.
     let gas_coin_type = tx_gas_coin_type(tx);
     let unit_price = gas_unit_price_for_coin(tx.gas_price(), &gas_coin_type);
-    let max_gas_cost =
-        tx.gas_limit().checked_mul(unit_price).context("Transaction maximum gas cost overflow")?;
+    let max_gas_cost = gas_fee_for_units(tx.gas_limit(), unit_price);
     if max_gas_cost > 0 {
         let working = working_arc.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         // Only the designated payment objects can be debited at settlement;

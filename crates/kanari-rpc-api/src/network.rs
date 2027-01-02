@@ -41,8 +41,36 @@ pub struct GasInfoResponse {
     pub model: String,
     pub requested_gas_price: u64,
     pub effective_gas_price: u64,
+    /// Raw gas units are divided by this value (rounding up) for fee billing.
+    #[serde(default = "default_gas_fee_unit_divisor")]
+    pub gas_fee_unit_divisor: u64,
     pub minimum_gas_price: u64,
     pub gas_limit: u64,
     pub storage_price_per_byte: u64,
     pub storage_rebate_rate: u8,
+}
+
+fn default_gas_fee_unit_divisor() -> u64 {
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GasInfoResponse;
+
+    #[test]
+    fn older_gas_info_responses_default_to_no_fee_unit_discount() {
+        let response: GasInfoResponse = serde_json::from_value(serde_json::json!({
+            "model": "v3.1",
+            "requested_gas_price": 1,
+            "effective_gas_price": 1,
+            "minimum_gas_price": 1,
+            "gas_limit": 100_000,
+            "storage_price_per_byte": 1,
+            "storage_rebate_rate": 99
+        }))
+        .unwrap();
+
+        assert_eq!(response.gas_fee_unit_divisor, 1);
+    }
 }

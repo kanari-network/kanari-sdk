@@ -108,12 +108,17 @@ impl Call {
 
         let estimate =
             GasEstimate::from_operation(GasOperation::ExecuteFunction { complexity: 1 }, gas_price);
-        eprintln!("Gas estimation:");
+        eprintln!("Gas base estimate (excludes VM execution/storage):");
         eprintln!("   Estimated: {} units", estimate.gas_units);
         eprintln!("   Limit: {} units", gas_limit);
+        let estimated_fee = kanari_types::gas::gas_fee_for_units(
+            estimate.gas_units,
+            kanari_types::effective_gas_price(gas_price),
+        );
         eprintln!(
-            "   Total Cost: {} Mist ({:.9} KANARI)",
-            estimate.total_cost_mist, estimate.total_cost_kanari
+            "   Base fee estimate: {} Mist ({:.9} KANARI)",
+            estimated_fee,
+            estimated_fee as f64 / 1_000_000_000.0
         );
 
         eprintln!("Creating transaction via API...");

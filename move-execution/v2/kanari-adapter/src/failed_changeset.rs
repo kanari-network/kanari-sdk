@@ -9,7 +9,7 @@ use crate::object_access::{ObjectRaceError, annotate_changeset_object_effects};
 use crate::state::StateManager;
 use anyhow::Result;
 use kanari_types::address::Address as KanariAddress;
-use kanari_types::gas::GasOperation;
+use kanari_types::gas::{GasOperation, gas_fee_for_units};
 use kanari_types::transaction::Transaction;
 use log::error;
 use move_core_types::account_address::AccountAddress;
@@ -49,7 +49,7 @@ pub fn failed_changeset_for_error(
     // Saturating: an overflowing price is capped below by the sender balance
     // and the designated gas objects, so it cannot poison the checkpoint.
     let requested_cost =
-        base_units.saturating_mul(gas_unit_price_for_coin(tx.gas_price(), &gas_coin));
+        gas_fee_for_units(base_units, gas_unit_price_for_coin(tx.gas_price(), &gas_coin));
 
     let (balance, object_cap) = {
         let state = state_arc.read().unwrap_or_else(|poisoned| {

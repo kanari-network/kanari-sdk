@@ -62,7 +62,10 @@ impl Burn {
         let sender_for_tx = get_sender_for_tx(&wallet, &from_addr)?;
         let burn_args =
             vec![bcs::to_bytes(&amount_mist).context("Failed to serialize burn amount")?];
-        let required_amount = amount_mist.saturating_add(gas_limit.saturating_mul(gas_price));
+        let required_amount = amount_mist.saturating_add(kanari_types::gas::gas_fee_for_units(
+            gas_limit,
+            kanari_types::effective_gas_price(gas_price),
+        ));
         let mut prepared = None;
 
         for step in 0..=MAX_AUTO_CONSOLIDATION_STEPS {

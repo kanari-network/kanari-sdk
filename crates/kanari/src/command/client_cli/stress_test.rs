@@ -303,7 +303,10 @@ impl StressTest {
 
         let native_balance = owner.balances.get(GAS_COIN).copied().unwrap_or(0);
         let total_needed = amount_mist.saturating_mul(self.count);
-        let gas_per_tx = gas_limit.saturating_mul(gas_price);
+        let gas_per_tx = kanari_types::gas::gas_fee_for_units(
+            gas_limit,
+            kanari_types::effective_gas_price(gas_price),
+        );
         let total_gas = gas_per_tx.saturating_mul(self.count);
         let total_required = total_needed.saturating_add(total_gas);
 

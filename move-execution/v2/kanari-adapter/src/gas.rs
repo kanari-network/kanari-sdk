@@ -83,11 +83,11 @@ pub fn gas_payment_object_balance(state: &StateManager, tx: &Transaction, gas_co
 
 /// Per-unit gas cost in settlement-token base units.
 ///
-/// Native KANARI keeps the active priced model (`v3.1` discount). USD is
+/// Native KANARI keeps the active priced model (`v3.2`). USD is
 /// quoted off-chain through `kanari_types::gas_market` (USD
 /// numeraire) and the wallet writes the agreed token-per-unit price into
-/// `gas_price`, so the backend multiplies directly to stay deterministic
-/// without an on-chain price read in the hot path.
+/// `gas_price`; settlement applies the active fee-unit divisor to raw
+/// metered gas before using that price.
 pub fn gas_unit_price_for_coin(gas_price: u64, gas_coin: &str) -> u64 {
     if gas_coin == GAS_COIN { effective_gas_price(gas_price) } else { gas_price }
 }

@@ -167,9 +167,14 @@ impl Publish {
             GasOperation::PublishModule { module_size: total_size },
             gas_price,
         );
+        let estimated_fee = kanari_types::gas::gas_fee_for_units(
+            total_estimate.gas_units,
+            kanari_types::effective_gas_price(gas_price),
+        );
         eprintln!(
-            "   Total Cost: {} Mist ({:.9} KANARI)",
-            total_estimate.total_cost_mist, total_estimate.total_cost_kanari
+            "   Base fee estimate: {} Mist ({:.9} KANARI; excludes VM verification/storage)",
+            estimated_fee,
+            estimated_fee as f64 / 1_000_000_000.0
         );
 
         // Build the transaction, retrying if the gas coin is not yet spendable.
@@ -252,11 +257,17 @@ impl Publish {
                 GasOperation::PublishModule { module_size: m.module_bytes.len() },
                 gas_price,
             );
+            let estimated_fee = kanari_types::gas::gas_fee_for_units(
+                estimate.gas_units,
+                kanari_types::effective_gas_price(gas_price),
+            );
             eprintln!("   Module: {}", m.module_name);
             eprintln!("     Size: {} bytes", m.module_bytes.len());
             eprintln!(
-                "     Estimated contribution: {} units ({} Mist / {:.9} KANARI)",
-                estimate.gas_units, estimate.total_cost_mist, estimate.total_cost_kanari
+                "     Base fee estimate: {} units ({} Mist / {:.9} KANARI)",
+                estimate.gas_units,
+                estimated_fee,
+                estimated_fee as f64 / 1_000_000_000.0
             );
         }
         let _ = total_function_count;

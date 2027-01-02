@@ -147,12 +147,21 @@ pub fn build_native_gas_payment(
 ) -> Result<(SelectedCoinObject, GasPayment)> {
     let gas_coin = select_native_gas_coin_object(
         owned_objects,
-        gas_limit.saturating_mul(gas_price),
+        kanari_types::gas::gas_fee_for_units(
+            gas_limit,
+            kanari_types::effective_gas_price(gas_price),
+        ),
         exclude_object_ids,
     )
     .or_else(|_| {
         if exclude_object_ids.is_empty() {
-            select_native_coin_object(owned_objects, gas_limit.saturating_mul(gas_price))
+            select_native_coin_object(
+                owned_objects,
+                kanari_types::gas::gas_fee_for_units(
+                    gas_limit,
+                    kanari_types::effective_gas_price(gas_price),
+                ),
+            )
         } else {
             Err(anyhow::anyhow!("No spendable native gas coin object found"))
         }

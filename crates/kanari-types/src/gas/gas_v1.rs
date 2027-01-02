@@ -4,10 +4,15 @@
 use serde::{Deserialize, Serialize};
 
 pub const GAS_MODEL: &str = "v1";
+pub const GAS_FEE_UNIT_DIVISOR: u64 = 1;
 
 /// Resolve the transaction's effective gas price for the selected gas model.
 pub fn effective_gas_price(requested: u64) -> u64 {
     requested
+}
+
+pub fn billable_gas_units(gas_units: u64) -> u64 {
+    gas_units
 }
 
 pub fn gas_price_is_valid(requested: u64) -> bool {

@@ -175,7 +175,8 @@ pub(crate) fn select_gas_payment_with_table(
     // charged unit price is the protocol gas price, so do not use the USD
     // conversion quote as a KANARI balance threshold.
     let usd_coin = kanari_types::usd_coin::USD_COIN;
-    if let Ok(usd_quote) = table.quote_in_token(gas_limit, usd_coin) {
+    let fee_units = kanari_types::gas::billable_gas_units(gas_limit.max(1));
+    if let Ok(usd_quote) = table.quote_in_token(fee_units, usd_coin) {
         let usd_required = usd_quote.saturating_add(required_for(usd_coin));
         if let Some((payment_ref, _)) = select_smallest_sufficient_coin(
             owned_objects,
@@ -187,8 +188,7 @@ pub(crate) fn select_gas_payment_with_table(
                     .is_some_and(|token| CoinModule::normalize_token_type(&token) == usd_coin)
             },
         )? {
-            let gas_units = gas_limit.max(1);
-            let unit_price = if usd_quote >= gas_units { usd_quote / gas_units } else { 1 };
+            let unit_price = if usd_quote >= fee_units { usd_quote / fee_units } else { 1 };
             return Ok((
                 gas_payment(
                     sender,
@@ -203,9 +203,9 @@ pub(crate) fn select_gas_payment_with_table(
         }
     }
 
-    let native_required = gas_limit
-        .saturating_mul(effective_gas_price(gas_price))
-        .saturating_add(required_for(GAS_COIN));
+    let native_required =
+        kanari_types::gas::gas_fee_for_units(gas_limit, effective_gas_price(gas_price))
+            .saturating_add(required_for(GAS_COIN));
     if let Ok(payment) = select_native_gas_payment(
         owned_objects,
         sender,
@@ -250,7 +250,8 @@ pub(crate) fn select_native_transfer_and_gas_payment(
     excluded_object_ids: &HashSet<String>,
 ) -> anyhow::Result<(ObjectRef, GasPayment)> {
     let native_coin_type = CoinModule::coin_type(GAS_COIN);
-    let required_gas = gas_limit.saturating_mul(effective_gas_price(gas_price));
+    let required_gas =
+        kanari_types::gas::gas_fee_for_units(gas_limit, effective_gas_price(gas_price));
     let mut native_coins: Vec<(ObjectRef, u64)> = Vec::new();
     for object in owned_objects
         .iter()

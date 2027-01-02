@@ -23,7 +23,7 @@ use crate::{ChangeSet, StateViewRef};
 use anyhow::{Context, Result, ensure};
 use kanari_types::address::Address as KanariAddress;
 use kanari_types::error::KanariUnwrapExt;
-use kanari_types::gas::{GasMeter, GasOperation};
+use kanari_types::gas::{GasMeter, GasOperation, gas_fee_for_units};
 use kanari_types::gas_coin::GAS_COIN;
 use kanari_types::transaction::Transaction;
 use move_core_types::account_address::AccountAddress;
@@ -80,12 +80,12 @@ pub fn execute_transaction_to_changeset(
     };
 
     gas_meter.consume(gas_op.gas_units())?;
-    let base_gas_cost = gas_meter.total_cost();
+    let base_gas_cost = gas_fee_for_units(gas_meter.gas_used, unit_price);
     // Saturate instead of returning an error: a committed transaction with an
     // absurd price must become a deterministic failed tx, never halt the
     // checkpoint. It cannot execute because the solvency check below compares
     // this value against the designated gas objects.
-    let max_gas_cost = tx.gas_limit().saturating_mul(unit_price);
+    let max_gas_cost = gas_fee_for_units(tx.gas_limit(), unit_price);
 
     let state = match state_arc.read() {
         Ok(guard) => guard,
@@ -361,7 +361,6 @@ pub fn execute_transaction_to_changeset(
                         gas_info: Some((tx.gas_limit(), unit_price)),
                         timestamp,
                         tx_hash: Some(tx_hash.to_vec()),
-                        persist_runtime_state,
                         state_view: execution_view,
                         ids_created,
                         epoch,
@@ -422,8 +421,7 @@ pub fn execute_transaction_to_changeset(
         charged_gas_units,
         tx.gas_limit()
     );
-    let charged_gas_cost =
-        charged_gas_units.checked_mul(unit_price).context("Transaction gas cost overflow")?;
+    let charged_gas_cost = gas_fee_for_units(charged_gas_units, unit_price);
 
     // Never settle more than the gas objects can actually be debited: the
     // apply layer hard-fails on an insufficient gas coin and that aborts the

@@ -112,7 +112,7 @@ fn select_coin_join_objects(
         && let Ok(native_gas_payment) = select_native_gas_payment(
             owned_objects,
             sender,
-            gas_limit.saturating_mul(effective_gas_price(gas_price)),
+            kanari_types::gas::gas_fee_for_units(gas_limit, effective_gas_price(gas_price)),
             gas_limit,
             gas_price,
             &gas_excluded_ids,

@@ -81,7 +81,9 @@ pub struct TransactionDetails {
     pub sender_address: Option<String>,
     pub gas_limit: u64,
     pub gas_price: u64,
-    /// Actual fee charged after execution: `gas_used * effective_gas_price`.
+    /// Actual fee charged after execution: billable gas units times the
+    /// effective gas price. The active gas model exposes its fee-unit divisor
+    /// through `getGasInfo`; raw `gas_used` remains unchanged for metering.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gas_fee: Option<u64>,
     /// Every recognized coin movement. `None` when nothing identifiable.

@@ -94,7 +94,7 @@ pub(crate) fn apply_pending_preview_metadata(
 ) {
     if let Some(gas_used) = record.metadata.preview_gas_used {
         details.gas_used = Some(gas_used);
-        details.gas_fee = Some(gas_used.saturating_mul(effective_gas_price(details.gas_price)));
+        details.gas_fee = Some(transaction_gas_fee(details, gas_used));
     }
     if let Some(effects) = &record.metadata.preview_effects {
         details.effects = Some(effects.clone());
@@ -120,10 +120,43 @@ pub(crate) fn apply_committed_effect(
     // A failed Move execution is still final once its Mysticeti sub-DAG commits.
     details.committed = true;
     details.gas_used = Some(effect.gas_used);
-    details.gas_fee = Some(effect.gas_used.saturating_mul(effective_gas_price(details.gas_price)));
+    details.gas_fee = Some(transaction_gas_fee(details, effect.gas_used));
     details.effects = Some(effect.clone());
     resolve_declared_inputs_from_effects(details, effect);
     enrich_transfer_from_effect(state, details, effect);
+}
+
+fn transaction_gas_fee(details: &TransactionDetails, gas_used: u64) -> u64 {
+    let gas_coin = details
+        .gas_payment
+        .as_ref()
+        .and_then(|payment| payment.coin_type.as_deref())
+        .unwrap_or(GAS_COIN);
+    let unit_price = kanari_adapter::gas_unit_price_for_coin(details.gas_price, gas_coin);
+    kanari_types::gas::gas_fee_for_units(gas_used, unit_price)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transaction_gas_fee_bills_discounted_units_without_reducing_metered_usage() {
+        let details = base_transaction_details(
+            "hash".to_string(),
+            "committed".to_string(),
+            None,
+            "publish",
+            "sender".to_string(),
+            "0x1".to_string(),
+            500_000,
+            1,
+        );
+
+        assert_eq!(transaction_gas_fee(&details, 213_725), 42_745);
+        assert_eq!(kanari_types::gas::billable_gas_units(1), 1);
+        assert_eq!(transaction_gas_fee(&details, 1), 1);
+    }
 }
 
 // =========================================================================

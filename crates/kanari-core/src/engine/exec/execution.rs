@@ -7,9 +7,7 @@
 //! The module also supports executing transactions with an overlay of state changes, allowing for temporary modifications to the blockchain state during execution.
 //!
 //! The execution process ensures that transactions are processed correctly, with proper gas accounting and validation of object access, while maintaining the integrity and consistency of the blockchain state.
-use super::{
-    Arc, ChangeSet, Context, KanariAddress, Result, RwLock, StateManager, Transaction, ensure,
-};
+use super::{Arc, ChangeSet, KanariAddress, Result, RwLock, StateManager, Transaction, ensure};
 use kanari_types::error::KanariUnwrapExt;
 
 impl super::BlockchainEngine {
@@ -26,7 +24,6 @@ impl super::BlockchainEngine {
             tx_hash.as_slice(),
             runtime,
             state_arc,
-            true,
             timestamp,
             false,
         )
@@ -39,7 +36,6 @@ impl super::BlockchainEngine {
         tx_hash: &[u8],
         runtime: &kanari_adapter::move_runtime::MoveRuntime,
         state_arc: &Arc<RwLock<StateManager>>,
-        _validate_sequence: bool,
         timestamp: Option<u64>,
         persist_runtime_state: bool,
     ) -> Result<ChangeSet> {
@@ -52,7 +48,6 @@ impl super::BlockchainEngine {
             tx_hash,
             runtime,
             state_arc,
-            _validate_sequence,
             timestamp,
             persist_runtime_state,
             state_view,
@@ -67,7 +62,6 @@ impl super::BlockchainEngine {
         tx_hash: &[u8],
         runtime: &kanari_adapter::move_runtime::MoveRuntime,
         state_arc: &Arc<RwLock<StateManager>>,
-        _validate_sequence: bool,
         timestamp: Option<u64>,
         persist_runtime_state: bool,
         state_view: Option<kanari_adapter::StateViewRef>,
@@ -116,9 +110,8 @@ impl super::BlockchainEngine {
                 "Runtime gas usage {charged_gas_units} exceeds transaction gas limit {}",
                 tx.gas_limit()
             );
-            let charged_gas_cost = charged_gas_units
-                .checked_mul(unit_price)
-                .context("Transaction gas cost overflow")?;
+            let charged_gas_cost =
+                kanari_types::gas::gas_fee_for_units(charged_gas_units, unit_price);
             kanari_adapter::apply_gas_settlement(
                 self.genesis_addresses.dao(),
                 &mut changeset,

@@ -38,8 +38,8 @@ pub mod usd_coin;
 /// [`gas`] while keeping downstream imports stable.
 pub mod gas;
 pub use gas::{
-    GAS_MODEL, GasConfig, GasError, GasEstimate, GasMeter, GasOperation, TransactionGas,
-    effective_gas_price, gas_price_is_valid,
+    GAS_FEE_UNIT_DIVISOR, GAS_MODEL, GasConfig, GasError, GasEstimate, GasMeter, GasOperation,
+    TransactionGas, billable_gas_units, effective_gas_price, gas_fee_for_units, gas_price_is_valid,
 };
 
 // Move Standard Library bindings.

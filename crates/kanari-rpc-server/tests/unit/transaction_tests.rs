@@ -1707,9 +1707,9 @@ fn auto_gas_falls_back_to_kanari_when_usd_is_unavailable() {
 #[test]
 fn native_gas_uses_protocol_price_not_usd_market_quote() {
     // At the default USD table price, a 100k-unit quote is 0.05 KANARI.
-    // Native gas actually settles at gas_limit * effective_gas_price = 100k
-    // Mist (0.0001 KANARI), so an object covering the real max cost is enough.
-    let owned = vec![coin_object_info("0x2", GAS_COIN, 100_000)];
+    // Native gas bills one fifth of raw units at the effective unit price, so
+    // the maximum fee is 20k Mist (0.00002 KANARI).
+    let owned = vec![coin_object_info("0x2", GAS_COIN, 20_000)];
     let (payment, price) = select_gas_payment_with_table(
         &owned,
         "0xa",
