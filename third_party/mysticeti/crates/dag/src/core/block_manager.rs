@@ -118,6 +118,20 @@ impl BlockManager {
     pub fn missing_blocks(&self) -> &[HashSet<BlockReference>] {
         &self.missing
     }
+
+    /// Return pending blocks for one authority and round so sync can retrieve
+    /// a missing ancestor that is itself waiting on its own parents.
+    pub fn pending_blocks_at_authority_round(
+        &self,
+        authority: crate::authority::Authority,
+        round: u64,
+    ) -> impl Iterator<Item = &Data<Block>> {
+        self.blocks_pending
+            .iter()
+            .filter_map(move |(reference, block)| {
+                (reference.authority == authority && reference.round == round).then_some(block)
+            })
+    }
 }
 
 #[cfg(test)]

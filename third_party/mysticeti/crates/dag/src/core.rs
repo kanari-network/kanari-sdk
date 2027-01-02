@@ -506,3 +506,176 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         &self.committee
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{block::test::Dag, context::TokioCtx};
+
+    /// Stub consensus layer: threshold-clock quorum only, never decides.
+    struct NoCommit;
+
+    impl DagConsensus for NoCommit {
+        fn quorum_threshold(&self) -> Stake {
+            3
+        }
+
+        fn try_commit(
+            &mut self,
+            _last_decided: Option<(RoundNumber, Authority)>,
+        ) -> impl Iterator<Item = LeaderStatus> {
+            std::iter::empty()
+        }
+
+        fn get_leaders(&self, _round: RoundNumber) -> Option<impl Iterator<Item = Authority>> {
+            None::<std::vec::IntoIter<Authority>>
+        }
+    }
+
+    /// Regression: blocks recovered as `unprocessed_blocks` (durably stored
+    /// but not yet run through the block handler before a restart) must still
+    /// restore threshold-clock credit. Without the replay, the clock stays at
+    /// the last own round and `try_new_block` returns `None` forever, which
+    /// surfaces upstream as `DAG_WAITING: threshold clock has not advanced`.
+    #[test]
+    fn recovery_replays_unprocessed_blocks_into_threshold_clock() {
+        let committee = Committee::new_test(vec![1, 1, 1, 1]);
+        let authority = Authority::new(0);
+        let metrics = Metrics::new_for_test(4);
+        let storage = Storage::new_for_test(&committee);
+        let (block_handler, _transaction_sender) =
+            RealBlockHandler::<TokioCtx>::new(metrics.clone());
+
+        let recovered = RecoveredState {
+            last_own_block: Some(OwnBlockData {
+                next_entry: WalPosition::MAX,
+                block: Block::genesis(authority),
+            }),
+            pending: VecDeque::new(),
+            unprocessed_blocks: vec![
+                Data::new(Dag::draw_block("A1:[A0,B0,C0]")),
+                Data::new(Dag::draw_block("B1:[A0,B0,C0]")),
+                Data::new(Dag::draw_block("C1:[A0,B0,C0]")),
+            ],
+            last_committed_leader: None,
+            committed_blocks: HashSet::new(),
+        };
+
+        let mut core = Core::open(
+            block_handler,
+            authority,
+            committee,
+            metrics,
+            storage,
+            recovered,
+            false,
+            NoCommit,
+            CryptoEngine::disabled(),
+        );
+
+        assert!(
+            core.try_new_block().is_some(),
+            "threshold clock must advance past the recovered quorum round"
+        );
+    }
+
+    /// Restart soak (WAL-backed): produce and ingest blocks, drop the core
+    /// without clean shutdown, reopen the same WAL, and verify the recovered
+    /// core can keep proposing instead of stalling on the threshold clock.
+    #[test]
+    fn reopened_wal_core_keeps_proposing_after_restart() {
+        let committee = Committee::new_test(vec![1, 1, 1, 1]);
+        let authority = Authority::new(0);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_path = dir.path().join("restart-test.wal");
+
+        let open_core = |committee: &Arc<Committee>| {
+            let metrics = Metrics::new_for_test(4);
+            let (storage, recovered) =
+                Storage::open(authority, &wal_path, metrics.clone(), committee)
+                    .expect("open wal storage");
+            let (block_handler, _tx_sender) = RealBlockHandler::<TokioCtx>::new(metrics.clone());
+            Core::open(
+                block_handler,
+                authority,
+                committee.clone(),
+                metrics,
+                storage,
+                recovered,
+                false,
+                NoCommit,
+                CryptoEngine::disabled(),
+            )
+        };
+
+        let mut core = open_core(&committee);
+        let own_round1 = core
+            .try_new_block()
+            .expect("genesis quorum must allow the first proposal");
+        assert_eq!(own_round1.round(), 1);
+
+        let genesis_refs: Vec<BlockReference> = (0..4)
+            .map(|i| *Block::genesis(Authority::new(i)).reference())
+            .collect();
+        for remote in [Authority::new(1), Authority::new(2)] {
+            let block = Block::new_for_test(remote, 1, genesis_refs.clone());
+            core.add_blocks(vec![Data::new(block)]);
+        }
+        drop(core);
+
+        let mut reopened = open_core(&committee);
+        assert!(
+            reopened.try_new_block().is_some(),
+            "reopened core must keep proposing from WAL-recovered state"
+        );
+    }
+
+    /// Restart soak: repeated WAL reopen/propose cycles must keep advancing
+    /// rounds instead of wedging on the threshold clock after any cycle.
+    #[test]
+    fn repeated_wal_restart_cycles_keep_advancing_rounds() {
+        let committee = Committee::new_test(vec![1, 1, 1, 1]);
+        let authority = Authority::new(0);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_path = dir.path().join("restart-soak.wal");
+        let genesis_refs: Vec<BlockReference> = (0..4)
+            .map(|i| *Block::genesis(Authority::new(i)).reference())
+            .collect();
+
+        let mut last_round = 0;
+        for _cycle in 0..5 {
+            let metrics = Metrics::new_for_test(4);
+            let (storage, recovered) =
+                Storage::open(authority, &wal_path, metrics.clone(), &committee)
+                    .expect("open wal storage");
+            let (block_handler, _tx_sender) =
+                RealBlockHandler::<TokioCtx>::new(metrics.clone());
+            let mut core = Core::open(
+                block_handler,
+                authority,
+                committee.clone(),
+                metrics,
+                storage,
+                recovered,
+                false,
+                NoCommit,
+                CryptoEngine::disabled(),
+            );
+
+            let own = core
+                .try_new_block()
+                .expect("every restart cycle must be able to propose");
+            assert!(own.round() > last_round, "rounds must keep advancing");
+            last_round = own.round();
+
+            let mut includes = genesis_refs.clone();
+            includes.push(*own.reference());
+            for remote in [Authority::new(1), Authority::new(2)] {
+                let block = Block::new_for_test(remote, own.round(), includes.clone());
+                core.add_blocks(vec![Data::new(block)]);
+            }
+            drop(core);
+        }
+        assert!(last_round >= 5, "five cycles must advance at least five rounds");
+    }
+}
