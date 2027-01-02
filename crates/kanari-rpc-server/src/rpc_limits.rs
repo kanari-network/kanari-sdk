@@ -86,6 +86,120 @@ impl RpcRateLimiter {
     }
 }
 
+/// Pluggable rate-limit backend. The built-in [`RpcRateLimiter`] is
+/// per-process in-memory; multi-instance deployments can install a shared
+/// backend (e.g. Redis) via `RpcServerState::with_rate_limit_backend`.
+pub trait RpcRateLimitBackend: Send + Sync {
+    fn allow(&self, ip: IpAddr) -> bool;
+}
+
+impl RpcRateLimitBackend for RpcRateLimiter {
+    fn allow(&self, ip: IpAddr) -> bool {
+        RpcRateLimiter::allow(self, ip)
+    }
+}
+
+/// Shared file-backed limiter for multi-instance deployments on one host:
+/// every `allow()` reloads the persisted window map, applies the exact
+/// [`RpcRateLimiter`] algorithm, and writes the map back (same JSON
+/// persistence pattern as the sync security state). No silent fallback:
+/// a corrupt/unreadable state file denies the request until fixed.
+pub struct FileBackedRateLimiter {
+    path: std::path::PathBuf,
+    lock: Mutex<()>,
+}
+
+impl FileBackedRateLimiter {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self { path: path.into(), lock: Mutex::new(()) }
+    }
+
+    fn load(&self) -> std::result::Result<RpcRateLimiter, String> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let limiter = RpcRateLimiter::default();
+        let bytes = match std::fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(limiter),
+            Err(e) => return Err(format!("read {}: {e}", self.path.display())),
+        };
+        let raw: std::collections::BTreeMap<String, (u64, u32)> = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("parse {}: {e}", self.path.display()))?;
+        let now_sys = SystemTime::now();
+        let now_ms =
+            now_sys.duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_millis() as u64;
+        let now_inst = Instant::now();
+        {
+            let mut windows = limiter.windows.lock().unwrap_or_else(|e| e.into_inner());
+            for (ip_str, (start_ms, count)) in raw {
+                let ip: IpAddr = ip_str.parse().map_err(|e| format!("invalid ip {ip_str}: {e}"))?;
+                let elapsed = std::time::Duration::from_millis(now_ms.saturating_sub(start_ms));
+                windows.insert(
+                    ip,
+                    RateWindow {
+                        started_at: now_inst.checked_sub(elapsed).unwrap_or(now_inst),
+                        request_count: count,
+                    },
+                );
+            }
+        }
+        Ok(limiter)
+    }
+
+    fn store(&self, limiter: &RpcRateLimiter) -> std::result::Result<(), String> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now_sys = SystemTime::now();
+        let now_ms =
+            now_sys.duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_millis() as u64;
+        let now_inst = Instant::now();
+        let windows = limiter.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let mut raw = std::collections::BTreeMap::new();
+        for (ip, w) in windows.iter() {
+            let elapsed_ms = now_inst.duration_since(w.started_at).as_millis() as u64;
+            raw.insert(ip.to_string(), (now_ms.saturating_sub(elapsed_ms), w.request_count));
+        }
+        let bytes = serde_json::to_vec(&raw).map_err(|e| e.to_string())?;
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&self.path, bytes).map_err(|e| e.to_string())
+    }
+}
+
+impl RpcRateLimitBackend for FileBackedRateLimiter {
+    fn allow(&self, ip: IpAddr) -> bool {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let limiter = match self.load() {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!(error = %e, "shared rate limit state unavailable; denying request");
+                return false;
+            }
+        };
+        let admitted = limiter.allow(ip);
+        if let Err(e) = self.store(&limiter) {
+            tracing::error!(error = %e, "shared rate limit persist failed; denying request");
+            return false;
+        }
+        admitted
+    }
+}
+
+/// `KANARI_RPC_RATE_LIMIT_FILE=<path>` selects the shared file-backed
+/// limiter in the anti-spam router. Set-but-empty/unreadable is a startup
+/// error (no fallback to per-process counting).
+pub(crate) fn file_backed_limiter_from_env() -> Option<std::sync::Arc<FileBackedRateLimiter>> {
+    match std::env::var("KANARI_RPC_RATE_LIMIT_FILE") {
+        Ok(v) if v.trim().is_empty() => {
+            panic!(
+                "KANARI_RPC_RATE_LIMIT_FILE is set but empty; unset it to use the in-memory limiter"
+            )
+        }
+        Ok(v) => Some(std::sync::Arc::new(FileBackedRateLimiter::new(v.trim()))),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => panic!("KANARI_RPC_RATE_LIMIT_FILE is set but unreadable: {e}"),
+    }
+}
+
 /// Reject requests from a single source that exceed the per-window budget.
 /// If connect info is missing (misconfigured proxy / non-SocketAddr service),
 /// requests share a single "unknown" bucket so they cannot bypass limits.
@@ -107,10 +221,12 @@ pub(crate) fn jsonrpc_error_body(
 /// identically: two different notions of "client" let a proxy collapse every
 /// user into one faucet cooldown bucket.
 fn forwarded_client_ip(request: &Request) -> Option<IpAddr> {
-    let connect_ip = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|connect_info| connect_info.0.ip());
+    let connect_ip = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+    // TLS-served connections carry RpcPeerAddr instead of SocketAddr.
+    #[cfg(feature = "tls")]
+    let connect_ip = connect_ip.or_else(|| {
+        request.extensions().get::<ConnectInfo<crate::rpc_tls::RpcPeerAddr>>().map(|c| c.0.0.ip())
+    });
     let trust_proxy = match std::env::var("KANARI_RPC_TRUST_PROXY") {
         Ok(v) => kanari_types::env::parse_bool_flag(v.trim()).unwrap_or_else(|| {
             // A per-request panic would abort the whole node under
@@ -233,16 +349,32 @@ fn client_bucket(ip: IpAddr) -> IpAddr {
     }
 }
 
-pub(crate) fn client_ip(request: &Request) -> IpAddr {
-    client_bucket(forwarded_client_ip(request).unwrap_or_else(|| IpAddr::from([0, 0, 0, 0])))
+/// Client IP for limiting/cooldowns. `None` when the peer address is
+/// unavailable (no `ConnectInfo` in extensions): callers must deny rather
+/// than fall back to a shared bucket (no fallback).
+pub(crate) fn client_ip(request: &Request) -> Option<IpAddr> {
+    forwarded_client_ip(request).map(client_bucket)
 }
 
 pub(crate) async fn rate_limit_by_ip(
-    State(limiter): State<RpcRateLimiter>,
+    State(limiter): State<std::sync::Arc<dyn RpcRateLimitBackend>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let ip = client_ip(&request);
+    let Some(ip) = client_ip(&request) else {
+        // No fallback bucket: an unidentifiable peer cannot be rate limited,
+        // so it is rejected (embedded routers must serve via a listener that
+        // supplies ConnectInfo).
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(jsonrpc_error_body(
+                DEFAULT_RPC_ID,
+                RATE_LIMIT_ERROR_CODE,
+                "client address unavailable",
+            )),
+        )
+            .into_response();
+    };
     if !limiter.allow(ip) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -254,7 +386,7 @@ pub(crate) async fn rate_limit_by_ip(
 }
 
 /// Whether a `Host` header names the local machine (loopback).
-fn host_header_is_loopback(host: &str) -> bool {
+pub(crate) fn host_header_is_loopback(host: &str) -> bool {
     let host = host.trim();
     if host.eq_ignore_ascii_case("localhost") {
         return true;
@@ -286,29 +418,58 @@ fn host_header_is_loopback(host: &str) -> bool {
 /// only address the node as localhost / 127.0.0.0/8 / ::1 (any port), unless
 /// it authenticates with the configured bearer token: a rebinding page cannot
 /// read that token, and a local reverse proxy/tunnel (which also connects from
-/// loopback) legitimately forwards the public Host.
+/// loopback) may use an exact Host value in `KANARI_RPC_ALLOWED_HOSTS`.
 pub(crate) async fn enforce_loopback_host(
     State(expected): State<Option<Arc<str>>>,
     request: Request,
     next: Next,
 ) -> Response {
-    // Missing ConnectInfo is treated as loopback: an embedder that forgets
-    // `into_make_service_with_connect_info` must not silently lose DNS
-    // rebinding protection.
-    let loopback_peer = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .is_none_or(|connect_info| connect_info.0.ip().is_loopback());
+    let loopback_peer = request_peer_is_loopback(&request);
     if loopback_peer
         && let Some(host) =
             request.headers().get(header::HOST).and_then(|value| value.to_str().ok())
         && !host_header_is_loopback(host)
+        && !rpc_host_is_allowlisted(host)
         && !request_has_valid_bearer(&request, expected.as_deref())
     {
         return (StatusCode::FORBIDDEN, "Host header does not name a loopback address")
             .into_response();
     }
     next.run(request).await
+}
+
+fn rpc_host_is_allowlisted(host: &str) -> bool {
+    std::env::var("KANARI_RPC_ALLOWED_HOSTS")
+        .ok()
+        .is_some_and(|allowed_hosts| host_is_allowlisted(host, &allowed_hosts))
+}
+
+fn host_is_allowlisted(host: &str, allowed_hosts: &str) -> bool {
+    let host = host.trim();
+    !host.is_empty()
+        && allowed_hosts
+            .split(',')
+            .map(str::trim)
+            .any(|allowed| !allowed.is_empty() && allowed.eq_ignore_ascii_case(host))
+}
+
+fn request_peer_is_loopback(request: &Request) -> bool {
+    // Missing ConnectInfo is treated as loopback: an embedder that forgets
+    // `into_make_service_with_connect_info` must not silently lose DNS
+    // rebinding protection.
+    let peer_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|connect_info| connect_info.0.ip());
+    // TLS serves ConnectInfo<RpcPeerAddr>, not ConnectInfo<SocketAddr>.
+    #[cfg(feature = "tls")]
+    let peer_ip = peer_ip.or_else(|| {
+        request
+            .extensions()
+            .get::<ConnectInfo<crate::rpc_tls::RpcPeerAddr>>()
+            .map(|connect_info| connect_info.0.0.ip())
+    });
+    peer_ip.is_none_or(|ip| ip.is_loopback())
 }
 
 /// Whether the request carries the configured bearer token (constant-time).
@@ -330,7 +491,7 @@ pub(crate) fn bearer_token_is_valid(presented: Option<&str>, expected: Option<&s
         return false;
     };
     scheme.eq_ignore_ascii_case("bearer")
-        && tokens_equal(expected.as_bytes(), token.trim().as_bytes())
+        && metrics::constant_time_eq(expected.as_bytes(), token.trim().as_bytes())
 }
 
 /// JSON-RPC methods that require the bearer token.
@@ -382,19 +543,6 @@ pub(crate) async fn security_headers(request: Request, next: Next) -> Response {
     response
 }
 
-/// Constant-time token comparison: a byte-by-byte early exit would leak the
-/// token prefix through response timing.
-fn tokens_equal(expected: &[u8], presented: &[u8]) -> bool {
-    if expected.len() != presented.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in expected.iter().zip(presented) {
-        diff |= a ^ b;
-    }
-    diff == 0
-}
-
 /// Reject requests without the configured bearer token.
 ///
 /// Applied only to privileged routes (`/metrics`, `/zklogin/salt`, `/zklogin/pk`);
@@ -430,7 +578,7 @@ pub(crate) async fn require_bearer_token(
             scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
         });
     match presented {
-        Some(token) if tokens_equal(expected.as_bytes(), token.as_bytes()) => {
+        Some(token) if metrics::constant_time_eq(expected.as_bytes(), token.as_bytes()) => {
             next.run(request).await
         }
         _ => (
@@ -446,17 +594,58 @@ pub(crate) async fn require_bearer_token(
     }
 }
 
+/// `KANARI_RPC_REQUIRE_AUTH=1` makes every JSON-RPC method require the
+/// bearer token (not just privileged ones). Unset = Sui-style public RPC.
+/// An invalid value is a startup error, not a silent "off".
+pub(crate) fn rpc_require_auth_from_env() -> bool {
+    match std::env::var("KANARI_RPC_REQUIRE_AUTH") {
+        Ok(v) => kanari_types::env::parse_bool_flag(v.trim())
+            .unwrap_or_else(|| panic!("invalid KANARI_RPC_REQUIRE_AUTH: {v}")),
+        Err(std::env::VarError::NotPresent) => false,
+        Err(e) => panic!("KANARI_RPC_REQUIRE_AUTH is set but unreadable: {e}"),
+    }
+}
+
 pub(crate) fn rpc_auth_token_from_env() -> Option<std::sync::Arc<str>> {
-    std::env::var("KANARI_RPC_AUTH_TOKEN")
-        .ok()
-        .map(|token| token.trim().to_string())
-        .filter(|token| !token.is_empty())
-        .map(std::sync::Arc::from)
+    // No fallback: a set-but-empty/unreadable token env is a startup
+    // misconfiguration, not "no auth configured".
+    match std::env::var("KANARI_RPC_AUTH_TOKEN") {
+        Ok(token) => {
+            let token = token.trim().to_string();
+            assert!(
+                !token.is_empty(),
+                "KANARI_RPC_AUTH_TOKEN is set but empty; unset it to run without a token"
+            );
+            Some(std::sync::Arc::from(token))
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => panic!("KANARI_RPC_AUTH_TOKEN is set but unreadable: {e}"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_backed_limiter_shares_budget_across_instances() {
+        // Seed the shared state file directly: the production window is 1s,
+        // too short to exhaust by looping through real file IO.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rpc_rate_windows.json");
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_millis() as u64;
+        let seeded = serde_json::json!({ ip.to_string(): [now_ms, RPC_RATE_LIMIT_PER_WINDOW] });
+        std::fs::write(&path, serde_json::to_vec(&seeded).expect("seed json")).expect("seed file");
+
+        let first = FileBackedRateLimiter::new(&path);
+        assert!(!first.allow(ip), "exhausted shared budget must deny in any instance");
+        let other: IpAddr = "203.0.113.8".parse().unwrap();
+        assert!(first.allow(other), "a different source still has budget");
+    }
 
     #[test]
     fn forwarded_for_uses_the_hop_appended_by_the_nearest_proxy() {
@@ -532,6 +721,38 @@ mod tests {
         {
             assert!(!host_header_is_loopback(bad), "{bad} must not be loopback");
         }
+    }
+
+    #[test]
+    fn request_peer_detection_uses_transport_connect_info() {
+        let mut request = Request::new(axum::body::Body::empty());
+        assert!(request_peer_is_loopback(&request), "missing peer info must fail closed");
+
+        let peer: SocketAddr = "192.168.1.25:54321".parse().unwrap();
+        #[cfg(feature = "tls")]
+        request.extensions_mut().insert(ConnectInfo(crate::rpc_tls::RpcPeerAddr(peer)));
+        #[cfg(not(feature = "tls"))]
+        request.extensions_mut().insert(ConnectInfo(peer));
+
+        assert!(!request_peer_is_loopback(&request), "LAN peers must not be treated as loopback");
+    }
+
+    #[test]
+    fn host_allowlist_requires_an_exact_configured_host() {
+        assert!(host_is_allowlisted(
+            "rpc-node4.kanarinetwork.site",
+            "other.example, rpc-node4.kanarinetwork.site"
+        ));
+        assert!(host_is_allowlisted(
+            "RPC-NODE4.KANARINETWORK.SITE",
+            "rpc-node4.kanarinetwork.site"
+        ));
+        assert!(!host_is_allowlisted(
+            "attacker.rpc-node4.kanarinetwork.site",
+            "rpc-node4.kanarinetwork.site"
+        ));
+        assert!(!host_is_allowlisted("rpc-node4.kanarinetwork.site", "*.kanarinetwork.site"));
+        assert!(!host_is_allowlisted("", "rpc-node4.kanarinetwork.site"));
     }
 
     #[test]

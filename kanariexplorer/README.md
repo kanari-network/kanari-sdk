@@ -20,6 +20,17 @@ You can start editing the page by modifying `app/page.tsx`. The page auto-update
 
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
 
+## RPC endpoint configuration
+
+The Explorer normally derives each authority's RPC URL by incrementing the selected endpoint's port by 10. For deployments where each node has a separate hostname (for example, behind Cloudflare Tunnel), configure `NEXT_PUBLIC_RPC_ENDPOINTS` as comma-separated `authority_id=url` entries:
+
+```env
+NEXT_PUBLIC_RPC_URL=https://rpc-devnet.example.com
+NEXT_PUBLIC_RPC_ENDPOINTS=0x1=https://node1.example.com,0x2=https://node2.example.com,0x3=https://node3.example.com,0x4=https://node4.example.com
+```
+
+Each name must match an `authority_id` returned by `kanari_getNetworkStatus`. Mapped URLs are used for that authority; unmapped authorities retain the existing port-increment behavior. These URLs are public configuration, not a place for authentication tokens or other secrets. Set them in the deployment environment and rebuild/redeploy the Explorer.
+
 ## Learn More
 
 To learn more about Next.js, take a look at the following resources:

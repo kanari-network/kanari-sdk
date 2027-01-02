@@ -84,6 +84,14 @@ pub fn create_router_with_anti_spam_and_auth_token(
     state: RpcServerState,
     auth_token: Option<std::sync::Arc<str>>,
 ) -> Router {
+    // Precedence: explicit state backend > KANARI_RPC_RATE_LIMIT_FILE shared
+    // file backend > built-in in-memory limiter.
+    let backend: std::sync::Arc<dyn RpcRateLimitBackend> =
+        state.rate_limit_backend.clone().unwrap_or_else(|| {
+            file_backed_limiter_from_env()
+                .map(|b| b as std::sync::Arc<dyn RpcRateLimitBackend>)
+                .unwrap_or_else(|| std::sync::Arc::new(RpcRateLimiter::default()))
+        });
     create_router_with_auth_token(state, auth_token)
-        .layer(middleware::from_fn_with_state(RpcRateLimiter::default(), rate_limit_by_ip))
+        .layer(middleware::from_fn_with_state(backend, rate_limit_by_ip))
 }

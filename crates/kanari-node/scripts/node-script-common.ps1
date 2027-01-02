@@ -75,11 +75,22 @@ function Get-NodeRpcUrl {
         [int]$RpcPort
     )
 
-    if ($HostIp) {
-        return "http://$HostIp`:$RpcPort"
+    $cert = [Environment]::GetEnvironmentVariable("KANARI_RPC_TLS_CERT")
+    $key = [Environment]::GetEnvironmentVariable("KANARI_RPC_TLS_KEY")
+    if (($null -eq $cert) -ne ($null -eq $key)) {
+        throw "KANARI_RPC_TLS_CERT and KANARI_RPC_TLS_KEY must be set together."
+    }
+    if ($null -ne $cert -and
+        ([string]::IsNullOrWhiteSpace($cert) -or [string]::IsNullOrWhiteSpace($key))) {
+        throw "KANARI_RPC_TLS_CERT and KANARI_RPC_TLS_KEY must not be empty."
     }
 
-    return "http://127.0.0.1:$RpcPort"
+    $scheme = if ($null -ne $cert) { "https" } else { "http" }
+    if ($HostIp) {
+        return "$scheme`://$HostIp`:$RpcPort"
+    }
+
+    return "$scheme`://127.0.0.1:$RpcPort"
 }
 
 function Get-RpcConnectHost {

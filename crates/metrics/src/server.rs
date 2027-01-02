@@ -142,7 +142,7 @@ pub fn validate_config(config: &HttpServerConfig) -> Result<bool, MetricsError> 
 }
 
 /// Constant-time byte comparison (length difference is folded in).
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let max_len = a.len().max(b.len());
     let mut diff: u8 = if a.len() == b.len() { 0 } else { 1 };
     for i in 0..max_len {
@@ -321,7 +321,7 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, MetricsError> {
 }
 
 #[cfg(feature = "tls")]
-fn parse_pem_blocks(pem: &str) -> Result<Vec<(String, Vec<u8>)>, MetricsError> {
+pub fn parse_pem_blocks(pem: &str) -> Result<Vec<(String, Vec<u8>)>, MetricsError> {
     use rustls::pki_types::PrivateKeyDer;
     let _ = std::marker::PhantomData::<PrivateKeyDer<'_>>;
     let mut blocks = Vec::new();
@@ -346,7 +346,7 @@ fn parse_pem_blocks(pem: &str) -> Result<Vec<(String, Vec<u8>)>, MetricsError> {
 }
 
 #[cfg(feature = "tls")]
-fn build_tls_acceptor(
+pub fn build_tls_acceptor(
     cert_path: &std::path::Path,
     key_path: &std::path::Path,
     client_ca_path: Option<&std::path::Path>,
@@ -441,12 +441,12 @@ fn build_tls_acceptor(
 }
 
 #[cfg(feature = "tls")]
-fn newest_mtime(paths: &[std::path::PathBuf]) -> Option<std::time::SystemTime> {
+pub fn newest_mtime(paths: &[std::path::PathBuf]) -> Option<std::time::SystemTime> {
     paths.iter().filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()).max()
 }
 
 #[cfg(feature = "tls")]
-fn acceptor_needs_reload(
+pub fn acceptor_needs_reload(
     paths: &[std::path::PathBuf],
     last: Option<std::time::SystemTime>,
 ) -> bool {

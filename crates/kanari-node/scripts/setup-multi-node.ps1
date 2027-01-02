@@ -18,10 +18,20 @@ param(
     [string]$ConsensusKeyDir = "$env:USERPROFILE\.kanari\consensus-keys",
     [switch]$ResetConsensusKeys,
     [string]$PeerAuthority = "",
-    [string]$PeerAuthorityFile = ""
+    [string]$PeerAuthorityFile = "",
+    [string]$NodeConfigPath = ""
 )
 
 . (Join-Path $PSScriptRoot 'node-script-common.ps1')
+
+if ([string]::IsNullOrWhiteSpace($NodeConfigPath)) {
+    $NodeConfigPath = Join-Path $PSScriptRoot '..\..\..\config\node\validator.yaml'
+}
+if (-not (Test-Path -LiteralPath $NodeConfigPath -PathType Leaf)) {
+    Write-Host "Node config not found: $NodeConfigPath" -ForegroundColor Red
+    exit 1
+}
+$nodeConfigPathResolved = (Resolve-Path -LiteralPath $NodeConfigPath).Path
 
 $genesisPath = Get-GenesisManifestPath -Network $Network -GenesisPath $GenesisPath
 
@@ -91,6 +101,10 @@ Write-Host "Network: $Network" -ForegroundColor Cyan
 Write-Host "Source node data dir (node1): $SourceNodeDataDir" -ForegroundColor Cyan
 Write-Host "Replica base data dir (node2..N): $ReplicaBaseDataDir" -ForegroundColor Cyan
 Write-Host "RPC bind host: $RpcHost" -ForegroundColor Cyan
+Write-Host "Node config: $nodeConfigPathResolved" -ForegroundColor Cyan
+if (Test-Path Env:KANARI_RPC_ALLOWED_HOSTS) {
+    Write-Host "Warning: KANARI_RPC_ALLOWED_HOSTS is set and will override rpc.allowed_hosts from the node config." -ForegroundColor Yellow
+}
 Write-Host "Allow reuse existing data: $AllowReuseData" -ForegroundColor Cyan
 Write-Host "Consensus key dir: $ConsensusKeyDir" -ForegroundColor Cyan
 Write-Host "Peer-authority mapping: $(if ($PeerAuthority) { $PeerAuthority } elseif ($PeerAuthorityFile) { $PeerAuthorityFile } else { 'auto from node identities' })" -ForegroundColor Cyan
@@ -311,11 +325,11 @@ for ($i = 1; $i -le $NodeCount; $i++) {
 
     if ($i -eq 1) {
         $dataDir = $SourceNodeDataDir
-        $argString = "-NoExit -ExecutionPolicy Bypass -File `"$scriptPath`" -NodeId $i -Network $Network -DataDir `"$dataDir`" -BasePeerPort $BasePeerPort -BaseRpcPort $BaseRpcPort -RpcHost `"$RpcHost`" -Authorities `"$authoritiesStr`" -GenesisPath `"$genesisPath`" -ConsensusKeyDir `"$ConsensusKeyDir`"$peerAuthorityCli"
+        $argString = "-NoExit -ExecutionPolicy Bypass -File `"$scriptPath`" -NodeId $i -Network $Network -DataDir `"$dataDir`" -BasePeerPort $BasePeerPort -BaseRpcPort $BaseRpcPort -RpcHost `"$RpcHost`" -Authorities `"$authoritiesStr`" -GenesisPath `"$genesisPath`" -ConsensusKeyDir `"$ConsensusKeyDir`" -NodeConfigPath `"$nodeConfigPathResolved`"$peerAuthorityCli"
     } else {
         $dataDir = Get-NodeDataDir -NodeId $i -DataDir "" -BaseDataDir $ReplicaBaseDataDir
         $bootstrapAddr = "/ip4/$bootstrapHost/tcp/$BasePeerPort"
-        $argString = "-NoExit -ExecutionPolicy Bypass -File `"$scriptPath`" -NodeId $i -Network $Network -DataDir `"$dataDir`" -BasePeerPort $BasePeerPort -BaseRpcPort $BaseRpcPort -RpcHost `"$RpcHost`" -Authorities `"$authoritiesStr`" -Bootstrap `"$bootstrapAddr`" -GenesisPath `"$genesisPath`" -ConsensusKeyDir `"$ConsensusKeyDir`"$peerAuthorityCli"
+        $argString = "-NoExit -ExecutionPolicy Bypass -File `"$scriptPath`" -NodeId $i -Network $Network -DataDir `"$dataDir`" -BasePeerPort $BasePeerPort -BaseRpcPort $BaseRpcPort -RpcHost `"$RpcHost`" -Authorities `"$authoritiesStr`" -Bootstrap `"$bootstrapAddr`" -GenesisPath `"$genesisPath`" -ConsensusKeyDir `"$ConsensusKeyDir`" -NodeConfigPath `"$nodeConfigPathResolved`"$peerAuthorityCli"
     }
 
     Write-Host "Launching node $i | Authority 0x$i | P2P $nodeP2pPort | RPC $RpcHost`:$nodeRpcPort | DataDir $dataDir" -ForegroundColor Cyan

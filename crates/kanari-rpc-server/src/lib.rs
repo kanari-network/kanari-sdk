@@ -29,6 +29,7 @@ mod rpc_health;
 mod rpc_limits;
 mod rpc_runtime;
 mod rpc_server;
+mod rpc_tls;
 pub mod transaction;
 mod zklogin;
 
@@ -42,6 +43,7 @@ pub use rpc_bind::{
 };
 #[cfg(test)]
 pub(crate) use rpc_limits::RpcRateLimiter;
+pub use rpc_limits::{FileBackedRateLimiter, RpcRateLimitBackend};
 #[cfg(test)]
 pub(crate) use rpc_runtime::run_rpc_dispatch;
 pub use rpc_server::{
@@ -75,6 +77,13 @@ pub struct RpcServerState {
     /// public fullnode RPC, so CLI/app clients need no token for them.
     /// Installed by the router constructors; `None` = not configured.
     pub(crate) rpc_auth_token: Option<std::sync::Arc<str>>,
+    /// When true (`KANARI_RPC_REQUIRE_AUTH=1` at construction), every
+    /// JSON-RPC method requires the bearer token, not just privileged ones.
+    pub(crate) rpc_require_auth: bool,
+    /// Optional shared rate-limit backend (see `RpcRateLimitBackend`);
+    /// `None` uses the built-in in-memory limiter in the anti-spam router.
+    pub(crate) rate_limit_backend:
+        Option<std::sync::Arc<dyn crate::rpc_limits::RpcRateLimitBackend>>,
     /// Optional extra Prometheus metrics (e.g. node sync/security counters).
     pub(crate) extra_metrics_provider: Option<MetricsProvider>,
 }
@@ -82,6 +91,16 @@ pub struct RpcServerState {
 impl RpcServerState {
     pub fn with_extra_metrics_provider(mut self, provider: MetricsProvider) -> Self {
         self.extra_metrics_provider = Some(provider);
+        self
+    }
+
+    /// Install a shared rate-limit backend (e.g. Redis-backed) for the
+    /// anti-spam router; default is the built-in in-memory limiter.
+    pub fn with_rate_limit_backend(
+        mut self,
+        backend: std::sync::Arc<dyn crate::rpc_limits::RpcRateLimitBackend>,
+    ) -> Self {
+        self.rate_limit_backend = Some(backend);
         self
     }
 
@@ -96,6 +115,8 @@ impl RpcServerState {
             zklogin_pk_path: zklogin_pk_path_from_env(),
             zklogin_salt_service: load_salt_service(),
             rpc_auth_token: None,
+            rpc_require_auth: crate::rpc_limits::rpc_require_auth_from_env(),
+            rate_limit_backend: None,
             extra_metrics_provider: None,
         }
     }

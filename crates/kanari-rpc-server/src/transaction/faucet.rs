@@ -509,6 +509,11 @@ pub async fn handle_request_usd_faucet(
             "Invalid address: expected 0x-prefixed 64 hex characters",
         );
     }
+    // No fallback: without a client address the per-IP cooldown cannot be
+    // enforced, so the claim is denied instead of skipping that check.
+    if client_ip.is_none_or(|ip| ip.is_empty()) {
+        return invalid_params_response(request.id, "client address unavailable");
+    }
     let Some(service) = faucet_service() else {
         return internal_error_response(
             request.id,

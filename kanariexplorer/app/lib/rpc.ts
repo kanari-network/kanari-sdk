@@ -1,6 +1,6 @@
 // app/lib/rpc.ts
 
-import { asArray } from "../components/ExplorerUI";
+import { asArray, normalizeAddress } from "../components/ExplorerUI";
 
 // ตั้งค่า URL ให้ชี้ไปที่ RPC Server ของ Kanari (ค่าเริ่มต้นคือ devnet RPC;
 // override ได้ด้วย NEXT_PUBLIC_RPC_URL)
@@ -97,6 +97,7 @@ export type GasInfo = {
   model: string;
   requested_gas_price: number;
   effective_gas_price: number;
+  gas_fee_unit_divisor?: number;
   minimum_gas_price: number;
   gas_limit: number;
   storage_price_per_byte: number;
@@ -248,7 +249,14 @@ function replacePort(url: string, port: number): string {
 export function deriveAuthorityRpcEndpoints(
   baseUrl: string,
   networkStatus: NetworkStatus,
+  configuredEndpoints: readonly RpcEndpoint[] = RPC_ENDPOINTS,
 ): RpcEndpoint[] {
+  const configuredUrlsByAuthority = new Map(
+    configuredEndpoints.map((endpoint) => [
+      normalizeAddress(endpoint.name).toLowerCase(),
+      endpoint.url,
+    ]),
+  );
   const basePort = (() => {
     try {
       const parsed = new URL(baseUrl);
@@ -258,10 +266,16 @@ export function deriveAuthorityRpcEndpoints(
     }
   })();
 
-  return networkStatus.authorities.map((authority, index) => ({
-    name: `Node ${index + 1} (${authority.authority_id})`,
-    url: replacePort(baseUrl, basePort + index * 10),
-  }));
+  return networkStatus.authorities.map((authority, index) => {
+    const configuredUrl = configuredUrlsByAuthority.get(
+      normalizeAddress(authority.authority_id).toLowerCase(),
+    );
+
+    return {
+      name: `Node ${index + 1} (${authority.authority_id})`,
+      url: configuredUrl ?? replacePort(baseUrl, basePort + index * 10),
+    };
+  });
 }
 
 // Explorer pages currently consume mixed JSON-RPC shapes directly.

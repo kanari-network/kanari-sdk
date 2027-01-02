@@ -17,6 +17,10 @@
 # KANARI_RPC_AUTH_TOKEN) before exposing RPC outside loopback.
 rpc:
   # auth_token: ""
+  # Comma-separated exact Host values for local proxy/tunnel requests; no schemes or wildcards.
+  allowed_hosts: >-
+    rpc-devnet.kanarinetwork.site, rpc-node2.kanarinetwork.site,
+    rpc-node3.kanarinetwork.site, rpc-node4.kanarinetwork.site
 
 p2p:
   channel_capacity: 1024

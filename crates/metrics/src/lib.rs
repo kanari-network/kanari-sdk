@@ -66,8 +66,12 @@ pub use registry::{
     GuardedCounterVec, GuardedCounterVecF64, GuardedGaugeVec, GuardedGaugeVecF64,
     GuardedHistogramVec, Metrics, ProcessMetrics,
 };
+/// Shared TLS helpers (PEM parsing + rustls acceptor) so other crates serving
+/// TLS do not fork a second copy.
+#[cfg(all(feature = "http-server", feature = "tls", not(target_arch = "wasm32")))]
+pub use server::{acceptor_needs_reload, build_tls_acceptor, newest_mtime, parse_pem_blocks};
 #[cfg(all(feature = "http-server", not(target_arch = "wasm32")))]
-pub use server::start_http_server;
+pub use server::{constant_time_eq, start_http_server};
 pub use timer::Timer;
 pub use validator::MetricNameValidator;
 

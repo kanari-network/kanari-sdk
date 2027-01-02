@@ -13,6 +13,7 @@ param(
     [string]$Authorities = "",
     [string]$Bootstrap = "",
     [string]$GenesisPath = "",
+    [string]$NodeConfigPath = "",
     [string]$ConsensusPrivateKeyFile = "",
     [string]$ConsensusPublicKeys = "",
     [string]$ConsensusKeyDir = "$env:USERPROFILE\.kanari\consensus-keys",
@@ -33,6 +34,13 @@ $localIp = Get-LanIpAddress
 $rpcConnectHost = Get-RpcConnectHost -RpcHost $RpcHost -LanIp $localIp
 $rpcUrl = Get-NodeRpcUrl -HostIp $rpcConnectHost -RpcPort $rpcPort
 $genesisPath = Get-GenesisManifestPath -Network $Network -GenesisPath $GenesisPath
+if (-not [string]::IsNullOrWhiteSpace($NodeConfigPath)) {
+    if (-not (Test-Path -LiteralPath $NodeConfigPath -PathType Leaf)) {
+        Write-Host "Node config not found: $NodeConfigPath" -ForegroundColor Red
+        exit 1
+    }
+    $NodeConfigPath = (Resolve-Path -LiteralPath $NodeConfigPath).Path
+}
 
 if (-not (Test-Path $dataDir)) {
     New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
@@ -45,6 +53,9 @@ Write-Host 'P2P Port:' $p2pPort -ForegroundColor Yellow
 Write-Host 'RPC Port:' $rpcPort -ForegroundColor Yellow
 Write-Host 'RPC Bind Host:' $RpcHost -ForegroundColor Yellow
 Write-Host 'Network:' $Network -ForegroundColor Yellow
+if (-not [string]::IsNullOrWhiteSpace($NodeConfigPath)) {
+    Write-Host 'Node Config:' $NodeConfigPath -ForegroundColor Yellow
+}
 Write-Host 'Data Dir:' $dataDir -ForegroundColor Yellow
 Write-Host 'Genesis:' $genesisPath -ForegroundColor Yellow
 Write-Host "RPC URL:  $rpcUrl" -ForegroundColor Yellow
@@ -165,6 +176,9 @@ if (-not [string]::IsNullOrWhiteSpace($PeerAuthority)) {
 }
 if ($peerAuthorityFileArg -ne "") {
     $nodeArgs += @("--peer-authority-file", $peerAuthorityFileArg)
+}
+if (-not [string]::IsNullOrWhiteSpace($NodeConfigPath)) {
+    $nodeArgs += @("--config", $NodeConfigPath)
 }
 
 # Node-to-node sync uses the P2P sync protocol (peer discovery), not operator RPC URLs.

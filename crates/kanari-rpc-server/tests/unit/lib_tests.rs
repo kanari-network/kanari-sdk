@@ -149,8 +149,8 @@ async fn build_krc1155_transfer_selects_balances_by_token_type() {
         let mut state = engine.state_write();
         let owner = AccountAddress::from_hex_literal("0x1111").invariant("valid owner address");
         let mut cs = ChangeSet::new();
-        // Gas selection quotes `gas_limit * price` from the gas-price table, so
-        // the seeded 500-MIST coins cannot cover gas_limit 100 (50,000 MIST).
+        // Gas selection uses the active fee-unit divisor, so a gas_limit of 100
+        // requires only 20 Mist at the default effective unit price.
         add_native_supply(&state, &mut cs, 100_000);
         cs.created_objects.push((
             "0xaaaf".to_string(),
@@ -383,6 +383,7 @@ async fn rpc_runtime_backed_endpoints_smoke() {
     assert_eq!(gas_info["model"], kanari_types::GAS_MODEL);
     assert!(gas_info["requested_gas_price"].is_u64());
     assert!(gas_info["effective_gas_price"].is_u64());
+    assert_eq!(gas_info["gas_fee_unit_divisor"], kanari_types::GAS_FEE_UNIT_DIVISOR);
 
     let network_status =
         rpc_call(app.clone(), methods::GET_NETWORK_STATUS, serde_json::json!([]), 10).await;
@@ -1175,12 +1176,19 @@ async fn anti_spam_router_rejects_over_budget_requests_with_429() {
     );
 
     let build_request = || {
-        Request::builder()
+        let mut request = Request::builder()
             .method(Method::GET)
             .uri("/metrics")
             .header("authorization", format!("Bearer {token}"))
             .body(Body::empty())
-            .invariant("build rpc request")
+            .invariant("build rpc request");
+        // Production serving supplies ConnectInfo; the rate limiter now
+        // denies requests without a peer address instead of bucketing them.
+        request.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            12345,
+        ))));
+        request
     };
 
     for _ in 0..RPC_RATE_LIMIT_PER_WINDOW {

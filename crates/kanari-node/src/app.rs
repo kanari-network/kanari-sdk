@@ -7,7 +7,6 @@ use kanari_core::{
 };
 use kanari_rpc_api::{CanonicalStateSnapshotResponse, CompareCanonicalStateSnapshotRequest};
 use kanari_rpc_server::start_server_on_listener_with_extra_metrics;
-use kanari_types::error::KanariError;
 use kanari_types::gas_coin::GasModule;
 use libp2p_core::Multiaddr;
 use libp2p_identity::Keypair;
@@ -835,24 +834,9 @@ pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> R
     let is_loopback_host = matches!(rpc_host.as_str(), "127.0.0.1" | "localhost" | "::1");
     let auth_configured =
         std::env::var("KANARI_RPC_AUTH_TOKEN").ok().is_some_and(|v| !v.trim().is_empty());
-    let allow_insecure_public = match std::env::var("KANARI_RPC_ALLOW_INSECURE_PUBLIC") {
-        Ok(v) => kanari_types::env::parse_bool_flag(v.trim()).ok_or_else(|| {
-            KanariError::invariant_violation(format!(
-                "Invalid KANARI_RPC_ALLOW_INSECURE_PUBLIC value: {v}"
-            ))
-        })?,
-        Err(std::env::VarError::NotPresent) => false,
-        Err(e) => {
-            return Err(KanariError::operation_failed(
-                "Failed to read KANARI_RPC_ALLOW_INSECURE_PUBLIC",
-                e,
-            )
-            .into());
-        }
-    };
-    if !is_loopback_host && !auth_configured && !allow_insecure_public {
+    if !is_loopback_host && !auth_configured {
         anyhow::bail!(
-            "Refusing to bind RPC to non-loopback address without KANARI_RPC_AUTH_TOKEN; set KANARI_RPC_AUTH_TOKEN or KANARI_RPC_ALLOW_INSECURE_PUBLIC=1 for an explicitly insecure deployment"
+            "Refusing to bind RPC to non-loopback address without KANARI_RPC_AUTH_TOKEN; set KANARI_RPC_AUTH_TOKEN"
         );
     }
 
@@ -861,7 +845,18 @@ pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> R
     } else {
         rpc_host.clone()
     };
-    tracing::info!(listen = %bind_addr, public_url = %format!("http://{}:{}", display_ip, rpc_port), "Starting JSON-RPC HTTP server");
+    let rpc_scheme = if std::env::var_os("KANARI_RPC_TLS_CERT").is_some()
+        && std::env::var_os("KANARI_RPC_TLS_KEY").is_some()
+    {
+        "https"
+    } else {
+        "http"
+    };
+    tracing::info!(
+        listen = %bind_addr,
+        public_url = %format!("{rpc_scheme}://{display_ip}:{rpc_port}"),
+        "Starting JSON-RPC server"
+    );
 
     // Bind before spawning: an unbindable address must abort startup, not be
     // logged as "ready" while the server task quietly dies.
@@ -896,7 +891,7 @@ pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> R
     let ready_stats = engine.get_stats();
     tracing::info!(
         listen = %bind_addr,
-        public_url = %format!("http://{}:{}", display_ip, rpc_port),
+        public_url = %format!("{rpc_scheme}://{display_ip}:{rpc_port}"),
         env = %network,
         checkpoint = ready_stats.height,
         pending = ready_stats.pending_transactions,
@@ -907,6 +902,7 @@ pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> R
     let mut last_pending_count = ready_stats.pending_transactions;
     let mut pending_gossip_ready_at: Option<Instant> = None;
     let mut last_dag_attempt = Instant::now() - Duration::from_secs(1);
+    let mut last_waiting_warn = Instant::now() - Duration::from_secs(30);
 
     loop {
         let stats = engine.get_stats();
@@ -1033,7 +1029,14 @@ pub async fn run_node(engine: Arc<BlockchainEngine>, config: RunNodeConfig) -> R
                         || error_text.contains("SYNC_WAITING")
                         || error_text.contains("Not enough parents for quorum")
                     {
-                        tracing::debug!("Checkpoint production waiting: {}", error_text);
+                        // Throttled: a sustained stall must be visible at warn
+                        // level, but this fires every producer tick while waiting.
+                        if last_waiting_warn.elapsed() >= Duration::from_secs(30) {
+                            last_waiting_warn = Instant::now();
+                            tracing::warn!("Checkpoint production waiting: {}", error_text);
+                        } else {
+                            tracing::debug!("Checkpoint production waiting: {}", error_text);
+                        }
                         if stats.pending_transactions > 0 {
                             idle_delay = Duration::from_millis(50);
                         }

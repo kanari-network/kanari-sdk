@@ -11,10 +11,11 @@ services:
     volumes:
       - kanari-data:/home/nonroot/.kanari
     command: ["start", "--rpc-host", "0.0.0.0", "--data-dir", "/home/nonroot/.kanari"]
-    environment:
-      # RPC listens on the container network, but the host port above is bound
-      # to 127.0.0.1. Set KANARI_RPC_AUTH_TOKEN for any non-local deployment.
-      - KANARI_RPC_ALLOW_INSECURE_PUBLIC=1
+    # The node binds 0.0.0.0 inside the container so companion containers can
+    # reach it. Docker's host port is published on 127.0.0.1 only, but the RPC
+    # bind gate still treats the in-container 0.0.0.0 listener as non-loopback:
+    # provide a strong KANARI_RPC_AUTH_TOKEN plus KANARI_RPC_TLS_CERT/KEY via a
+    # compose override or secret env file. Do not re-add an insecure bypass.
     restart: unless-stopped
 
   explorer:

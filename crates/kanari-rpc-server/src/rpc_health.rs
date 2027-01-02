@@ -112,6 +112,7 @@ pub(crate) async fn handle_gas_info(request: &RpcRequest) -> RpcResponse {
         model: GAS_MODEL.to_string(),
         requested_gas_price: requested,
         effective_gas_price: effective_gas_price(requested),
+        gas_fee_unit_divisor: kanari_types::gas::GAS_FEE_UNIT_DIVISOR,
         minimum_gas_price: config.min_gas_price,
         gas_limit: config.max_gas_per_tx,
         storage_price_per_byte: config.storage_price_per_byte,

@@ -4,19 +4,43 @@
 //! RPC bind safety and server startup entry points.
 
 use super::*;
-use crate::rpc_limits::rpc_auth_token_from_env;
-use std::net::SocketAddr;
+use crate::rpc_limits::{host_header_is_loopback, rpc_auth_token_from_env};
 use tracing::info;
 
 fn ensure_rpc_bind_safe(addr: &str, auth_token: Option<&str>) -> Result<()> {
-    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
+    ensure_rpc_bind_safe_with_tls_config(addr, auth_token, || {
+        crate::rpc_tls::rpc_tls_paths_from_env().map(|paths| paths.is_some())
+    })
+}
+
+fn ensure_rpc_bind_safe_with_tls_config(
+    addr: &str,
+    auth_token: Option<&str>,
+    tls_configured: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    let is_loopback = host_header_is_loopback(addr);
+    // A present-but-short token is a misconfiguration, not a credential:
+    // fail closed instead of silently serving with weak/no protection.
+    if let Some(token) = auth_token.map(str::trim).filter(|v| !v.is_empty())
+        && token.len() < 16
+    {
+        anyhow::bail!("KANARI_RPC_AUTH_TOKEN must be at least 16 characters");
+    }
     // Use the token actually installed on this router, not the process env.
-    let auth_configured = auth_token.is_some_and(|v| !v.trim().is_empty());
+    let auth_configured = auth_token.is_some_and(|v| v.trim().len() >= 16);
     if !is_loopback && !auth_configured {
         anyhow::bail!(
             "Refusing to bind RPC to non-loopback address without KANARI_RPC_AUTH_TOKEN; set KANARI_RPC_AUTH_TOKEN (gates privileged RPC endpoints; public reads/submits stay open)"
+        );
+    }
+    // No plaintext fallback off-loopback: a token over plain HTTP is
+    // observable and replayable by any on-path party, so non-loopback binds
+    // additionally require TLS (KANARI_RPC_TLS_CERT/KEY) or must stay on
+    // loopback. Partial TLS env config already bails in the paths reader.
+    if !is_loopback && (!cfg!(feature = "tls") || !tls_configured()?) {
+        anyhow::bail!(
+            "Refusing to bind RPC to non-loopback address without TLS; \
+                 set KANARI_RPC_TLS_CERT and KANARI_RPC_TLS_KEY (or bind loopback)"
         );
     }
     Ok(())
@@ -41,7 +65,7 @@ pub async fn start_server_with_auth_token(
 
     info!("Starting RPC server on {}", addr);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    crate::rpc_tls::serve_rpc_app(listener, app).await?;
 
     Ok(())
 }
@@ -59,7 +83,7 @@ pub async fn start_server_with_transaction_broadcaster(
 
     info!("Starting RPC server on {}", addr);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    crate::rpc_tls::serve_rpc_app(listener, app).await?;
 
     Ok(())
 }
@@ -93,6 +117,34 @@ pub async fn start_server_on_listener_with_extra_metrics(
         state = state.with_extra_metrics_provider(p);
     }
     let app = create_router_with_anti_spam(state);
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    crate::rpc_tls::serve_rpc_app(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod bind_gate_tests {
+    use super::*;
+
+    #[test]
+    fn short_token_is_rejected_even_on_loopback() {
+        let err = ensure_rpc_bind_safe("127.0.0.1:19001", Some("short"))
+            .expect_err("short token must fail closed");
+        assert!(err.to_string().contains("at least 16 characters"), "{err:#}");
+    }
+
+    #[test]
+    fn non_loopback_requires_token_long_enough() {
+        assert!(ensure_rpc_bind_safe("0.0.0.0:19001", None).is_err());
+        assert!(ensure_rpc_bind_safe("127.0.0.1:19001", None).is_ok());
+    }
+
+    #[test]
+    fn non_loopback_requires_tls_even_with_token() {
+        let err =
+            ensure_rpc_bind_safe_with_tls_config("0.0.0.0:19001", Some("0123456789abcdef"), || {
+                Ok(false)
+            })
+            .expect_err("non-loopback without TLS must fail closed");
+        assert!(err.to_string().contains("without TLS"), "{err:#}");
+    }
 }

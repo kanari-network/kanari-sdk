@@ -26,8 +26,8 @@ use crate::{
     },
     block::{
         handle_compare_canonical_state_snapshot, handle_get_block, handle_get_block_height,
-        handle_get_canonical_state_snapshot, handle_get_dag_vertices_through_round,
-        handle_get_full_block, handle_get_smt_status, handle_get_stats,
+        handle_get_canonical_state_snapshot, handle_get_full_block, handle_get_smt_status,
+        handle_get_stats,
     },
     krc_1155::{handle_get_krc1155_token_type, handle_get_owned_krc1155_balances},
     module::{
@@ -80,7 +80,7 @@ pub(crate) async fn handle_rpc(
         )
             .into_response();
     }
-    let client_ip = client_ip(&req).to_string();
+    let client_ip: Option<String> = client_ip(&req).map(|ip| ip.to_string());
     // Captured before the body is consumed: privileged methods (faucet
     // mint, snapshots) are authorized against it after parsing, while
     // public methods ignore it entirely (Sui-style open RPC).
@@ -139,7 +139,7 @@ pub(crate) async fn handle_rpc(
     // Fail-closed by default: with no token configured these methods are
     // denied (no loopback/unspecified bypass) so a forgotten config does not
     // expose mint/snapshot/node-internal endpoints.
-    if is_privileged_rpc(&request.method) {
+    if is_privileged_rpc(&request.method) || state.rpc_require_auth {
         let Some(expected) = state.rpc_auth_token.as_deref() else {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -205,9 +205,6 @@ pub(crate) async fn handle_rpc(
             // Blocks & Transactions
             methods::GET_BLOCK => handle_get_block(&state, &request).await,
             methods::GET_FULL_BLOCK => handle_get_full_block(&state, &request).await,
-            methods::GET_DAG_VERTICES_THROUGH_ROUND => {
-                handle_get_dag_vertices_through_round(&state, &request).await
-            }
             methods::GET_TRANSACTION => handle_get_transaction(&state, &request).await,
             methods::GET_ALL_TRANSACTIONS => {
                 transaction::handle_get_all_transactions(&state, &request).await
@@ -276,7 +273,7 @@ pub(crate) async fn handle_rpc(
 
             // Web USD faucet: fixed 100 USD claim as one coin object.
             methods::REQUEST_USD_FAUCET => {
-                handle_request_usd_faucet(&state, &request, Some(client_ip.as_str())).await
+                handle_request_usd_faucet(&state, &request, client_ip.as_deref()).await
             }
             methods::GET_USD_FAUCET_STATUS => handle_faucet_usd_status(&request).await,
 

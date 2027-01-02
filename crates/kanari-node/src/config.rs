@@ -44,8 +44,8 @@ pub(crate) struct StorageSection {
 pub(crate) struct RpcSection {
     pub(crate) auth_token: Option<String>,
     pub(crate) cors_origin: Option<String>,
-    pub(crate) allow_insecure_public: Option<bool>,
     pub(crate) trust_proxy: Option<bool>,
+    pub(crate) allowed_hosts: Option<String>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -110,12 +110,9 @@ impl NodeConfigFile {
             self.storage.history_retention_checkpoints.map(|v| v.to_string()),
         );
         push("KANARI_RPC_AUTH_TOKEN", self.rpc.auth_token.clone());
-        push(
-            "KANARI_RPC_ALLOW_INSECURE_PUBLIC",
-            self.rpc.allow_insecure_public.map(|v| u8::from(v).to_string()),
-        );
         push("KANARI_RPC_CORS_ORIGIN", self.rpc.cors_origin.clone());
         push("KANARI_RPC_TRUST_PROXY", self.rpc.trust_proxy.map(|v| u8::from(v).to_string()));
+        push("KANARI_RPC_ALLOWED_HOSTS", self.rpc.allowed_hosts.clone());
         push(
             "KANARI_BLOCKSTM_ESTIMATION",
             self.execution.estimation_enabled.map(|v| u8::from(v).to_string()),
@@ -180,7 +177,7 @@ mod tests {
     #[test]
     fn yaml_config_maps_to_env_overrides() {
         let config = NodeConfigFile::from_yaml_str(
-            "p2p:\n  channel_capacity: 2048\nstorage:\n  history_retention_checkpoints: 500\nrpc:\n  cors_origin: \"https://example.org\"\nexecution:\n  estimation_enabled: true\n  estimation_window: 8\nconsensus:\n  require_multi_authority: true\nsync:\n  admission_lag: 64\n",
+            "p2p:\n  channel_capacity: 2048\nstorage:\n  history_retention_checkpoints: 500\nrpc:\n  cors_origin: \"https://example.org\"\n  allowed_hosts: \"rpc-one.example.org,rpc-two.example.org\"\nexecution:\n  estimation_enabled: true\n  estimation_window: 8\nconsensus:\n  require_multi_authority: true\nsync:\n  admission_lag: 64\n",
         )
         .unwrap();
         let overrides = config.env_overrides();
@@ -190,6 +187,10 @@ mod tests {
         assert!(overrides.contains(&("KANARI_BLOCKSTM_ESTIMATION_WINDOW", "8".to_string())));
         assert!(overrides.contains(&("KANARI_REQUIRE_MULTI_AUTHORITY", "1".to_string())));
         assert!(overrides.contains(&("KANARI_RPC_CORS_ORIGIN", "https://example.org".to_string())));
+        assert!(overrides.contains(&(
+            "KANARI_RPC_ALLOWED_HOSTS",
+            "rpc-one.example.org,rpc-two.example.org".to_string()
+        )));
         assert!(overrides.contains(&("KANARI_SYNC_ADMISSION_LAG", "64".to_string())));
         assert!(!overrides.iter().any(|(name, _)| *name == "KANARI_RPC_AUTH_TOKEN"));
     }

@@ -11,6 +11,10 @@ license.workspace = true
 repository.workspace = true
 description.workspace = true
 
+[features]
+default = ["tls"]
+tls = ["dep:rustls", "dep:tokio-rustls"]
+
 [dependencies]
 kanari-rpc-api.workspace = true
 kanari-types.workspace = true
@@ -18,9 +22,11 @@ kanari-core.workspace = true
 kanari-crypto.workspace = true
 shared-crypto.workspace = true
 kanari-adapter = { workspace = true }
-metrics.workspace = true
+metrics = { workspace = true, features = ["tls"] }
 tokio = { workspace = true }
 axum = { workspace = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
 tower-http = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -37,3 +43,4 @@ rayon = { workspace = true }
 [dev-dependencies]
 kanari-crypto.workspace = true
 proptest.workspace = true
+tempfile.workspace = true
