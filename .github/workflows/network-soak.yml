@@ -1,0 +1,27 @@
+name: Network Soak
+
+# Heavyweight 4-authority boot/restart soak. Nightly + manual only:
+# intentionally not part of the per-PR gates.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  soak:
+    name: 4-authority boot/restart soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run network soak
+        run: bash .github/scripts/network-soak.sh
