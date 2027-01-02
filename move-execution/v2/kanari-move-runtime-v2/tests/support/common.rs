@@ -10,13 +10,13 @@
 
 use anyhow::{Context, Result};
 use kanari_move_runtime_v2::changeset::{ChangeSet, CreatedObject};
-use kanari_move_runtime_v2::move_runtime::MoveRuntime;
+use kanari_move_runtime_v2::move_runtime::{EntryFunctionObjectContext, MoveRuntime};
 use kanari_move_runtime_v2::state::StateManager;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use kanari_types::transaction::{ObjectInput, ObjectOwnerKind, ObjectRef};
 use move_core_types::account_address::AccountAddress;
 use move_core_types::identifier::Identifier;
-use move_core_types::language_storage::ModuleId;
+use move_core_types::language_storage::{ModuleId, TypeTag};
 use move_package::BuildConfig;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -97,6 +97,47 @@ pub fn compile_test_package(package_dir: &Path) -> Result<Vec<(ModuleId, Vec<u8>
     }
     modules.sort_by(|left, right| left.0.name().as_str().cmp(right.0.name().as_str()));
     Ok(modules)
+}
+
+/// Execute an entry function and commit its changeset through the caller's
+/// `StateManager`. This is the single test-side persistence path since the
+/// runtime's standalone commit was removed: execute with
+/// `persist_runtime_state: false`, then apply + commit explicitly. Callers
+/// supply the `tx_hash` (each suite has its own nonce/digest scheme).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_entry_and_commit(
+    state: &mut StateManager,
+    runtime: &MoveRuntime,
+    module_id: &ModuleId,
+    function: &str,
+    type_args: Vec<TypeTag>,
+    args: Vec<Vec<u8>>,
+    object_inputs: Vec<ObjectInput>,
+    sender: AccountAddress,
+    gas_info: Option<(u64, u64)>,
+    tx_hash: Vec<u8>,
+) -> Result<ChangeSet> {
+    let cs = runtime
+        .execute_entry_function_with_object_context_and_persistence(
+            module_id,
+            function,
+            type_args,
+            args,
+            EntryFunctionObjectContext {
+                epoch: 0,
+                object_inputs,
+                sender: Some(sender),
+                gas_info,
+                timestamp: None,
+                tx_hash: Some(tx_hash),
+                state_view: None,
+                ids_created: 0,
+            },
+        )
+        .with_context(|| format!("entry {function}"))?;
+    state.apply_changeset_without_supply_validation(&cs)?;
+    state.commit()?;
+    Ok(cs)
 }
 
 pub fn fresh_runtime() -> Result<(Arc<PersistentStore>, StateManager, MoveRuntime)> {
@@ -205,4 +246,11 @@ pub fn delivered_piece(changes: &ChangeSet, owner_hex: &str) -> Option<String> {
             object.type_name.contains("::Coin<") && object.owner.to_hex_literal() == owner_hex
         })
         .map(|(id, _)| id.clone())
+}
+
+/// Apply a changeset and commit it. Prefer this over repeating the pair in tests.
+pub fn apply_and_commit(state: &mut StateManager, changeset: &ChangeSet) -> Result<()> {
+    state.apply_changeset(changeset)?;
+    state.commit()?;
+    Ok(())
 }

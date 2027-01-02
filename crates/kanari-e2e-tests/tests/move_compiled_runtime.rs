@@ -52,6 +52,27 @@ fn module_id(name: &str) -> ModuleId {
     )
 }
 
+fn setup_in_memory() -> anyhow::Result<(tempfile::TempDir, CompiledPackage, MoveRuntime)> {
+    let (scratch, compiled) = compile_e2e_package()?;
+    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    Ok((scratch, compiled, runtime))
+}
+
+fn setup() -> anyhow::Result<(
+    tempfile::TempDir,
+    CompiledPackage,
+    kanari_core::kanari_move_runtime_v2::state::StateManager,
+    MoveRuntime,
+)> {
+    let (scratch, compiled) = compile_e2e_package()?;
+    let store = std::sync::Arc::new(
+        kanari_core::kanari_move_runtime_v2::storage::persistent_store::PersistentStore::open_in_memory()?,
+    );
+    let state = kanari_core::kanari_move_runtime_v2::state::StateManager::new(store.clone());
+    let runtime = MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store)?;
+    Ok((scratch, compiled, state, runtime))
+}
+
 /// Compile the Move package into a scratch install dir and return the compiled
 /// package. The source tree is never mutated.
 fn compile_e2e_package() -> anyhow::Result<(tempfile::TempDir, CompiledPackage)> {
@@ -181,7 +202,9 @@ enum Slot {
 
 /// Execute an entry function, declaring every object parameter in `object_inputs`
 /// (the runtime rejects calls that reference objects without declaring them).
+/// Applies and commits the returned changeset to `state` (explicit commit path).
 fn exec(
+    state: &mut kanari_core::kanari_move_runtime_v2::state::StateManager,
     runtime: &MoveRuntime,
     module: &ModuleId,
     fn_name: &str,
@@ -210,7 +233,7 @@ fn exec(
         }
     }
 
-    runtime
+    let cs = runtime
         .execute_entry_function_with_object_context_and_persistence(
             module,
             fn_name,
@@ -231,12 +254,14 @@ fn exec(
                     tx_hash[8..].copy_from_slice(&[0x42u8; 24]);
                     tx_hash.to_vec()
                 }),
-                persist_runtime_state: true,
                 state_view: None,
                 ids_created: 0,
             },
         )
-        .map_err(|e| anyhow::anyhow!("{fn_name}: {e:?}"))
+        .map_err(|e| anyhow::anyhow!("{fn_name}: {e:?}"))?;
+    state.apply_changeset(&cs)?;
+    state.commit()?;
+    Ok(cs)
 }
 
 /// Asserts a call aborted *inside* Move with `expected_code`. Checking the
@@ -358,8 +383,7 @@ fn e2e_move_package_compiles_to_bytecode() -> anyhow::Result<()> {
 
 #[test]
 fn e2e_move_modules_publish_to_runtime() -> anyhow::Result<()> {
-    let (_scratch, compiled) = compile_e2e_package()?;
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let (_scratch, compiled, runtime) = setup_in_memory()?;
     let modules = publish_all(&runtime, &compiled);
 
     assert_eq!(modules.len(), EXPECTED_MODULES.len());
@@ -372,8 +396,7 @@ fn e2e_move_modules_publish_to_runtime() -> anyhow::Result<()> {
 
 #[test]
 fn e2e_math_entry_functions_execute() -> anyhow::Result<()> {
-    let (_scratch, compiled) = compile_e2e_package()?;
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let (_scratch, compiled, runtime) = setup_in_memory()?;
     publish_all(&runtime, &compiled);
 
     let module = module_id("move_e2e_math");
@@ -415,8 +438,7 @@ fn e2e_math_entry_functions_execute() -> anyhow::Result<()> {
 
 #[test]
 fn e2e_events_entry_functions_emit_events() -> anyhow::Result<()> {
-    let (_scratch, compiled) = compile_e2e_package()?;
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let (_scratch, compiled, runtime) = setup_in_memory()?;
     publish_all(&runtime, &compiled);
 
     let module = module_id("move_e2e_events");
@@ -472,14 +494,14 @@ fn e2e_events_entry_functions_emit_events() -> anyhow::Result<()> {
 
 #[test]
 fn e2e_basic_coin_init_creates_objects() -> anyhow::Result<()> {
-    let (_scratch, compiled) = compile_e2e_package()?;
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let (_scratch, compiled, mut state, runtime) = setup()?;
     publish_all(&runtime, &compiled);
 
     let module = module_id("move_e2e_basic");
     let sender = publisher_address();
 
     let cs = exec(
+        &mut state,
         &runtime,
         &module,
         "init_test_coin",
@@ -511,6 +533,7 @@ fn e2e_basic_coin_init_creates_objects() -> anyhow::Result<()> {
     preload_created(&runtime, &cs);
 
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_total_supply",
@@ -525,6 +548,7 @@ fn e2e_basic_coin_init_creates_objects() -> anyhow::Result<()> {
     // coin, so the rebinding resolves the cap for mutation rather than only
     // for reads.
     let mint_cs = exec(
+        &mut state,
         &runtime,
         &module,
         "mint_more",
@@ -552,6 +576,7 @@ fn e2e_basic_coin_init_creates_objects() -> anyhow::Result<()> {
     // `mint_more` mutated the shared cap in place. Reading it back in a later
     // transaction must observe the bumped supply, not the creation-time value.
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_total_supply",
@@ -564,8 +589,7 @@ fn e2e_basic_coin_init_creates_objects() -> anyhow::Result<()> {
 
 #[test]
 fn e2e_comprehensive_vault_flow_executes() -> anyhow::Result<()> {
-    let (_scratch, compiled) = compile_e2e_package()?;
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let (_scratch, compiled, mut state, runtime) = setup()?;
     publish_all(&runtime, &compiled);
 
     let module = module_id("move_e2e_comprehensive");
@@ -605,6 +629,7 @@ fn e2e_comprehensive_vault_flow_executes() -> anyhow::Result<()> {
     // The vault is empty right after creation; an oversized withdraw must abort
     // with `E_INSUFFICIENT`, which only happens if the call really reached Move.
     let err = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_withdraw",
@@ -620,6 +645,7 @@ fn e2e_comprehensive_vault_flow_executes() -> anyhow::Result<()> {
     // With the vault still empty, the minted payment coin can be merged in:
     // `deposit` consumes the coin by value and reports the amount it took.
     let deposit = exec(
+        &mut state,
         &runtime,
         &module,
         "deposit",
@@ -645,14 +671,14 @@ fn e2e_comprehensive_vault_flow_executes() -> anyhow::Result<()> {
 
 #[test]
 fn e2e_storage_store_flow_executes() -> anyhow::Result<()> {
-    let (_scratch, compiled) = compile_e2e_package()?;
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let (_scratch, compiled, mut state, runtime) = setup()?;
     publish_all(&runtime, &compiled);
 
     let module = module_id("move_e2e_storage");
     let sender = publisher_address();
 
     let cs = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_create_store",
@@ -667,6 +693,7 @@ fn e2e_storage_store_flow_executes() -> anyhow::Result<()> {
     // transaction: the in-transaction `e2e_store_roundtrip` entry point
     // exercises the same `set_value` / `remove_value` / `update_blob` code.
     let roundtrip = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_store_roundtrip",
@@ -688,6 +715,7 @@ fn e2e_storage_store_flow_executes() -> anyhow::Result<()> {
     let store = |mutable: bool| Slot::Obj { id: store_id.clone(), mutable };
 
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_store_size",
@@ -695,6 +723,7 @@ fn e2e_storage_store_flow_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_get_value",
@@ -702,6 +731,7 @@ fn e2e_storage_store_flow_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_get_value_absent",
@@ -709,6 +739,7 @@ fn e2e_storage_store_flow_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_blob_version",
@@ -718,6 +749,7 @@ fn e2e_storage_store_flow_executes() -> anyhow::Result<()> {
 
     // Owner-gated delete runs against the surviving key.
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "remove_value",
@@ -727,6 +759,7 @@ fn e2e_storage_store_flow_executes() -> anyhow::Result<()> {
 
     // Blob creation through the public entry point.
     let blob_cs = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_create_blob",
@@ -741,6 +774,7 @@ fn e2e_storage_store_flow_executes() -> anyhow::Result<()> {
     preload_created(&runtime, &blob_cs);
 
     let update = exec(
+        &mut state,
         &runtime,
         &module,
         "update_blob",
@@ -758,14 +792,14 @@ fn e2e_storage_store_flow_executes() -> anyhow::Result<()> {
 
 #[test]
 fn e2e_nft_collection_flow_executes() -> anyhow::Result<()> {
-    let (_scratch, compiled) = compile_e2e_package()?;
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let (_scratch, compiled, mut state, runtime) = setup()?;
     publish_all(&runtime, &compiled);
 
     let module = module_id("move_e2e_nft");
     let sender = publisher_address();
 
     let cs = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_create_collection",
@@ -781,6 +815,7 @@ fn e2e_nft_collection_flow_executes() -> anyhow::Result<()> {
     preload_created(&runtime, &cs);
 
     let mint_cs = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_mint_nft",
@@ -805,14 +840,14 @@ fn e2e_nft_collection_flow_executes() -> anyhow::Result<()> {
 
 #[test]
 fn e2e_access_control_flow_executes() -> anyhow::Result<()> {
-    let (_scratch, compiled) = compile_e2e_package()?;
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let (_scratch, compiled, mut state, runtime) = setup()?;
     publish_all(&runtime, &compiled);
 
     let module = module_id("move_e2e_access");
     let sender = publisher_address();
 
     let control_cs = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_create_access_control",
@@ -824,6 +859,7 @@ fn e2e_access_control_flow_executes() -> anyhow::Result<()> {
     preload_created(&runtime, &control_cs);
 
     let resource_cs = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_create_resource",
@@ -843,6 +879,7 @@ fn e2e_access_control_flow_executes() -> anyhow::Result<()> {
     // the guarded update is exercised in-transaction by `e2e_access_roundtrip`
     // in the companion test below. Here we assert the read path.
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_resource_value",
@@ -861,14 +898,14 @@ fn e2e_access_control_flow_executes() -> anyhow::Result<()> {
 /// the open-control scenario above.
 #[test]
 fn e2e_access_roundtrip_and_closed_control_reject_strangers() -> anyhow::Result<()> {
-    let (_scratch, compiled) = compile_e2e_package()?;
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let (_scratch, compiled, mut state, runtime) = setup()?;
     publish_all(&runtime, &compiled);
 
     let module = module_id("move_e2e_access");
     let sender = publisher_address();
 
     let roundtrip = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_access_roundtrip",
@@ -884,6 +921,7 @@ fn e2e_access_roundtrip_and_closed_control_reject_strangers() -> anyhow::Result<
     // A control seeded with an admin at creation time is readable from a later
     // transaction, so membership and the admin count both assert positively.
     let seeded = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_create_control_with_admin",
@@ -896,6 +934,7 @@ fn e2e_access_roundtrip_and_closed_control_reject_strangers() -> anyhow::Result<
     let seeded_slot = |mutable: bool| Slot::Obj { id: seeded_id.clone(), mutable };
 
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_admin_count",
@@ -903,6 +942,7 @@ fn e2e_access_roundtrip_and_closed_control_reject_strangers() -> anyhow::Result<
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_is_admin",
@@ -910,6 +950,7 @@ fn e2e_access_roundtrip_and_closed_control_reject_strangers() -> anyhow::Result<
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_is_admin",
@@ -920,6 +961,7 @@ fn e2e_access_roundtrip_and_closed_control_reject_strangers() -> anyhow::Result<
     // The owner revokes the seeded admin; a member that is not listed is a
     // no-op rather than an abort.
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "remove_admin",
@@ -934,6 +976,7 @@ fn e2e_access_roundtrip_and_closed_control_reject_strangers() -> anyhow::Result<
     // The revoke mutated a non-Coin custom struct in place; the next
     // transaction must read the shrunk list, not the creation-time snapshot.
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_admin_count",
@@ -941,6 +984,7 @@ fn e2e_access_roundtrip_and_closed_control_reject_strangers() -> anyhow::Result<
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_is_admin",
@@ -951,6 +995,7 @@ fn e2e_access_roundtrip_and_closed_control_reject_strangers() -> anyhow::Result<
     // A closed control has no admins and a different owner, so a stranger can
     // neither grant itself an admin nor update the guarded resource.
     let closed = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_create_closed_control",
@@ -965,6 +1010,7 @@ fn e2e_access_roundtrip_and_closed_control_reject_strangers() -> anyhow::Result<
     let other = MoveAccountAddress::from_hex_literal("0x2").expect("valid address");
 
     let denied = exec(
+        &mut state,
         &runtime,
         &module,
         "add_admin",
@@ -978,6 +1024,7 @@ fn e2e_access_roundtrip_and_closed_control_reject_strangers() -> anyhow::Result<
     assert_aborted(denied, 200, "non-owner add_admin");
 
     let denied = exec(
+        &mut state,
         &runtime,
         &module,
         "update_resource",
@@ -997,14 +1044,14 @@ fn e2e_access_roundtrip_and_closed_control_reject_strangers() -> anyhow::Result<
 
 #[test]
 fn e2e_registry_flow_executes() -> anyhow::Result<()> {
-    let (_scratch, compiled) = compile_e2e_package()?;
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let (_scratch, compiled, mut state, runtime) = setup()?;
     publish_all(&runtime, &compiled);
 
     let module = module_id("move_e2e_registry");
     let sender = publisher_address();
 
     let cs = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_create_registry",
@@ -1016,6 +1063,7 @@ fn e2e_registry_flow_executes() -> anyhow::Result<()> {
     preload_created(&runtime, &cs);
 
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "register_name",
@@ -1030,6 +1078,7 @@ fn e2e_registry_flow_executes() -> anyhow::Result<()> {
 
     // Re-registering the same name must overwrite, not duplicate.
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "register_name",
@@ -1043,6 +1092,7 @@ fn e2e_registry_flow_executes() -> anyhow::Result<()> {
     )?;
 
     let entry_cs = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_create_entry",
@@ -1057,6 +1107,7 @@ fn e2e_registry_flow_executes() -> anyhow::Result<()> {
     preload_created(&runtime, &entry_cs);
 
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "update_entry",
@@ -1073,8 +1124,7 @@ fn e2e_registry_flow_executes() -> anyhow::Result<()> {
 
 #[test]
 fn e2e_time_flow_executes() -> anyhow::Result<()> {
-    let (_scratch, compiled) = compile_e2e_package()?;
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let (_scratch, compiled, mut state, runtime) = setup()?;
     publish_all(&runtime, &compiled);
 
     let module = module_id("move_e2e_time");
@@ -1084,6 +1134,7 @@ fn e2e_time_flow_executes() -> anyhow::Result<()> {
     const RECORDED_AT: u64 = 1_700_000_000_000;
 
     let cs = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_create_record",
@@ -1098,6 +1149,7 @@ fn e2e_time_flow_executes() -> anyhow::Result<()> {
 
     // The record was never touched since creation, so these read back exactly.
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_created_at",
@@ -1105,6 +1157,7 @@ fn e2e_time_flow_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_last_updated",
@@ -1112,6 +1165,7 @@ fn e2e_time_flow_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_is_fresh",
@@ -1124,6 +1178,7 @@ fn e2e_time_flow_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_is_fresh",
@@ -1136,9 +1191,10 @@ fn e2e_time_flow_executes() -> anyhow::Result<()> {
         sender,
     )?;
 
-    let _ = exec(&runtime, &module, "e2e_check_clock_address", vec![], sender)?;
+    let _ = exec(&mut state, &runtime, &module, "e2e_check_clock_address", vec![], sender)?;
 
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "update_record",
@@ -1155,8 +1211,7 @@ fn e2e_time_flow_executes() -> anyhow::Result<()> {
 
 #[test]
 fn e2e_pool_module_is_published_and_verifiable() -> anyhow::Result<()> {
-    let (_scratch, compiled) = compile_e2e_package()?;
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let (_scratch, compiled, mut state, runtime) = setup()?;
     publish_all(&runtime, &compiled);
 
     let (name, bytes) = root_module_bytes(&compiled)
@@ -1176,6 +1231,7 @@ fn e2e_pool_module_is_published_and_verifiable() -> anyhow::Result<()> {
 
     // The 128-bit pool math is asserted inside Move, so a wrong result aborts.
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_mul_div",
@@ -1188,6 +1244,7 @@ fn e2e_pool_module_is_published_and_verifiable() -> anyhow::Result<()> {
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_scaled_reserves",
@@ -1198,6 +1255,7 @@ fn e2e_pool_module_is_published_and_verifiable() -> anyhow::Result<()> {
     // Seed, grow and shrink an integer-only pool, verifying the share math
     // after every step.
     let pool_cs = exec(
+        &mut state,
         &runtime,
         &module,
         "create_simple_pool",
@@ -1213,6 +1271,7 @@ fn e2e_pool_module_is_published_and_verifiable() -> anyhow::Result<()> {
     preload_created(&runtime, &pool_cs);
 
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_simple_pool",
@@ -1227,6 +1286,7 @@ fn e2e_pool_module_is_published_and_verifiable() -> anyhow::Result<()> {
 
     // 500/1000 against 1000/2000 mints 1500 shares (mul_div 500*3000/1000).
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "add_simple_liquidity",
@@ -1238,6 +1298,7 @@ fn e2e_pool_module_is_published_and_verifiable() -> anyhow::Result<()> {
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_simple_pool",
@@ -1251,6 +1312,7 @@ fn e2e_pool_module_is_published_and_verifiable() -> anyhow::Result<()> {
     )?;
 
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "remove_simple_liquidity",
@@ -1263,6 +1325,7 @@ fn e2e_pool_module_is_published_and_verifiable() -> anyhow::Result<()> {
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_simple_pool",
@@ -1282,14 +1345,14 @@ fn e2e_pool_module_is_published_and_verifiable() -> anyhow::Result<()> {
 /// split/join and burn arithmetic, so a wrong result aborts the call.
 #[test]
 fn e2e_coin_lifecycle_executes() -> anyhow::Result<()> {
-    let (_scratch, compiled) = compile_e2e_package()?;
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let (_scratch, compiled, mut state, runtime) = setup()?;
     publish_all(&runtime, &compiled);
 
     let module = module_id("move_e2e_basic");
     let sender = publisher_address();
 
     let cs = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_coin_lifecycle",
@@ -1312,14 +1375,14 @@ fn e2e_coin_lifecycle_executes() -> anyhow::Result<()> {
 /// back through the shared object to prove the drained balance persisted.
 #[test]
 fn e2e_vault_roundtrip_executes() -> anyhow::Result<()> {
-    let (_scratch, compiled) = compile_e2e_package()?;
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let (_scratch, compiled, mut state, runtime) = setup()?;
     publish_all(&runtime, &compiled);
 
     let module = module_id("move_e2e_comprehensive");
     let sender = publisher_address();
 
     let cs = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_vault_roundtrip",
@@ -1336,6 +1399,7 @@ fn e2e_vault_roundtrip_executes() -> anyhow::Result<()> {
     preload_created(&runtime, &cs);
 
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_vault_balance",
@@ -1343,6 +1407,7 @@ fn e2e_vault_roundtrip_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_vault_owner",
@@ -1357,14 +1422,14 @@ fn e2e_vault_roundtrip_executes() -> anyhow::Result<()> {
 /// shared registry and entry are read back through separate calls.
 #[test]
 fn e2e_registry_roundtrip_executes() -> anyhow::Result<()> {
-    let (_scratch, compiled) = compile_e2e_package()?;
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let (_scratch, compiled, mut state, runtime) = setup()?;
     publish_all(&runtime, &compiled);
 
     let module = module_id("move_e2e_registry");
     let sender = publisher_address();
 
     let cs = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_registry_roundtrip",
@@ -1377,6 +1442,7 @@ fn e2e_registry_roundtrip_executes() -> anyhow::Result<()> {
     preload_created(&runtime, &cs);
 
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_registry_size",
@@ -1384,6 +1450,7 @@ fn e2e_registry_roundtrip_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_lookup",
@@ -1395,6 +1462,7 @@ fn e2e_registry_roundtrip_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_lookup_absent",
@@ -1402,6 +1470,7 @@ fn e2e_registry_roundtrip_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_entry_value",
@@ -1416,14 +1485,14 @@ fn e2e_registry_roundtrip_executes() -> anyhow::Result<()> {
 /// through separate read-back calls.
 #[test]
 fn e2e_nft_roundtrip_executes() -> anyhow::Result<()> {
-    let (_scratch, compiled) = compile_e2e_package()?;
-    let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let (_scratch, compiled, mut state, runtime) = setup()?;
     publish_all(&runtime, &compiled);
 
     let module = module_id("move_e2e_nft");
     let sender = publisher_address();
 
     let cs = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_nft_roundtrip",
@@ -1445,6 +1514,7 @@ fn e2e_nft_roundtrip_executes() -> anyhow::Result<()> {
     preload_created(&runtime, &cs);
 
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_collection_size",
@@ -1452,6 +1522,7 @@ fn e2e_nft_roundtrip_executes() -> anyhow::Result<()> {
         sender,
     )?;
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_collection_name",
@@ -1464,6 +1535,7 @@ fn e2e_nft_roundtrip_executes() -> anyhow::Result<()> {
 
     // Neither NFT has been touched since minting, so the creator reads back.
     let _ = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_check_nft_creator",
@@ -1476,6 +1548,7 @@ fn e2e_nft_roundtrip_executes() -> anyhow::Result<()> {
 
     // A hand-over by value takes the NFT out of the sender's possession.
     let transfer = exec(
+        &mut state,
         &runtime,
         &module,
         "transfer_nft",
@@ -1486,6 +1559,7 @@ fn e2e_nft_roundtrip_executes() -> anyhow::Result<()> {
 
     // Burning consumes the second NFT and removes it from state.
     let burn = exec(
+        &mut state,
         &runtime,
         &module,
         "e2e_burn_nft",
@@ -1511,11 +1585,18 @@ fn e2e_non_owner_mutations_abort() -> anyhow::Result<()> {
     let other = MoveAccountAddress::from_hex_literal("0x2").expect("valid address");
 
     {
-        let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+        let store = std::sync::Arc::new(
+        kanari_core::kanari_move_runtime_v2::storage::persistent_store::PersistentStore::open_in_memory()?,
+    );
+        let mut state =
+            kanari_core::kanari_move_runtime_v2::state::StateManager::new(store.clone());
+        let runtime =
+            MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store)?;
         publish_all(&runtime, &compiled);
         let module = module_id("move_e2e_storage");
 
         let cs = exec(
+            &mut state,
             &runtime,
             &module,
             "e2e_create_owned_store",
@@ -1526,6 +1607,7 @@ fn e2e_non_owner_mutations_abort() -> anyhow::Result<()> {
         preload_created(&runtime, &cs);
 
         let denied = exec(
+            &mut state,
             &runtime,
             &module,
             "set_value",
@@ -1541,11 +1623,18 @@ fn e2e_non_owner_mutations_abort() -> anyhow::Result<()> {
     }
 
     {
-        let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+        let store = std::sync::Arc::new(
+        kanari_core::kanari_move_runtime_v2::storage::persistent_store::PersistentStore::open_in_memory()?,
+    );
+        let mut state =
+            kanari_core::kanari_move_runtime_v2::state::StateManager::new(store.clone());
+        let runtime =
+            MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store)?;
         publish_all(&runtime, &compiled);
         let module = module_id("move_e2e_registry");
 
         let cs = exec(
+            &mut state,
             &runtime,
             &module,
             "e2e_create_owned_registry",
@@ -1556,6 +1645,7 @@ fn e2e_non_owner_mutations_abort() -> anyhow::Result<()> {
         preload_created(&runtime, &cs);
 
         let denied = exec(
+            &mut state,
             &runtime,
             &module,
             "register_name",
@@ -1571,11 +1661,18 @@ fn e2e_non_owner_mutations_abort() -> anyhow::Result<()> {
     }
 
     {
-        let runtime = MoveRuntime::new_with_kanari_natives_in_memory()?;
+        let store = std::sync::Arc::new(
+        kanari_core::kanari_move_runtime_v2::storage::persistent_store::PersistentStore::open_in_memory()?,
+    );
+        let mut state =
+            kanari_core::kanari_move_runtime_v2::state::StateManager::new(store.clone());
+        let runtime =
+            MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store)?;
         publish_all(&runtime, &compiled);
         let module = module_id("move_e2e_nft");
 
         let cs = exec(
+            &mut state,
             &runtime,
             &module,
             "e2e_create_owned_collection",
@@ -1590,6 +1687,7 @@ fn e2e_non_owner_mutations_abort() -> anyhow::Result<()> {
         preload_created(&runtime, &cs);
 
         let denied = exec(
+            &mut state,
             &runtime,
             &module,
             "e2e_mint_nft",

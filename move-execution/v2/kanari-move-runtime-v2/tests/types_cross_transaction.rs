@@ -13,7 +13,6 @@
 
 use anyhow::{Context, Result};
 use kanari_move_runtime_v2::changeset::ChangeSet;
-use kanari_move_runtime_v2::move_runtime::EntryFunctionObjectContext;
 use kanari_move_runtime_v2::move_runtime::MoveRuntime;
 use kanari_move_runtime_v2::state::StateManager;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
@@ -55,72 +54,69 @@ fn witness_claims_persist_across_runtime_instances() -> Result<()> {
     );
 
     // --- same-transaction double claim aborts via the pending set ----------
-    let twice_err = call_entry(&runtime, &module_id, "claim_twice")
+    let twice_err = call_entry(&mut state, &runtime, &module_id, "claim_twice")
         .err()
         .context("claiming twice in one transaction should abort")?;
     assert!(
-        twice_err.to_string().contains("already claimed"),
-        "unexpected abort for same-tx double claim: {twice_err}"
+        format!("{twice_err:#}").contains("already claimed"),
+        "unexpected abort for same-tx double claim: {twice_err:#}"
     );
 
     // --- first claim succeeds ------------------------------------------------
-    let claim_changes = call_entry(&runtime, &module_id, "claim_otw").context("claim_otw")?;
-    state.apply_changeset(&claim_changes)?;
-    state.commit()?;
+    let _claim_changes =
+        call_entry(&mut state, &runtime, &module_id, "claim_otw").context("claim_otw")?;
 
     // --- second claim from a fresh runtime aborts via durable state ---------
     let rt_claimed =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
-    let reclaim_err = call_entry(&rt_claimed, &module_id, "claim_otw")
+    let reclaim_err = call_entry(&mut state, &rt_claimed, &module_id, "claim_otw")
         .err()
         .context("re-claiming after a fresh boot should abort")?;
     assert!(
-        reclaim_err.to_string().contains("already claimed"),
-        "unexpected abort for cross-tx double claim: {reclaim_err}"
+        format!("{reclaim_err:#}").contains("already claimed"),
+        "unexpected abort for cross-tx double claim: {reclaim_err:#}"
     );
 
     // --- an unrelated type is still claimable --------------------------------
-    let other_changes =
-        call_entry(&rt_claimed, &module_id, "claim_other").context("claim_other")?;
-    state.apply_changeset(&other_changes)?;
-    state.commit()?;
+    let _other_changes =
+        call_entry(&mut state, &rt_claimed, &module_id, "claim_other").context("claim_other")?;
 
     // --- ... and stays claimed across runtimes too ---------------------------
     let rt_other = MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store)?;
-    let reother_err = call_entry(&rt_other, &module_id, "claim_other")
+    let reother_err = call_entry(&mut state, &rt_other, &module_id, "claim_other")
         .err()
         .context("re-claiming OTHER after a fresh boot should abort")?;
     assert!(
-        reother_err.to_string().contains("already claimed"),
-        "unexpected abort for cross-tx OTHER double claim: {reother_err}"
+        format!("{reother_err:#}").contains("already claimed"),
+        "unexpected abort for cross-tx OTHER double claim: {reother_err:#}"
     );
 
     Ok(())
 }
 
 /// Invoke a no-arg entry function with no object inputs.
-fn call_entry(runtime: &MoveRuntime, module_id: &ModuleId, function: &str) -> Result<ChangeSet> {
-    runtime.execute_entry_function_with_object_context_and_persistence(
+fn call_entry(
+    state: &mut StateManager,
+    runtime: &MoveRuntime,
+    module_id: &ModuleId,
+    function: &str,
+) -> Result<ChangeSet> {
+    common::execute_entry_and_commit(
+        state,
+        runtime,
         module_id,
         function,
         vec![],
         vec![],
-        EntryFunctionObjectContext {
-            epoch: 0,
-            object_inputs: vec![],
-            sender: Some(*module_id.address()),
-            gas_info: None,
-            timestamp: None,
-            tx_hash: Some({
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static C: AtomicU64 = AtomicU64::new(1);
-                let mut digest = vec![0; 32];
-                digest[..8].copy_from_slice(&C.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-                digest
-            }),
-            persist_runtime_state: true,
-            state_view: None,
-            ids_created: 0,
+        vec![],
+        *module_id.address(),
+        None,
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static C: AtomicU64 = AtomicU64::new(1);
+            let mut digest = vec![0; 32];
+            digest[..8].copy_from_slice(&C.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+            digest
         },
     )
 }

@@ -101,78 +101,6 @@ impl MoveRuntime {
         supply.apply(state, cs)
     }
 
-    /// Standalone (test/dev/tooling) persistence boundary for an executed
-    /// host changeset.
-    ///
-    /// The consensus/engine path never calls this: it executes with
-    /// `persist_runtime_state = false`, merges the returned changeset into
-    /// its own [`StateManager`] overlay and commits at checkpoint
-    /// boundaries. Direct runtime callers (examples, e2e harnesses,
-    /// standalone tooling) that opt into persistence instead commit through
-    /// a [`StateManager`] over the same store, so object and module writes
-    /// pass the same overlay, pointer/blob guard, atomic batch and
-    /// post-commit verification as the consensus path. There is no parallel
-    /// direct-to-store object write path.
-    pub(crate) fn commit_standalone_changeset(&self, cs: &ChangeSet) -> Result<()> {
-        let store = self.state.store();
-        // Reuse one StateManager per runtime. The mutex also serializes
-        // standalone commits, matching the engine's single-writer commit
-        // boundary. The handle is lightweight (no genesis/index/prune/supply
-        // startup scan); every commit still runs the pointer/blob guard,
-        // atomic batch and post-commit verification.
-        let mut guard =
-            self.standalone_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.is_none() {
-            // Lightweight handle: no genesis/index/prune/supply startup work
-            // (the standalone runtime never ran StateManager bootstrap). The
-            // commit itself still enforces every pointer/blob invariant.
-            *guard = Some(StateManager::new_commit_handle(
-                store,
-                kanari_types::address::GenesisAddresses::canonical(),
-            ));
-        }
-        let state = guard.as_mut().expect("standalone state initialized above");
-        // The standalone/dev boundary historically persisted objects and
-        // module writes but not the host's durable witness-replay set: that
-        // policy state is owned and committed by the consensus/checkpoint
-        // layer (the production engine applies the full changeset, including
-        // this key). Newly persisting it here would change dev/test semantics
-        // (a module one-time witness could no longer seed multiple test
-        // faucets across calls), so keep the standalone boundary scoped to
-        // canonical state and leave cross-transaction claim policy to the
-        // engine. Same-transaction duplicate claims are still rejected by the
-        // claim extension's pending set.
-        let mut persist_cs = cs.clone();
-        persist_cs.move_writes.remove(kanari_system_natives::types::CLAIMED_WITNESSES_KEY);
-        // The runtime already enforced coin/cap policy during execution; the
-        // standalone boundary mirrors the engine's non-strict apply variant
-        // rather than re-running the full supply scan.
-        state.apply_changeset_without_supply_validation(&persist_cs)?;
-        state.commit()?;
-        drop(guard);
-        // The runtime's object cache fronts the same store. Drop it so later
-        // direct object reads reload the just-committed versions instead of
-        // serving stale cached copies.
-        self.object_storage.clear_cache().map_err(anyhow::Error::new)?;
-        // Keep the module identity set and module read cache coherent for
-        // real module writes. This must NOT rebuild the VM: the entry
-        // execution path can still hold the VM read guard at the commit
-        // point, and taking the VM write lock on the same thread deadlocks.
-        // Publish callers reload the VM explicitly once their session guard
-        // is released.
-        let module_write = cs
-            .move_writes
-            .keys()
-            .any(|key| key.starts_with(kanari_storage::keys::MODULE_KEY_PREFIX));
-        if module_write {
-            let module_ids = self.state.get_all_module_ids()?;
-            *kanari_storage::sync::rw_write_or_recover(&self.published_modules) =
-                module_ids.into_iter().collect();
-            self.state.invalidate_module_read_cache();
-        }
-        Ok(())
-    }
-
     /// Preload an object snapshot into the object cache before execution.
     ///
     /// The owner kind is inferred from the type (Clock → Shared,
@@ -237,15 +165,10 @@ impl MoveRuntime {
     /// be called from consensus/transaction execution.
     pub(crate) fn seed_stored_object(&self, mut obj: StoredObject) -> Result<()> {
         let store = self.state.store();
-        let mut guard =
-            self.standalone_state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.is_none() {
-            *guard = Some(StateManager::new_commit_handle(
-                store.clone(),
-                kanari_types::address::GenesisAddresses::canonical(),
-            ));
-        }
-        let state = guard.as_mut().expect("standalone state initialized above");
+        let mut state = StateManager::new_commit_handle(
+            store.clone(),
+            kanari_types::address::GenesisAddresses::canonical(),
+        );
         obj.normalize_owner();
         let id = crate::common::ids::canonical_object_id(&obj.id)
             .ok_or_else(|| anyhow::anyhow!("invalid object id: {}", obj.id))?;
@@ -265,7 +188,6 @@ impl MoveRuntime {
             (crate::common::keys::object_latest_key(&id), bcs::to_bytes(&obj.version)?),
         ];
         state.commit_with_raw_changes(updates, Vec::new())?;
-        drop(guard);
 
         // The object cache fronts the same store; drop it so the seeded object
         // is reloaded through the pointer path.
@@ -392,7 +314,13 @@ impl MoveRuntime {
                 version: INITIAL_OBJECT_VERSION,
             },
         ));
-        self.commit_standalone_changeset(&changeset)
+        let mut state = StateManager::new_commit_handle(
+            self.state.store(),
+            kanari_types::address::GenesisAddresses::canonical(),
+        );
+        state.apply_changeset_without_supply_validation(&changeset)?;
+        state.commit()?;
+        self.object_storage.clear_cache().map_err(anyhow::Error::new)
     }
 
     /// Build a consensus commit prologue changeset for the native clock object.

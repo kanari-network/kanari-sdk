@@ -77,14 +77,6 @@ pub struct MoveRuntime {
     pub(crate) all_natives: Arc<NativeFunctionTable>,
     pub(crate) resolver: KanariMoveResolver,
     pub(crate) state: MoveVMState,
-    /// Lazily-created, reused commit handle for the standalone persistence
-    /// boundary (`persist_runtime_state = true` outside the engine). The
-    /// engine path never touches this: it owns its own `StateManager` and
-    /// commits at checkpoint boundaries. Reusing one handle means the
-    /// expensive startup maintenance (genesis evidence, index rebuild,
-    /// retention GC, supply scan) runs at most once per runtime instead of
-    /// on every transaction.
-    pub(crate) standalone_state: Arc<Mutex<Option<StateManager>>>,
     pub(crate) published_modules: Arc<RwLock<HashSet<ModuleId>>>,
     pub(crate) object_storage: Arc<dyn ObjectStore>,
     // Cache parsed type tags to avoid repeated string parsing.
@@ -491,7 +483,6 @@ pub struct EntryFunctionObjectContext {
     pub gas_info: Option<(u64, u64)>,
     pub timestamp: Option<u64>,
     pub tx_hash: Option<Vec<u8>>,
-    pub persist_runtime_state: bool,
     pub state_view: Option<crate::StateViewRef>,
     /// Starting `ids_created` counter for `tx_context::fresh_object_address`.
     /// Programmable transactions thread the cumulative count across commands
@@ -510,7 +501,6 @@ struct ExecutionOptions {
     timestamp: Option<u64>,
     tx_hash: Option<Vec<u8>>,
     object_inputs: Vec<ObjectInput>,
-    persist_runtime_state: bool,
     bypass_entry_check: bool,
     enforce_callable_surface: bool,
     state_view: Option<crate::StateViewRef>,
@@ -531,7 +521,6 @@ impl ExecutionOptions {
             timestamp,
             tx_hash,
             object_inputs: Vec::new(),
-            persist_runtime_state: true,
             bypass_entry_check: false,
             enforce_callable_surface: false,
             state_view: None,
@@ -542,11 +531,6 @@ impl ExecutionOptions {
 
     fn with_object_inputs(mut self, object_inputs: Vec<ObjectInput>) -> Self {
         self.object_inputs = object_inputs;
-        self
-    }
-
-    const fn with_persistence(mut self, persist_runtime_state: bool) -> Self {
-        self.persist_runtime_state = persist_runtime_state;
         self
     }
 

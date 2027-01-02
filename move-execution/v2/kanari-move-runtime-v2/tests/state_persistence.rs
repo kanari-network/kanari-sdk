@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::tempdir;
 
+#[path = "support/common.rs"]
+mod common;
+use common::apply_and_commit;
+
 /// Test fixture: replace the canonical native `TreasuryCap<KANARI>` object.
 fn set_total_supply_for_test(state: &mut StateManager, total_supply: u64) -> Result<()> {
     let cap_type = format!("0x2::coin::TreasuryCap<{}>", GAS_COIN);
@@ -90,8 +94,7 @@ fn restart_recovery_preserves_native_supply_invariants() -> Result<()> {
             version: 1,
         },
     ));
-    reopened_state.apply_changeset(&transfer)?;
-    reopened_state.commit()?;
+    apply_and_commit(&mut reopened_state, &transfer)?;
     reopened_state.validate_no_lost_tokens()?;
     assert_eq!(reopened_state.issued_supply_for_token(GAS_COIN)?, expected_total);
     assert_eq!(
@@ -150,8 +153,7 @@ fn stale_derived_index_rows_do_not_change_object_state() -> Result<()> {
             version: 1,
         },
     ));
-    state.apply_changeset(&changeset)?;
-    state.commit()?;
+    apply_and_commit(&mut state, &changeset)?;
     state.validate_no_lost_tokens()?;
     let canonical_root_before = state.compute_state_root();
     drop(state);

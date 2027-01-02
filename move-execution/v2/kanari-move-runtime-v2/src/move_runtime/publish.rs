@@ -4,8 +4,8 @@
 use super::{
     AccountAddress, ChangeSet, Compatibility, CompiledModule, Context, GasOperation, GenesisModule,
     HashMap, HashSet, IdentStr, KanariMoveResolver, KanariUnwrapExt, ModuleId, ModulePublishIntent,
-    MoveRuntime, ObjectOwnerKind, Result, RuntimeType, Session, SessionNativeOutputs, blake3,
-    normalized,
+    MoveRuntime, ObjectOwnerKind, Result, RuntimeType, Session, SessionNativeOutputs, StateManager,
+    blake3, normalized,
 };
 use crate::changeset::CreatedObject;
 use crate::kanari_gas_meter::KanariGasMeter;
@@ -531,13 +531,20 @@ impl MoveRuntime {
         cs.set_gas_used(cs.gas_used.max(vm_gas_used));
 
         if persist_runtime_state {
-            // Commit objects + module writes through the StateManager path,
-            // then rebuild the VM cache here (the publish session's VM guard
-            // has been released by this point). The commit helper only
-            // refreshes the module identity set so it never takes the VM
-            // write lock while an entry guard may still be held.
-            self.commit_standalone_changeset(&cs)?;
-            self.reload_vm_cache()?;
+            // Publish commits through a short-lived StateManager handle over
+            // the same store, then reloads the VM cache: `publish_module`'s
+            // contract is that the module is callable immediately after publish.
+            let mut state = StateManager::new_commit_handle(
+                self.state.store(),
+                kanari_types::address::GenesisAddresses::canonical(),
+            );
+            state.apply_changeset_without_supply_validation(&cs)?;
+            state.commit()?;
+            // Keep runtime caches coherent after commit: drop stale object
+            // cache entries, refresh module identity/read caches from the
+            // committed store, then rebuild the VM.
+            self.clear_object_cache()?;
+            self.refresh_committed_modules()?;
         }
 
         Ok(cs)

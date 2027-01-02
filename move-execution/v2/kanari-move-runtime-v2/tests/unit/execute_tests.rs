@@ -115,7 +115,6 @@ fn option_wrapped_coin_argument_is_rejected_before_execution() -> Result<()> {
                 gas_info: None,
                 timestamp: None,
                 tx_hash: Some(vec![7; 32]),
-                persist_runtime_state: false,
                 state_view: None,
                 ids_created: 0,
             },

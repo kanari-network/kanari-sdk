@@ -126,7 +126,6 @@ impl super::BlockchainEngine {
                                 signed_tx.transaction_hash(),
                                 runtime,
                                 state_arc,
-                                false,
                                 timestamp,
                                 false,
                                 Some(mv_state.view_at_tracked(i as u64, read_log.clone())),

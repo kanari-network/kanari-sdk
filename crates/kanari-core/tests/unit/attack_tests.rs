@@ -585,7 +585,6 @@ fn attack_republish_existing_module_rejected() {
             &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             None,
             true,
         )
@@ -618,7 +617,6 @@ fn attack_republish_existing_module_rejected() {
             &tx2.hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             None,
             true,
         )

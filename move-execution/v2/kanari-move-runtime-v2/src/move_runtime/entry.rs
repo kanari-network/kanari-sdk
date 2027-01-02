@@ -106,7 +106,6 @@ impl MoveRuntime {
                 context.tx_hash,
             )
             .with_object_inputs(context.object_inputs)
-            .with_persistence(context.persist_runtime_state)
             .with_state_view(context.state_view)
             .with_ids_created(context.ids_created)
             .with_epoch(context.epoch)

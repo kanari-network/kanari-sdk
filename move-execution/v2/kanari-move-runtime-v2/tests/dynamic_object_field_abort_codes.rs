@@ -86,7 +86,6 @@ fn call(
                 static C: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
                 vec![C.fetch_add(1, std::sync::atomic::Ordering::Relaxed); 32]
             }),
-            persist_runtime_state: false,
             state_view: None,
             ids_created,
         },
@@ -126,7 +125,6 @@ fn view(
                 static C: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(100);
                 vec![C.fetch_add(1, std::sync::atomic::Ordering::Relaxed); 32]
             }),
-            persist_runtime_state: false,
             state_view: None,
             ids_created: 0,
         },
@@ -750,7 +748,6 @@ fn dynamic_object_field_corrupt_state_matrix() -> Result<()> {
                 gas_info: None,
                 timestamp: None,
                 tx_hash: Some(vec![20; 32]),
-                persist_runtime_state: false,
                 state_view: None,
                 ids_created: 0,
             },
@@ -780,7 +777,6 @@ fn dynamic_object_field_corrupt_state_matrix() -> Result<()> {
                 gas_info: None,
                 timestamp: None,
                 tx_hash: Some(vec![21; 32]),
-                persist_runtime_state: false,
                 state_view: None,
                 ids_created: 0,
             },

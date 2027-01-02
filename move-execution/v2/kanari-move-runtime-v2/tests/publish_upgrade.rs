@@ -9,15 +9,8 @@ use move_core_types::runtime_value::MoveValue;
 #[test]
 fn module_upgrade_preserves_storage_and_publish_rejects_existing_module() {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory().invariant("init runtime");
-    let modules = runtime.list_modules();
-    assert!(!modules.is_empty(), "expected at least one system module");
-
-    // Find a module which has persisted bytes in the runtime state
-    let maybe = modules.into_iter().find_map(|m| runtime.get_module_bytes(&m).map(|b| (m, b)));
-    let (module_id, module_bytes) = match maybe {
-        Some(pair) => pair,
-        None => panic!("no preloaded module had persisted bytes in state"),
-    };
+    assert!(!runtime.list_modules().is_empty(), "expected at least one system module");
+    let (module_id, module_bytes, _) = first_published_module(&runtime);
 
     let publish_err = runtime
         .publish_module(module_bytes.clone(), *module_id.address(), None, None)
@@ -50,23 +43,14 @@ fn module_upgrade_preserves_storage_and_publish_rejects_existing_module() {
 fn incompatible_module_upgrade_is_rejected_before_storage_changes() {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory().invariant("init runtime");
 
-    let (module_id, module_bytes, mut upgraded) = runtime
-        .list_modules()
-        .into_iter()
-        .filter_map(|m| {
-            let bytes = runtime.get_module_bytes(&m)?;
-            let compiled = CompiledModule::deserialize_with_defaults(&bytes).ok()?;
-            Some((m, bytes, compiled))
+    let (module_id, module_bytes, mut upgraded) = find_published_module(&runtime, |compiled| {
+        compiled.struct_defs.iter().any(|s| {
+            matches!(
+                &s.field_information,
+                StructFieldInformation::Declared(fields) if !fields.is_empty()
+            )
         })
-        .find(|(_, _, compiled)| {
-            compiled.struct_defs.iter().any(|s| {
-                matches!(
-                    &s.field_information,
-                    StructFieldInformation::Declared(fields) if !fields.is_empty()
-                )
-            })
-        })
-        .invariant("expected a module with declared struct fields");
+    });
 
     break_first_declared_struct_field_name(&mut upgraded);
 
@@ -87,19 +71,10 @@ fn incompatible_module_upgrade_is_rejected_before_storage_changes() {
 fn compatible_module_upgrade_can_change_constant_value() {
     let runtime = MoveRuntime::new_with_kanari_natives_in_memory().invariant("init runtime");
 
-    let (module_id, module_bytes, mut upgraded) = runtime
-        .list_modules()
-        .into_iter()
-        .filter_map(|m| {
-            let bytes = runtime.get_module_bytes(&m)?;
-            let compiled = CompiledModule::deserialize_with_defaults(&bytes).ok()?;
-            Some((m, bytes, compiled))
-        })
-        .find(|(_, _, compiled)| {
-            let mut clone = compiled.clone();
-            mutate_first_constant_value(&mut clone)
-        })
-        .invariant("expected a module with a mutatable constant value");
+    let (module_id, module_bytes, mut upgraded) = find_published_module(&runtime, |compiled| {
+        let mut clone = compiled.clone();
+        mutate_first_constant_value(&mut clone)
+    });
 
     assert!(
         mutate_first_constant_value(&mut upgraded),
@@ -410,18 +385,26 @@ fn upgrade_module_rejects_empty_bytecode() {
     assert!(!stored.is_empty());
 }
 
-fn first_published_module(
+fn find_published_module(
     runtime: &MoveRuntime,
+    pred: impl Fn(&CompiledModule) -> bool,
 ) -> (move_core_types::language_storage::ModuleId, Vec<u8>, CompiledModule) {
     runtime
         .list_modules()
         .into_iter()
-        .find_map(|m| {
+        .filter_map(|m| {
             let bytes = runtime.get_module_bytes(&m)?;
             let compiled = CompiledModule::deserialize_with_defaults(&bytes).ok()?;
             Some((m, bytes, compiled))
         })
-        .invariant("expected a published module")
+        .find(|(_, _, compiled)| pred(compiled))
+        .invariant("expected a matching published module")
+}
+
+fn first_published_module(
+    runtime: &MoveRuntime,
+) -> (move_core_types::language_storage::ModuleId, Vec<u8>, CompiledModule) {
+    find_published_module(runtime, |_| true)
 }
 
 fn assert_module_storage_unchanged(

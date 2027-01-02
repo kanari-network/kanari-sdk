@@ -105,7 +105,6 @@ impl MoveRuntime {
             all_natives: Arc::new(all_natives),
             resolver,
             state,
-            standalone_state: Arc::new(Mutex::new(None)),
             published_modules: Arc::new(RwLock::new(published_modules)),
             object_storage,
             type_tag_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -362,7 +361,6 @@ impl MoveRuntime {
             all_natives: self.all_natives.clone(),
             resolver: self.resolver.clone(),
             state: self.state.clone(),
-            standalone_state: self.standalone_state.clone(),
             published_modules: self.published_modules.clone(),
             object_storage: self.object_storage.clone(),
             type_tag_cache: self.type_tag_cache.clone(),
@@ -398,7 +396,6 @@ impl MoveRuntime {
             state: self.state.clone(),
             // Isolated caches: give this worker its own commit handle over
             // the same store rather than sharing the base's StateManager.
-            standalone_state: Arc::new(Mutex::new(None)),
             // Identity metadata, not an execution cache: share the base
             // runtime's set so publishes committed through the pool are
             // visible here without a stale snapshot. VM/object caches and

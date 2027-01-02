@@ -10,7 +10,6 @@
 
 use anyhow::{Context, Result};
 use kanari_move_runtime_v2::changeset::ChangeSet;
-use kanari_move_runtime_v2::move_runtime::EntryFunctionObjectContext;
 use kanari_move_runtime_v2::move_runtime::MoveRuntime;
 use kanari_move_runtime_v2::state::StateManager;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
@@ -58,38 +57,38 @@ fn denied_recipient_cannot_receive_coin_via_plain_transfer() -> Result<()> {
     let allowed_hex = allowed.to_hex_literal();
 
     // --- regulated currency + initial supply -------------------------------
-    let currency_changes = execute(&runtime, &module_id, "create_currency", vec![], vec![])?;
+    let currency_changes =
+        execute(&mut state, &runtime, &module_id, "create_currency", vec![], vec![])?;
     let treasury_id = object_of_type(&currency_changes, "TreasuryCap<")
         .context("treasury cap should be created")?;
     let deny_cap_id =
         object_of_type(&currency_changes, "DenyCap<").context("deny cap should be created")?;
-    state.apply_changeset(&currency_changes)?;
-    state.commit()?;
 
+    let treasury_input = object_input(&state, &treasury_id, true)?;
     let mint_changes = execute(
+        &mut state,
         &runtime,
         &module_id,
         "mint",
         vec![object_arg(&treasury_id)?, bcs::to_bytes(&10_000u64)?],
-        vec![object_input(&state, &treasury_id, true)?],
+        vec![treasury_input],
     )
     .context("mint initial supply")?;
     let coin_id = object_of_type(&mint_changes, "::Coin<")
         .context("coin object should be minted to the sender")?;
-    state.apply_changeset(&mint_changes)?;
-    state.commit()?;
 
     // --- deny the recipient -------------------------------------------------
-    let deny_changes = execute(
+    let deny_inputs =
+        vec![object_input(&state, DENY_LIST_ID, true)?, object_input(&state, &deny_cap_id, true)?];
+    let _deny_changes = execute(
+        &mut state,
         &runtime,
         &module_id,
         "add_denied",
         vec![object_arg(DENY_LIST_ID)?, object_arg(&deny_cap_id)?, bcs::to_bytes(&denied)?],
-        vec![object_input(&state, DENY_LIST_ID, true)?, object_input(&state, &deny_cap_id, true)?],
+        deny_inputs,
     )
     .context("deny-list add for the recipient")?;
-    state.apply_changeset(&deny_changes)?;
-    state.commit()?;
 
     let rt_enforced =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
@@ -98,7 +97,7 @@ fn denied_recipient_cannot_receive_coin_via_plain_transfer() -> Result<()> {
     // output policy must reject the transaction after execution.
     let error = attempt_transfer(
         &rt_enforced,
-        &state,
+        &mut state,
         &module_id,
         "split_then_transfer",
         &coin_id,
@@ -122,7 +121,7 @@ fn denied_recipient_cannot_receive_coin_via_plain_transfer() -> Result<()> {
     // --- an allowed recipient passes the very same path ----------------------
     let ok_transfer = attempt_transfer(
         &rt_enforced,
-        &state,
+        &mut state,
         &module_id,
         "split_then_transfer",
         &coin_id,
@@ -130,8 +129,6 @@ fn denied_recipient_cannot_receive_coin_via_plain_transfer() -> Result<()> {
         &allowed,
     )
     .context("allowed recipient transfer should succeed")?;
-    state.apply_changeset(&ok_transfer)?;
-    state.commit()?;
     let piece_id = delivered_piece(&ok_transfer, &allowed_hex)
         .context("the transferred piece should land at the allowed recipient")?;
     let piece = state.get_object(&piece_id)?.context("piece should persist")?;
@@ -142,21 +139,22 @@ fn denied_recipient_cannot_receive_coin_via_plain_transfer() -> Result<()> {
     );
 
     // --- a globally paused coin type blocks every recipient ------------------
-    let pause_changes = execute(
+    let pause_inputs =
+        vec![object_input(&state, DENY_LIST_ID, true)?, object_input(&state, &deny_cap_id, true)?];
+    let _pause_changes = execute(
+        &mut state,
         &rt_enforced,
         &module_id,
         "pause",
         vec![object_arg(DENY_LIST_ID)?, object_arg(&deny_cap_id)?],
-        vec![object_input(&state, DENY_LIST_ID, true)?, object_input(&state, &deny_cap_id, true)?],
+        pause_inputs,
     )?;
-    state.apply_changeset(&pause_changes)?;
-    state.commit()?;
 
     let rt_paused =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
     let error = attempt_transfer(
         &rt_paused,
-        &state,
+        &mut state,
         &module_id,
         "split_then_transfer",
         &coin_id,
@@ -169,21 +167,22 @@ fn denied_recipient_cannot_receive_coin_via_plain_transfer() -> Result<()> {
     assert!(message.contains("globally paused"), "unexpected rejection: {message}");
 
     // --- unpausing restores the allowed recipient ----------------------------
-    let unpause_changes = execute(
+    let unpause_inputs =
+        vec![object_input(&state, DENY_LIST_ID, true)?, object_input(&state, &deny_cap_id, true)?];
+    let _unpause_changes = execute(
+        &mut state,
         &rt_paused,
         &module_id,
         "unpause",
         vec![object_arg(DENY_LIST_ID)?, object_arg(&deny_cap_id)?],
-        vec![object_input(&state, DENY_LIST_ID, true)?, object_input(&state, &deny_cap_id, true)?],
+        unpause_inputs,
     )?;
-    state.apply_changeset(&unpause_changes)?;
-    state.commit()?;
 
     let rt_unpaused =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store)?;
     let restored = attempt_transfer(
         &rt_unpaused,
-        &state,
+        &mut state,
         &module_id,
         "split_then_transfer",
         &coin_id,
@@ -191,8 +190,6 @@ fn denied_recipient_cannot_receive_coin_via_plain_transfer() -> Result<()> {
         &allowed,
     )
     .context("after unpausing the allowed recipient should receive again")?;
-    state.apply_changeset(&restored)?;
-    state.commit()?;
     let piece_id = delivered_piece(&restored, &allowed_hex)
         .context("restored transfer should deliver a piece")?;
     let piece = state.get_object(&piece_id)?.context("piece should persist")?;
@@ -211,7 +208,7 @@ fn denied_recipient_cannot_receive_coin_via_plain_transfer() -> Result<()> {
 /// plain, unchecked path (`coin::split` + `public_transfer`).
 fn attempt_transfer(
     runtime: &MoveRuntime,
-    state: &StateManager,
+    state: &mut StateManager,
     module_id: &ModuleId,
     function: &str,
     coin_id: &str,
@@ -219,6 +216,7 @@ fn attempt_transfer(
     recipient: &AccountAddress,
 ) -> Result<ChangeSet> {
     execute(
+        state,
         runtime,
         module_id,
         function,
@@ -230,33 +228,29 @@ fn attempt_transfer(
 /// Find the id of the created object whose type contains `type_marker`.
 /// Find the id of the coin created in `changes` whose owner is `owner_hex`.
 fn execute(
+    state: &mut StateManager,
     runtime: &MoveRuntime,
     module_id: &ModuleId,
     function: &str,
     args: Vec<Vec<u8>>,
     object_inputs: Vec<ObjectInput>,
 ) -> Result<ChangeSet> {
-    runtime.execute_entry_function_with_object_context_and_persistence(
+    common::execute_entry_and_commit(
+        state,
+        runtime,
         module_id,
         function,
         vec![],
         args,
-        EntryFunctionObjectContext {
-            epoch: 0,
-            object_inputs,
-            sender: Some(*module_id.address()),
-            gas_info: None,
-            timestamp: None,
-            tx_hash: Some({
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static C: AtomicU64 = AtomicU64::new(1);
-                let mut digest = vec![0; 32];
-                digest[..8].copy_from_slice(&C.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-                digest
-            }),
-            persist_runtime_state: true,
-            state_view: None,
-            ids_created: 0,
+        object_inputs,
+        *module_id.address(),
+        None,
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static C: AtomicU64 = AtomicU64::new(1);
+            let mut digest = vec![0; 32];
+            digest[..8].copy_from_slice(&C.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+            digest
         },
     )
 }

@@ -269,7 +269,6 @@ fn call_with_host(
             // returned changeset itself. Letting the runtime also persist
             // would apply the same changeset twice and bump versions/identity
             // an extra time.
-            persist_runtime_state: false,
             state_view: None,
             ids_created: 0,
         },

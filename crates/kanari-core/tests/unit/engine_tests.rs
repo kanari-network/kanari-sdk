@@ -344,7 +344,6 @@ fn backend_native_burn_uses_prepared_gas_coin_and_reduces_supply() {
             &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             None,
             false,
         )
@@ -393,7 +392,6 @@ fn backend_native_transfer_partial_split_indexes_output_coin() {
             signed_tx.transaction_hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             Some(123),
             false,
         )
@@ -446,7 +444,6 @@ fn auto_split_transfer_keeps_owner_indexes_unique_and_verifiable() {
             &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             None,
             false,
         )
@@ -574,7 +571,6 @@ fn execution_deleting_gas_coin_fails_deterministically_without_halting() {
             signed.transaction_hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             Some(123),
             false,
         )
@@ -704,7 +700,6 @@ fn backend_native_transfer_auto_splits_amount_into_distinct_outputs() {
             &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             Some(126),
             false,
         )
@@ -784,7 +779,6 @@ fn backend_native_transfer_allows_same_canonical_coin_for_gas_and_transfer() {
             signed_tx.transaction_hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             Some(124),
             false,
         )
@@ -828,7 +822,6 @@ fn native_transfer_rejects_same_coin_with_noncanonical_gas_id_alias() {
             signed_tx.transaction_hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             Some(125),
             false,
         )
@@ -1121,7 +1114,6 @@ proptest! {
                 transfer_tx.transaction_hash(),
                 &engine.runtime_pool[0],
                 &engine.state,
-                false,
                 Some(200),
                 false,
             )
@@ -1168,7 +1160,6 @@ proptest! {
                 burn_tx.transaction_hash(),
                 &engine.runtime_pool[0],
                 &engine.state,
-                false,
                 Some(201),
                 false,
             )
@@ -1228,9 +1219,9 @@ proptest! {
 
     #[test]
     fn native_transfer_multihop_conserves_objects_and_supply(
-        // Floor at the minimum native gas charge (100 Mist) so every hop
+        // Floor at the minimum transfer amount (100 Mist) so every hop
         // moves a meaningful amount. Gas is paid from the smallest coin that
-        // can still cover the fixed 100 Mist charge: earlier hops strand
+        // can still cover the fixed 20 Mist charge: earlier hops strand
         // zero/dust fragments (a received coin equal to the gas charge is
         // fully drained by it), and offering such a coin as the gas object is
         // a client error that gas-specific tests cover, not this property.
@@ -1287,21 +1278,22 @@ proptest! {
                     .collect();
                 prop_assert!(coins.len() >= 2, "sender must keep >= 2 coins");
                 coins.sort_by_key(|(_, balance)| *balance);
-                // GasOperation::Transfer costs 100 metering units, and a price
-                // of 1 floors to 1 Mist/unit, so every hop charges 100 Mist.
-                // The designated gas object must cover the *maximum* budget
-                // (gas_limit * price), not just the final charge: there is no
-                // owner-wide fallback to other coins.
+                // GasOperation::Transfer costs 100 metering units, and the
+                // 80% fee reduction makes each hop charge 20 Mist.
+                // The designated gas object must cover the *maximum* billable
+                // fee, not just the final charge: there is no owner-wide
+                // fallback to other coins.
                 const HOP_GAS_LIMIT: u64 = 100_000;
-                // Smallest coin that can still cover the maximum gas budget
+                let max_gas_fee = kanari_types::gas::gas_fee_for_units(HOP_GAS_LIMIT, 1);
+                // Smallest coin that can still cover the maximum gas fee
                 // pays gas; largest spendable coin that is not the gas coin is
                 // split.
                 let gas_position =
-                    coins.iter().position(|(_, balance)| *balance >= HOP_GAS_LIMIT);
+                    coins.iter().position(|(_, balance)| *balance >= max_gas_fee);
                 prop_assert!(
                     gas_position.is_some(),
-                    "sender must own a coin able to cover the {} Mist gas budget",
-                    HOP_GAS_LIMIT
+                    "sender must own a coin able to cover the {} Mist gas fee",
+                    max_gas_fee
                 );
                 let gas_position = gas_position.unwrap();
                 let gas_id = coins[gas_position].0.clone();
@@ -1348,7 +1340,6 @@ proptest! {
                     &tx.hash(),
                     &engine.runtime_pool[0],
                     &engine.state,
-                    false,
                     Some(1000 + hop as u64),
                     false,
                 )
@@ -3391,7 +3382,6 @@ fn mvcc_lite_intra_group_created_object_dependency_replays_to_strict_serial() {
                 tx_create.transaction_hash(),
                 &engine.runtime_pool[0],
                 &discovery_state,
-                false,
                 Some(999),
                 false,
             )
@@ -3544,7 +3534,6 @@ fn join_vec_and_pay_joins_many_coins_and_pays_in_one_transaction() {
             signed.transaction_hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             None,
             false,
         )
@@ -6925,13 +6914,13 @@ fn usd_shared_cap_mint_pays_out_twice_to_any_recipient() {
                 &tx.hash(),
                 &engine.runtime_pool[0],
                 &engine.state,
-                false,
                 None,
                 false,
             )
             .unwrap();
         assert!(changeset.success, "{:?}", changeset.error_message);
-        total_dao_gas_fees = total_dao_gas_fees.saturating_add(changeset.gas_used);
+        total_dao_gas_fees = total_dao_gas_fees
+            .saturating_add(kanari_types::gas::gas_fee_for_units(changeset.gas_used, 1));
         {
             let mut state = engine.state.write().unwrap_or_else(|e| e.into_inner());
             state.apply_changeset(&changeset).unwrap();
@@ -7189,7 +7178,6 @@ fn usd_shared_cap_mint_leg(
             &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             None,
             false,
         )
@@ -7557,7 +7545,7 @@ fn usd_action_then_kanari_gas_checkpoint_keeps_native_supply() {
     let gas_version = gas_coin.version;
     drop(state);
 
-    // Use the protocol price-table KANARI quote (500 base units/gas, v3.1
+    // Use the protocol price-table KANARI quote (500 base units/gas, v3.2
     // effective price 100) so the fee is materially larger than one Mist.
     let mut transfer_tx = Transaction::new_transfer_with_object_ref_and_gas(
         sender.tagged_address(),
@@ -7679,7 +7667,6 @@ fn publish_module_end_to_end() {
             &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             None,
             false,
         )
@@ -7714,7 +7701,6 @@ fn upgrade_module_end_to_end() {
             &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             None,
             true,
         )
@@ -7732,7 +7718,6 @@ fn upgrade_module_end_to_end() {
             &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             None,
             true,
         )
@@ -7766,7 +7751,6 @@ fn programmable_upgrade_command_end_to_end() {
             &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             None,
             true,
         )
@@ -7803,7 +7787,6 @@ fn programmable_upgrade_command_end_to_end() {
             &ptb.hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             None,
             true,
         )
@@ -7834,7 +7817,6 @@ fn publish_module_rejects_existing_module() {
             &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             None,
             true,
         )
@@ -7852,7 +7834,6 @@ fn publish_module_rejects_existing_module() {
             &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             None,
             true,
         )
@@ -7906,7 +7887,6 @@ fn custom_gas_coin_is_rejected_for_move_execution() {
             &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             None,
             false,
         )
@@ -7942,7 +7922,6 @@ fn native_transfer_rejects_custom_gas_coin() {
             &tx.hash(),
             &engine.runtime_pool[0],
             &engine.state,
-            false,
             None,
             false,
         )
@@ -7954,7 +7933,7 @@ fn native_transfer_rejects_custom_gas_coin() {
 fn move_transfer_allows_gas_payment_overlap_with_transfer_coin() {
     let engine = BlockchainEngine::new_in_memory().unwrap();
     let sender = generate_keypair(CurveType::Ed25519).unwrap();
-    // The active v3.1 model requires enough balance for the maximum declared
+    // The active v3.2 model requires enough balance for the maximum declared
     // gas budget even though the actual transfer only sends one base unit.
     fund_sender_with_coin(&engine, &sender.address, "0xaaaa", 100_000_000);
 

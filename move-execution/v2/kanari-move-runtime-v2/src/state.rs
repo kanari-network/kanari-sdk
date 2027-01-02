@@ -397,12 +397,12 @@ impl StateManager {
         Ok(state)
     }
 
-    /// Lightweight commit handle for the standalone runtime persistence
-    /// boundary and exact-version fixture/bootstrap seeding.
+    /// Lightweight commit handle for explicit runtime persistence and
+    /// exact-version fixture/bootstrap seeding.
     ///
     /// Unlike [`Self::try_new`] / [`Self::try_new_with_genesis_addresses`],
     /// this performs no genesis initialization, index rebuild, retention GC
-    /// or supply scan. Standalone/test/tooling callers either manage their own
+    /// or supply scan. Callers either manage their own
     /// genesis or seed pre-state directly, and their changesets already carry
     /// final object versions. Every write still lands through the same guarded
     /// `commit` / `commit_with_raw_changes` path (pointer/blob pre-guard,

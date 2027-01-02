@@ -81,7 +81,6 @@ fn deny_list_singleton_persists_across_runtime_instances() -> Result<()> {
                     digest[8] = 0xCC;
                     digest
                 }),
-                persist_runtime_state: false,
                 state_view: None,
                 ids_created: 0,
             },
@@ -337,7 +336,6 @@ fn call_entry(
                 digest[..8].copy_from_slice(&C.fetch_add(1, Ordering::Relaxed).to_le_bytes());
                 digest
             }),
-            persist_runtime_state: false,
             state_view: None,
             ids_created: 0,
         },

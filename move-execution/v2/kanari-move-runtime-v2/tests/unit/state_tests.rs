@@ -933,6 +933,36 @@ fn native_treasury_cap_object_is_the_supply_authority() -> Result<()> {
 }
 
 #[test]
+fn seeded_object_rejects_pointer_regression() -> Result<()> {
+    let runtime = crate::move_runtime::MoveRuntime::new_with_kanari_natives_in_memory()?;
+    let owner = AccountAddress::from_hex_literal("0x1234")?;
+    let id = "0x0000000000000000000000000000000000000000000000000000000000000aa1";
+    let make = |version: u64| crate::storage::object_storage::StoredObject {
+        id: id.to_string(),
+        owner,
+        owner_kind: address_owner(owner),
+        type_name: format!("0x2::coin::Coin<{}>", GAS_COIN),
+        data: coin_object_data([0xaa; UID_SIZE], 7),
+        version,
+    };
+
+    runtime.seed_stored_object(make(3))?;
+    let err =
+        runtime.seed_stored_object(make(2)).expect_err("seeding an older version must be rejected");
+    assert!(
+        err.to_string().contains("Refusing to seed older object version"),
+        "unexpected error: {err:#}"
+    );
+
+    let loaded = runtime
+        .object_storage
+        .get_object(id)?
+        .expect("seeded object must remain readable after rejected regression");
+    assert_eq!(loaded.version, 3, "latest pointer must stay at the seeded version");
+    Ok(())
+}
+
+#[test]
 fn validate_supply_invariants_detects_native_supply_overcount() -> Result<()> {
     let alice = AccountAddress::from_hex_literal("0x1111")?;
     let mut state = StateManager::new_in_memory();

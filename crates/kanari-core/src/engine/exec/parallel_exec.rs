@@ -85,7 +85,6 @@ impl super::BlockchainEngine {
                     signed_tx.transaction_hash(),
                     runtime,
                     state_arc,
-                    false,
                     timestamp,
                     persist_objects,
                     kanari_adapter::overlay_view(state_overlay.clone()),

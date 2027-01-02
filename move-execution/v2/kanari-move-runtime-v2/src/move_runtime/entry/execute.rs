@@ -112,7 +112,6 @@ impl MoveRuntime {
                 context.tx_hash,
             )
             .with_object_inputs(context.object_inputs)
-            .with_persistence(context.persist_runtime_state)
             .with_state_view(context.state_view)
             .with_ids_created(context.ids_created)
             .with_epoch(context.epoch),
@@ -133,7 +132,6 @@ impl MoveRuntime {
             timestamp,
             tx_hash,
             object_inputs,
-            persist_runtime_state,
             bypass_entry_check,
             enforce_callable_surface,
             state_view,
@@ -894,10 +892,6 @@ impl MoveRuntime {
                     self.apply_gas_info(&mut cs, gas_limit, gas_price, gas_op, written, deleted)?;
                 }
                 cs.set_gas_used(cs.gas_used.max(vm_gas_used));
-
-                if persist_runtime_state {
-                    self.commit_standalone_changeset(&cs)?;
-                }
 
                 let reads = match resolver_trace.lock() {
                     Ok(mut reads) => std::mem::take(&mut *reads),

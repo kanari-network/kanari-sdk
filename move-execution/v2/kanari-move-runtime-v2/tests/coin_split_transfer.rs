@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result};
 use kanari_move_runtime_v2::changeset::ChangeSet;
-use kanari_move_runtime_v2::move_runtime::{EntryFunctionObjectContext, MoveRuntime};
+use kanari_move_runtime_v2::move_runtime::MoveRuntime;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use kanari_types::transaction::{ObjectInput, ObjectOwnerKind};
 use move_core_types::account_address::AccountAddress;
@@ -48,7 +48,7 @@ fn split_and_transfer_separates_objects() -> Result<()> {
 
     let store = Arc::new(PersistentStore::open_in_memory()?);
     let mut nonce = Nonce::default();
-    let _state = kanari_move_runtime_v2::state::StateManager::new(store.clone());
+    let mut state = kanari_move_runtime_v2::state::StateManager::new(store.clone());
     let runtime =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
 
@@ -58,12 +58,21 @@ fn split_and_transfer_separates_objects() -> Result<()> {
 
     // Bootstrap the production-shaped faucet, then faucet a single coin of
     // MINT_AMOUNT to the sender.
-    let faucet_create =
-        entry(&runtime, &module_id, "create_faucet", vec![], vec![], vec![], &mut nonce)?;
+    let faucet_create = entry(
+        &mut state,
+        &runtime,
+        &module_id,
+        "create_faucet",
+        vec![],
+        vec![],
+        vec![],
+        &mut nonce,
+    )?;
     let faucet = find_created(&faucet_create, |t| t.contains("::Faucet"))?;
     assert_eq!(faucet.owner, sender, "faucet must be owned by the sender");
 
     let mint = entry(
+        &mut state,
         &runtime,
         &module_id,
         "mint",
@@ -80,6 +89,7 @@ fn split_and_transfer_separates_objects() -> Result<()> {
 
     // Send part of the coin to a different owner.
     let send = entry(
+        &mut state,
         &runtime,
         &module_id,
         "split_and_transfer",
@@ -164,6 +174,7 @@ fn freeze_and_share_use_sui_object_owner_kinds() -> Result<()> {
     let (module_id, module_bytes) = compile_test_module(&package_dir)?;
     let sender = *module_id.address();
     let store = Arc::new(PersistentStore::open_in_memory()?);
+    let mut state = kanari_move_runtime_v2::state::StateManager::new(store.clone());
     let mut nonce = Nonce::default();
     let runtime = MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store)?;
 
@@ -171,8 +182,16 @@ fn freeze_and_share_use_sui_object_owner_kinds() -> Result<()> {
         .publish_module(module_bytes, sender, None, None)
         .context("publish coin_split_transfer module")?;
 
-    let treasury =
-        entry(&runtime, &module_id, "create_treasury", vec![], vec![], vec![], &mut nonce)?;
+    let treasury = entry(
+        &mut state,
+        &runtime,
+        &module_id,
+        "create_treasury",
+        vec![],
+        vec![],
+        vec![],
+        &mut nonce,
+    )?;
     let metadata = treasury
         .created_objects
         .iter()
@@ -181,8 +200,16 @@ fn freeze_and_share_use_sui_object_owner_kinds() -> Result<()> {
         .context("frozen coin metadata object must be created")?;
     assert_eq!(metadata.owner_kind, ObjectOwnerKind::Immutable);
 
-    let shared_changes =
-        entry(&runtime, &module_id, "create_shared_fixture", vec![], vec![], vec![], &mut nonce)?;
+    let shared_changes = entry(
+        &mut state,
+        &runtime,
+        &module_id,
+        "create_shared_fixture",
+        vec![],
+        vec![],
+        vec![],
+        &mut nonce,
+    )?;
     let shared = shared_changes
         .created_objects
         .iter()
@@ -209,7 +236,7 @@ fn system_pay_split_and_transfer_separates_objects() -> Result<()> {
 
     let store = Arc::new(PersistentStore::open_in_memory()?);
     let mut nonce = Nonce::default();
-    let _state = kanari_move_runtime_v2::state::StateManager::new(store.clone());
+    let mut state = kanari_move_runtime_v2::state::StateManager::new(store.clone());
     let runtime =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
 
@@ -217,11 +244,20 @@ fn system_pay_split_and_transfer_separates_objects() -> Result<()> {
         .publish_module(module_bytes, sender, None, None)
         .context("publish coin_split_transfer module")?;
 
-    let faucet_create =
-        entry(&runtime, &module_id, "create_faucet", vec![], vec![], vec![], &mut nonce)?;
+    let faucet_create = entry(
+        &mut state,
+        &runtime,
+        &module_id,
+        "create_faucet",
+        vec![],
+        vec![],
+        vec![],
+        &mut nonce,
+    )?;
     let faucet = find_created(&faucet_create, |t| t.contains("::Faucet"))?;
 
     let mint = entry(
+        &mut state,
         &runtime,
         &module_id,
         "mint",
@@ -237,6 +273,7 @@ fn system_pay_split_and_transfer_separates_objects() -> Result<()> {
     let pay_module =
         ModuleId::new(AccountAddress::from_hex_literal(SYSTEM_PAY_ADDR)?, Identifier::new("pay")?);
     let send = entry_with_sender(
+        &mut state,
         &runtime,
         &pay_module,
         "split_and_transfer",
@@ -260,7 +297,7 @@ fn joining_coins_persists_primary_and_deletes_other() -> Result<()> {
 
     let store = Arc::new(PersistentStore::open_in_memory()?);
     let mut nonce = Nonce::default();
-    let _state = kanari_move_runtime_v2::state::StateManager::new(store.clone());
+    let mut state = kanari_move_runtime_v2::state::StateManager::new(store.clone());
     let runtime =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
 
@@ -268,11 +305,20 @@ fn joining_coins_persists_primary_and_deletes_other() -> Result<()> {
         .publish_module(module_bytes, sender, None, None)
         .context("publish coin_split_transfer module")?;
 
-    let faucet_create =
-        entry(&runtime, &module_id, "create_faucet", vec![], vec![], vec![], &mut nonce)?;
+    let faucet_create = entry(
+        &mut state,
+        &runtime,
+        &module_id,
+        "create_faucet",
+        vec![],
+        vec![],
+        vec![],
+        &mut nonce,
+    )?;
     let faucet = find_created(&faucet_create, |t| t.contains("::Faucet"))?;
 
     let mint_one = entry(
+        &mut state,
         &runtime,
         &module_id,
         "mint",
@@ -286,6 +332,7 @@ fn joining_coins_persists_primary_and_deletes_other() -> Result<()> {
 
     let faucet = find_created_by_id(&mint_one, &faucet.id)?;
     let mint_two = entry(
+        &mut state,
         &runtime,
         &module_id,
         "mint",
@@ -298,6 +345,7 @@ fn joining_coins_persists_primary_and_deletes_other() -> Result<()> {
         find_created(&mint_two, |t| t.contains("coin::Coin") && t.contains("COIN_SPLIT_TRANSFER"))?;
 
     let join = entry(
+        &mut state,
         &runtime,
         &module_id,
         "join",
@@ -330,7 +378,7 @@ fn mint_and_burn_persist_treasury_supply_without_save_object() -> Result<()> {
 
     let store = Arc::new(PersistentStore::open_in_memory()?);
     let mut nonce = Nonce::default();
-    let _state = kanari_move_runtime_v2::state::StateManager::new(store.clone());
+    let mut state = kanari_move_runtime_v2::state::StateManager::new(store.clone());
     let runtime =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
 
@@ -338,13 +386,22 @@ fn mint_and_burn_persist_treasury_supply_without_save_object() -> Result<()> {
         .publish_module(module_bytes, sender, None, None)
         .context("publish coin_split_transfer module")?;
 
-    let create =
-        entry(&runtime, &module_id, "create_treasury", vec![], vec![], vec![], &mut nonce)?;
+    let create = entry(
+        &mut state,
+        &runtime,
+        &module_id,
+        "create_treasury",
+        vec![],
+        vec![],
+        vec![],
+        &mut nonce,
+    )?;
     let cap = find_created(&create, |t| {
         t.contains("coin::TreasuryCap") && t.contains("COIN_SPLIT_TRANSFER")
     })?;
 
     let mint = entry(
+        &mut state,
         &runtime,
         &module_id,
         "treasury_mint",
@@ -363,6 +420,7 @@ fn mint_and_burn_persist_treasury_supply_without_save_object() -> Result<()> {
     );
 
     let burn = entry(
+        &mut state,
         &runtime,
         &module_id,
         "treasury_burn",
@@ -393,7 +451,7 @@ fn join_vec_and_pay_persists_remainder_without_save_object() -> Result<()> {
 
     let store = Arc::new(PersistentStore::open_in_memory()?);
     let mut nonce = Nonce::default();
-    let _state = kanari_move_runtime_v2::state::StateManager::new(store.clone());
+    let mut state = kanari_move_runtime_v2::state::StateManager::new(store.clone());
     let runtime =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
 
@@ -401,12 +459,21 @@ fn join_vec_and_pay_persists_remainder_without_save_object() -> Result<()> {
         .publish_module(module_bytes, sender, None, None)
         .context("publish coin_split_transfer module")?;
 
-    let faucet_create =
-        entry(&runtime, &module_id, "create_faucet", vec![], vec![], vec![], &mut nonce)?;
+    let faucet_create = entry(
+        &mut state,
+        &runtime,
+        &module_id,
+        "create_faucet",
+        vec![],
+        vec![],
+        vec![],
+        &mut nonce,
+    )?;
     let mut faucet = find_created(&faucet_create, |t| t.contains("::Faucet"))?;
     let mut coins = Vec::new();
     for amount in [700u64, 500u64] {
         let mint = entry(
+            &mut state,
             &runtime,
             &module_id,
             "mint",
@@ -429,6 +496,7 @@ fn join_vec_and_pay_persists_remainder_without_save_object() -> Result<()> {
     let pay_module =
         ModuleId::new(AccountAddress::from_hex_literal(SYSTEM_PAY_ADDR)?, Identifier::new("pay")?);
     let payment = entry_with_sender(
+        &mut state,
         &runtime,
         &pay_module,
         "join_vec_and_pay",
@@ -563,6 +631,7 @@ impl Nonce {
 
 #[allow(clippy::too_many_arguments)]
 fn entry(
+    state: &mut kanari_move_runtime_v2::state::StateManager,
     runtime: &MoveRuntime,
     module_id: &ModuleId,
     function: &str,
@@ -572,6 +641,7 @@ fn entry(
     nonce: &mut Nonce,
 ) -> Result<ChangeSet> {
     entry_with_sender(
+        state,
         runtime,
         module_id,
         function,
@@ -585,6 +655,7 @@ fn entry(
 
 #[allow(clippy::too_many_arguments)]
 fn entry_with_sender(
+    state: &mut kanari_move_runtime_v2::state::StateManager,
     runtime: &MoveRuntime,
     module_id: &ModuleId,
     function: &str,
@@ -594,23 +665,16 @@ fn entry_with_sender(
     sender: AccountAddress,
     nonce: &mut Nonce,
 ) -> Result<ChangeSet> {
-    runtime
-        .execute_entry_function_with_object_context_and_persistence(
-            module_id,
-            function,
-            type_args,
-            args,
-            EntryFunctionObjectContext {
-                epoch: 0,
-                object_inputs,
-                sender: Some(sender),
-                gas_info: None,
-                timestamp: None,
-                tx_hash: Some(nonce.next_bytes()),
-                persist_runtime_state: true,
-                state_view: None,
-                ids_created: 0,
-            },
-        )
-        .with_context(|| format!("entry {function}"))
+    common::execute_entry_and_commit(
+        state,
+        runtime,
+        module_id,
+        function,
+        type_args,
+        args,
+        object_inputs,
+        sender,
+        None,
+        nonce.next_bytes(),
+    )
 }

@@ -8,7 +8,8 @@
 
 use anyhow::{Context, Result};
 use kanari_move_runtime_v2::changeset::ChangeSet;
-use kanari_move_runtime_v2::move_runtime::{EntryFunctionObjectContext, MoveRuntime};
+use kanari_move_runtime_v2::move_runtime::MoveRuntime;
+use kanari_move_runtime_v2::state::StateManager;
 use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use kanari_types::transaction::ObjectInput;
 use move_core_types::account_address::AccountAddress;
@@ -23,7 +24,7 @@ mod common;
 use common::object_arg;
 use common::{
     Created, coin_balance, compile_test_package, create_test_package, find_created,
-    find_created_by_id, owned_input,
+    find_created_by_id, object_input, owned_input,
 };
 
 const TESTER_ADDR: &str = "0x4c";
@@ -57,7 +58,7 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
 
     let store = Arc::new(PersistentStore::open_in_memory()?);
     let mut nonce = Nonce::default();
-    let _state = kanari_move_runtime_v2::state::StateManager::new(store.clone());
+    let mut state = kanari_move_runtime_v2::state::StateManager::new(store.clone());
     let writer =
         MoveRuntime::new_with_kanari_natives_and_store_with_embedded_frameworks(store.clone())?;
 
@@ -68,11 +69,12 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
     }
 
     // Faucet both sides of the pool.
-    let usd_coin = mint(&writer, &module_id, USD_TYPE, USD_INITIAL, &mut nonce)?;
-    let kan_coin = mint(&writer, &module_id, KAN_TYPE, KAN_INITIAL, &mut nonce)?;
+    let usd_coin = mint(&mut state, &writer, &module_id, USD_TYPE, USD_INITIAL, &mut nonce)?;
+    let kan_coin = mint(&mut state, &writer, &module_id, KAN_TYPE, KAN_INITIAL, &mut nonce)?;
 
     // Empty pool.
     let create = entry(
+        &mut state,
         &writer,
         &module_id,
         "create_pool",
@@ -87,6 +89,7 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
     // Seed liquidity: both faucet coins are drained to zero via writeback,
     // and an LP receipt appears.
     let add = entry(
+        &mut state,
         &writer,
         &module_id,
         "add_liquidity",
@@ -126,8 +129,9 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
     assert_eq!(quoted, expected_out, "quote view must match the Rust-side formula");
 
     // Exact-in swap at the quoted rate.
-    let swap_in_coin = mint(&writer, &module_id, USD_TYPE, SWAP_IN, &mut nonce)?;
+    let swap_in_coin = mint(&mut state, &writer, &module_id, USD_TYPE, SWAP_IN, &mut nonce)?;
     let swap = entry(
+        &mut state,
         &writer,
         &module_id,
         "swap_exact_x_for_y",
@@ -168,9 +172,10 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
     );
 
     // Slippage floor above the new quote aborts and leaves state untouched.
-    let fail_coin = mint(&writer, &module_id, USD_TYPE, SWAP_IN, &mut nonce)?;
+    let fail_coin = mint(&mut state, &writer, &module_id, USD_TYPE, SWAP_IN, &mut nonce)?;
     let too_much = expected_out + 1;
     let err = entry(
+        &mut state,
         &writer,
         &module_id,
         "swap_exact_x_for_y",
@@ -193,6 +198,7 @@ fn uniswap_like_amm_full_cycle() -> Result<()> {
 
     // Withdraw everything: the receipt is consumed and both reserves return.
     let remove = entry(
+        &mut state,
         &writer,
         &module_id,
         "remove_liquidity",
@@ -255,6 +261,7 @@ impl Nonce {
 
 /// Execute an entry function, self-persisting on success (`persist_runtime_state`).
 fn entry(
+    state: &mut StateManager,
     runtime: &MoveRuntime,
     module_id: &ModuleId,
     function: &str,
@@ -263,61 +270,77 @@ fn entry(
     object_inputs: Vec<ObjectInput>,
     nonce: &mut Nonce,
 ) -> Result<ChangeSet> {
-    runtime
-        .execute_entry_function_with_object_context_and_persistence(
-            module_id,
-            function,
-            type_args,
-            args,
-            EntryFunctionObjectContext {
-                epoch: 0,
-                object_inputs,
-                sender: Some(*module_id.address()),
-                gas_info: None,
-                timestamp: None,
-                tx_hash: Some(nonce.next_bytes()),
-                persist_runtime_state: true,
-                state_view: None,
-                ids_created: 0,
-            },
-        )
-        .with_context(|| format!("entry {function}"))
+    common::execute_entry_and_commit(
+        state,
+        runtime,
+        module_id,
+        function,
+        type_args,
+        args,
+        object_inputs,
+        *module_id.address(),
+        None,
+        nonce.next_bytes(),
+    )
+}
+
+thread_local! {
+    /// Faucet object id created per token type. A one-time witness can be
+    /// claimed only once (durable replay protection), so each token's
+    /// faucet is created on first use and reused for later mints.
+    static FAUCETS: std::cell::RefCell<std::collections::BTreeMap<String, String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
 
 /// Mint `amount` of `token` from the test faucet and return the new coin id.
 ///
 /// The faucet is production-shaped: `create_faucet` claims the witness and
 /// stores the mint authority in an owned `Faucet<T>` object; `mint_test_coin`
-/// mints from that supply handle.
+/// mints from that supply handle. The faucet is created once per token type
+/// (the witness claim is durable) and reused afterwards.
 fn mint(
+    state: &mut StateManager,
     runtime: &MoveRuntime,
     module_id: &ModuleId,
     token: &str,
     amount: u64,
     nonce: &mut Nonce,
 ) -> Result<Created> {
-    // The witness is a 1-byte pad struct (`UNISWAP_AMM { pad: u8 }`), so its
-    // BCS encoding is a single zero byte.
-    let faucet_create = entry(
-        runtime,
-        module_id,
-        "create_faucet",
-        type_tags(&[token])?,
-        vec![vec![0u8]],
-        vec![],
-        nonce,
-    )
-    .with_context(|| format!("create_faucet ({token})"))?;
-    let faucet = find_created(&faucet_create, |t| t.contains("::Faucet") && t.contains(token))?;
-    assert_eq!(faucet.owner, *module_id.address(), "faucet must be owned by the sender");
+    let cached = FAUCETS.with(|faucets| faucets.borrow().get(token).cloned());
+    let faucet_input = match cached {
+        Some(faucet_id) => object_input(state, &faucet_id, true)?,
+        None => {
+            // The witness is a 1-byte pad struct (`UNISWAP_AMM { pad: u8 }`),
+            // so its BCS encoding is a single zero byte.
+            let faucet_create = entry(
+                state,
+                runtime,
+                module_id,
+                "create_faucet",
+                type_tags(&[token])?,
+                vec![vec![0u8]],
+                vec![],
+                nonce,
+            )
+            .with_context(|| format!("create_faucet ({token})"))?;
+            let faucet =
+                find_created(&faucet_create, |t| t.contains("::Faucet") && t.contains(token))?;
+            assert_eq!(faucet.owner, *module_id.address(), "faucet must be owned by the sender");
+            FAUCETS
+                .with(|faucets| faucets.borrow_mut().insert(token.to_string(), faucet.id.clone()));
+            owned_input(&faucet, true)
+        }
+    };
+    let faucet_id = faucet_input.object_ref.object_id.clone();
 
     let changes = entry(
+        state,
         runtime,
         module_id,
         "mint_test_coin",
         type_tags(&[token])?,
-        vec![object_arg(&faucet.id)?, bcs::to_bytes(&amount)?],
-        vec![owned_input(&faucet, true)],
+        vec![object_arg(&faucet_id)?, bcs::to_bytes(&amount)?],
+        vec![faucet_input],
         nonce,
     )?;
     let coin = find_created(&changes, |t| t.contains("coin::Coin") && t.contains(token))?;

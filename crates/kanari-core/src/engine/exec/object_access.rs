@@ -47,7 +47,6 @@ impl super::BlockchainEngine {
                 signed_tx.transaction_hash(),
                 &self.runtime_pool[0],
                 &state_arc,
-                false,
                 timestamp,
                 false,
             ) {

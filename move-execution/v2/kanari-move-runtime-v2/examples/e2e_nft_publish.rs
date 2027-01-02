@@ -170,7 +170,6 @@ fn main() {
                 timestamp: None,
                 // Unique per call: object ids derive from (tx_hash, counter).
                 tx_hash: Some(vec![1u8; 32]),
-                persist_runtime_state: true,
                 state_view: None,
                 ids_created: 0,
             },

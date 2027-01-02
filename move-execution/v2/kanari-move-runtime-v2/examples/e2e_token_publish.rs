@@ -39,7 +39,6 @@ fn entry_context(
         // Unique per call: object ids are derived from (tx_hash, counter), so
         // reusing a hash across transactions would collide object ids.
         tx_hash: Some(vec![call_tag; 32]),
-        persist_runtime_state: true,
         state_view: None,
         ids_created: 0,
         epoch: 0,

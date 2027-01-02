@@ -615,7 +615,6 @@ fn call_entry(
             }),
             // The test applies each returned changeset through StateManager;
             // runtime-side persistence would mutate the same object indexes twice.
-            persist_runtime_state: false,
             state_view: None,
             ids_created: 0,
         },
