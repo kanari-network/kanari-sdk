@@ -19,9 +19,11 @@ tls = ["http-server", "dep:rustls", "dep:tokio-rustls"]
 [dependencies]
 prometheus = { workspace = true, features = ["process"] }
 tracing = { workspace = true }
-hostname = { workspace = true }
 
-# HTTP server (optional)
+# HTTP server (optional) + hostname: no wasm32 backend (tokio/mio and
+# `hostname` do not support wasm32); server module and hostname lookup are
+# cfg-gated out there, everything else builds.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 axum = { workspace = true, optional = true }
 tokio = { workspace = true, features = [
     "rt-multi-thread",
@@ -35,6 +37,7 @@ tower-http = { workspace = true, features = [
     "limit",
     "timeout",
 ], optional = true }
+hostname = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
@@ -43,5 +46,9 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Threading",
 ] }
 
-[dev-dependencies]
+# getrusage-based process refresh on non-Linux Unix (macOS/BSD).
+[target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

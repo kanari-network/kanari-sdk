@@ -60,7 +60,10 @@ impl Clone for MetricsInner {
 pub(crate) struct ProcessState {
     pub(crate) start: std::time::Instant,
     pub(crate) uptime: prometheus::IntGauge,
+    // Read only by the Windows/Unix refresh paths; Linux uses ProcessCollector.
+    #[cfg(any(windows, all(unix, not(target_os = "linux"))))]
     pub(crate) cpu_seconds: Option<prometheus::Gauge>,
+    #[cfg(any(windows, all(unix, not(target_os = "linux"))))]
     pub(crate) resident_bytes: Option<prometheus::IntGauge>,
 }
 
@@ -113,6 +116,38 @@ fn refresh_windows_process_metrics(state: &ProcessState) {
                 resident.set(counters.WorkingSetSize as i64);
             }
         }
+    }
+}
+
+/// Non-Linux Unix (macOS/BSD): refresh cpu-time and peak-resident gauges via
+/// `getrusage(RUSAGE_SELF)`. (Linux uses prometheus' ProcessCollector instead.)
+#[cfg(all(unix, not(target_os = "linux")))]
+fn refresh_unix_process_metrics(state: &ProcessState) {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+        return;
+    }
+    if let Some(cpu) = &state.cpu_seconds {
+        let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1_000_000.0;
+        cpu.set(seconds(usage.ru_utime) + seconds(usage.ru_stime));
+    }
+    if let Some(resident) = &state.resident_bytes {
+        // ru_maxrss is bytes on macOS/iOS, KiB on the BSDs.
+        #[cfg(any(
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        let kib = 1024;
+        #[cfg(not(any(
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        let kib = 1;
+        resident.set(usage.ru_maxrss * kib);
     }
 }
 
@@ -366,7 +401,7 @@ impl Metrics {
         self.gauge_f64("kanari_process_start_time_seconds", "Process start time (unix seconds)")
             .set(start_secs);
 
-        #[cfg(windows)]
+        #[cfg(any(windows, all(unix, not(target_os = "linux"))))]
         let (cpu_seconds, resident_bytes) = (
             Some(self.gauge_f64(
                 "kanari_process_cpu_seconds_total",
@@ -374,16 +409,16 @@ impl Metrics {
             )),
             Some(self.gauge("kanari_process_resident_memory_bytes", "Resident memory in bytes")),
         );
-        #[cfg(not(windows))]
-        let (cpu_seconds, resident_bytes): (
-            Option<prometheus::Gauge>,
-            Option<prometheus::IntGauge>,
-        ) = (None, None);
-
         {
             let mut slot = self.inner.process.lock().unwrap_or_else(|p| p.into_inner());
-            *slot =
-                Some(ProcessState { start, uptime: uptime.clone(), cpu_seconds, resident_bytes });
+            *slot = Some(ProcessState {
+                start,
+                uptime: uptime.clone(),
+                #[cfg(any(windows, all(unix, not(target_os = "linux"))))]
+                cpu_seconds,
+                #[cfg(any(windows, all(unix, not(target_os = "linux"))))]
+                resident_bytes,
+            });
         }
 
         #[cfg(target_os = "linux")]
@@ -432,6 +467,8 @@ impl Metrics {
             state.uptime.set(state.start.elapsed().as_secs() as i64);
             #[cfg(windows)]
             refresh_windows_process_metrics(state);
+            #[cfg(all(unix, not(target_os = "linux")))]
+            refresh_unix_process_metrics(state);
         }
     }
 

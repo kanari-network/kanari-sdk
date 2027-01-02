@@ -43,7 +43,7 @@ pub mod global;
 pub mod handle;
 pub mod health;
 pub mod registry;
-#[cfg(feature = "http-server")]
+#[cfg(all(feature = "http-server", not(target_arch = "wasm32")))]
 pub mod server;
 pub mod timer;
 pub mod validator;
@@ -66,7 +66,7 @@ pub use registry::{
     GuardedCounterVec, GuardedCounterVecF64, GuardedGaugeVec, GuardedGaugeVecF64,
     GuardedHistogramVec, Metrics, ProcessMetrics,
 };
-#[cfg(feature = "http-server")]
+#[cfg(all(feature = "http-server", not(target_arch = "wasm32")))]
 pub use server::start_http_server;
 pub use timer::Timer;
 pub use validator::MetricNameValidator;

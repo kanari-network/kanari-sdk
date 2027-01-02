@@ -23,16 +23,14 @@ pub struct StandardLabels {
 impl StandardLabels {
     /// Create standard labels with minimal required fields.
     pub fn new(workspace: String, network: String, node_id: String, version: String) -> Self {
-        Self {
-            workspace,
-            network,
-            node_id,
-            version,
-            instance: hostname::get()
-                .ok()
-                .and_then(|h| h.into_string().ok())
-                .unwrap_or_else(|| "unknown".to_string()),
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let instance = hostname::get()
+            .ok()
+            .and_then(|h| h.into_string().ok())
+            .unwrap_or_else(|| "unknown".to_string());
+        #[cfg(target_arch = "wasm32")]
+        let instance = "unknown".to_string();
+        Self { workspace, network, node_id, version, instance }
     }
 
     /// Convert to HashMap for use with `Metrics::with_const_labels`.
