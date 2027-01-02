@@ -326,8 +326,7 @@ fn parse_pem_blocks(pem: &str) -> Result<Vec<(String, Vec<u8>)>, MetricsError> {
     let _ = std::marker::PhantomData::<PrivateKeyDer<'_>>;
     let mut blocks = Vec::new();
     let mut rest = pem;
-    loop {
-        let Some(begin) = rest.find("-----BEGIN ") else { break };
+    while let Some(begin) = rest.find("-----BEGIN ") {
         let after_begin = &rest[begin + "-----BEGIN ".len()..];
         let Some(end_dashes) = after_begin.find("-----") else {
             return Err(MetricsError::HttpServer("malformed PEM file".to_string()));
@@ -589,13 +588,17 @@ mod tests {
 
     #[test]
     fn validate_config_rejects_short_previous_token_and_orphan_previous() {
-        let mut config = HttpServerConfig::default();
-        config.auth_token = Some("0123456789abcdef".to_string());
-        config.previous_auth_tokens = vec!["short".to_string()];
+        let config = HttpServerConfig {
+            auth_token: Some("0123456789abcdef".to_string()),
+            previous_auth_tokens: vec!["short".to_string()],
+            ..Default::default()
+        };
         assert!(validate_config(&config).is_err());
 
-        let mut orphan = HttpServerConfig::default();
-        orphan.previous_auth_tokens = vec!["0123456789abcdef".to_string()];
+        let orphan = HttpServerConfig {
+            previous_auth_tokens: vec!["0123456789abcdef".to_string()],
+            ..Default::default()
+        };
         assert!(validate_config(&orphan).is_err());
     }
 
@@ -672,9 +675,9 @@ mod tests {
 
     #[test]
     fn validate_config_allows_anonymous_only_when_opted_in_on_loopback() {
-        let mut config = HttpServerConfig::default();
-        config.allow_anonymous_on_loopback = true;
-        assert_eq!(validate_config(&config).unwrap(), false);
+        let mut config =
+            HttpServerConfig { allow_anonymous_on_loopback: true, ..Default::default() };
+        assert!(!validate_config(&config).unwrap());
 
         // The opt-in never applies to non-loopback binds.
         config.addr = "0.0.0.0:9090".parse().unwrap();
@@ -683,9 +686,11 @@ mod tests {
 
     #[test]
     fn validate_config_with_token_requires_auth() {
-        let mut config = HttpServerConfig::default();
-        config.auth_token = Some("0123456789abcdef".to_string());
-        assert_eq!(validate_config(&config).unwrap(), true);
+        let config = HttpServerConfig {
+            auth_token: Some("0123456789abcdef".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_config(&config).unwrap());
     }
 
     #[test]
@@ -885,11 +890,11 @@ mod tests {
         // Wait until the mTLS client can scrape.
         let mut response = None;
         for _ in 0..50 {
-            if let Some(ok) = try_scrape(&mtls_connector, &server_name, port).await {
-                if ok.contains("200") {
-                    response = Some(ok);
-                    break;
-                }
+            if let Some(ok) = try_scrape(&mtls_connector, &server_name, port).await
+                && ok.contains("200")
+            {
+                response = Some(ok);
+                break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
@@ -941,11 +946,11 @@ mod tests {
                     _ => None,
                 }
             };
-            if let Some(ok) = attempt.await {
-                if ok.contains("200") {
-                    response = ok;
-                    break;
-                }
+            if let Some(ok) = attempt.await
+                && ok.contains("200")
+            {
+                response = ok;
+                break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
@@ -1037,11 +1042,11 @@ mod tests {
         // Initial scrape serves cert set 1.
         let mut peer = Vec::new();
         for _ in 0..50 {
-            if let Some((resp, der)) = scrape_peer(&connector, &server_name, port).await {
-                if resp.contains("200") {
-                    peer = der;
-                    break;
-                }
+            if let Some((resp, der)) = scrape_peer(&connector, &server_name, port).await
+                && resp.contains("200")
+            {
+                peer = der;
+                break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
@@ -1054,12 +1059,12 @@ mod tests {
 
         let mut peer_after = Vec::new();
         for _ in 0..50 {
-            if let Some((resp, der)) = scrape_peer(&connector, &server_name, port).await {
-                if resp.contains("200") {
-                    peer_after = der;
-                    if peer_after == cert2 {
-                        break;
-                    }
+            if let Some((resp, der)) = scrape_peer(&connector, &server_name, port).await
+                && resp.contains("200")
+            {
+                peer_after = der;
+                if peer_after == cert2 {
+                    break;
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;

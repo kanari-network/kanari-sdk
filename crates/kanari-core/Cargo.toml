@@ -34,9 +34,9 @@ ed25519-dalek = { workspace = true }
 ahash = { workspace = true }
 fs2 = { workspace = true }
 tempfile = { workspace = true }
-mysticeti-consensus = { package = "consensus", path = "../mysticeti/crates/consensus" }
-mysticeti-dag = { package = "dag", path = "../mysticeti/crates/dag" }
-minibytes = { path = "../mysticeti/crates/minibytes", default-features = false }
+mysticeti-consensus = { package = "consensus", path = "../../third_party/mysticeti/crates/consensus" }
+mysticeti-dag = { package = "dag", path = "../../third_party/mysticeti/crates/dag" }
+minibytes = { path = "../../third_party/mysticeti/crates/minibytes", default-features = false }
 
 [dev-dependencies]
 tempfile = { workspace = true }

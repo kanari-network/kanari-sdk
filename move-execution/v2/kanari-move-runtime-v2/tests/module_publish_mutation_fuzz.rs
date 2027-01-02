@@ -4,12 +4,9 @@ use kanari_move_runtime_v2::storage::persistent_store::PersistentStore;
 use move_core_types::account_address::AccountAddress;
 use std::sync::Arc;
 
-#[path = "support/move_manifest.rs"]
-mod move_manifest;
-
 #[path = "support/common.rs"]
 mod common;
-use common::compile_test_module;
+use common::{compile_test_module, move_manifest};
 
 fn create_test_package() -> Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;

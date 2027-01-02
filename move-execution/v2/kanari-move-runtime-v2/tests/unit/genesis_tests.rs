@@ -27,12 +27,11 @@ fn stored_objects_by_type(
             if let Ok(version) = bcs::from_bytes::<u64>(value) {
                 pointers.insert(id, version);
             }
-        } else if let Some((id, version)) = crate::storage::keys::parse_object_versioned_key(key) {
-            if let Ok(object) =
+        } else if let Some((id, version)) = crate::storage::keys::parse_object_versioned_key(key)
+            && let Ok(object) =
                 bcs::from_bytes::<crate::storage::object_storage::StoredObject>(value)
-            {
-                versioned.entry(id).or_default().insert(version, object);
-            }
+        {
+            versioned.entry(id).or_default().insert(version, object);
         }
     }
     let mut objects = Vec::new();

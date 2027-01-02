@@ -29,9 +29,9 @@ members = [
 
 # Dependencies that should be kept in sync through the whole workspace
 [workspace.dependencies]
-anyhow = "1.0.105"
+anyhow = "1.0.106"
 arbitrary = { version = "1.5.0", features = ["derive", "derive_arbitrary"] }
-async-trait = "0.1.95"
+async-trait = "0.1.96"
 bcs = "0.2.2"
 better_any = { version = "0.2.1", features = ["derive"] }
 clap = { version = "4.6.10", features = ["derive"] }
@@ -103,9 +103,9 @@ simplelog = "0.12.2"
 similar = "3.3.0"
 smallvec = "2.0.0"
 stacker = "0.1.25"
-syn = { version = "3.0.14", features = ["derive"] }
+syn = { version = "3.0.15", features = ["derive"] }
 tempfile = "3.27.0"
-thiserror = "2.0.28"
+thiserror = "2.0.32"
 tokio = { version = "1.55.1", features = ["full"] }
 toml = "1.2.3"
 toml_edit = { version = "0.25.22" }

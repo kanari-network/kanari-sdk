@@ -292,7 +292,7 @@ erDiagram
 
 - `crates/kanari-core`: execution, checkpoints, DAG integration, persistence
 - `move-execution/v2/kanari-move-runtime-v2`: Move VM runtime and state manager
-- `crates/mysticeti`: nested Mysticeti workspace used through path dependencies
+- `third_party/mysticeti`: vendored nested Mysticeti workspace used through path dependencies
 - `crates/smt`: Sparse Merkle Tree and Merkle utilities
 - `crates/kanari-db-common`: database helpers
 

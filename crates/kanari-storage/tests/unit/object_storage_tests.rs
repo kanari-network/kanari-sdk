@@ -208,8 +208,8 @@ fn prune_invariants_hold_across_randomized_histories() -> Result<()> {
     for case in 0..40u64 {
         let live_id = format!("0x{:064x}", case * 2 + 1);
         let dead_id = format!("0x{:064x}", case * 2 + 2);
-        let live_versions = ((lcg(&mut seed) % 6) + 1) as u64;
-        let dead_versions = ((lcg(&mut seed) % 6) + 1) as u64;
+        let live_versions = (lcg(&mut seed) % 6) + 1;
+        let dead_versions = (lcg(&mut seed) % 6) + 1;
         let keep_history = (lcg(&mut seed) % 3) as usize; // 0..=2
 
         for version in 1..=live_versions {
@@ -406,7 +406,7 @@ fn fuzz_campaign_prune_pointer_invariants_long() -> Result<()> {
         for _ in 0..500usize {
             let op = next_u64() % 5;
             match op {
-                0 | 1 | 2 => {
+                0..=2 => {
                     let base = latest.or_else(|| versions.iter().copied().max()).unwrap_or(0);
                     let v = base + 1;
                     let mut o = stored(&id, owner, (v % 250) as u8);

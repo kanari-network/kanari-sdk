@@ -20,12 +20,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::tempdir;
 
-#[path = "move_manifest.rs"]
-mod move_manifest;
-
 #[path = "common.rs"]
 mod common;
-use common::{compile_test_module, object_arg};
+use common::{compile_test_module, move_manifest, object_arg};
 
 /// Entry point shared by both Move modules under test.
 const CREATE_HOST_FN: &str = "create_host";

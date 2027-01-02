@@ -16,7 +16,7 @@ Current temporary RustSec risk acceptances:
 
 - `RUSTSEC-2023-0071` (Marvin attack, `rsa < 0.10.0`)
   - Patched in `rsa >= 0.10.0`; workspace and nested `mysticeti` lockfiles pin `rsa 0.10.0`.
-  - The ignore was removed from `deny.toml`, `crates/mysticeti/deny.toml`,
+  - The ignore was removed from `deny.toml`, `third_party/mysticeti/deny.toml`,
     `.cargo/audit.toml`, and `scripts/run-security-audit.ps1`.
   - RS256 remains public-key verification only in `kanari-crypto`, `kanari-core`,
     and `kanari-system-natives`; no RSA private-key operation is exposed.

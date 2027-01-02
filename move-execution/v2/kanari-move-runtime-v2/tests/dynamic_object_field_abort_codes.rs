@@ -11,12 +11,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::tempdir;
 
-#[path = "support/move_manifest.rs"]
-mod move_manifest;
-
 #[path = "support/common.rs"]
 mod common;
-use common::{compile_test_module, object_arg};
+use common::{compile_test_module, move_manifest, object_arg};
 
 const TESTER_ADDR: &str = "0x43";
 

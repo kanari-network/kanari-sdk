@@ -17,31 +17,31 @@ http-server = ["dep:axum", "dep:tokio", "dep:tower", "dep:tower-http"]
 tls = ["http-server", "dep:rustls", "dep:tokio-rustls"]
 
 [dependencies]
-prometheus = "0.14.0"
-tracing = "0.1.45"
-hostname = "0.4.2"
+prometheus = { workspace = true }
+tracing = { workspace = true }
+hostname = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101.0", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
 
 # HTTP server (optional)
-axum = { version = "0.8.9", optional = true }
-tokio = { version = "1.55.1", features = [
+axum = { workspace = true, optional = true }
+tokio = { workspace = true, features = [
     "rt-multi-thread",
     "macros",
 ], optional = true }
-tower = { version = "0.5.3", features = ["limit"], optional = true }
-rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
-tokio-rustls = { version = "0.26.6", optional = true }
-tower-http = { version = "0.7.1", features = [
+tower = { workspace = true, features = ["limit"], optional = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+tower-http = { workspace = true, features = [
     "cors",
     "limit",
     "timeout",
 ], optional = true }
 
 [dev-dependencies]
-tokio = { version = "1.55.1", features = ["full"] }
+tokio = { workspace = true, features = ["full"] }

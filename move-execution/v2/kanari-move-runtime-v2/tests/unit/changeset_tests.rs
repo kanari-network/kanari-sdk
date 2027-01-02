@@ -427,7 +427,7 @@ fn covered_deletion_skips_coarse_owner_fences() {
     let deleter_set = deleter.deterministic_access_set();
     assert!(deleter_set.writes.contains(&parent_key));
     assert!(!deleter_set.writes.contains(&crate::changeset::object_owned_children_fence()));
-    assert!(!deleter_set.writes.contains(&b"owner_index".to_vec()));
+    assert!(!deleter_set.writes.contains(b"owner_index".as_slice()));
 
     // A reader enumerating this parent's children conflicts with the delete;
     // a reader of an unrelated parent does not.
@@ -446,7 +446,7 @@ fn covered_deletion_skips_coarse_owner_fences() {
     uncovered.add_deleted_object(child_id.clone());
     let uncovered_set = uncovered.deterministic_access_set();
     assert!(uncovered_set.writes.contains(&crate::changeset::object_owned_children_fence()));
-    assert!(uncovered_set.writes.contains(&b"owner_index".to_vec()));
+    assert!(uncovered_set.writes.contains(b"owner_index".as_slice()));
 }
 
 #[test]
@@ -754,8 +754,7 @@ fn dynamic_field_access_uses_versioned_keys_when_version_known() {
         "0x0000000000000000000000000000000000000000000000000000000000000002".to_string();
     let name_type = "0x2::dynamic_field::Field<u64,u64>".to_string();
     let name_bytes = vec![7u8];
-    let mut cs = ChangeSet::default();
-    cs.dynamic_field_reads_traced = true;
+    let mut cs = ChangeSet { dynamic_field_reads_traced: true, ..Default::default() };
     cs.removed_dynamic_fields.push(crate::changeset::DynamicFieldRemoval {
         parent_id: parent_id.clone(),
         name_bytes: name_bytes.clone(),
@@ -781,7 +780,7 @@ fn dynamic_field_access_uses_versioned_keys_when_version_known() {
 
 #[test]
 fn object_access_keys_are_versioned_never_bare_id() {
-    let mut cs = ChangeSet::default();
+    let mut cs = ChangeSet { dynamic_field_reads_traced: true, ..Default::default() };
     cs.input_objects.push(kanari_types::transaction::ObjectInput {
         object_ref: ObjectRef::new(
             "0x0000000000000000000000000000000000000000000000000000000000000002".to_string(),
@@ -836,8 +835,7 @@ fn object_access_keys_are_versioned_never_bare_id() {
 fn dynamic_field_access_falls_back_to_coarse_fence_when_version_unresolvable() {
     let parent_id =
         "0x0000000000000000000000000000000000000000000000000000000000000002".to_string();
-    let mut cs = ChangeSet::default();
-    cs.dynamic_field_reads_traced = true;
+    let mut cs = ChangeSet { dynamic_field_reads_traced: true, ..Default::default() };
     cs.removed_dynamic_fields.push(crate::changeset::DynamicFieldRemoval {
         parent_id: parent_id.clone(),
         name_bytes: vec![7u8],
@@ -877,7 +875,6 @@ fn generated_access_manifests_never_emit_bare_object_keys() {
         let name_bytes = vec![(next() & 0xff) as u8];
         let name_type = "0x2::dynamic_field::Field<u64,u64>".to_string();
         let field_version = if next() % 2 == 0 { Some((next() % 4) + 1) } else { None };
-        cs.dynamic_field_reads_traced = true;
         cs.removed_dynamic_fields.push(crate::changeset::DynamicFieldRemoval {
             parent_id: field_parent.clone(),
             name_bytes: name_bytes.clone(),
