@@ -2016,3 +2016,124 @@ html, body { overflow-x: clip; }
     position: static;
   }
 }
+
+/* Navigation alignment: keep every desktop/mobile nav control on one baseline. */
+.site-nav {
+  height: 100%;
+  align-items: center;
+  gap: 16px;
+}
+.site-nav > a,
+.site-nav__dropdown {
+  min-height: 42px;
+  display: inline-flex;
+  align-items: center;
+}
+.site-nav > a {
+  padding: 0 8px;
+  line-height: 42px;
+}
+.site-nav__dropdown {
+  position: relative;
+  align-items: center;
+}
+.site-nav__dropdown-trigger {
+  min-height: 42px;
+  padding: 0 8px;
+  align-items: center;
+  line-height: 42px;
+}
+.site-nav a::after {
+  right: 8px;
+  bottom: 6px;
+  left: 8px;
+}
+
+@media (max-width: 920px) {
+  .site-nav {
+    height: auto;
+    align-items: stretch;
+    gap: 2px;
+  }
+  .site-nav > a,
+  .site-nav__dropdown,
+  .site-nav__dropdown-trigger {
+    width: 100%;
+    min-height: 44px;
+  }
+  .site-nav > a,
+  .site-nav__dropdown-trigger {
+    padding: 0 12px;
+  }
+  .site-nav a::after {
+    display: none;
+  }
+  .site-nav__dropdown-trigger {
+    justify-content: space-between;
+  }
+  .site-nav__dropdown-menu {
+    width: 100%;
+  }
+  .site-nav__dropdown-menu a {
+    min-height: 42px;
+  }
+}
+
+@media (max-width: 920px) {
+  .site-header {
+    width: calc(100% - 24px);
+    min-width: 0;
+  }
+  .site-header__actions {
+    min-width: 0;
+  }
+  .site-nav {
+    width: auto;
+    right: 12px;
+    left: 12px;
+    top: calc(100% + 8px);
+    max-height: calc(100vh - 86px);
+    overflow-y: auto;
+    gap: 2px;
+    padding: 8px;
+    border-radius: 14px;
+  }
+  .site-nav > a,
+  .site-nav__dropdown {
+    width: 100%;
+  }
+  .site-nav > a,
+  .site-nav__dropdown-trigger {
+    min-height: 44px;
+    padding: 0 12px;
+    border-radius: 8px;
+  }
+  .site-nav__dropdown {
+    display: block;
+  }
+  .site-nav__dropdown-trigger {
+    width: 100%;
+    display: flex;
+  }
+  .site-nav__dropdown-menu {
+    position: static;
+    width: 100%;
+    min-width: 0;
+    margin: 4px 0 0;
+    padding: 4px;
+    border: 0;
+    border-top: 1px solid var(--line);
+    border-radius: 0 0 8px 8px;
+    background: color-mix(in srgb, var(--paper) 92%, var(--cream));
+    box-shadow: none;
+  }
+  .site-nav__dropdown--open .site-nav__dropdown-menu {
+    display: grid;
+  }
+  .site-nav__dropdown-menu a {
+    min-height: 40px;
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+  }
+}
