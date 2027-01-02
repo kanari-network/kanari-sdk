@@ -394,8 +394,10 @@ impl Metrics {
                 idx.contains_key("process_collector")
             };
             if !already {
-                let collector =
-                    prometheus::ProcessCollector::new(std::process::id() as i32, "kanari");
+                let collector = prometheus::process_collector::ProcessCollector::new(
+                    std::process::id() as i32,
+                    "kanari",
+                );
                 if let Err(e) = self.inner.registry.register(Box::new(collector)) {
                     tracing::warn!(error = %e, "failed to register process collector");
                 } else {
