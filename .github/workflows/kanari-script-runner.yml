@@ -88,8 +88,22 @@ jobs:
       - name: Install PowerShell on Ubuntu
         if: runner.os == 'Linux'
         run: |
+          if command -v pwsh >/dev/null 2>&1; then
+            echo "PowerShell is already available: $(pwsh -NoProfile -Command '$PSVersionTable.PSVersion')"
+            exit 0
+          fi
+
           sudo apt-get update
-          sudo apt-get install -y powershell
+          for attempt in 1 2 3; do
+            if sudo apt-get install -y powershell; then
+              exit 0
+            fi
+            echo "PowerShell apt install failed (attempt $attempt), retrying..."
+            sleep $((attempt * 10))
+            sudo apt-get update
+          done
+          echo "PowerShell unavailable after 3 apt retries"
+          exit 1
 
       - name: Install cargo-audit
         if: ${{ inputs.install_cargo_audit }}

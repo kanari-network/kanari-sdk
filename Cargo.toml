@@ -145,7 +145,7 @@ tower = { version = "0.5.3", features = ["limit", "util"] }
 # ============================================================================
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio-rustls = "0.26.6"
-prometheus = "0.14.0"
+prometheus = { version = "0.14.0", features = ["process"] }
 hostname = "0.4.2"
 
 # ============================================================================

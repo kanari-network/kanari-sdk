@@ -17,7 +17,7 @@ http-server = ["dep:axum", "dep:tokio", "dep:tower", "dep:tower-http"]
 tls = ["http-server", "dep:rustls", "dep:tokio-rustls"]
 
 [dependencies]
-prometheus = { workspace = true }
+prometheus = { workspace = true, features = ["process"] }
 tracing = { workspace = true }
 hostname = { workspace = true }
 
